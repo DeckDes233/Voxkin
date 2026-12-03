@@ -23,7 +23,16 @@ ACTION_EVENTS = {
     "goal_method_condition_missing", "interrupted_action_blocked", "interrupted_action_replanned",
     "goal_action_recovered",
 }
-EVIDENCE_EVENTS = ACTION_EVENTS | {"goal_done", "goal_action_progress"}
+COGNITIVE_EVENTS = {
+    "cognitive_call_skipped", "cognitive_diagnosis_selected", "cognitive_diagnosis_observed",
+    "cognitive_recovery_selected", "cognitive_resume_original",
+}
+COGNITIVE_EVIDENCE_FIELDS = (
+    "layer", "fault", "event_key", "request_id", "diagnosis_request_id", "diagnosis_action_id",
+    "action_id", "candidate", "source", "session_id", "revision", "mode", "scope", "goal",
+    "reason", "status", "verified",
+)
+EVIDENCE_EVENTS = ACTION_EVENTS | COGNITIVE_EVENTS | {"goal_done", "goal_action_progress"}
 CALL_DETAIL_FIELDS = (
     "request_id", "layer", "fault", "event_key", "provider", "model", "requested_model", "response_model",
     "http_status", "request_sent", "ttft_ms", "elapsed_ms", "candidate_id",
@@ -174,13 +183,23 @@ def read_cognitive_usage(database, task_id, started_at, finished_at=math.inf):
         ))
         outcomes = Counter()
         original_outcomes = Counter()
+        recoveries = []
         experience_columns = {row[1] for row in connection.execute("pragma table_info(recovery_experiences)")}
         if {"task_id", "recorded", "outcome", "evidence"} <= experience_columns:
-            for outcome, evidence in connection.execute(
-                "select outcome, evidence from recovery_experiences where task_id = ? and recorded between ? and ?",
+            action_field = "action_id" if "action_id" in experience_columns else "null"
+            for outcome, evidence, recorded, action_id in connection.execute(
+                f"select outcome, evidence, recorded, {action_field} from recovery_experiences "
+                "where task_id = ? and recorded between ? and ? order by recorded",
                 (task_id, started_at, finished_at),
             ):
                 detail = json.loads(evidence)
+                if detail.get("source") == "llm" or detail.get("diagnosis_request_id"):
+                    fields = (*COGNITIVE_EVIDENCE_FIELDS, "tool", "resource", "original_action_id",
+                              "stock_before", "stock_after", "terminal_revision")
+                    recoveries.append({
+                        "recorded_at": recorded, "outcome": outcome, "action_id": action_id,
+                        **{k: detail[k] for k in fields if k in detail},
+                    })
                 if detail.get("source") != "llm":
                     continue
                 if detail.get("scope") == "original_resource":
@@ -192,6 +211,7 @@ def read_cognitive_usage(database, task_id, started_at, finished_at=math.inf):
         **_accounting_totals(within_window),
         "calls_detail": [dict(row) for row in within_window],
         "task_cumulative": _accounting_totals(records),
+        "recovery_evidence": recoveries,
         "llm_recovery_action_outcomes": dict(outcomes),
         "verified_llm_recovery_rate": outcomes["success"] / outcomes.total() if outcomes else None,
         "llm_original_resource_outcomes": dict(original_outcomes),
@@ -252,6 +272,10 @@ def stage_accounting(database, task_id, started_at, seconds, monitor, finished_a
     usage = read_cognitive_usage(database, task_id, started_at, finished_at)
     events = read_events(database, task_id, started_at, finished_at)
     final, gains = stage_ledger_evidence(events)
+    cognitive_trace = [
+        {"event": kind, "recorded_at": when, **{key: payload[key] for key in COGNITIVE_EVIDENCE_FIELDS if key in payload}}
+        for kind, payload, when in events or () if kind in COGNITIVE_EVENTS
+    ] if events is not None else None
     if usage is not None:
         usage["calls_per_hour"] = usage["calls"] * 3600 / seconds if seconds else None
     local_recoveries = (monitor or {}).get("local_recoveries")
@@ -264,6 +288,7 @@ def stage_accounting(database, task_id, started_at, seconds, monitor, finished_a
         "verified_local_recovery_rate": verified_recoveries / local_recoveries
         if isinstance(verified_recoveries, int) and isinstance(local_recoveries, int) and local_recoveries else None,
         "cognitive_usage_in_window": usage,
+        "cognitive_trace": cognitive_trace,
     }
 
 
