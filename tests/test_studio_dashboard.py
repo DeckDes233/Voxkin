@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from voxkin.agent.tasks import TaskStore
+from voxkin.config import BrainConfig, VoxkinConfig
+from voxkin.runtime import Runtime
+from voxkin.server import StudioServer
+
+
+@pytest.fixture
+async def studio(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = VoxkinConfig()
+    config.llm.api_key_env = "VOXKIN_STUDIO_TEST_KEY_UNUSED"
+    monkeypatch.delenv(config.llm.api_key_env, raising=False)
+    config.audio.output = "wav_dir"
+    config.memory.enabled = False
+    config.interaction.player_idle_enabled = True
+    runtime = await Runtime.create(config)
+
+    # 用独立临时帐本验证投影。这里的回执和观察仅用于自动化测试。
+    store = TaskStore(Path("data/tasks.db"))
+    first = store.create_task("木头与工作台", "S0")
+    store.complete_goal(first.id, {
+        "status": "done", "goal_id": "stage:s0", "last_observation": {
+            "dimension": "overworld", "position": {"x": 4, "y": 64, "z": 5},
+            "inventory": {"wooden_pickaxe": 1, "crafting_table": 1}, "revision": 12,
+        },
+    })
+    current = store.create_task("铁器", "S3")
+    store.save_goal_state(current.id, {
+        "status": "blocked", "goal_id": "stage:s3", "title": "铁器",
+        "autonomy": {"phase": "STAGNATING", "reason": "NAV_LIVELOCK"}, "cognitive_signal": "NAV_LIVELOCK",
+    }, task_status="blocked")
+    assert store.admit_cognitive_call(current.id, "older-test-call", "L2", "PATH_UNREACHABLE",
+                                     "older-incident", BrainConfig()) == "admitted"
+    store.finish_cognitive_call("older-test-call", "selected", {"prompt_tokens": 30, "completion_tokens": 6})
+    store.log_event(current.id, "cognitive_call_skipped", {
+        "layer": "L3", "fault": "NAV_LIVELOCK", "reason": "unsafe_context", "event_key": "new-incident",
+        "unused_private_details": "用于确认投影不会发送额外字段",
+    })
+    store.close()
+
+    app = StudioServer(runtime, tmp_path / "example.yaml").build()
+    try:
+        async with TestClient(TestServer(app)) as client:
+            yield runtime, client, current.id
+    finally:
+        await runtime.close()
+
+
+async def test_dashboard_is_read_only_and_uses_the_persisted_stage_contract(studio):
+    _, client, task_id = studio
+    api = await client.get("/api/run/status?view=dashboard")
+    assert api.headers["Cache-Control"] == "no-store"
+    data = await api.json()
+    assert data["task_id"] == task_id
+    rows = data["dashboard"]["stages"]
+    assert [row["id"] for row in rows] == ["S0", "S1", "S2", "S3", "S4", "S5", "S6"]
+    assert rows[0]["task"]["status"] == "done"
+    assert rows[0]["evidence"]["observation"]["revision"] == 12
+    assert rows[1]["task"] is None and "evidence" not in rows[1]
+    assert rows[2]["acceptance"] == {"type": "s2_prepared", "min_food": 8}
+    assert rows[3]["task"]["status"] == "blocked"
+    assert rows[4]["acceptance"]["items"] == {"diamond_pickaxe": 1}
+    cognition = data["dashboard"]["cognitive"]
+    assert cognition["calls"][0]["elapsed_ms"] is None
+    assert cognition["calls"][0]["input_tokens"] == 30 and cognition["calls"][0]["output_tokens"] == 6
+    assert cognition["events"][-1]["payload"] == {
+        "event_key": "new-incident", "fault": "NAV_LIVELOCK", "layer": "L3", "reason": "unsafe_context",
+    }
+
+    legacy = await (await client.get("/api/run/status?view=studio")).json()
+    assert "dashboard" not in legacy and legacy["task_id"] == task_id
+    offline = await (await client.get("/api/bridge/state")).json()
+    assert offline == {"connected": False, "ready": False, "age_s": None, "state": {}}
+
+
+def sample(session: str, revision: int, *, dimension: str = "overworld", offset: int = 0) -> dict:
+    position = {"x": 4 + offset, "y": 64, "z": 10}
+    target = {"x": 16, "y": 64, "z": 10}
+    return {
+        "session_id": session, "revision": revision, "ready": True, "alive": True,
+        "executor": {"active_action_id": None, "safety_active": False, "epoch": 0},
+        "position": position, "dimension": dimension, "health": 18, "food": 14, "is_day": True,
+        "held": "stone_pickaxe", "inventory": {"raw_iron": 3 + offset}, "inventory_free_slots": 18,
+        "navigation": {
+            "sampled_at_ms": int(time.time() * 1000), "mode": "path", "position": position, "target": target,
+            "yaw_rad": 0.0, "pitch_rad": 0.1, "travel_yaw_rad": -1.57, "path_status": "success",
+            "path": [position, target], "recent_positions": [{"x": 2, "y": 64, "z": 10}, position],
+            "revisits": 1, "replans": 2, "failures": 0, "distance_walked": 2.0 + offset,
+            "distance_to_target": 12.0 - offset, "livelock": False,
+        },
+    }
+
+
+async def test_studio_dashboard_in_browser(studio):
+    channel = os.getenv("VOXKIN_STUDIO_BROWSER_CHANNEL")
+    if not channel:
+        pytest.skip("设 VOXKIN_STUDIO_BROWSER_CHANNEL=msedge 或 chromium 运行 Edge/Chromium 浏览器检查")
+    playwright_api = pytest.importorskip("playwright.async_api")
+    runtime, client, _ = studio
+    async with playwright_api.async_playwright() as playwright:
+        browser = await playwright.chromium.launch(channel=channel, headless=True)
+        try:
+            page = await browser.new_page(viewport={"width": 1380, "height": 900})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            await page.add_init_script("""window.__studioSockets = [];
+                window.WebSocket = class extends WebSocket {
+                  constructor(...args) { super(...args); window.__studioSockets.push(this); }
+                };""")
+            await page.goto(str(client.make_url("/")), wait_until="domcontentloaded")
+            expect = playwright_api.expect
+            await expect(page.locator("#stageList button")).to_have_count(7)
+            await expect(page.locator("#bridgeConnection")).to_have_text("× 已离线")
+            await page.locator("#stageList button[data-stage=S0]").click()
+            await expect(page.locator("#stageEvidenceSummary")).to_contain_text("观察 #12")
+            await expect(page.locator("#cognitionModel")).to_contain_text("最新观察未确认处境安全")
+
+            async with client.ws_connect("/ws/bridge?name=studio-test") as bridge:
+                await bridge.send_json({"type": "state", "data": sample("test1", 30)})
+                await expect(page.locator("#bridgeConnection")).to_have_text("● 在线")
+                await expect(page.locator("#navTarget")).to_have_text("16.0 / 64.0 / 10.0")
+                await expect(page.locator("#navFacing")).to_have_text("0° / 5.7°")
+                await expect(page.locator("#navNodes")).to_have_text("2 / 2")
+                next_frame = sample("test1", 31, offset=2)
+                next_nav = next_frame.pop("navigation")
+                await bridge.send_json({"type": "navigation", "session_id": "other-session",
+                                        "dimension": "overworld", "data": next_nav})
+                await bridge.send_json({"type": "navigation", "session_id": "test1",
+                                        "dimension": "overworld", "data": next_nav})
+                await expect(page.locator("#navDistance")).to_contain_text("10 格（-2）")
+                await expect(page.locator("#bridgePosition")).to_have_text("6.0 / 64.0 / 10.0")
+                canonical = runtime.dispatcher.state_snapshot()
+                assert canonical["position"]["x"] == 4 and canonical["revision"] == 30
+                projected = await (await client.get("/api/bridge/state")).json()
+                assert projected["state"]["navigation"]["position"]["x"] == 6
+                await bridge.send_json({"type": "state", "data": next_frame})
+                await expect(page.get_by_role("row", name="粗铁 5 +2")).to_be_visible()
+
+                await page.evaluate("window.__studioSockets[0].close()")
+                await expect(page.locator("#bridgeConnection")).to_contain_text("轮询刷新")
+                await page.wait_for_function("window.__studioSockets.length >= 2")
+                await expect(page.locator("#bridgeConnection")).to_have_text("● 在线")
+
+                await page.locator("#feedFilter").select_option("cognitive")
+                await page.locator("#feedSearch").fill("unsafe_context")
+                await expect(page.locator("#feedList details")).to_have_count(1)
+                await page.locator("#feedList summary").click()
+                await expect(page.locator("#feedList pre")).to_contain_text("NAV_LIVELOCK")
+                await page.locator("#feedFilter").select_option("")
+                await page.locator("#feedSearch").fill("")
+                for index in range(165):
+                    await runtime.hub.publish({"type": "reflex_event", "event": "damage", "detail": f"browser sample {index}"})
+                await expect(page.locator("#feedList details")).to_have_count(140)
+
+                await page.locator("#runSurvival").click()
+                await expect(page.locator("#runFeedback")).to_contain_text("Core 接收")
+                await page.locator("#runStop").click()
+                await expect(page.locator("#runFeedback")).to_contain_text("检查点保留")
+
+            await expect(page.locator("#bridgeConnection")).to_have_text("× 已离线")
+            await expect(page.locator("#navTarget")).to_have_text("—")
+            async with client.ws_connect("/ws/bridge?name=studio-test") as bridge:
+                await bridge.send_json({"type": "state", "data": sample("test2", 2, dimension="the_nether")})
+                await expect(page.locator("#bridgeDimension")).to_have_text("下界")
+                await expect(page.locator("#bridgeRevision")).to_have_text("观察 #2")
+                await expect(page.locator("#navDistance")).not_to_contain_text("（-2）")
+
+            await page.set_viewport_size({"width": 390, "height": 844})
+            assert await page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+            assert not errors
+        finally:
+            await browser.close()
