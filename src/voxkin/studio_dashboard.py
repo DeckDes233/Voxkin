@@ -64,8 +64,11 @@ def _event(row: dict) -> dict:
                      "status", "detail", "reason", "condition", "fault", "layer", "event", "event_key",
                      "interrupt", "source", "candidate", "candidates", "mode", "verified", "scope", "cursor",
                      "session_id", "revision", "provider", "model", "http_status", "elapsed_ms", "ttft_ms",
-                     "diagnosis_request_id", "diagnosis_action_id")
+                     "diagnosis_request_id", "diagnosis_action_id", "phase", "progress")
     payload.update(fields(row["payload"], "arguments"))
+    data = action_data(row["payload"].get("data"))
+    if data:
+        payload["data"] = data
     if row["kind"] in {"goal_done", "goal_event"}:
         payload["evidence"] = _observation(row["payload"].get("evidence"))
     return {**row, "payload": payload}

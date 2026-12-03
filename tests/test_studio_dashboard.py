@@ -45,6 +45,10 @@ async def studio(tmp_path, monkeypatch):
         "layer": "L3", "fault": "NAV_LIVELOCK", "reason": "unsafe_context", "event_key": "new-incident",
         "unused_private_details": "用于确认投影不会发送额外字段",
     })
+    store.log_event(current.id, "goal_action_progress", {
+        "action_id": "mine-test", "phase": "search_stalled", "progress": 0.3,
+        "data": {"target": {"x": 4, "y": 64, "z": 5}},
+    })
     store.close()
 
     app = StudioServer(runtime, tmp_path / "example.yaml").build()
@@ -74,6 +78,11 @@ async def test_dashboard_is_read_only_and_uses_the_persisted_stage_contract(stud
     assert cognition["calls"][0]["input_tokens"] == 30 and cognition["calls"][0]["output_tokens"] == 6
     assert cognition["events"][-1]["payload"] == {
         "event_key": "new-incident", "fault": "NAV_LIVELOCK", "layer": "L3", "reason": "unsafe_context",
+    }
+
+    assert data["dashboard"]["events"][-1]["payload"] == {
+        "action_id": "mine-test", "phase": "search_stalled", "progress": 0.3,
+        "data": {"target": {"x": 4, "y": 64, "z": 5}},
     }
 
     legacy = await (await client.get("/api/run/status?view=studio")).json()
@@ -150,6 +159,8 @@ async def test_studio_dashboard_in_browser(studio):
                 await page.wait_for_function("window.__studioSockets.length >= 2")
                 await expect(page.locator("#bridgeConnection")).to_have_text("● 在线")
 
+                await page.locator("#feedFilter").select_option("action")
+                await expect(page.locator("#feedList")).to_contain_text("已记录动作进度")
                 await page.locator("#feedFilter").select_option("cognitive")
                 await page.locator("#feedSearch").fill("unsafe_context")
                 await expect(page.locator("#feedList details")).to_have_count(1)
