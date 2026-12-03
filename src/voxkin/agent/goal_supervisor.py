@@ -803,6 +803,8 @@ class GoalSupervisor:
                 limit = budget["max_actions"]
                 recovery_step = None
                 monitor = self.state.get("autonomy")
+                shelter_before_review = (self.goal.stage == "S2" and state.get("is_day") is False
+                                         and bool(self.state.get("s2_wool_threat_hold")))
                 wool_recovery = self._plan_s2_wool_threat(state) if self.goal.stage == "S2" else None
                 if wool_recovery is not None and wool_recovery[0] is None:
                     if self.state.get("status") != "waiting" or self.state.get("block_reason") != S2_WOOL_THREAT_WAIT:
@@ -815,7 +817,8 @@ class GoalSupervisor:
                     self._flint_surface_before_review(state, monitor) if monitor is not None else None)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
-                elif monitor is not None:
+                elif monitor is not None and (not shelter_before_review or
+                        max(monitor["dispatches"], self.state["counters"]["actions"]) >= budget["hard_actions"]):
                     disposition, recovery_step = review(self.state, state, time.time(),
                                                         terrain_detour=lambda: self._s5_terrain_detour(state))
                     if disposition == "interrupt":
@@ -852,7 +855,8 @@ class GoalSupervisor:
                         self.state["status"] = "waiting"
                         self.state["block_reason"] = self.state.get("s2_wait_reason") or "等待下一次夜晚或新鲜状态变化"
                         self._save()
-                        await self._wait_for_observation()
+                        wait = absolute_deadline(self.state) - time.time() if shelter_before_review else None
+                        await self._wait_for_observation(timeout=wait)
                         continue
                     method_key = f"s2:{step.tool}:{step.arguments.get('block') or step.arguments.get('item') or 'default'}"
                     surface = state.get("surface_access") or {}
@@ -1289,7 +1293,7 @@ class GoalSupervisor:
                     step_index = None
                 if monitor is not None:
                     method_key = site_method(monitor, step, method_key, state)
-                if not local_repair and step.verify.get("site") != _S5_FLINT_SURFACE and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
+                if not local_repair and not shelter_before_review and step.verify.get("site") != _S5_FLINT_SURFACE and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
                         or (self.interrupts_enabled and self.state.get("cognitive_failures"))
                         or self._method_failure_count(method_key) >= self.goal.budget.max_attempts_per_method):
@@ -3519,6 +3523,9 @@ class GoalSupervisor:
         return retreat, f"{self.goal.stage.lower()}:mining_threat_retreat:{session}:{hold['revision']}", None
 
     def _plan_s2_wool_threat(self, world: dict) -> tuple[StepSpec | None, str] | None:
+        if world.get("is_day") is not True or str(world.get("dimension") or "").removeprefix("minecraft:") != "overworld":
+            # 入夜时沿用 S2 的搭棚或留在庇护所方案。
+            return None
         hostiles = world.get("overworld_search_hostiles")
         hold = self.state.get("s2_wool_threat_hold")
         session, revision = world.get("session_id"), world.get("revision")
@@ -3531,9 +3538,6 @@ class GoalSupervisor:
                 self._save()
                 return None
         if not hold and not hostiles:
-            return None
-        if world.get("is_day") is not True or str(world.get("dimension") or "").removeprefix("minecraft:") != "overworld":
-            # 入夜时沿用 S2 的搭棚或留在庇护所方案。
             return None
         monitor = self.state.get("autonomy")
         count, budget = self.state["counters"]["actions"], self.state["budget"]
