@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from voxkin.agent.cognitive_recovery import FORTRESS_PASSAGE
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.actions import ActionError
 from voxkin.agent.goals import GOALS, goal_for_stage
@@ -318,6 +319,7 @@ def test_unreachable_nether_survey_uses_the_stage_detour_before_escalating():
     code, step = review(state, obs, 10, terrain_detour=lambda: supervisor._s5_terrain_detour(obs))
     assert code == "" and step.tool == "strip_mine"
     assert step.verify["type"] == "position" and step.verify["dimension"] == "the_nether"
+    assert step.verify["site"] == FORTRESS_PASSAGE
     assert monitor["local_stage_method"].startswith(base + ":passage:")
     assert monitor["local_recoveries"] == 1 and monitor["escalations"] == 0
     for changed in ({"session_id": "another"}, {"on_fire": True}, {"health": 6}, {"nether_mining_hostiles": [{}]},

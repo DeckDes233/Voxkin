@@ -21,6 +21,7 @@ _SEARCH = {"mine_collect", "explore_mining_site", "goto", "collect_flint", "hunt
 _SAFETY = {"eat", "eat_if_hungry", "sleep_safe", "swim_out", "make_shelter", "leave_shelter"}
 _FORTRESS_MOVES = {"approach_spawner", "survey_corridor", "survey_side_passage", "regroup_waypoint"}
 _COLLECT = {"collect_blocks", "mine_collect", "hunt_material", "collect_flint", "collect_blaze_rods", "hunt_enderman"}
+FORTRESS_PASSAGE = "s5_fortress_passage"
 FORTRESS_RECOVERY_SURVEY = "fortress_recovery_survey"
 COGNITIVE_OBSERVATION = "cognitive_observation"
 
@@ -62,8 +63,14 @@ def _resource(args: dict) -> str:
     return str(args.get("block") or args.get("item") or "")
 
 
+def _fortress_action(tool: str, condition: dict) -> bool:
+    return (tool in {"raid_fortress", "collect_blaze_rods"}
+            or (tool == "strip_mine" and condition.get("site") == FORTRESS_PASSAGE
+                and condition.get("type") == "position" and condition.get("dimension") == "the_nether"))
+
+
 def _goal_resource(tool: str, args: dict, condition: dict) -> str | None:
-    if tool in {"raid_fortress", "collect_blaze_rods"}:
+    if _fortress_action(tool, condition):
         return "blaze_rod"
     block = args.get("block")
     if (condition.get("type") == "s3_wood_relocation"
@@ -196,7 +203,7 @@ def fortress_recovery_survey_verified(condition: dict, pending: dict, data: dict
 
 
 def _fortress_options(world, ledger, step):
-    if step.tool not in {"raid_fortress", "collect_blaze_rods"}:
+    if not _fortress_action(step.tool, step.verify):
         return {}, {"fortress_recovery_status": "unrelated_action"}
     readiness = _fortress_readiness(world)
     if readiness != "ready":
@@ -421,9 +428,10 @@ def interrupt_plan(stage: str, world: dict, ledger: dict, step: StepSpec, method
         return None
     goal_resource = _goal_resource(step.tool, step.arguments, step.verify)
     resource = goal_resource or _resource(step.arguments)
+    seeking_rods = fortress and _fortress_action(step.tool, step.verify)
     matching = [f for f in failures if f.get("observed_at", 0) + EXPERIENCE_TTL_S > time.time()
                 and tuple(f["site"]) == site and f["session_id"] == world["session_id"]
-                and (f["tool"] == step.tool or (fortress and step.tool == "raid_fortress" and f["tool"] == "collect_blaze_rods"))
+                and (f["tool"] == step.tool or (seeking_rods and f["tool"] == "collect_blaze_rods"))
                 and f["resource"] == resource and f["dimension"] == world.get("dimension")]
     if not signal and (len({f["action_id"] for f in matching}) < 2 or matching[-1]["method_key"] != method_key):
         return None
