@@ -142,7 +142,7 @@ async function exploreMiningSite(args, ctx) {
           attempted.push(point(route.target));
           ctx.reportProgress?.('relocating', '已确认两格落差下有干地，并能继续走到新矿区', 0, {relocation: relocation()});
           if (await followDryGroundCells(ctx, ground.parents, route.from, check, null, mayProceed) !== 'reached'
-              || await walkDryCell(ctx, route.from, 'overworld', false, null, mayProceed, {arrivalRadius: 0.17}) !== 'reached') {
+              || await walkDryCell(ctx, route.from, 'overworld', false, null, mayProceed, {arrivalRadius: 0.18}) !== 'reached') {
             fail('还未到达已观察的上缘干地，保留当前矿区');
           }
           check();

@@ -8,7 +8,7 @@ import entityFactory from 'prismarine-entity';
 import itemFactory from 'prismarine-item';
 import { Vec3 } from 'vec3';
 import WorldSync from 'prismarine-world/src/worldsync.js';
-import { findNetherGroundRoute, followDryGround, followDryGroundCells, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
+import { dryMiningFooting, findNetherGroundRoute, followDryGround, followDryGroundCells, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
 import {blockInReach} from '../pathfinder_control.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as explorationSkills } from '../skills/exploration.js';
@@ -925,6 +925,60 @@ test('主世界短钻矿通道优先用仍可用的石镐或木镐清岩，保�
     assert.deepEqual(uses.at(-1), ['deepslate_diamond_ore', 'iron_pickaxe']);
     assert.equal(pick.maxDurability - pick.durabilityUsed, 1);
   }
+});
+
+for (const floorSafe of [true, false]) test(floorSafe
+  ? '钻石落在一格高的矿龛时，站上连通干燥的近处落脚点拾取'
+  : '拾取落脚点的支撑变成水时保留原岩面并停止', async () => {
+  // 封存原生矿口中的挡岩、待清脚位、矿和实物掉落位置。
+  const cover = new Vec3(-17, -11, 10), step = new Vec3(-17, -12, 10), ore = new Vec3(-17, -11, 11);
+  const drop = {position: new Vec3(-16.875, -11, 11.875), isValid: true};
+  let dropped = false;
+  const {ctx, bot, opened, pick} = oreWorld(2, [ore], p => {
+    if (dropped && !floorSafe && p.equals(step.offset(0, -1, 0))) return 'water';
+    if (p.z === 9 && (p.x === -17 || p.x === -16) &&
+        (p.y === -12 || p.y === -11 || p.x === -16 && p.y === -10)) return 'air';
+    return 'deepslate';
+  }, {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe'});
+  bot.entity.position = new Vec3(-16.5, -12, 9.5);
+  const wood = bot.registry.itemsByName.wooden_pickaxe;
+  const backup = {name: wood.name, slot: 37, type: wood.id, maxDurability: wood.maxDurability, durabilityUsed: 0};
+  const items = bot.inventory.items;
+  bot.inventory.items = () => [...items(), backup];
+
+  let diamonds = 0;
+  const physicsTick = ctx.sleep;
+  ctx.countItem = name => name === 'diamond' ? diamonds : 0;
+  ctx.sleep = async () => {
+    await physicsTick();
+    const feet = bot.entity.position;
+    // Paper Java 1.21.1 将玩家碰撞箱横向扩大一格拾取。物品和玩家两者半宽合计 0.425 格。
+    if (dropped && Math.abs(feet.x - drop.position.x) < 1.425 && Math.abs(feet.z - drop.position.z) < 1.425) {
+      diamonds = 1;
+      drop.isValid = false;
+    }
+  };
+  ctx.collectDrops = async (_range, item, options) => {
+    assert.equal(item, 'diamond');
+    assert.equal(dryMiningFooting(bot, drop.position.floored()), false);
+    dropped = true;
+    if (options.accept(drop)) await options.walkToDrop(drop, () => diamonds > 0);
+  };
+
+  const mining = skills.mine_collect.handler({block: 'diamond_ore', count: 1, range: 8, dry_ore_approach: true}, ctx);
+  if (!floorSafe) {
+    await assert.rejects(mining, error => error.data?.reason === 'resource_uncollected');
+    assert.deepEqual(opened.map(block => block.position), [cover, ore]);
+    assert.equal(diamonds, 0);
+    return;
+  }
+  const result = await mining;
+  assert.equal(result.status, 'succeeded');
+  assert.equal(diamonds, 1);
+  assert.deepEqual(opened.map(block => block.position), [cover, ore, step]);
+  assert.ok(bot.entity.position.floored().equals(step));
+  assert.equal(pick.durabilityUsed, pick.maxDurability - 1);
+  assert.equal(backup.durabilityUsed, 2);
 });
 
 test('服务器还没同步用掉的耐久时，开钻矿通道仍保留待收钻石的镐耐久', async () => {
