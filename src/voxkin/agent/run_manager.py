@@ -390,7 +390,9 @@ class RunManager:
             goal_state["block_reason"] = ""
             goal_state.setdefault("recovery", {})["needs_reconcile"] = True
             goal_state["recovery"]["reason"] = "explicit_resume"
-            self._store.save_goal_state(task.id, goal_state, task_status="active")
+            # 旧任务的 dead 状态供监督器重建死亡观察，由首次存活派发更新该行。
+            task_status = None if task.status == "dead" else "active"
+            self._store.save_goal_state(task.id, goal_state, task_status=task_status)
             self._stage = task.stage
             return await self._launch_goal(goal, task.id, resume=True)
         if steps is None:
