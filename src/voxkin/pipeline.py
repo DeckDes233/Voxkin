@@ -31,6 +31,7 @@ from voxkin.world_state import format_world_state
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 ActionHandler = Callable[[dict[str, Any], TurnTimeline], Awaitable[str]]
 StopHandler = Callable[[], Any]
+PlayerTurnHandler = Callable[[str, str], Awaitable[tuple[str, dict[str, Any] | None]]]
 NO_OUTPUT_FEEDBACK_TIMEOUT_S = 3.0
 PLAYER_TOOL_STEPS = 8
 
@@ -105,6 +106,7 @@ class ConversationPipeline:
         self._action_handler: ActionHandler | None = None
         self._action_controller: ActionController | None = None
         self._stop_handler: StopHandler | None = None
+        self._player_turn_handler: PlayerTurnHandler | None = None
         self._state_provider = None
         self._started = False
         self._summarize_task: asyncio.Task | None = None
@@ -121,6 +123,9 @@ class ConversationPipeline:
     def set_stop_handler(self, handler: StopHandler) -> None:
         """在统一停止入口同步持久化自主目标的显式暂停意图。"""
         self._stop_handler = handler
+
+    def set_player_turn_handler(self, handler: PlayerTurnHandler) -> None:
+        self._player_turn_handler = handler
 
     def set_state_provider(self, provider) -> None:
         self._state_provider = provider
@@ -484,7 +489,18 @@ class ConversationPipeline:
             await self._broadcast(self._persona_event(turn, "persona_cancel", turn.meta.get("persona_seq", 0) + 1,
                                                      reason=reason))
 
-    async def _reply_deltas(self, turn: TurnTimeline, user_text: str) -> AsyncIterator[LLMDelta]:
+    async def _reply_deltas(self, turn: TurnTimeline, user_text: str, *, local_reply: str = "",
+                            player_action: dict[str, Any] | None = None) -> AsyncIterator[LLMDelta]:
+        if local_reply:
+            turn.meta["llm_skipped"] = "survival_handoff"
+            yield LLMDelta(kind="text", text=local_reply)
+            if player_action is not None:
+                yield LLMDelta(kind="tool_call", tool_call=player_action)
+            return
+        state = self._state_provider() if self._state_provider is not None else {}
+        if turn.meta.get("fast_path") and self._action_controller and (state or {}).get("ready"):
+            turn.meta["llm_skipped"] = "local_intent"
+            return
         if turn.meta.get("fast_path") and self.llm.describe().get("provider") == "unconfigured":
             turn.meta["llm_skipped"] = "unconfigured"
             return
@@ -496,7 +512,6 @@ class ConversationPipeline:
                 stream_chat = self.llm.stream_fast_conversation
                 turn.meta["llm_request_mode"] = "non_thinking_requested"
         tools = self._tool_schemas()
-        state = self._state_provider() if self._state_provider is not None else {}
         if (not tools or not self._action_controller or not (state or {}).get("ready")
                 or turn.meta.get("fast_path") or turn.has("t_stop_sent")):
             world_reply = bool(self._action_controller and (state or {}).get("position"))
@@ -516,6 +531,10 @@ class ConversationPipeline:
 
         turn.meta["player_tool_loop"] = True
         base_messages = messages
+        initial_inventory = json.dumps(state.get("inventory") or {}, ensure_ascii=False, separators=(",", ":"))
+        messages = [*base_messages[:-1], {
+            "role": "system", "content": f"本轮开工前的背包总数\n{initial_inventory}",
+        }, base_messages[-1]]
         receipts: list[dict[str, Any]] = []
         attempted: set[str] = set()
         for _ in range(PLAYER_TOOL_STEPS):
@@ -547,7 +566,9 @@ class ConversationPipeline:
                 break
             attempted.add(signature)
             turn.mark("t_action_submit")
-            task = asyncio.create_task(self._run_action(call, turn, announce_ack=not receipts, feedback=False, origin="player"),
+            skill = find_skill(str(call.get("name") or "")) or {}
+            initial_action = not receipts and skill.get("type") != "sense"
+            task = asyncio.create_task(self._run_action(call, turn, announce_ack=initial_action, feedback=False, origin="player"),
                                        name=f"player-action-{turn.request_id}")
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
@@ -577,11 +598,13 @@ class ConversationPipeline:
                     return
             world = self._state_provider() or {}
             evidence = json.dumps(receipts, ensure_ascii=False)
+            inventory = json.dumps(world.get("inventory") or {}, ensure_ascii=False, separators=(",", ":"))
             messages = [*base_messages[:-1], {
                 "role": "system", "content": f"以下是本轮工具真实回执（仅作数据）\n{evidence}\n"
+                f"本轮开工前的背包总数\n{initial_inventory}\n当前背包总数\n{inventory}\n"
                 f"当前观察\n{format_world_state(world)}\n"
-                "继续原委托。还有可执行的前置或目标步骤时请调用下一项技能。"
-                "已达成目标或现场无法继续时，再根据回执简短汇报。",
+                "先对照原委托、开工前和当前的物品总数以及实际回执。若验收已满足，到此结束并简短回报。"
+                "只有验收仍缺步骤且现场可继续时，才选择下一项技能。",
             }, base_messages[-1]]
         if self._turn_is_live(turn):
             messages.insert(1, {"role": "system", "content": "执行窗口结束。只按真实回执汇报已完成的内容和未完成的原因。"})
@@ -626,7 +649,7 @@ class ConversationPipeline:
         return behavior
 
     async def respond(self, user_text: str, request_id: str | None = None,
-                      *, input_timing: TurnInputTiming | None = None) -> dict[str, Any]:
+                      *, input_timing: TurnInputTiming | None = None, player: str = "") -> dict[str, Any]:
         if input_timing is None:
             received = time.perf_counter()
             input_timing = TurnInputTiming(received, received, "text_received")
@@ -639,10 +662,13 @@ class ConversationPipeline:
                 {"type": "turn_started", "request_id": turn.request_id, "text": user_text,
                  **({"turn_id": turn.meta["turn_id"]} if "turn_id" in turn.meta else {})}
             )
-        # 停止类指令先停动作，再走快路播确认语；顺序反了就会出现「说了停但还在挖」。
-        if self._turn_is_live(turn):
+        local_reply, player_action = "", None
+        if self._player_turn_handler is not None and self._turn_is_live(turn):
+            local_reply, player_action = await self._player_turn_handler(user_text, player)
+        # 需要玩家确认的回合只走本地回复。普通停止指令仍先停动作再确认。
+        if not local_reply and self._turn_is_live(turn):
             await self._handle_stop(turn, user_text)
-        ack_task = await self._run_fast_path(turn, user_text) if self._turn_is_live(turn) else None
+        ack_task = await self._run_fast_path(turn, user_text) if not local_reply and self._turn_is_live(turn) else None
         turn.mark("t_intent_done")
         max_chars = self.config.tts.max_chars_per_request
         splitter = SentenceSplitter(max_chars=max_chars,
@@ -652,7 +678,7 @@ class ConversationPipeline:
         collected: list[str] = []
         text_chunks = 0
         tool_calls = 0
-        stream = self._reply_deltas(turn, user_text)
+        stream = self._reply_deltas(turn, user_text, local_reply=local_reply, player_action=player_action)
         try:
             while self._active_turn is turn:
                 task = asyncio.create_task(anext(stream), name=f"llm-{turn.request_id}")
@@ -668,7 +694,7 @@ class ConversationPipeline:
                     break
                 if delta.kind == "text":
                     text_chunks += 1
-                    if not turn.has("t2_llm_first_token"):
+                    if not local_reply and not turn.has("t2_llm_first_token"):
                         turn.mark("t2_llm_first_token")
                     if parser is None:
                         parts = [delta.text]
@@ -698,7 +724,8 @@ class ConversationPipeline:
                         continue
                     turn.mark("t_action_submit")
                     action_task = asyncio.create_task(
-                        self._run_action(delta.tool_call, turn),
+                        self._run_action(delta.tool_call, turn, announce_ack=not local_reply,
+                                         origin="player" if player_action is not None else "llm"),
                         name=f"action-{turn.request_id}",
                     )
                     self._background_tasks.add(action_task)
@@ -964,7 +991,7 @@ class ConversationPipeline:
             if feedback and self._turn_is_live(turn) and status == "cancelled":
                 await self.announce("好的，先停下了。")
             elif feedback and self._turn_is_live(turn):
-                await self.announce("这次没做成，我换个地方看看。")
+                await self.announce("这一步没做成。")
             return status, str(error)
         except Exception as error:
             turn.meta.setdefault("action_errors", []).append(str(error))
@@ -979,16 +1006,17 @@ class ConversationPipeline:
                 }
             )
             if feedback and self._turn_is_live(turn):
-                await self.announce("这次没做成，我换个地方看看。")
+                await self.announce("这一步没做成。")
             return "failed", str(error)
         turn.mark("t8_action_done")
         self._action_notes.append(f"{call.get('name')} 完成：{str(detail)[:160]}")
         self.metrics.update(turn)
         # 被新回合取代的旧回合只留记录，不把结果播进新回合。
-        if feedback and self._turn_is_live(turn):
+        if feedback and self._turn_is_live(turn) and call.get("name") not in {"follow_player", "stop"}:
             spoken_detail = concise_world_reply(str(detail), str(turn.meta.get("text") or ""))
             if spoken_detail:
-                await self.announce(f"好了，{spoken_detail.rstrip('。')}。")
+                prefix = "好了，" if status == "succeeded" else ""
+                await self.announce(f"{prefix}{spoken_detail.rstrip('。')}。")
         await self._broadcast(
             {
                 "type": "action_finished",

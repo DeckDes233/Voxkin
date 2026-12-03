@@ -2024,6 +2024,183 @@ test('within_reach cannot explore to satisfy a missing minimum', async () => {
   assert.equal(ctx.digs.length, 0);
 });
 
+test('开巷道顺手采露出的铁矿并捡入背包，隐藏矿、脚下支撑和工具不匹配的钻矿保留', async () => {
+  const ctx = makeContext({position: {x: .5, y: 10, z: .5}});
+  const first = new Vec3(0, 11, 1), second = new Vec3(0, 11, 2);
+  const hidden = new Vec3(-2, 11, 0), diamond = new Vec3(2, 11, 0), support = new Vec3(0, 9, 0);
+  const ores = [first, second, hidden, diamond, support];
+  observedIronWorld(ctx, p => {
+    if (p.equals(diamond)) return 'diamond_ore';
+    if (ores.some(ore => p.equals(ore))) return 'iron_ore';
+    if (([0, 1].includes(p.x) && p.z === 0 && [10, 11, 12].includes(p.y)) ||
+        (p.x === 0 && [1, 2].includes(p.z) && p.y === 10)) return 'cave_air';
+    return p.x === -1 && p.y === 9 && p.z === 1 ? 'water' : 'stone';
+  });
+  const blockAt = ctx.bot.blockAt;
+  ctx.bot.blockAt = p => {
+    const block = blockAt(p);
+    if (block.name.endsWith('_ore')) block.canHarvest = type => type >= (block.name === 'diamond_ore' ? 2 : 1);
+    return block;
+  };
+  ctx.bot.heldItem = {type: 1};
+  ctx.bot.inventory = {items: () => [ctx.bot.heldItem]};
+  for (const entry of Object.values(ctx.bot.registry.blocksByName)) entry.minStateId = entry.maxStateId = entry.id;
+  ctx.bot.world.getColumn = (cx, cz) => ({minY: 0, sections: [{palette: [1, 3], get({x, y, z}) {
+    const block = ctx.bot.blockAt(new Vec3(cx * 16 + x, y, cz * 16 + z));
+    return ctx.bot.registry.blocksByName[block.name]?.id ?? 0;
+  }}]});
+  ctx.bot.findBlocks = () => assert.fail('应通过已加载区块状态扫描本地候选');
+  const pickupLocations = [new Vec3(.5, 10, 1.5), new Vec3(.5, 10, 2.5)];
+  const wet = new Vec3(-.2, 10, 1.2), walked = [];
+  ctx.collectDrops = async (range, name, {accept, exact}) => {
+    assert.equal(range, 3);
+    assert.equal(name, 'raw_iron');
+    assert.equal(exact, true);
+    assert.equal(accept({position: wet}), false);
+    const position = pickupLocations.shift();
+    assert.equal(accept({position}), true);
+    ctx.bot.entity.position = position.clone();
+    ctx.inventory.raw_iron = ctx.countItem('raw_iron') + 1;
+  };
+  ctx.walkOnce = async (x, y, z) => {
+    walked.push([x, y, z]);
+    ctx.bot.entity.position = new Vec3(x + .5, y, z + .5);
+    return 'reached';
+  };
+  const result = await skills.strip_mine.handler({length: 1, branches: 0, direction: 'east', torchInterval: 0}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(result.data.ore_pickup, {picked: {raw_iron: 2}, missed: []});
+  assert.deepEqual(ctx.digs, [{x: 0, y: 11, z: 1}, {x: 0, y: 11, z: 2}]);
+  assert.deepEqual(walked, [[0, 10, 0], [1, 10, 0]]);
+  assert.equal(ctx.countItem('raw_iron'), 2);
+});
+
+test('下阶梯碰到钻矿会尝试拾取，只按实际新增背包数量核对', async () => {
+  const ctx = makeContext({position: {x: .5, y: 10, z: .5}});
+  const ore = new Vec3(0, 9, 1);
+  observedIronWorld(ctx, p => {
+    if (p.equals(ore)) return 'deepslate_diamond_ore';
+    return p.x === 0 && p.z === 0 && [10, 11, 12].includes(p.y) ? 'air' : 'deepslate';
+  });
+  ctx.bot.findBlocks = () => ctx.bot.blockAt(ore).name === 'deepslate_diamond_ore' ? [ore] : [];
+  ctx.inventory.diamond = 3;
+  let attempted = false;
+  ctx.collectDrops = async (_range, name, {accept}) => {
+    assert.equal(name, 'diamond');
+    assert.equal(accept({position: new Vec3(.5, 9, 1.5)}), true);
+    attempted = true;
+    return {picked: {diamond: 1}};
+  };
+  const result = await skills.strip_mine.handler({length: 0, shaft: 1, direction: 'south'}, ctx);
+  assert.equal(attempted, true);
+  assert.deepEqual(result.data.ore_pickup, {picked: {}, missed: [{item: 'diamond', broken: 1, picked: 0, positions: [{x: 0, y: 9, z: 1}]}]});
+  assert.equal(ctx.countItem('diamond'), 3);
+  assert.equal(ctx.bot.entity.position.y, 9);
+});
+
+test('燧石近身模式略过记住的砂砾，只采干地旁可见的一块并等到实际入包', async () => {
+  const ctx = makeContext({position: {x: .5, y: 10, z: .5}});
+  const old = new Vec3(-1, 10, 0), fresh = new Vec3(1, 10, 0), distant = new Vec3(4, 10, 0);
+  const gravels = [old, fresh, distant];
+  observedIronWorld(ctx, p => {
+    if (gravels.some(gravel => p.equals(gravel))) return 'gravel';
+    return p.z === 0 && ((p.x === 0 && p.y === 10) || p.y === 11) ? 'air' : 'stone';
+  });
+  ctx.bot.findBlocks = () => gravels.filter(p => ctx.bot.blockAt(p).name === 'gravel');
+  ctx.travelToBlock = () => assert.fail('近身模式不能启动寻路');
+  ctx.exploreResource = () => assert.fail('近身模式不能扩大探索');
+  ctx.collectDrops = () => assert.fail('近身模式只等自动拾取');
+  let ticks = 0;
+  ctx.sleep = async () => { if (++ticks === 5) ctx.inventory.flint = 1; };
+  const result = await skills.collect_flint.handler({nearby_only: true, avoid_positions: [old]}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(ctx.digs, [{x: 1, y: 10, z: 0}]);
+  assert.equal(ticks, 5);
+});
+
+test('燧石回执给出真实候选的受阻坐标，排除项不重复寻路', async () => {
+  const ctx = makeContext();
+  const old = new Vec3(6, 10, 0), blocked = new Vec3(7, 10, 1);
+  for (const p of [old, blocked]) ctx.blocks.set(`${p.x},${p.y},${p.z}`, {name: 'gravel', position: p});
+  ctx.bot.findBlocks = () => [old, blocked];
+  ctx.travelToBlock = async p => {
+    assert.ok(p.equals(blocked));
+    return 'unreachable';
+  };
+  await assert.rejects(skills.collect_flint.handler({avoid_positions: [old]}, ctx), error => {
+    assert.equal(error.data.reason, 'gravel_no_reachable_face');
+    assert.deepEqual(error.data.gravel_search.blocked_positions, [{x: 7, y: 10, z: 1}]);
+    return true;
+  });
+});
+
+test('燧石沿相连干岸接近砂砾，并核对安全拾取的真实掉落', async () => {
+  const ctx = makeContext({position: {x: .5, y: 63, z: .5}});
+  const gravel = new Vec3(4, 62, 1);
+  const water = new Vec3(4, 61, 2);
+  observedIronWorld(ctx, p => {
+    if (p.equals(gravel)) return 'gravel';
+    if (p.equals(water)) return 'water';
+    return p.y >= 63 && p.x >= 0 && p.x <= 4 && (p.z === 0 || p.x === 4 && p.z === 1) ? 'air' : 'stone';
+  });
+  const blockAt = ctx.bot.blockAt;
+  ctx.bot.blockAt = p => ({...blockAt(p), skyLight: 15});
+  const originalDig = ctx.bot.dig;
+  const entity = {name: 'item', position: gravel.offset(.5, .15, .5), getDroppedItem: () => ({name: 'flint'})};
+  ctx.bot.dig = async block => {
+    await originalDig(block);
+    ctx.bot.entities = {1: entity};
+  };
+  const walked = [];
+  ctx.walkOnce = async (x, y, z) => {
+    walked.push([x, y, z]);
+    ctx.bot.entity.position = new Vec3(x + .5, y, z + .5);
+    return 'reached';
+  };
+  ctx.exploreResource = () => assert.fail('河岸采集不得向未验证地形展开通用探索');
+  ctx.travelToBlock = () => assert.fail('需要沿实测干地接近砂砾');
+  ctx.collectDrops = async (range, name, {accept, exact}) => {
+    assert.equal(range, 2);
+    assert.equal(name, 'flint');
+    assert.equal(exact, true);
+    assert.equal(accept(entity), true);
+    assert.equal(accept({position: water.offset(.5, .1, .5)}), false);
+    ctx.inventory.flint = 1;
+  };
+  const result = await skills.collect_flint.handler({riverbank_only: true}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.gravel_search.broken, 1);
+  assert.deepEqual(walked, [[4, 63, 0]]);
+  assert.deepEqual(ctx.digs, [{x: 4, y: 62, z: 1}]);
+});
+
+test('河岸模式略过水下、开挖进水和没有天光的砂砾', async () => {
+  const ctx = makeContext({position: {x: .5, y: 63, z: .5}});
+  const flooded = new Vec3(2, 62, 1), submerged = new Vec3(3, 61, 1), cave = new Vec3(4, 62, 1);
+  observedIronWorld(ctx, p => {
+    if ([flooded, submerged, cave].some(target => p.equals(target))) return 'gravel';
+    if (p.equals(new Vec3(3, 62, 1)) || (p.x === 4 && p.y === 61 && p.z === 2)) return 'water';
+    return ((p.x >= 0 && p.x <= 4 && p.z === 0) || p.z === 1) && p.y >= 63 ? 'air' : 'stone';
+  });
+  const blockAt = ctx.bot.blockAt;
+  ctx.bot.blockAt = p => ({...blockAt(p), skyLight: p.x >= 4 ? 0 : 15});
+  ctx.exploreResource = () => assert.fail('不应回退到通用探索');
+  ctx.walkOnce = () => assert.fail('没有合格候选时留在干地');
+  await assert.rejects(skills.collect_flint.handler({riverbank_only: true}, ctx), e => e.data.reason === 'gravel_no_reachable_bank');
+  assert.equal(ctx.digs.length, 0);
+});
+
+test('仅在遮挡下开巷时发现前方直射天光会原地停止', async () => {
+  const ctx = makeContext({position: {x: .5, y: 10, z: .5}});
+  observedIronWorld(ctx, p => p.x === 0 && p.z === 0 && [10, 11].includes(p.y) ? 'air' : 'stone');
+  const blockAt = ctx.bot.blockAt;
+  ctx.bot.blockAt = p => ({...blockAt(p), skyLight: p.x === 1 && p.y === 12 ? 15 : 0});
+  ctx.walkOnce = () => assert.fail('不能进入无遮盖的区块');
+  await assert.rejects(skills.strip_mine.handler({length: 1, branches: 0, direction: 'east', torchInterval: 0, covered_only: true}, ctx),
+    error => error.data.reason === 'hazard' && /遮挡/.test(error.message));
+  assert.equal(ctx.digs.length, 0);
+});
+
 test('近矿短通道缺少安全落脚点时保留矿壁，不换区或转入远程寻路', async () => {
   const ctx = makeContext();
   const position = new Vec3(10, 10, 0);

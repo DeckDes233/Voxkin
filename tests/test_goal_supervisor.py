@@ -1351,6 +1351,20 @@ def test_s3_preflight_never_hunts_inside_at_night_or_with_missing_safety():
     assert "明确观察" in goal_state["s3_preflight_wait_reason"]
 
 
+def test_s3_uses_observed_bed_inside_sealed_shelter_once_per_night():
+    state = modern_state(is_day=False, day=6, time=15000, food=16, health=20,
+                         shelter={"inside": True, "sealed": True, "size": 4, "position": {"x": 10, "y": 64, "z": 10}},
+                         resource_sites={"sleep_bed": {"x": 9, "y": 65, "z": 9}})
+    ledger = {}
+    ready, step = choose_s3_preflight_action(state, ledger)
+    assert not ready and step.tool == "sleep_safe"
+    ledger["counters"] = {"method_failures": {"wood_sleep:day6": 1}}
+    assert choose_s3_preflight_action(state, ledger) == (False, None)
+    state["day"] = 7
+    state["resource_sites"]["sleep_bed"]["x"] = 14
+    assert choose_s3_preflight_action(state, ledger) == (False, None)
+
+
 def test_s3_preflight_repairs_mining_dependencies_from_total_inventory_counts():
     goal_state: dict = {}
     state = modern_state(
@@ -2350,6 +2364,25 @@ async def test_stop_pauses_goal_and_fresh_state_does_not_auto_resume(tmp_path):
     assert store.load_goal_state(task_id)["status"] == "paused_by_user"
     assert manager.on_state_update(state) is False
     assert calls == []
+    await manager.close()
+
+
+async def test_stop_persists_a_blocked_goal_as_an_explicit_pause(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("准备下界", "S5")
+    store.save_goal_state(task.id, {"status": "blocked", "block_reason": "budget_recovery_exhausted",
+                                     "action_history": [{"action_id": "keep-this-receipt"}]}, task_status="blocked")
+    async def dispatch(*args, **kwargs):
+        pytest.fail("显式暂停保留原任务，不能派发动作")
+
+    manager = RunManager(dispatch, modern_state, lambda text: asyncio.sleep(0), store, runs_dir=tmp_path / "runs")
+    assert manager.status()["goal_status"] == "blocked"
+    assert (await manager.stop())["goal_status"] == "paused_by_user"
+    checkpoint = store.load_goal_state(task.id)
+    assert checkpoint["action_history"] == [{"action_id": "keep-this-receipt"}]
+    assert checkpoint["block_reason"] == "目标由用户停止"
+    assert manager.on_state_update(modern_state(ready=True, revision=2)) is False
     await manager.close()
 
 

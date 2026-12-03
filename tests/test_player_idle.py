@@ -1,0 +1,200 @@
+from voxkin.agent.player_idle import PlayerIdle
+
+
+class Actions:
+    def __init__(self):
+        self.cancelled = []
+
+    async def cancel(self, action_id, reason, interrupt_status):
+        self.cancelled.append((action_id, interrupt_status))
+        return True
+
+
+class Runs:
+    def __init__(self):
+        self.current_task_id = None
+        self.running = False
+        self.started = []
+        self.resumed = []
+        self.saved = {}
+
+    async def start(self, stage, *, budget_mode):
+        self.started.append((stage, budget_mode))
+        self.current_task_id = len(self.started)
+        self.running = True
+        self.saved = {"task_id": self.current_task_id, "goal_status": "active"}
+        return self.saved
+
+    def goal_outcome(self, task_id):
+        assert self.saved["task_id"] == task_id
+        return self.saved["goal_status"], self.saved.get("blocked_reason", "")
+
+    def status(self):
+        return self.saved
+
+    def pause_for_player(self, task_id, *, explicit=False):
+        assert self.current_task_id == task_id
+        self.running = False
+        self.saved.update(goal_status="paused_by_user", blocked_reason="user_stop" if explicit else "player_interaction")
+        return "goal-action"
+
+    async def resume(self, task_id):
+        self.resumed.append(task_id)
+        self.current_task_id = task_id
+        self.running = True
+        self.saved["goal_status"] = "active"
+
+
+def fixture():
+    now = [0.0]
+    world = {"ready": True, "alive": True, "session_id": "test-world", "dimension": "overworld",
+             "executor": {"active_action_id": None, "safety_active": False}, "inventory": {}}
+    actions = Actions()
+    runs = Runs()
+    timer = PlayerIdle(actions, runs, lambda: world, lambda: 0, clock=lambda: now[0])
+    return timer, actions, runs, world, now
+
+
+async def test_idle_thresholds_and_stage_advance_need_verified_completion():
+    timer, _, runs, world, now = fixture()
+    await timer.tick()
+    for elapsed in (60, 300, 599.9):
+        now[0] = elapsed
+        await timer.tick()
+        assert not runs.started
+    now[0] = 600
+    world["executor"]["safety_handoff_pending"] = True
+    await timer.tick()
+    assert not runs.started
+    world["executor"]["safety_handoff_pending"] = False
+    await timer.tick()
+    assert runs.started == [("S0", "adaptive")]
+    runs.running = False
+    runs.saved["goal_status"] = "blocked"
+    await timer.tick()
+    await timer.tick()
+    assert runs.resumed == [] and len(runs.started) == 1
+    world["inventory"]["oak_log"] = 1
+    await timer.tick()
+    assert runs.resumed == [1]
+    for i in range(7):
+        assert runs.started[-1] == (f"S{i}", "adaptive")
+        runs.running = False
+        runs.saved["goal_status"] = "done"
+        await timer.tick()
+    assert timer.status()["phase"] == "complete" and len(runs.started) == 7
+
+
+async def test_player_takeover_requires_the_same_players_affirmation_and_resumes_after_300_seconds():
+    timer, actions, runs, _, now = fixture()
+    await timer.tick()
+    now[0] = 600
+    await timer.tick()
+    runs.saved["pending_action"] = {"tool": "collect_flint", "arguments": {"riverbank_only": True}}
+    reply, action = await timer.player_turn("过来", "Alex")
+    assert reply == "我在沿河岸找砂砾，要我现在过来吗？" and action is None
+    assert (await timer.player_turn("可以", "Steve"))[1] is None
+    assert runs.running and actions.cancelled == []
+    now[0] = 608
+    reply, action = await timer.player_turn("好，来吧！", "Alex")
+    assert reply == "好，我现在过来。"
+    assert action == {"name": "come_to_player", "arguments": {"player": "Alex"}}
+    assert actions.cancelled == [("goal-action", "preempted")]
+    assert runs.saved["blocked_reason"] == "player_interaction"
+    now[0] = 907.9
+    runs.current_task_id = 2
+    await timer.tick()
+    assert runs.resumed == []
+    now[0] = 908
+    await timer.tick()
+    assert runs.resumed == [1] and len(runs.started) == 1
+    await timer.player_interaction(stop=True)
+    now[0] = 1800
+    await timer.tick()
+    assert runs.resumed == [1]
+
+
+async def test_declining_takeover_keeps_the_autonomous_stage_running():
+    timer, actions, runs, _, now = fixture()
+    await timer.tick()
+    now[0] = 600
+    await timer.tick()
+    assert (await timer.player_turn("你忙吗", "Alex"))[1] is None
+    assert await timer.player_turn("不用过来", "Alex") == ("好，我继续。", None)
+    assert actions.cancelled == []
+    runs.running = False
+    runs.saved["goal_status"] = "done"
+    now[0] = 601
+    await timer.tick()
+    assert runs.started[-1] == ("S1", "adaptive")
+
+
+async def test_player_idle_restores_checkpoint_after_runtime_restart():
+    _, actions, runs, world, now = fixture()
+    runs.saved = {"task_id": 7, "stage": "S2", "goal_status": "paused_by_user", "blocked_reason": "player_interaction"}
+    timer = PlayerIdle(actions, runs, lambda: world, lambda: 0, clock=lambda: now[0])
+    await timer.tick()
+    now[0] = 299.9
+    await timer.tick()
+    assert runs.resumed == []
+    now[0] = 300
+    await timer.tick()
+    assert runs.resumed == [7] and runs.started == []
+
+
+async def test_explicit_survival_start_advances_completed_checkpoint_without_idle_delay():
+    timer, _, runs, world, now = fixture()
+    runs.current_task_id = 7
+    runs.saved = {"task_id": 7, "stage": "S2", "goal_status": "done"}
+    world["executor"]["safety_active"] = True
+    assert (await timer.start_survival())["survival_requested"] is True
+    await timer.tick()
+    assert runs.started == []
+
+    world["executor"]["safety_active"] = False
+    await timer.tick()
+    assert runs.started == [("S3", "adaptive")]
+    runs.running = False
+    runs.saved["goal_status"] = "done"
+    now[0] = 2
+    await timer.tick()
+    assert runs.started == [("S3", "adaptive"), ("S4", "adaptive")]
+
+
+async def test_explicit_survival_start_resumes_stopped_stage_then_yields_to_player():
+    timer, actions, runs, _, _ = fixture()
+    runs.current_task_id = 7
+    runs.saved = {"task_id": 7, "stage": "S2", "goal_status": "paused_by_user", "blocked_reason": "user_stop"}
+    await timer.start_survival()
+    await timer.tick()
+    assert runs.resumed == [7]
+
+    await timer.player_interaction(stop=True)
+    assert actions.cancelled == [("goal-action", "preempted")]
+    assert timer.status()["survival_requested"] is False
+
+
+async def test_manual_stop_keeps_a_blocked_survival_run_still_until_explicit_resume():
+    timer, actions, runs, world, now = fixture()
+    await timer.start_survival()
+    await timer.tick()
+    runs.running = False
+    runs.saved.update(stage="S0", goal_status="blocked")
+    await timer.tick()
+    timer.stop_survival()
+    now[0] = 900
+    world["inventory"]["oak_log"] = 1
+    await timer.tick()
+    assert timer.status()["phase"] == "survival_paused"
+    assert timer.status()["survival_requested"] is False
+    assert runs.resumed == []
+
+    runs.saved.update(goal_status="paused_by_user", blocked_reason="目标由用户停止")
+    restarted = PlayerIdle(actions, runs, lambda: world, lambda: 0, clock=lambda: now[0])
+    await restarted.tick()
+    now[0] = 1800
+    await restarted.tick()
+    assert runs.resumed == []
+    await restarted.start_survival()
+    await restarted.tick()
+    assert runs.resumed == [1]

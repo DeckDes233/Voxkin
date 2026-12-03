@@ -13,10 +13,10 @@ export async function scanIron(ctx, entries, radius, count, accept) {
   return result.value;
 }
 
-export function ironFaceInReach(bot, target, feet = bot.entity.position) {
+export function ironFaceInReach(bot, target, feet = bot.entity.position, maxReach = 4.5) {
   const eye = feet.offset(0,bot.entity.eyeHeight || 1.62,0);
   const ray = target.offset(.5,.5,.5).minus(eye), reach = ray.norm();
-  return reach > 0 && reach <= 4.5 && bot.world.raycast(eye,ray.scaled(1/reach),reach+.05)?.position.equals(target);
+  return reach > 0 && reach <= maxReach && bot.world.raycast(eye,ray.scaled(1/reach),reach+.05)?.position.equals(target);
 }
 
 // 同一站位的矿块共用一份干地连通图，远处矿块本身不能作为寻路落点。

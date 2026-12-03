@@ -120,6 +120,18 @@ export function findSupportedPlacementTargets(options = {}) {
   return inspectSupportedPlacementTargets(options).targets;
 }
 
+export function visiblePlacementSupport(bot, target) {
+  const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  if (eye.y <= target.y) return null;
+  const support = bot.blockAt(target.offset(0, -1, 0), false);
+  if (support?.boundingBox !== 'block') return null;
+  const ray = target.offset(0.5, -0.02, 0.5).minus(eye);
+  const reach = ray.norm();
+  if (reach > 4.5) return null;
+  const hit = bot.world.raycast(eye, ray.scaled(1 / reach), reach);
+  return hit?.position?.equals(support.position) ? support : null;
+}
+
 export function dryStationAlcove(bot) {
   const origin = bot.entity.position.floored();
   const ordinary = new Set(['stone', 'andesite', 'diorite', 'granite', 'cobblestone', 'tuff', 'deepslate', 'dirt', 'grass_block']);

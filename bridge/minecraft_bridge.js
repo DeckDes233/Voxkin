@@ -1,8 +1,11 @@
 import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape } from './water_escape.js';
-import { ascendNetherColumn, besideDrop, dryMiningFooting, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
+import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
 import {returnToObsidianFooting} from './obsidian_return.js';
 import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, inHuntingReach, releaseBlazeGuard, retreatFromBlaze, shieldFromCreeper } from './skills/combat.js';
-import { FUEL_BURN, selectFuel } from './fuel.js';
+import {
+  furnaceHasContents, nearbyOwnedFurnace, ownsFurnace, rememberOwnedFurnace, safeFurnaceRecoveryFooting,
+  shouldPackFurnace, smeltInWindow, withFurnaceWindow,
+} from './furnace_work.js';
 // 沃心 Minecraft 桥接进程：mineflayer 负责游戏内身份，WebSocket 负责与 Voxkin Core 通信。
 // 部分动作与自主行为参考 MindCraft（MIT，https://github.com/mindcraft-bots/mindcraft）。
 import fs from 'node:fs';
@@ -35,9 +38,9 @@ import { createRetreatTrail, retreatAlongTrail } from './retreat_route.js';
 import { retainTemporaryTable, shouldRecoverTemporaryTable, ownedTableNearby } from './workstation_lifecycle.js';
 import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
-import { stopPathfinderAndClearGoal, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
+import { BlockReachGoal, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
-import { dryStationAlcove, inspectSupportedPlacementTargets } from './placement.js';
+import { dryStationAlcove, inspectSupportedPlacementTargets, visiblePlacementSupport } from './placement.js';
 import {coveredWorkFooting, openStationSite, pinnedStation} from './stationary_station.js';
 import { inspectPositionTerrain } from './world_readiness.js';
 import { installBridgeSessionLifecycle } from './session_lifecycle.js';
@@ -60,8 +63,6 @@ import {
 } from './combat_encounter.js';
 import {
   acknowledgeLifecycleEvent as removeLifecycleEvent,
-  closeWindowAndSyncInventory,
-  inventoryItemType,
   queueLifecycleEvent as storeLifecycleEvent,
   rejectBlockedAction,
   worldHealthSnapshot,
@@ -347,6 +348,8 @@ const reflexScheduler = new LocalReflexScheduler({
 const IDLE_WANDER_MS = 8000;
 let greetedPlayerWorld = false;
 let lastWanderAttempt = 0;
+let survivalRunning = false;
+const recentWanderCells = new Map();
 let emergencyPit = null;
 const FAR_DISTANCE = Number(process.env.VOXKIN_FAR_DISTANCE || 128);
 const DISTANCE_ASK_COOLDOWN_MS = 180000;
@@ -381,6 +384,9 @@ function connectCore() {
       sendActionStatus(message.action_id);
     } else if (message.type === 'player_attention') {
       notePlayerAttention();
+    } else if (message.type === 'survival_activity') {
+      survivalRunning = message.running === true;
+      if (survivalRunning && wanderActionId) executor.cancel(wanderActionId, '自主目标继续执行，结束闲逛', 'preempted');
     } else if (message.type === 'state_request') {
       rememberRequestedShelter(message.shelter);
       sendState();
@@ -401,6 +407,7 @@ function connectCore() {
     log('与 Core 的连接断开，3 秒后重连');
     actionBlockStatus = 'disconnected';
     executor.block('disconnected', 'Core connection lost');
+    survivalRunning = false;
     stopResidentMovement();
     socket = null;
     clearTimeout(reconnectTimer);
@@ -545,9 +552,9 @@ function worldReaderFor(message) {
 }
 
 function readInventory() {
-  const items = bot.inventory.items().filter(item => item.slot !== 45);
-  const labels = items.map(item => `${blockLabel(item.name)} x${item.count}`);
+  const items = inventorySnapshot(bot.inventory.items().filter(item => item.slot !== 45));
   const offHand = bot.inventory.slots?.[45];
+  const labels = Object.entries(items).map(([name, count]) => `${blockLabel(name)} x${count}`);
   if (offHand) labels.unshift(`副手 ${blockLabel(offHand.name)} x${offHand.count}`);
   return labels.length ? labels.join('、').slice(0, 400) : '背包是空的';
 }
@@ -639,8 +646,8 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     materialsShortage,
     recipeRequirements,
     missingMaterials,
-    findFuelItem,
     craftItem: (args) => craftItem(args, token),
+    prepareFurnace: (check) => prepareFurnace(token, check),
     smeltItem: (args, station, check) => smeltItem(args, token, station, check),
     findFoodForEating,
     findFood,
@@ -738,7 +745,11 @@ async function runAction(message, token) {
   let outcomeDetail = '';
   let result = null;
   try {
-    if (temporaryCraftingTable && shouldRecoverTemporaryTable(message.tool, args) && !token?.cancelled) {
+    if (shouldPackFurnace(message.tool, args) && !token?.cancelled) {
+      await packOwnedFurnace(token);
+      assertActionToken(token);
+    }
+    if (temporaryCraftingTable && shouldRecoverTemporaryTable(message.tool) && !token?.cancelled) {
       const ownedTable = ownedTableNearby(bot, temporaryCraftingTable);
       if (ownedTable) {
         await recoverPlacedTable(ownedTable);
@@ -833,9 +844,6 @@ async function runAction(message, token) {
       case 'craft':
         detail = await craftItem(args);
         break;
-      case 'smelt':
-        detail = await smeltItem(args);
-        break;
       case 'look_at_player': {
         const player = bot.players[args.player];
         if (!player || !player.entity) throw new Error(`找不到玩家 ${args.player}`);
@@ -849,8 +857,10 @@ async function runAction(message, token) {
         break;
       }
       case 'collect_blocks':
+      case 'smelt':
       default: {
-        const skillId = message.tool === 'collect_blocks' ? 'mine_collect' : message.tool;
+        const skillId = message.tool === 'collect_blocks' ? 'mine_collect'
+          : message.tool === 'smelt' ? 'smelt_batch' : message.tool;
         const skill = skillRegistry[skillId];
         if (!skill) throw new Error(`未知动作 ${message.tool}`);
         const skillInvoker = createSkillInvoker(
@@ -926,10 +936,33 @@ function reply(message, ok, detail, status, data = {}) {
   log(ok ? '动作完成' : '动作失败', message.tool, `${finalStatus} ${detail}`);
 }
 
-async function travelTo(x, y, z, radius = 2) {
+async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = true} = {}) {
   if (![x, y, z].every(Number.isFinite)) throw new Error('坐标无效');
   if (typeof bot.waitForChunksToLoad === 'function') {
     await Promise.race([bot.waitForChunksToLoad().catch(() => {}), sleep(5000)]);
+  }
+  const target = vec(x, y, z);
+  const attempts = travelCompletionGoals(x, y, z, radius, allowHorizontalArrival);
+  const [exact] = attempts;
+  const arrival = goal => ({
+    distance: bot.entity.position.distanceTo(target),
+    vertical: Math.abs(bot.entity.position.y - y),
+    goal: goal.constructor.name,
+  });
+  const horizontalDistance = Math.hypot(x - bot.entity.position.x, z - bot.entity.position.z);
+  let lastError = null;
+  let triedDirectFrom = null;
+  // 已加载的中距离目标优先走整段。分段只为未加载地形或者刚刚失败的整段路线兜底。
+  if (horizontalDistance > 32 && horizontalDistance <= 64 && bot.blockAt(target, false)) {
+    triedDirectFrom = bot.entity.position.clone();
+    try {
+      await gotoWithDeadline(exact);
+      return arrival(exact);
+    } catch (error) {
+      if (interrupted) throw error;
+      lastError = error;
+      log('整段寻路受阻，沿已加载区块分段前进', error.message);
+    }
   }
   let guard = 0;
   while (guard < 10) {
@@ -948,30 +981,28 @@ async function travelTo(x, y, z, radius = 2) {
     }
     guard += 1;
   }
-  const attempts = [new goals.GoalNear(x, y, z, radius), new goals.GoalXZ(x, z)];
-  let lastError = null;
+  if (triedDirectFrom && bot.entity.position.distanceTo(triedDirectFrom) < 1) attempts.shift();
   for (const goal of attempts) {
     if (interrupted) throw new Error('被新的指令打断');
     try {
       await gotoWithDeadline(goal);
-      return {
-        distance: bot.entity.position.distanceTo(vec(x, y, z)),
-        vertical: Math.abs(bot.entity.position.y - y),
-        goal: goal.constructor.name,
-      };
+      return arrival(goal);
     } catch (error) {
       lastError = error;
       log('寻路失败，尝试备选目标', goal.constructor.name, error.message);
     }
   }
-  throw new Error(`走不过去：${lastError ? lastError.message : '没有路径'}`);
+  const error = new Error(`走不过去：${lastError ? lastError.message : '没有路径'}`);
+  if (!allowHorizontalArrival) {
+    const position = bot?.entity?.position;
+    error.data = {reason: 'coordinate_unreachable', target: {x, y, z}};
+    if (position) error.data.position = {x: position.x, y: position.y, z: position.z};
+  }
+  throw error;
 }
 
 async function goTo(x, y, z) {
-  const result = await travelTo(x, y, z, 2);
-  if (result.vertical > 2) {
-    return `到了 (${x}, ${z}) 附近，垂直差 ${result.vertical.toFixed(1)} 格，可能在目标上方或下方`;
-  }
+  const result = await travelTo(x, y, z, 2, {allowHorizontalArrival: false});
   return `已到达 (${x}, ${y}, ${z}) 附近，距离 ${result.distance.toFixed(1)} 格`;
 }
 
@@ -1009,7 +1040,7 @@ function classifyPathFailure(error) {
 
 async function gotoWithDeadline(goal, timeoutMs = 30000, message = '寻路超时') {
   if (!bot?.pathfinder) throw new Error('当前没有寻路能力');
-  const result = await gotoWithTimeout(bot.pathfinder, goal, timeoutMs, message, () => bot.entity.position);
+  const result = await gotoWithTimeout(bot.pathfinder, goal, timeoutMs, message, () => pathfinderGoalPosition(bot, goal));
   if (interrupted) throw new Error('被新的指令打断');
   return result;
 }
@@ -1036,9 +1067,9 @@ function isDroppedItem(entity) {
   );
 }
 
-function inventorySnapshot() {
+function inventorySnapshot(items = bot.inventory.items()) {
   const snapshot = {};
-  for (const item of bot.inventory.items()) {
+  for (const item of items) {
     snapshot[item.name] = (snapshot[item.name] || 0) + item.count;
   }
   return snapshot;
@@ -1046,7 +1077,7 @@ function inventorySnapshot() {
 
 // 捡掉落物：等实体出现、走到拾取范围内、核对背包数量变化。
 // 返回 { picked: { 物品名: 数量 }, missed: [没捡到的物品名] }。
-async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '') {
+async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '', {accept, timeoutMs = COLLECT_DROP_TIMEOUT_MS, exact = false} = {}) {
   const before = inventorySnapshot();
   const expectedBefore = expectName ? before[expectName] || 0 : 0;
   const inventory = bot.inventory;
@@ -1061,7 +1092,7 @@ async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '') {
     collected.push(collectedEntityLabel(entity));
   };
   bot.on('playerCollect', onCollect);
-  const deadline = Date.now() + COLLECT_DROP_TIMEOUT_MS;
+  const deadline = Date.now() + Math.min(timeoutMs, COLLECT_DROP_TIMEOUT_MS);
   let entityDeadline = Date.now() + COLLECT_DROP_WAIT_MS;
   let walks = 0;
   let priorItemId = null;
@@ -1077,7 +1108,8 @@ async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '') {
         (entity) =>
           isDroppedItem(entity) &&
           entity.position.distanceTo(bot.entity.position) <= range &&
-          (!expectName || droppedItemName(entity) === expectName)
+          (!expectName || droppedItemName(entity) === expectName) &&
+          (!accept || accept(entity))
       );
       if (!item) {
         // 掉落物实体还没生成，等它出现；等不到就说明这次没有掉落物。
@@ -1095,7 +1127,7 @@ async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '') {
       }
       try {
         resetPathfinderGoal();
-        const goal = priorItemId === item.id
+        const goal = exact || priorItemId === item.id
           ? new goals.GoalBlock(Math.floor(position.x), Math.floor(position.y), Math.floor(position.z))
           : new goals.GoalNear(position.x, position.y, position.z, 1);
         priorItemId = item.id;
@@ -1172,6 +1204,11 @@ async function waitForHealth(minHealth, timeoutMs = 20000) {
 
 // 走一次并分类结果：'reached' | 'unreachable' | 'stopped' | 'cancelled'。
 async function walkOnce(x, y, z, radius, timeoutMs, horizontalOnly = false) {
+  const goal = horizontalOnly ? new goals.GoalNearXZ(x, z, radius) : new goals.GoalNear(x, y, z, radius);
+  return walkGoal(goal, timeoutMs);
+}
+
+async function walkGoal(goal, timeoutMs) {
   const cancel = externalCancelReason();
   if (cancel) {
     log('采集被外部取消', cancel);
@@ -1179,13 +1216,7 @@ async function walkOnce(x, y, z, radius, timeoutMs, horizontalOnly = false) {
   }
   resetPathfinderGoal();
   try {
-    await gotoWithDeadline(
-      horizontalOnly
-        ? new goals.GoalNearXZ(x, z, radius)
-        : new goals.GoalNear(x, y, z, radius),
-      timeoutMs,
-      '走到目标超时',
-    );
+    await gotoWithDeadline(goal, timeoutMs, '走到目标超时');
     return 'reached';
   } catch (error) {
     const cancel = externalCancelReason();
@@ -1203,19 +1234,22 @@ async function walkOnce(x, y, z, radius, timeoutMs, horizontalOnly = false) {
 // 走到方块附近并处理打断。
 // 返回 'reached' | 'unreachable'（换目标）| 'cancelled'（外部取消）| 'low_health'（撤退中止）。
 async function travelToBlock(position, timeoutMs = COLLECT_WALK_TIMEOUT_MS) {
+  position = vec(position.x, position.y, position.z);
   const target = bot.blockAt(position);
   const targetName = target?.name || '';
   const place = `${targetName} (${position.x}, ${position.y}, ${position.z})`;
+  if (!target) return 'unreachable';
+  const near = () => {
+    const block = bot.blockAt(position);
+    return block?.name === targetName && blockInReach(bot, block);
+  };
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const approachY = Math.max(bot.game.minY, position.y - 1);
-    let outcome = await walkOnce(position.x, approachY, position.z, 2, timeoutMs);
-    if (outcome === 'reached' && bot.entity.position.distanceTo(position) > 4.5) {
-      // 离原木还远，靠近一点再挖。
-      const close = await walkOnce(position.x, position.y, position.z, 2, 8000);
-      if (close === 'reached') return 'reached';
-      outcome = close;
-    }
-    if (outcome === 'reached') return 'reached';
+    if (externalCancelReason()) return 'cancelled';
+    if (near()) return 'reached';
+    // 到矿石投影附近不代表够得着。直接找能看到方块面的站位，抵达后再核对视线。
+    const goal = new BlockReachGoal(bot, target);
+    const outcome = await walkGoal(goal, timeoutMs);
+    if (outcome === 'reached') return near() ? 'reached' : 'unreachable';
     if (outcome === 'cancelled') return 'cancelled';
     if (outcome === 'unreachable') {
       log('这个目标走不过去，换一个', place);
@@ -1753,15 +1787,20 @@ async function craftWithWindow(recipe, window, width, height, times, token = exe
 
 async function placeInventoryBlock(name, label, searchRadius = 1) {
   const base = bot.entity.position;
+  const token = executor.active?.token;
   const scan = inspectSupportedPlacementTargets({
     base,
     searchRadius,
     getBlock: ({ x, y, z }) => bot.blockAt(vec(x, y, z)),
   });
-  const spots = scan.targets;
+  const table = name === 'crafting_table';
+  const spots = table ? scan.targets.filter(({target}) => {
+    const position = vec(target.x, target.y, target.z);
+    return base.distanceTo(position) <= 4 && visiblePlacementSupport(bot, position);
+  }) : scan.targets;
   if (dryMiningFooting(bot, base) && !spots.some(({target}) => base.distanceTo(vec(target.x, target.y, target.z)) <= 4)) {
     const alcove = dryStationAlcove(bot);
-    if (alcove) {
+    if (alcove && (!table || !findHostile(8))) {
       for (const point of alcove.cells) {
         if (interrupted || executor.active?.token?.cancelled) throw new Error('工作台站位准备已取消');
         const block = bot.blockAt(point);
@@ -1771,7 +1810,9 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
         if (interrupted || executor.active?.token?.cancelled) throw new Error('工作台站位准备已取消');
         await bot.dig(block);
       }
-      if (dryMiningFooting(bot, alcove.target)) spots.unshift({target: alcove.target});
+      if (dryMiningFooting(bot, alcove.target) && (!table || visiblePlacementSupport(bot, alcove.target))) {
+        spots.unshift({target: alcove.target});
+      }
     }
   }
   const supported = spots.length;
@@ -1780,10 +1821,21 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
     const targetPosition = vec(target.x, target.y, target.z);
     try {
       const distance = bot.entity.position.distanceTo(targetPosition);
-      if (distance > 4) await travelTo(target.x, target.y, target.z, 2);
+      if (!table && distance > 4) await travelTo(target.x, target.y, target.z, 2);
       if (interrupted) throw new Error('被新的指令打断');
       openSpots += 1;
-      await placeBlock({ block: name, x: target.x, y: target.y, z: target.z });
+      if (table) {
+        const item = bot.inventory.items().find(entry => entry.name === name);
+        if (!item) throw new Error('背包里没有工作台');
+        await bot.equip(item, 'hand');
+        assertActionToken(token);
+        const support = visiblePlacementSupport(bot, targetPosition);
+        if (!support || bot.entity.position.distanceTo(targetPosition) > 4 ||
+            bot.blockAt(targetPosition)?.boundingBox !== 'empty') continue;
+        await bot.placeBlock(support, vec(0, 1, 0));
+      } else {
+        await placeBlock({ block: name, x: target.x, y: target.y, z: target.z });
+      }
       const placed = bot.blockAt(targetPosition);
       if (placed?.name === name) return placed;
       log('放置后没看到方块', `${label} (${target.x}, ${target.y}, ${target.z})`);
@@ -1792,7 +1844,6 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
       log('这个位置放不下', `${label} (${target.x}, ${target.y}, ${target.z}): ${error.message}`);
     }
   }
-  const token = executor.active?.token;
   const diagnostic = {
     ...scan.diagnostics,
     bot_position: { x: base.x, y: base.y, z: base.z },
@@ -1850,31 +1901,47 @@ async function recoverLocalStation(station, check) {
     const gained = () => bot?.inventory === inventory && countItem(station.name) > before;
     // Java 物品掉落后有 10 tick 的拾取延迟。仅等待原地拾取的背包回执。
     await waitForInventoryGain(inventory, gained, 1200, token);
-    if (!gained()) log('原地未拾回工作方块', station.name, station.position.toString());
+    if (gained()) return true;
+    log('原地未拾回工作方块', station.name, station.position.toString());
   } catch (error) {
     log('保留原地工作方块或掉落物', error.message);
   }
+  return false;
 }
 
 async function recoverPlacedTable(table) {
+  const token = executor.active?.token;
   const feet = bot.entity.position.floored();
-  if (!dryMiningFooting(bot, feet) || table.position.equals(feet.offset(0, -1, 0))) return;
+  const safe = () => !externalCancelReason() && !token?.cancelled && !findHostile(8) &&
+    dryMiningFooting(bot, bot.entity.position);
+  if (!safe() || table.position.equals(feet.offset(0, -1, 0))) return false;
   const besideFluid = [[0,1,0],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]].some(([x,y,z]) => {
     const neighbor = bot.blockAt(table.position.offset(x,y,z));
     return !neighbor || waterLike(neighbor) || neighbor.name === 'lava';
   });
-  if (besideFluid) return;
+  if (besideFluid) return false;
+  const inventory = bot.inventory;
+  const before = countItem('crafting_table');
+  const recovered = () => bot?.inventory === inventory && countItem('crafting_table') > before;
   try {
-    await bot.dig(table);
+    if (!bot.canSeeBlock(table)) {
+      await withDryGroundMovement(bot, () => gotoWithDeadline(
+        new goals.GoalLookAtBlock(table.position, bot.world, {entityHeight: bot.entity.eyeHeight}), 3500, '走到工作台旁超时'), true);
+    }
+    if (!safe() || table.position.equals(bot.entity.position.floored().offset(0, -1, 0))) return false;
+    await equipToolFor(table);
+    const current = bot.blockAt(table.position);
+    if (!safe() || current?.name !== 'crafting_table' || !bot.canDigBlock(current) || !bot.canSeeBlock(current)) return false;
+    await bot.dig(current, true, 'raycast');
+    await waitForInventoryGain(inventory, recovered, 1200, token);
+    if (!recovered() && safe()) await collectDrops(4, 'crafting_table');
   } catch (error) {
     log('回收工作台失败', error.message);
-    return;
+    return false;
   }
-  if (countItem('crafting_table') === 0) {
-    await sleep(400);
-    // collectDrops 已等待掉落物生成、尝试接近并核对库存。
-    if (!externalCancelReason() && dryMiningFooting(bot, bot.entity.position)) await collectDrops(4, 'crafting_table');
-  }
+  if (recovered()) log('自放工作台已回包', table.position.toString());
+  else log('尚未确认工作台回包', table.position.toString());
+  return recovered();
 }
 
 // 按配方算出每种材料要做多少次、总共需要几个。
@@ -1969,14 +2036,16 @@ async function craftItem(args, token = executor.active?.token) {
       }
       table = await placeCraftingTable();
       placed = true;
-      temporaryCraftingTable = { position: table.position.clone(), dimension: String(bot.game?.dimension || '') };
     }
+    if (placed) temporaryCraftingTable = { position: table.position.clone(), dimension: String(bot.game?.dimension || '') };
   }
   if (check && table) {
     check();
     table = pinnedStation(bot, table, 'crafting_table');
-  } else if (table && bot.entity.position.distanceTo(table.position) > 3) {
-    await travelTo(table.position.x, table.position.y, table.position.z, 2);
+  } else if (table && (!bot.canDigBlock(table) || !bot.canSeeBlock(table))) {
+    await withDryGroundMovement(bot, () => gotoWithDeadline(
+      new goals.GoalLookAtBlock(table.position, bot.world, {entityHeight: bot.entity.eyeHeight}), 5000, '走到工作台旁超时'), true);
+    if (!bot.canDigBlock(table) || !bot.canSeeBlock(table)) throw new Error('还没有找到能使用工作台的站位');
   }
   const before = countItem(name);
   const yieldCount = Math.max(1, Number(recipe.result?.count) || 1);
@@ -1986,6 +2055,8 @@ async function craftItem(args, token = executor.active?.token) {
       `现放 ${placed}，距离 ${table ? bot.entity.position.distanceTo(table.position).toFixed(1) : '-'}，` +
       `配方 id=${recipe.result?.id} x${yieldCount}，需台 ${recipe.requiresTable}，操作 ${operations}`
   );
+  let produced = 0;
+  let recovered = false;
   try {
     if (table) {
       const window = await bot.openBlock(table);
@@ -2028,15 +2099,20 @@ async function craftItem(args, token = executor.active?.token) {
     if (after !== expected) {
       throw new Error(`合成 ${blockLabel(name)} 数量不对：期望 ${expected} 个，实际 ${after} 个`);
     }
-    return `合成 ${after - before} 个 ${blockLabel(name)}`;
+    produced = after - before;
   } finally {
+    const owned = table && ownedTableNearby(bot, temporaryCraftingTable);
     if (check && placed && !token?.cancelled) {
-      await recoverLocalStation(table, check);
-    } else if (!check && placed && table && !token?.cancelled && !retainTemporaryTable(currentGoalId)) {
-      await recoverPlacedTable(table);
-      if (bot.blockAt(temporaryCraftingTable.position)?.name !== 'crafting_table') temporaryCraftingTable = null;
+      recovered = await recoverLocalStation(table, check);
+    } else if (!check && owned?.position.equals(table.position) && !token?.cancelled &&
+        !retainTemporaryTable(currentGoalId)) {
+      recovered = await recoverPlacedTable(owned);
+    }
+    if (owned && bot.blockAt(owned.position)?.name !== 'crafting_table') {
+      temporaryCraftingTable = null;
     }
   }
+  return `合成 ${produced} 个 ${blockLabel(name)}${recovered ? '，刚使用的自放工作台已拾回背包' : ''}`;
 }
 
 async function syncInventoryAfterWindowClose(token, timeoutMs = 2000) {
@@ -2056,116 +2132,124 @@ async function syncInventoryAfterWindowClose(token, timeoutMs = 2000) {
   throw error;
 }
 
-const SMELT_OUTPUTS = {
-  raw_iron: 'iron_ingot',
-  raw_gold: 'gold_ingot',
-  raw_copper: 'copper_ingot',
-  sand: 'glass',
-  cobblestone: 'stone',
-  clay_ball: 'brick',
-  porkchop: 'cooked_porkchop',
-  beef: 'cooked_beef',
-  chicken: 'cooked_chicken',
-  mutton: 'cooked_mutton',
-  cod: 'cooked_cod',
-  salmon: 'cooked_salmon',
-  potato: 'baked_potato',
-};
-
-function findFuelItem(count = 1, preferred = '') {
-  return selectFuel(bot.inventory.items(), [count], preferred);
+function furnaceWorkSafe(actor) {
+  return actor?.entity?.onGround === true && actor.health > 0 && !(actor.entity.metadata?.[0] & 1)
+    && dryMiningFooting(actor, actor.entity.position) && !isCombatInterrupt();
 }
 
-async function smeltItem(args, token = executor.active?.token, chosenStation = null, check = null) {
-  const name = String(args.item || '');
-  const count = Math.max(1, Math.min(Number(args.count) || 1, 64));
-  const item = bot.registry.itemsByName[name];
-  if (!item) throw new Error(`未知物品 ${name}`);
-  if (countItem(name) < count) throw new Error(`背包里只有 ${countItem(name)} 个 ${blockLabel(name)}`);
-  if (check) check();
-  let furnaceBlock = chosenStation ? bot.blockAt(chosenStation.position) : nearbyBlock('furnace', 16);
-  if (chosenStation && furnaceBlock?.name !== 'furnace') throw new Error('原熔炉位置已变化');
-  let placed = false;
-  if (!furnaceBlock) {
-    if (!bot.inventory.items().some((entry) => entry.name === 'furnace')) {
-      throw new Error('附近没有熔炉，背包里也没有熔炉');
-    }
-    furnaceBlock = await placeInventoryBlock('furnace', '熔炉', 4);
-    placed = true;
+function assertFurnaceLease(actor, token) {
+  if (actor !== bot || externalCancelReason() || token?.cancelled || executor.active?.token !== token) {
+    throw new Error('熔炉动作已结束或被接管');
   }
+}
+
+async function prepareFurnace(token, check) {
+  const actor = bot;
+  assertFurnaceLease(actor, token);
+  check?.();
+  if (!furnaceWorkSafe(actor)) throw new Error('当前脚位或附近威胁不适合开炉');
+  const retained = nearbyOwnedFurnace(actor);
+  if (retained) return retained;
+
   if (check) {
-    check();
-    furnaceBlock = pinnedStation(bot, furnaceBlock, 'furnace');
-  } else if (bot.entity.position.distanceTo(furnaceBlock.position) > 3) {
-    await travelTo(furnaceBlock.position.x, furnaceBlock.position.y, furnaceBlock.position.z, 2);
+    const {station, placed} = await openStationSite(actor, 'furnace', check);
+    if (placed) rememberOwnedFurnace(actor, station);
+    return station;
   }
-  const outputName = SMELT_OUTPUTS[name] || name;
-  const before = countItem(outputName);
-  const furnace = await bot.openFurnace(furnaceBlock);
-  const verifyLocalFurnace = check && (() => {
-    check();
-    if (bot.currentWindow !== furnace) throw new Error('原熔炉界面已关闭');
-    pinnedStation(bot, furnaceBlock, 'furnace');
-  });
-  let furnaceClosed = false;
+  const closest = nearbyBlock('furnace', 16);
+  if (closest && actor.canSeeBlock(closest) && actor.entity.position.distanceTo(closest.position) <= 3) return closest;
+  if (countItem('furnace') > 0) {
+    const world = actor.world;
+    const station = await placeInventoryBlock('furnace', '熔炉', 4);
+    if (actor === bot && actor.world === world && actor.blockAt(station.position)?.name === 'furnace') {
+      rememberOwnedFurnace(actor, station);
+    }
+    assertFurnaceLease(actor, token);
+    log('就地放置自用熔炉', station.position.toString());
+    return station;
+  }
+  if (closest) return closest;
+  throw new Error('附近没有可用熔炉，背包里也没有熔炉');
+}
+
+async function packOwnedFurnace(token) {
+  const actor = bot;
+  const block = nearbyOwnedFurnace(actor);
+  if (!block || !furnaceWorkSafe(actor) || !safeFurnaceRecoveryFooting(actor, block) || actor.currentWindow) return;
+  const check = () => {
+    assertFurnaceLease(actor, token);
+    if (!furnaceWorkSafe(actor) || !nearbyOwnedFurnace(actor)?.position.equals(block.position)
+        || !safeFurnaceRecoveryFooting(actor, block)) {
+      throw new Error('原熔炉已不在安全视线内');
+    }
+  };
   try {
-    if (check) {
-      verifyLocalFurnace();
-      if (furnace.inputItem() || furnace.outputItem() || furnace.fuelItem()) throw new Error('就地熔炉已被占用');
+    const empty = await withFurnaceWindow(actor, block, async window => {
+      check();
+      return !furnaceHasContents(window);
+    });
+    if (!empty) {
+      log('保留仍有物品的自用熔炉', block.position.toString());
+      return;
     }
-    const fuel = findFuelItem(count, String(args.fuel || ''));
-    if (!fuel) throw new Error('没有燃料（煤、木炭或木板）');
-    const fuelType = inventoryItemType(fuel);
-    if (fuelType === null) throw new Error('燃料物品 ID 无效，无法放入熔炉');
-    const fuelCount = Math.ceil(count / FUEL_BURN[fuel.name]);
-    await furnace.putInput(item.id, null, count);
-    verifyLocalFurnace?.();
-    await furnace.putFuel(fuelType, null, fuelCount);
-    let waited = 0;
-    while (waited < 90 && (furnace.outputItem()?.count || 0) < count) {
-      if (interrupted) throw new Error('被新的指令打断');
-      verifyLocalFurnace?.();
-      await (token?.wait ?? sleep)(1000);
-      waited += 1;
+    const before = countItem('furnace');
+    await recoverLocalStation(block, check);
+    assertFurnaceLease(actor, token);
+    if (countItem('furnace') <= before && actor.blockAt(block.position)?.boundingBox === 'empty'
+        && furnaceWorkSafe(actor) && dryMiningFooting(actor, block.position)) {
+      // 掉落未自动入包时，只从已观察到的干燥落脚点收近处炉子。
+      await withDryGroundMovement(actor, () => collectDrops(3, 'furnace'), true);
     }
-    const output = furnace.outputItem();
-    log('熔炉产物待取', JSON.stringify({
-      input: furnace.inputItem()?.name || '',
-      inputCount: furnace.inputItem()?.count || 0,
-      output: output?.name || '',
-      outputCount: output?.count || 0,
-      inventoryBefore: countItem(outputName),
-      waited,
-    }));
-    verifyLocalFurnace?.();
-    if (output) await furnace.takeOutput();
-    await closeWindowAndSyncInventory(furnace, () => syncInventory(bot.inventory));
-    furnaceClosed = true;
-    const gained = countItem(outputName) - before;
-    log('熔炉取出后状态', JSON.stringify({
-      output: furnace.outputItem()?.name || '',
-      outputCount: furnace.outputItem()?.count || 0,
-      inventoryAfter: countItem(outputName),
-      gained,
-    }));
-    if (gained <= 0) throw new Error(`熔炼了 ${name}，但没有取到 ${outputName}`);
-    return `熔炼出 ${gained} 个 ${blockLabel(outputName)}，背包共 ${countItem(outputName)} 个`;
-  } finally {
-    if (!furnaceClosed) {
-      try {
-        await furnace.close();
-      } catch (error) {
-        log('关闭熔炉失败', error.message);
-      }
-    }
-    if (placed) {
-      try {
-        await bot.dig(furnaceBlock);
-      } catch (error) {
-        log('回收熔炉失败', error.message);
-      }
-    }
+    if (countItem('furnace') > before) log('离开前已拾回自用熔炉', block.position.toString());
+  } catch (error) {
+    if (token?.cancelled) throw error;
+    log('暂不回收自用熔炉', error.message);
   }
+}
+
+async function smeltItem(args, token, station, check = null) {
+  const name = String(args.item || '');
+  const count = args.count;
+  const actor = bot;
+  const item = actor.registry.itemsByName[name];
+  const outputName = args.output;
+  if (!item || !outputName) throw new Error(`没有 ${name} 的熔炉配方`);
+  assertFurnaceLease(actor, token);
+  check?.();
+  const eye = actor.entity.position.offset(0, actor.entity.eyeHeight || 1.62, 0);
+  const inReach = eye.distanceTo(station.position.offset(0.5, 0.5, 0.5)) <= 3 && actor.canSeeBlock(station);
+  if (!check && !inReach) {
+    await travelTo(station.position.x, station.position.y, station.position.z, 2);
+  }
+  const furnaceBlock = pinnedStation(actor, station, 'furnace');
+  const ownedStation = ownsFurnace(actor, furnaceBlock);
+  const before = countItem(outputName);
+  assertFurnaceLease(actor, token);
+  if (!furnaceWorkSafe(actor)) throw new Error('脚位或附近威胁已变化，暂不开炉');
+
+  const batch = await withFurnaceWindow(actor, furnaceBlock, async (furnace, burningTicks) => {
+    const verify = () => {
+      assertFurnaceLease(actor, token);
+      check?.();
+      if (actor.currentWindow !== furnace || !furnaceWorkSafe(actor)) throw new Error('熔炉窗口或周围安全状况已变化');
+      pinnedStation(actor, furnaceBlock, 'furnace');
+    };
+    const result = await smeltInWindow(actor, furnace, {
+      inputName: name, outputName, count, preferred: String(args.fuel || ''), ownedStation,
+      readHeat: burningTicks, verify, wait: token?.wait ?? sleep,
+    });
+    return {
+      position: {x: furnaceBlock.position.x, y: furnaceBlock.position.y, z: furnaceBlock.position.z},
+      owned: ownedStation,
+      ...result,
+    };
+  });
+  assertFurnaceLease(actor, token);
+  if (countItem(outputName) - before < count) await syncInventory(actor.inventory, token);
+  const gained = countItem(outputName) - before;
+  log('熔炉回执', JSON.stringify({...batch, item: name, output: outputName, gained}));
+  if (gained <= 0) throw new Error(`熔炼了 ${name}，但没有取到 ${outputName}`);
+  return {detail: `熔炼出 ${gained} 个 ${blockLabel(outputName)}`, ...batch};
 }
 
 const GOLDEN_FOODS = new Set(['golden_apple', 'enchanted_golden_apple']);
@@ -3928,31 +4012,45 @@ async function exploreResource(step, heading, search = { visited: new Set() }) {
 
 function startWander() {
   if (!bot || !bot.entity || wanderActive || !bot.pathfinder) return false;
-  const target = pickWanderTarget();
-  if (!target) return false;
   wanderActive = true;
   const id = `wander-${randomUUID()}`;
   wanderActionId = id;
   const origin = bot.entity.position.clone();
-  executor.enqueue({
+  const result = executor.enqueue({
     id,
     tool: 'idle_wander',
     kind: 'resident',
     priority: 9,
     onCancel: (reason, status, token) => cancelActiveWorldWork(reason, status, token),
-    run: async () => {
-      log('开始闲逛', `目标 (${target.x}, ${target.y}, ${target.z})`);
+    run: async token => {
       interrupted = false;
+      let target;
       try {
-        await withDryGroundMovement(bot, () => gotoWithDeadline(
-          new goals.GoalNear(target.x, target.y, target.z, 1), 8000, '闲逛超时'), true);
-        if (!interrupted) await bot.look(bot.entity.yaw + (Math.random() - 0.5) * 1.4, 0, true);
-        return { status: 'succeeded', detail: '闲逛完成' };
+        const now = Date.now(), dimension = String(bot.game?.dimension);
+        for (const [cell, expires] of recentWanderCells) if (expires <= now) recentWanderCells.delete(cell);
+        const ctx = buildSkillContext(null, token);
+        const {here, points, parents} = await reachableDryGround(ctx, 192, 8, dimension.endsWith('the_nether'));
+        const key = p => `${dimension}:${p}`;
+        target = points.filter(p => {
+          const distance = Math.hypot(p.x - here.x, p.z - here.z);
+          return distance >= 3 && distance <= 8 && !recentWanderCells.has(key(p)) && !isNearDanger(p);
+        }).at(-1);
+        // 封闭小房间里的安全落脚点不会被当成能走到房外的目标。
+        if (!target) return {status: 'partial', detail: '附近没有适合闲逛的连通干地'};
+        recentWanderCells.set(key(here), now + 60000);
+        recentWanderCells.set(key(target), now + 60000);
+        log('开始闲逛', `目标 (${target.x}, ${target.y}, ${target.z})`);
+        const check = () => {
+          if (token.cancelled || survivalRunning || findHostile(12)) throw new Error('暂停闲逛');
+        };
+        const outcome = await withDryGroundMovement(bot, () => followDryGround(ctx, parents, target, check), true);
+        return outcome === 'reached' ? {status: 'succeeded', detail: '闲逛完成'}
+          : {status: 'partial', detail: '没有走到本次闲逛位置'};
       } catch (error) {
         return { status: interrupted ? 'cancelled' : 'partial', detail: error.message };
       } finally {
         lastActivity = Date.now();
-        if (bot?.entity) {
+        if (target && bot?.entity) {
           const position = bot.entity.position;
           log('闲逛结束', `走了 ${position.distanceTo(origin).toFixed(1)} 格，位置 (${position.x}, ${position.y}, ${position.z})`);
         }
@@ -3963,7 +4061,11 @@ function startWander() {
       if (wanderActionId === id) wanderActionId = '';
     },
   });
-  return true;
+  if (!result.accepted) {
+    wanderActive = false;
+    wanderActionId = '';
+  }
+  return result.accepted;
 }
 
 function idleTick() {
@@ -3978,6 +4080,7 @@ function idleTick() {
     return;
   }
   if (now - lastActivity < IDLE_WANDER_MS || now - lastWanderAttempt < 3000) return;
+  if (survivalRunning || (rememberedShelter?.dimension === bot.game?.dimension && insideShelterRoom(bot.entity.position, rememberedShelter))) return;
   if (bot.health < 10 || !bot.entity.onGround || !dryMiningFooting(bot, bot.entity.position) || findHostile(12)) return;
   const player = nearestPlayer(64);
   if (player && bot.entity.position.distanceTo(player.entity.position) > FAR_DISTANCE) {
@@ -3994,7 +4097,7 @@ function notePlayerAttention() {
 }
 
 function checkPlayerDistance() {
-  if (!bot || !bot.entity || followSession) return;
+  if (!bot || !bot.entity || followSession || survivalRunning) return;
   const player = nearestPlayer(256);
   if (!player) return;
   const distance = bot.entity.position.distanceTo(player.entity.position);
@@ -4447,8 +4550,9 @@ function buildStateObservation() {
     sessionId,
     revision: stateRevision,
     ready: ordinaryActionReady(),
-    executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked },
+    executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() },
     nearbyOwnedCraftingTable: Boolean(ownedTableNearby(bot, temporaryCraftingTable)),
+    nearbyOwnedFurnace: Boolean(nearbyOwnedFurnace(bot) && furnaceWorkSafe(bot)),
     nearbyFoodAnimal: Boolean(terrainReady && nearbyFoodAnimal(bot)),
     nearbyCraftingTable: Boolean(bot?.entity && terrainReady && craftingTable &&
       findObservedBlocks(bot, [craftingTable], 4, 1).length),

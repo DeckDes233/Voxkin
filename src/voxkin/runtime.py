@@ -9,6 +9,7 @@ from typing import Any, AsyncIterator, Sequence
 from voxkin.agent.actions import ActionDispatcher
 from voxkin.agent.arbiter import ActionArbiter, ActionTicket
 from voxkin.agent.decision_brain import DecisionBrain
+from voxkin.agent.player_idle import PlayerIdle
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tasks import TaskStore
 from voxkin.audio.sinks import AudioSink, build_sink
@@ -73,6 +74,8 @@ class Runtime:
     arbiter: ActionArbiter | None = None
     memory: MemoryStore | None = None
     run_manager: RunManager | None = None
+    player_idle: PlayerIdle | None = None
+    player_idle_task: asyncio.Task | None = None
     voice_loop: VoiceLoop | None = None
     voice_task: asyncio.Task | None = None
     mic_state: str = "stopped"
@@ -135,6 +138,8 @@ class Runtime:
             store.initialize()
             if isinstance(llm, OpenAICompatLLM):
                 writer = MemoryWriter(store, llm, config.memory)
+        player_idle: PlayerIdle | None = None
+
         async def publish_turn(event: dict[str, Any]) -> None:
             await hub.publish(event)
             if event.get("type") == "turn_started":
@@ -155,10 +160,15 @@ class Runtime:
         pipeline.set_state_provider(dispatcher.state_snapshot)
         task_store = TaskStore(Path("data") / "tasks.db")
         task_store.initialize()
+
+        async def report_run(message: str) -> None:
+            if player_idle is None or not player_idle.owns_run or player_idle.status()["survival_stage"] == "S6":
+                await pipeline.announce(message)
+
         run_manager = RunManager(
             dispatch=dispatch_task,
             state_provider=dispatcher.state_snapshot,
-            announce=pipeline.announce,
+            announce=report_run,
             store=task_store,
             action_status=dispatcher.action_status,
             state_age_provider=dispatcher.state_age_s,
@@ -167,6 +177,9 @@ class Runtime:
             if config.brain.enabled and isinstance(llm, OpenAICompatLLM) else None,
             interrupts_enabled=config.brain.interrupts_enabled,
         )
+        if config.interaction.player_idle_enabled:
+            player_idle = PlayerIdle(arbiter, run_manager, dispatcher.state_snapshot, dispatcher.state_age_s)
+            pipeline.set_player_turn_handler(player_idle.player_turn)
         pipeline.set_stop_handler(run_manager.request_stop)
         supervisor = ServiceSupervisor(Path("logs") / "services")
         if config.tts.manage_service:
@@ -193,6 +206,7 @@ class Runtime:
             supervisor=supervisor,
             memory=store,
             run_manager=run_manager,
+            player_idle=player_idle,
         )
         return runtime
 
@@ -283,6 +297,8 @@ class Runtime:
             self.pipeline.tts = silent
             self.tts = silent
             await self.pipeline.start()
+        if self.player_idle is not None and self.player_idle_task is None:
+            self.player_idle_task = asyncio.create_task(self.player_idle.run(), name="player-idle")
 
     def status(self, *, studio: bool = False) -> dict[str, Any]:
         cache = self.pipeline.cache
@@ -311,6 +327,7 @@ class Runtime:
             },
             "arbiter": self.arbiter.status() if self.arbiter is not None else {"enabled": False},
             "run": self.run_manager.status() if self.run_manager is not None else {"running": False},
+            "player_idle": self.player_idle.status() if self.player_idle is not None else {"enabled": False},
             "memory": self.memory.counts() if self.memory is not None else {"enabled": False},
             "persona": self.config.persona.name,
             "project_root": str(Path.cwd()),
@@ -319,6 +336,9 @@ class Runtime:
     async def close(self) -> None:
         try:
             await self.stop_mic()
+            if self.player_idle_task is not None:
+                self.player_idle_task.cancel()
+                await asyncio.gather(self.player_idle_task, return_exceptions=True)
             if self.run_manager is not None:
                 await self.run_manager.close()
             await self.pipeline.close()

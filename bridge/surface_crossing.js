@@ -16,6 +16,18 @@ function openWater(bot, p) {
   return surfaceSkyLight(bot, p.offset(0, 1, 0)) >= 12;
 }
 
+export function besideOpenWater(bot, feet) {
+  for (const [dx, dz] of cardinal) {
+    for (const dy of [-1, -2]) {
+      const water = feet.offset(dx, dy, dz);
+      if (!openWater(bot, water)) continue;
+      if (openWater(bot, water.offset(dx, 0, dz)) || openWater(bot, water.offset(dz, 0, -dx)) ||
+          openWater(bot, water.offset(-dz, 0, dx))) return true;
+    }
+  }
+  return false;
+}
+
 // 从脚下连通的干地寻找岸边。整段水面和对岸均可观察时，才把游泳纳入路线。
 export async function findSurfaceCrossing(ctx, ground, toward, minimum, avoid) {
   const bot = ctx.bot, start = ground.here;

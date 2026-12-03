@@ -104,19 +104,22 @@ test('observation carries session revision and actual executor state', () => {
   assert.deepEqual(state.nearby_beds, [world.bed]);
 });
 
-test('observation reports a verified owned table without inventing an inventory item', () => {
+test('observation separates accessible owned workstations from inventory', () => {
   const world = makeWorld();
   const state = createObservation(world.bot, {
     sessionId: 'session-a', revision: 18, ready: true,
-    executor: {}, nearbyOwnedCraftingTable: true,
+    executor: {}, nearbyOwnedCraftingTable: true, nearbyOwnedFurnace: true,
   });
   assert.equal(state.nearby_owned_crafting_table, true);
   assert.equal(state.nearby_crafting_table, true);
   assert.equal(state.inventory.crafting_table, undefined);
+  assert.equal(state.nearby_owned_furnace, true);
+  assert.equal(state.inventory.furnace, undefined);
   const nearby = createObservation(world.bot, { executor: {}, nearbyCraftingTable: true });
   assert.equal(nearby.nearby_crafting_table, true);
   assert.equal(nearby.nearby_owned_crafting_table, false);
   assert.equal(nearby.inventory.crafting_table, undefined);
+  assert.equal(nearby.nearby_owned_furnace, false);
 });
 
 test('连续快照复用门框坐标，填眼、遮挡和换世界立即生效', () => {

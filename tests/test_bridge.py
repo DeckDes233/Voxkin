@@ -306,6 +306,52 @@ async def test_bridge_chat_triggers_turn(stack):
     assert finished["summary"]["first_audible_ms"] is not None
 
 
+async def test_survival_chat_keeps_world_ownership_until_the_player_turn_handler_confirms(stack):
+    harness, client = stack
+    stops = []
+    processed = asyncio.Event()
+    harness.player_idle = SimpleNamespace(driving_survival=True)
+    harness.run_manager = SimpleNamespace(
+        running=True, request_stop=lambda: stops.append(True), on_bridge_unavailable=lambda *_: None,
+    )
+
+    async def handoff(text, player):
+        assert (text, player) == ("停下", "Steve")
+        processed.set()
+        return "我在挖矿，要我现在过来吗？", None
+
+    harness.pipeline.set_player_turn_handler(handoff)
+    ws = await client.ws_connect("/ws/bridge?name=test")
+    try:
+        assert (await ws.receive_json(timeout=1))["type"] == "welcome"
+        assert await ws.receive_json(timeout=1) == {"type": "survival_activity", "running": True}
+        await ws.send_json({"type": "chat", "text": "停下", "player": "Steve"})
+        await asyncio.wait_for(processed.wait(), 1)
+        assert not stops
+
+        harness.player_idle.driving_survival = harness.run_manager.running = False
+        await ws.send_json({"type": "state", "data": {"alive": True}})
+        assert await ws.receive_json(timeout=1) == {"type": "survival_activity", "running": False}
+    finally:
+        await ws.close()
+
+
+async def test_studio_stop_disarms_an_autonomous_task_before_stopping_the_runner(stack):
+    harness, client = stack
+    calls = []
+    harness.player_idle = SimpleNamespace(stop_survival=lambda: calls.append("idle"))
+
+    async def stop():
+        calls.append("run")
+        return {"goal_status": "paused_by_user"}
+
+    harness.run_manager = SimpleNamespace(stop=stop)
+    response = await client.post("/api/run/stop")
+    assert response.status == 200
+    assert (await response.json())["goal_status"] == "paused_by_user"
+    assert calls == ["idle", "run"]
+
+
 async def test_action_runs_while_speech_completes(stack):
     harness, client = stack
     ws = await client.ws_connect("/ws/bridge?name=test")

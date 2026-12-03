@@ -10,7 +10,8 @@
 // 本模块直接用 ctx.bot 的窗口模型读格子，并自己实现「拿起—逐个放入—放回」的精确搬运，
 // 免得 shift 快速移动把整叠都搬走，导致存取数量对不上。
 
-import { followDryGround, followNetherPath, reachableDryGround, reachableNetherGround } from '../dry_footing.js';
+import { dryFootCell, dryMiningFooting, followDryGround, followNetherPath, reachableDryGround, reachableNetherGround, withDryGroundMovement } from '../dry_footing.js';
+import { discardableJunkStacks } from '../inventory_cleanup.js';
 
 const MIXED_RUBBLE = ['granite', 'diorite', 'andesite', 'basalt', 'blackstone', 'netherrack', 'dirt'];
 const BUILDING_BLOCKS = ['cobblestone', 'cobbled_deepslate', ...MIXED_RUBBLE];
@@ -84,6 +85,51 @@ export const skills = {
       const free = bot.inventory.emptySlotCount();
       return {status: free >= 2 ? 'succeeded' : 'blocked', detail: `丢出 ${before - remaining} 块 ${item}，余 ${remaining} 块，背包空格 ${free}`,
         data: {inventory_free_slots: free}};
+    },
+  },
+  discard_junk: {
+    description: '背包只剩少量空格时，清理有替代储备的树苗或腐肉。',
+    parameters: [{name: 'item', type: 'string', required: true, description: '待清理的树苗或腐肉的物品 ID。'}],
+    handler: async ({item}, ctx) => {
+      const {bot} = ctx;
+      const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+      const nether = dimension === 'the_nether';
+      const check = () => {
+        if (ctx.interrupted) throw new Error('清理背包被打断');
+        if ((!nether && dimension !== 'overworld') || String(bot.game?.dimension).replace(/^minecraft:/, '') !== dimension ||
+            !(bot.health >= 14) || !bot.entity?.onGround || bot.entity.isInWater || (bot.entity.metadata?.[0] & 1) ||
+            bot.usingHeldItem || ctx.nearbyHostiles(10).length || !dryMiningFooting(bot, bot.entity.position)) {
+          throw new Error('当前没有安全落脚点清理背包');
+        }
+      };
+      check();
+      if (!discardableJunkStacks(bot).some(stack => stack.name === item)) {
+        throw new Error('背包没有符合清理条件的指定物品');
+      }
+
+      const route = await reachableDryGround(ctx, 160, 7, nether, false, -Infinity, false, null, true);
+      const exit = route.points.find(p => Math.hypot(p.x - route.here.x, p.z - route.here.z) >= 4);
+      if (!exit) throw noDiscardExit();
+      const feet = bot.entity.position;
+      await bot.lookAt(feet.offset(route.here.x - exit.x, bot.entity.eyeHeight ?? 1.62, route.here.z - exit.z), true);
+      await ctx.syncInventory(bot.inventory);
+      check();
+      if (!dryFootCell(bot, bot.entity.position).equals(route.here)) throw noDiscardExit();
+      const stack = discardableJunkStacks(bot).find(entry => entry.name === item);
+      if (!stack) throw new Error('背包确认后没有符合清理条件的指定物品');
+      const before = countItem(ctx, item), startSlots = bot.inventory.emptySlotCount();
+      // 对当前格执行 Ctrl+Q。整组丢出只用一次点击，鼠标指针保持为空。
+      await ctx.clickWindowSlot(bot.inventory, stack.slot, 1, 4);
+      const walked = nether ? await followNetherPath(ctx, route.parents, exit)
+        : await withDryGroundMovement(bot, () => followDryGround(ctx, route.parents, exit, check), true);
+      await ctx.syncInventory(bot.inventory);
+      const dropped = Math.max(0, before - countItem(ctx, item));
+      const free = bot.inventory.emptySlotCount();
+      const left = walked === 'reached' && dryFootCell(bot, bot.entity.position).equals(exit);
+      const confirmed = dropped > 0 && free > startSlots && left;
+      return {status: confirmed ? 'succeeded' : 'blocked',
+        detail: confirmed ? `丢出 ${dropped} 个 ${item}，走离掉落物，背包空格 ${free}` : `清理后减少 ${dropped} 个 ${item}，未确认已腾格并走离掉落物`,
+        data: {item, dropped, inventory_free_slots: free, left_drop_site: left}};
     },
   },
   store_items: {

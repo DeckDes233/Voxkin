@@ -2,13 +2,65 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import goto from 'mineflayer-pathfinder/lib/goto.js';
-import { gotoUntilInventoryGain, gotoWithTimeout, stopPathfinderAndClearGoal, waitForInventoryGain } from '../pathfinder_control.js';
+import minecraftData from 'minecraft-data';
+import blockFactory from 'prismarine-block';
+import WorldSync from 'prismarine-world/src/worldsync.js';
+import { Vec3 } from 'vec3';
+import { BlockReachGoal, blockInReach, gotoUntilInventoryGain, gotoWithTimeout, pathfinderGoalPosition, stopPathfinderAndClearGoal, travelCompletionGoals, waitForInventoryGain } from '../pathfinder_control.js';
 
 test('an empty path cannot report arrival eight blocks away', async () => {
   const pathfinder = { goto: async () => {} };
   const goal = { isEnd: p => p.x === 8 };
   await assert.rejects(gotoWithTimeout(pathfinder, goal, 50, '', () => ({ floored: () => ({ x: 0 }) })), { name: 'NoPath' });
   await gotoWithTimeout(pathfinder, goal, 50, '', () => ({ floored: () => ({ x: 8 }) }));
+});
+
+test('指定三维坐标时，站在出口下方同列不能结束寻路', async () => {
+  const target = [126, 72, 93, 2];
+  const strictGoals = travelCompletionGoals(...target, false);
+  const [, horizontal] = travelCompletionGoals(...target, true);
+  const pathfinder = {goto: async () => {}};
+  const below = new Vec3(126.33, 55, 93.50);
+
+  assert.equal(strictGoals.length, 1);
+  assert.equal(horizontal.isEnd(below.floored()), true);
+  await assert.rejects(gotoWithTimeout(pathfinder, strictGoals[0], 50, '', () => below), {name: 'NoPath'});
+  await gotoWithTimeout(pathfinder, strictGoals[0], 50, '', () => new Vec3(126.5, 72, 93.5));
+});
+
+test('半砖上的实际脚位能通过通行格验收，悬空与错层仍会拒绝', async () => {
+  const pathfinder = {goto: async () => {}};
+  const goal = {isEnd: p => p.equals(new Vec3(2, 64, -3))};
+  const bot = {entity: {position: new Vec3(2.5, 63.5, -2.5), onGround: true},
+    blockAt: () => ({shapes: [[0, 0, 0, 1, 0.5, 1]]})};
+  await gotoWithTimeout(pathfinder, goal, 50, '', () => pathfinderGoalPosition(bot, goal));
+  bot.entity.onGround = false;
+  await assert.rejects(gotoWithTimeout(pathfinder, goal, 50, '', () => pathfinderGoalPosition(bot, goal)), {name: 'NoPath'});
+  bot.entity.onGround = true;
+  bot.entity.position.y = 63;
+  await assert.rejects(gotoWithTimeout(pathfinder, goal, 50, '', () => pathfinderGoalPosition(bot, goal)), {name: 'NoPath'});
+});
+
+test('Java 1.21.1 从实际眼高计算矿石可见面，隔墙与超距站位不验收', () => {
+  const data = minecraftData('1.21.1'), Block = blockFactory('1.21.1');
+  const stand = new Vec3(0, 64, 0), orePosition = new Vec3(0, 70, 0);
+  let covered = false;
+  const world = {raycast: WorldSync.prototype.raycast, getBlock(point) {
+    const p = point.floored();
+    const name = p.equals(orePosition) ? 'iron_ore' : covered && p.y === 67 ? 'stone' : 'air';
+    const block = Block.fromStateId(data.blocksByName[name].defaultState, 0);
+    block.position = p;
+    return block;
+  }};
+  const bot = {world, entity: {position: stand.offset(0.5, 0, 0.5), eyeHeight: 1.62}};
+  const ore = world.getBlock(orePosition), goal = new BlockReachGoal(bot, ore);
+
+  assert.equal(goal.isEnd(stand), true);
+  assert.equal(blockInReach(bot, ore), true);
+  assert.equal(goal.isEnd(stand.offset(0, -1, 0)), false);
+  covered = true;
+  assert.equal(goal.isEnd(stand), false);
+  assert.equal(blockInReach(bot, ore), false);
 });
 
 function makePathfinder(bot) {
@@ -28,6 +80,17 @@ function makePathfinder(bot) {
     goto(goal) { return goto(bot, goal); },
   };
 }
+
+test('空路线结束会释放旧目标，不留下一条失效的寻路', async () => {
+  const events = new EventEmitter();
+  const pathfinder = events.pathfinder = makePathfinder(events);
+  const goal = {isEnd: () => false};
+  const movement = gotoWithTimeout(pathfinder, goal, 500, '', () => new Vec3(0, 64, 0));
+  events.emit('path_update', {path: [], status: 'noPath'});
+  await assert.rejects(movement, {name: 'NoPath'});
+  assert.equal(pathfinder.goal, null);
+  assert.equal(events.listenerCount('path_update'), 0);
+});
 
 test('寻路超时清空 goal、结束真实 goto 监听器，并允许后续寻路', async () => {
   const bot = new EventEmitter();

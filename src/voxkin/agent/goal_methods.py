@@ -318,6 +318,10 @@ def _nearby_crafting_table(state: dict[str, Any]) -> bool:
     return state.get("nearby_crafting_table") is True or state.get("nearby_owned_crafting_table") is True
 
 
+def has_furnace(inventory: dict, *, nearby_owned: bool | None = None) -> bool:
+    return nearby_owned is True or inventory_count(inventory, "furnace") > 0
+
+
 def choose_early_action(stage: str, state: dict[str, Any]) -> StepSpec | None:
     inventory = state.get("inventory") or {}
     targets = ("crafting_table", "wooden_pickaxe") if stage == "S0" else ("stone_pickaxe", "stone_sword", "furnace")
@@ -731,6 +735,15 @@ def choose_s3_preflight_action(
             work = _s3_stationary_work(state, goal_state)
             if work:
                 return False, work
+            bed = (state.get("resource_sites") or {}).get("sleep_bed")
+            day = state.get("day")
+            tick = state.get("time")
+            sleep_failures = (goal_state.get("counters") or {}).get("method_failures") or {}
+            if (shelter.get("sealed") is True and isinstance(bed, dict) and _bed_is_inside(bed, shelter)
+                    and type(day) is int and type(tick) in (int, float) and 12541 <= tick % 24000 <= 23458
+                    and not sleep_failures.get(f"wood_sleep:day{day}") and not _danger_now(state) and health > 10):
+                return False, _s3_action("在已封闭的庇护所用现成的床过夜", "sleep_safe", {"range": 4},
+                                         {"type": "daylight", "min_health": 1}, 120.0)
         if daytime is not True or _danger_now(state) or health <= 10:
             return wait("留在庇护所，等到白天且附近安全、血量恢复后再外出")
         goal_state.pop("s3_preflight_wait_reason", None)
@@ -755,8 +768,9 @@ def choose_s3_preflight_action(
     ingots = inventory_count(inventory, "iron_ingot")
     iron_gap = max(0, _s3_iron_ingot_requirement(inventory) - ingots)
     raw = inventory_count(inventory, "raw_iron")
+    furnace = has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace"))
     can_process_iron = (has_table and raw >= iron_gap and food >= S3_SAFE_FOOD
-                        and (not iron_gap or inventory_count(inventory, "furnace") or inventory_count(inventory, "cobblestone") >= 8))
+                        and (not iron_gap or furnace or inventory_count(inventory, "cobblestone") >= 8))
     if food_stock < S3_FOOD_RESERVE and not can_process_iron:
         if _is_day(state) is not True or _hunt_closing(state):
             return wait("等待白天有足够时间寻找食物，再补足储备")
@@ -788,7 +802,7 @@ def choose_s3_preflight_action(
             return False, _s3_gear_step(item)
 
     has_any_pickaxe = any(inventory_count(inventory, item) > 0 for item in S3_ANY_PICKAXES)
-    if (iron_gap and raw >= iron_gap and inventory_count(inventory, "furnace") and has_any_pickaxe
+    if (iron_gap and raw >= iron_gap and furnace and has_any_pickaxe
             and (has_table or not ingots or early_planks(inventory, 4, "工作台") is not None)):
         # 现有熔炉无需工作台。先做可执行的生产步骤，缺木只推迟用木的配方。
         if waiting_at_exit:
@@ -1118,7 +1132,7 @@ def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
             )
 
         batch_count = min(raw_iron, iron_needed - ingots)
-        if inventory_count(inventory, "furnace") < 1:
+        if not has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace")):
             cobble = inventory_count(inventory, "cobblestone")
             if cobble < 8:
                 return _s3_action(
@@ -1799,9 +1813,8 @@ def _s4_ensure_mining_pickaxe(
     raw_iron = inventory_count(inventory, "raw_iron")
     stone_pickaxe = inventory_count(inventory, "stone_pickaxe")
     stone_materials = _s4_stone_material_count(inventory)
-    needs_stone_mining_tool = raw_iron < raw_target or (
-        inventory_count(inventory, "furnace") < 1 and stone_materials < 8
-    )
+    furnace = has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace"))
+    needs_stone_mining_tool = raw_iron < raw_target or (not furnace and stone_materials < 8)
     if stone_pickaxe < 1 and needs_stone_mining_tool:
         if stone_materials >= 3:
             return _s3_action(
@@ -1832,7 +1845,7 @@ def _s4_ensure_mining_pickaxe(
         inventory_count(inventory, item) > 0
         for item in ("wooden_pickaxe", *S4_IRON_MINING_PICKAXES)
     )
-    if inventory_count(inventory, "furnace") < 1 and stone_materials < 8:
+    if not furnace and stone_materials < 8:
         if not can_mine_stone:
             return None
         return _s4_mine_stone_material(inventory, 8, state, "恢复铁镐所需熔炉")
@@ -1849,7 +1862,7 @@ def _s4_ensure_mining_pickaxe(
             250.0,
         )
 
-    if inventory_count(inventory, "furnace") < 1:
+    if not furnace:
         stone_materials = _s4_stone_material_count(inventory)
         if stone_materials >= 8:
             return _s3_action(

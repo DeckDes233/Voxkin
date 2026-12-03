@@ -2,10 +2,12 @@ from copy import deepcopy
 
 import pytest
 
+from voxkin.agent.actions import ActionResult
 from voxkin.agent.late_game_methods import choose_s5_action, choose_s6_action, ingot_dependency, late_method_key, prepare_late_action
 from voxkin.agent.cognitive_recovery import interrupt_plan
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.goals import GOALS
+from voxkin.agent.progress_monitor import initialize_monitor
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
 
@@ -116,6 +118,112 @@ def test_s5_follows_its_ascent_until_it_observes_a_new_gravel_worksite():
     assert relocation.arguments["avoid_positions"][0] == state["position"]
     state["session_id"] = "another-world"
     assert prepare_late_action(flint, 2, state, ledger) == (flint, 2)
+
+
+def test_s5_flint_surface_route_rechecks_ascent_and_searches_another_dry_bank(tmp_path):
+    state = world(iron_ingot=1, diamond_pickaxe=1, cooked_mutton=3)
+    state.update(is_day=False, revision=8, position={"x": 82.62, "y": 1, "z": 84.5},
+                 overworld_mining_hostiles=[], surface_access={"sky_light": 0, "covered_footing": True})
+    state["executor"]["safety_handoff_pending"] = False
+    task_store = TaskStore(tmp_path / "gravel.db")
+    task_store.initialize()
+    try:
+        supervisor = GoalSupervisor(GOALS["S5"], task_store, None, lambda: state)
+        supervisor.task_id = task_store.create_task("准备燧石", "S5").id
+        supervisor.state = supervisor._new_state()
+        supervisor.state["budget"].update(mode="adaptive", policy_version=2)
+        initialize_monitor(supervisor.state)
+        monitor = supervisor.state["autonomy"]
+        monitor.update(phase="SUSPENDED", review_reason="STAGNATION", escalations=2)
+
+        ascent, key = supervisor._flint_surface_before_review(state, monitor)
+        assert ascent.tool == "strip_mine" and ascent.arguments == {"rise": 6} and ascent.verify["y"] == 7
+        hard = monitor["hard_deadline_at"]
+        monitor["hard_deadline_at"] = 1
+        assert supervisor._flint_surface_before_review(state, monitor) is None
+        monitor["hard_deadline_at"] = hard
+        state["on_fire"] = True
+        assert supervisor._flint_surface_before_review(state, monitor) is None
+        state.pop("on_fire")
+        state["overworld_mining_hostiles"] = [{"name": "creeper"}]
+        assert supervisor._flint_surface_before_review(state, monitor) is None
+        state["overworld_mining_hostiles"] = []
+        old = state["position"]
+        state.update(position={"x": 82.5, "y": 7, "z": 90.5}, revision=9)
+        receipt = {"observation": deepcopy(state)}
+        pending = {"tool": "strip_mine", "action_id": "verified-ascent", "status": "succeeded", "receipt_confirmed": True,
+                   "expected_condition": ascent.verify, "session_id": state["session_id"], "revision": 8,
+                   "baseline_position": old, "result_data": receipt}
+        assert supervisor._verify_pending_method_condition(ascent.verify, state, pending, "succeeded", receipt)[0]
+        wet = {**state, "surface_access": {"in_water": True}}
+        assert not supervisor._verify_pending_method_condition(ascent.verify, wet, pending, "succeeded", {"observation": wet})[0]
+        supervisor._advance_after_success(pending, receipt)
+        history = supervisor.state["action_history"]
+        assert history[-1]["action_id"] == "verified-ascent"
+        next_ascent, _ = supervisor._flint_surface_before_review(state, monitor)
+        assert next_ascent.verify["y"] == 13
+        far_exit = {"x": 83, "y": 24, "z": 90}
+        state["surface_access"]["exit"] = far_exit
+        assert supervisor._flint_surface_before_review(state, monitor)[0].tool == "strip_mine"
+        exit_pos = {"x": 86, "y": 14, "z": 91}
+        state["surface_access"]["exit"] = exit_pos
+        exit_step, _ = supervisor._flint_surface_before_review(state, monitor)
+        assert exit_step.tool == "goto" and exit_step.arguments == {**exit_pos, "dry_only": True}
+        state.update(position=exit_pos, revision=10, surface_access={"sky_light": 13, "connected_land": True})
+        collect, _ = supervisor._flint_surface_before_review(state, monitor)
+        assert collect.tool == "collect_flint" and collect.arguments["riverbank_only"] is True
+        assert collect.verify["items"] == {"flint": 1}
+        history.append({"action_id": "empty-bank", "tool": "collect_flint", "status": "partial", "receipt_confirmed": True,
+                        "expected_condition": collect.verify, "session_id": state["session_id"], "revision": 9,
+                        "result_data": {"reason": "gravel_no_reachable_bank", "observation": deepcopy(state)}})
+        walk, _ = supervisor._flint_surface_before_review(state, monitor)
+        assert walk.tool == "explore_mining_site" and walk.arguments["avoid_positions"] == [exit_pos]
+        assert walk.arguments["connected_route"] and walk.arguments["surface_route"] and walk.arguments["prefer_riverbank"]
+        assert monitor["escalations"] == 2 and monitor["hard_deadline_at"] == hard
+    finally:
+        task_store.close()
+
+
+@pytest.mark.asyncio
+async def test_s5_false_exit_arrival_replans_to_stairs_after_one_receipt(tmp_path):
+    feet = {"x": 126.33, "y": 55, "z": 93.5}
+    exit_pos = {"x": 126, "y": 61, "z": 93}
+    state = world(iron_ingot=1, diamond_pickaxe=1, cooked_mutton=3)
+    state.update(position=feet, overworld_mining_hostiles=[],
+                 surface_access={"sky_light": 0, "covered_footing": True, "exit": exit_pos})
+    state["executor"]["safety_handoff_pending"] = False
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    calls = []
+
+    async def dispatch(tool, args, timeout_s, *, action_id, **kwargs):
+        calls.append(tool)
+        state["revision"] += 1
+        return ActionResult(action_id, True, status="succeeded", detail="水平接近，垂直目标未到达",
+                            data={"observation": deepcopy(state)})
+
+    try:
+        task = store.create_task("沿旧矿道补砂砾", "S5")
+        supervisor = GoalSupervisor(GOALS["S5"], store, dispatch, lambda: state)
+        supervisor.task_id = task.id
+        supervisor.state = supervisor._new_state()
+        supervisor.state["budget"].update(mode="adaptive", policy_version=2)
+        initialize_monitor(supervisor.state)
+        monitor = supervisor.state["autonomy"]
+        monitor.update(phase="SUSPENDED", review_reason="STAGNATION", escalations=2)
+        direct, key = supervisor._flint_surface_before_review(state, monitor)
+        assert direct.tool == "goto"
+        assert await supervisor._execute_step(direct, key, None) == "retry"
+        record = store.load_goal_state(task.id)["action_history"][-1]
+        assert record["receipt_confirmed"] is True and record["status"] == "failed" and record["reported_status"] == "succeeded"
+        assert record["result_data"]["observation"]["position"] == feet
+        stairs, _ = supervisor._flint_surface_before_review(state, monitor)
+        assert calls == ["goto"] and stairs.tool == "strip_mine" and stairs.verify["y"] == 61
+        assert supervisor.state["counters"]["method_failures"][key] == 1
+        other = {**state, "position": exit_pos, "session_id": "different", "surface_access": {"sky_light": 15, "dry_footing": True}}
+        assert not supervisor._verify_pending_method_condition(direct.verify, other, record, "succeeded", {"observation": other})[0]
+    finally:
+        store.close()
 
 
 def test_s5_local_material_search_failures_choose_a_connected_surface_relocation():
@@ -1056,6 +1164,16 @@ def test_s5_igniter_needs_one_iron_and_uses_non_oak_fuel():
     step = ingot_dependency({"raw_iron": 1, "furnace": 1, "spruce_planks": 1}, 1)
     assert step.arguments == {"item": "raw_iron", "count": 1, "output": "iron_ingot", "fuel": "spruce_planks"}
     assert ingot_dependency({"iron_ingot": 1}, 1) is None
+
+
+def test_s5_uses_confirmed_station_for_igniter_and_leaves_inventory_unchanged():
+    state = world(raw_iron=1, cobbled_deepslate=8, crafting_table=1, coal=2, bread=1)
+    state["nearby_owned_furnace"] = True
+    step, _ = choose_s5_action(state, {})
+    assert step.tool == "smelt_batch" and step.verify["items"] == {"iron_ingot": 1}
+    assert "furnace" not in state["inventory"]
+    state["nearby_owned_furnace"] = "true"
+    assert choose_s5_action(state, {})[0].arguments["item"] == "furnace"
 
 
 def test_s5_uses_the_night_underground_for_stationary_preparation_before_hunting():

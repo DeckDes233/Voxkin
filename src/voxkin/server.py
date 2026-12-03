@@ -91,8 +91,8 @@ class StudioServer:
         self.started_at = time.time()
         self._turn_task: asyncio.Task | None = None
 
-    def _start_turn(self, text: str, request_id: str | None = None) -> asyncio.Task:
-        task = asyncio.create_task(self.runtime.pipeline.respond(text, request_id))
+    def _start_turn(self, text: str, request_id: str | None = None, *, player: str = "") -> asyncio.Task:
+        task = asyncio.create_task(self.runtime.pipeline.respond(text, request_id, player=player))
         task.add_done_callback(self._log_turn_error)
         return task
 
@@ -122,6 +122,7 @@ class StudioServer:
         app.router.add_post("/api/mic/stop", self.mic_stop)
         app.router.add_get("/api/run/status", self.run_status)
         app.router.add_post("/api/run/start", self.run_start)
+        app.router.add_post("/api/run/survival/start", self.run_survival_start)
         app.router.add_post("/api/run/resume", self.run_resume)
         app.router.add_post("/api/run/stop", self.run_stop)
         app.router.add_get("/api/run/queue", self.run_queue_status)
@@ -333,10 +334,23 @@ class StudioServer:
             raise web.HTTPBadRequest(text=str(error)) from error
         return web.json_response(status)
 
+    async def run_survival_start(self, request: web.Request) -> web.Response:
+        player_idle = self.runtime.player_idle
+        if player_idle is None:
+            raise web.HTTPServiceUnavailable(text="当前服务未开启玩家版自主生存")
+        try:
+            status = await player_idle.start_survival()
+        except ValueError as error:
+            raise web.HTTPConflict(text=str(error)) from error
+        return web.json_response(status, status=202)
+
     async def run_stop(self, request: web.Request) -> web.Response:
         manager = self.runtime.run_manager
         if manager is None:
             raise web.HTTPServiceUnavailable(text="没有可用的任务执行器")
+        player_idle = getattr(self.runtime, "player_idle", None)
+        if player_idle is not None:
+            player_idle.stop_survival()
         return web.json_response(await manager.stop())
 
     def _queue_manager(self):
@@ -471,6 +485,18 @@ class StudioServer:
             await ws.close()
             return ws
         manager = getattr(self.runtime, "run_manager", None)
+        player_idle = getattr(self.runtime, "player_idle", None)
+        survival_activity: bool | None = None
+
+        async def send_survival_activity() -> None:
+            nonlocal survival_activity
+            if player_idle is None:
+                return
+            running = bool(getattr(manager, "running", False) or player_idle.driving_survival)
+            if running != survival_activity:
+                await send({"type": "survival_activity", "running": running})
+                survival_activity = running
+
         hint_provider = getattr(manager, "shelter_restore_hint", None)
         shelter_hint = hint_provider() if callable(hint_provider) else None
         shelter_restore = {
@@ -508,6 +534,7 @@ class StudioServer:
 
         await send({"type": "welcome", "name": name, "protocol": 1})
         try:
+            await send_survival_activity()
             async for message in ws:
                 if message.type != WSMsgType.TEXT:
                     continue
@@ -527,9 +554,10 @@ class StudioServer:
                         is_stop(chat["text"])
                         and self.runtime.run_manager is not None
                         and self.runtime.run_manager.running
+                        and (player_idle is None or not player_idle.driving_survival)
                     ):
                         self.runtime.run_manager.request_stop()
-                    self._start_turn(chat["text"])
+                    self._start_turn(chat["text"], player=chat["player"])
                 elif kind == "player_greeting":
                     if not self.runtime.pipeline.is_speaking:
                         greeting = asyncio.create_task(self.runtime.pipeline.announce("你好，我是沃心。我先在附近看看。"))
@@ -539,6 +567,7 @@ class StudioServer:
                     manager = getattr(self.runtime, "run_manager", None)
                     if manager is not None:
                         manager.on_state_update(self.runtime.dispatcher.state_snapshot())
+                    await send_survival_activity()
                 elif kind == "action_status_result":
                     self.runtime.dispatcher.resolve_action_status(ActionStatusResult.from_message(data))
                 elif kind == "death":
@@ -783,6 +812,7 @@ class StudioServer:
                             allow_resume = False
                     if allow_resume and callable(on_state_update):
                         on_state_update(state)
+                    await send_survival_activity()
                     await self.runtime.hub.publish(
                         {"type": "bridge_state", "data": state}
                     )

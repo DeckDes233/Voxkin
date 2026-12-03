@@ -6,7 +6,8 @@ from typing import Any
 
 from voxkin.agent.goal_methods import (
     FOOD_ITEMS, S2_SHELTER_BLOCKS, S3_FUEL_BURN, S3_MINING_PICKAXES, S3_WOOD_PLANKS, S3_WOOD_SOURCES, early_craft, early_planks,
-    _danger_now, _hunt_closing, _nearby_crafting_table, _s3_needs_surface_route, _s3_return_to_known_surface, normalize_s5_portal_transition,
+    _danger_now, _hunt_closing, _nearby_crafting_table, _s3_needs_surface_route, _s3_return_to_known_surface, _s4_return_stair,
+    has_furnace, normalize_s5_portal_transition,
 )
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.plans import S5_STEPS, S6_STEPS
@@ -21,6 +22,124 @@ def _flint_search_without_reachable_gravel(row: dict) -> bool:
                  or "已挖 0 块砂砾" in str(row.get("result_detail") or "")))
 
 
+_S5_GRAVEL_RECOVERY = "s5_gravel_recovery"
+
+
+_S5_FLINT_SURFACE = "s5_flint_surface"
+
+
+def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
+    inventory = state.get("inventory") or {}
+    access = state.get("surface_access") or {}
+    executor = state.get("executor") or {}
+    feet = state.get("position")
+    sky = access.get("sky_light")
+    # 重连可能缺少实体标记。血量、脚位、采矿警戒和执行器仍须有新鲜观察。
+    if (ledger.get("stage") != "S5" or step.tool != "collect_flint" or inventory_count(inventory, "flint_and_steel")
+            or not _position(feet) or type(sky) is not int or str(state.get("dimension")).removeprefix("minecraft:") != "overworld"
+            or state.get("ready") is not True or state.get("alive") is not True or state.get("on_fire") is True
+            or state.get("overworld_mining_hostiles") != [] or _danger_now(state) or access.get("in_water")
+            or executor.get("safety_active") is not False or executor.get("safety_handoff_pending") is not False
+            or executor.get("active_action_id") or not state.get("session_id")
+            or not all(type(state.get(key)) in (int, float) and math.isfinite(state[key]) and state[key] >= floor
+                       for key, floor in (("health", 16), ("food", 14)))):
+        return None
+
+    history = [row for row in (ledger.get("action_history") or []) if row.get("receipt_confirmed") is True
+               and (row.get("expected_condition") or {}).get("site") == _S5_FLINT_SURFACE]
+    route = {"site": _S5_FLINT_SURFACE}
+    y = math.floor(feet["y"])
+    origin = tuple(feet[k] for k in "xyz")
+    cell = f"{math.floor(feet['x'] / 8)}:{y}:{math.floor(feet['z'] / 8)}"
+    if sky >= 12 and (access.get("connected_land") is True or access.get("dry_footing") is True):
+        worksite = _observed_gravel_worksite(state) if inventory_count(inventory, "gravel") else None
+        if worksite and not any((row.get("expected_condition") or {}).get("gravel_worksite") == worksite
+                                for row in history if row.get("tool") == "collect_flint"):
+            return replace(step, description="在已确认的干岸工作面处理背包里的砂砾",
+                           arguments={**step.arguments, "range": 32, "riverbank_only": True},
+                           verify={**step.verify, **route, "leg": "gravel", "cell": cell, "gravel_worksite": worksite},
+                           retries=1, timeout_s=125)
+        searches = [row for row in history if row.get("tool") == "collect_flint" and row.get("status") != "succeeded"
+                    and (row.get("result_data") or {}).get("reason") in {"gravel_no_reachable_bank", "gravel_bank_exhausted"}]
+        if len(searches) >= 12:
+            return None
+        stops = []
+        for row in reversed(searches):
+            observation = _fresh_terminal_observation(row, row.get("result_data") or {}) or {}
+            stop = observation.get("position")
+            if (observation.get("session_id") == state["session_id"] and _position(stop)
+                    and not any(math.hypot(old["x"] - stop["x"], old["z"] - stop["z"]) <= 8 for old in stops)):
+                stops.append(stop)
+        nearby_stop = next((stop for stop in stops if math.hypot(feet["x"] - stop["x"], feet["z"] - stop["z"]) < 8), None)
+        if nearby_stop:
+            changes = [row for row in history if (row.get("expected_condition") or {}).get("leg") == "shore"]
+            tried_here = sum(_position(row.get("baseline_position")) and (
+                math.hypot(feet["x"] - row["baseline_position"]["x"], feet["z"] - row["baseline_position"]["z"]) < 8)
+                and row.get("status") != "succeeded" for row in changes)
+            if tried_here >= 2:
+                return None
+            minimum = 8 if tried_here else 16
+            return StepSpec("这一段没有可采砂砾，沿连续干地找另一段河岸", "explore_mining_site",
+                            {"connected_route": True, "surface_route": True, "prefer_riverbank": True,
+                             "min_distance": minimum, "avoid_positions": stops[:12]},
+                            {**route, "type": "late_material_relocation", "item": "flint", "min_distance": minimum,
+                             "leg": "shore", "cell": cell},
+                            retries=1, timeout_s=120, effect_class="replan")
+        return replace(step, description="从已经走到的干岸采临水砂砾", arguments={**step.arguments, "range": 32, "riverbank_only": True},
+                       verify={**step.verify, **route, "leg": "gravel", "cell": cell}, retries=1, timeout_s=125)
+
+    if access.get("covered_footing") is not True or not any(inventory_count(inventory, name) for name in S3_MINING_PICKAXES):
+        return None
+    ascents = [row for row in history if row.get("tool") in {"strip_mine", "goto", "explore_mining_site"}]
+    if len(ascents) >= 36:
+        return None
+    failed = [row for row in ascents if row.get("status") in {"partial", "failed", "blocked"}
+              and _position(row.get("baseline_position"))
+              and math.dist(origin, tuple(row["baseline_position"][k] for k in "xyz")) <= 6
+              and abs(feet["y"] - row["baseline_position"]["y"]) < 2]
+    tried = {(row.get("expected_condition") or {}).get("leg") for row in failed}
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+
+    exit_pos = access.get("exit")
+    # 天光搜索看得到竖直的洞口；只有附近高度差才值得先验证行走路线。
+    if (_position(exit_pos) and 0 < exit_pos["y"] - feet["y"] <= 8
+            and not failures.get(f"s5:flint_surface:exit:{cell}")
+            and not any((row.get("expected_condition") or {}).get("target") == exit_pos for row in failed)):
+        return StepSpec("沿已观察的干燥出口返回地表", "goto", {**exit_pos, "dry_only": True},
+                        {**route, "type": "position", "target": dict(exit_pos), "radius": 1.8,
+                         "leg": "exit", "cell": cell},
+                        retries=1, timeout_s=90, effect_class="replan")
+
+    # 可返程的 S4 阶梯已有真实坐标。没有已观察路线时，一次只开一段有支撑的台阶。
+    stair = _s4_return_stair(state, ledger)
+    if stair and "stairs" not in tried:
+        target = stair["top"]
+        return StepSpec("走已验证的旧矿道往上返回", "goto", {**target, "dry_only": True},
+                        {**route, "type": "position", "target": target, "radius": 1.8, "leg": "stairs", "cell": cell},
+                        retries=1, timeout_s=85, effect_class="replan")
+    rise = min(6, 319 - y)
+    if rise >= 2 and ("rise" not in tried or ("fill" not in tried and "rise" in tried and
+            any(inventory_count(inventory, material) for material in ("cobblestone", "cobbled_deepslate")))):
+        fill = "rise" in tried
+        args = {"rise": rise, **({"fill_gaps": True} if fill else {})}
+        if _position(exit_pos):
+            dx, dz = exit_pos["x"] + 0.5 - feet["x"], exit_pos["z"] + 0.5 - feet["z"]
+            if max(abs(dx), abs(dz)) >= 1:
+                args["direction"] = (("east" if dx > 0 else "west") if abs(dx) > abs(dz)
+                                     else ("south" if dz > 0 else "north"))
+        return StepSpec("沿有支撑的短台阶上行，返回地表找河岸", "strip_mine", args,
+                        {**route, "type": "min_height", "y": y + rise, "leg": "fill" if fill else "rise", "cell": cell},
+                        retries=1, timeout_s=135, effect_class="replan")
+
+    if "detour" not in tried:
+        return StepSpec("上方台阶走不通，沿连通干地换个上行口", "explore_mining_site",
+                        {"connected_route": True, "prefer_higher_ground": True, "min_distance": 8,
+                         "avoid_positions": [dict(feet)]},
+                        {**route, "type": "surface_ascent_relocation", "min_distance": 8, "leg": "detour", "cell": cell},
+                        retries=1, timeout_s=130, effect_class="replan")
+    return None
+
+
 def _observed_gravel_worksite(state: dict) -> dict | None:
     site = (state.get("resource_sites") or {}).get("gravel_worksite")
     feet = state.get("position") or {}
@@ -33,10 +152,11 @@ def _observed_gravel_worksite(state: dict) -> dict | None:
     return {k: site[k] for k in ("kind", "x", "y", "z")}
 
 
-def _gravel_site_still_failed(history: list, key: str, state: dict) -> bool:
+def _gravel_site_still_failed(history: list, key: str, site: dict, state: dict) -> bool:
     for row in reversed(history):
         data = row.get("result_data") or {}
-        if (row.get("method_key") != key or row.get("session_id") != state.get("session_id")
+        if ((row.get("method_key") != key and (row.get("expected_condition") or {}).get("gravel_worksite") != site)
+                or row.get("session_id") != state.get("session_id")
                 or not _flint_search_without_reachable_gravel(row) or data.get("reason") != "gravel_no_dry_worksite"):
             continue
         terminal = _fresh_terminal_observation(row, data) or {}
@@ -421,12 +541,15 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
     overworld = str(state.get("dimension") or "").removeprefix("minecraft:") == "overworld"
     flint_exit = needs_new_worksite = False
     if step.tool == "collect_flint" and overworld:
+        surface_step = _s5_flint_surface_step(step, state, ledger)
+        if surface_step is not None:
+            return surface_step, index if surface_step.tool == "collect_flint" else None
         has_gravel = inventory_count(state.get("inventory") or {}, "gravel") > 0
         site = _observed_gravel_worksite(state) if has_gravel else None
         if site:
             candidate = replace(step, verify={**step.verify, "gravel_worksite": site})
             key = late_method_key(ledger.get("stage", ""), candidate)
-            if not _gravel_site_still_failed(ledger.get("action_history") or [], key, state):
+            if not _gravel_site_still_failed(ledger.get("action_history") or [], key, site, state):
                 return candidate, index
         placement_checked = has_gravel and "gravel_worksite" in (state.get("resource_sites") or {})
         feet = state.get("position") or {}
@@ -665,7 +788,8 @@ def action(tool: str, arguments: dict, items: dict, description: str, timeout: f
                     retries=2, timeout_s=timeout, effect_class="replan")
 
 
-def ingot_dependency(inventory: dict, count: int, *, table_available: bool = False) -> StepSpec | None:
+def ingot_dependency(inventory: dict, count: int, *, table_available: bool = False,
+                     nearby_owned_furnace: bool | None = None) -> StepSpec | None:
     # 三种石材各有合法配方；只替换规划视图，真实背包和动作验收仍使用原物品。
     stone_inventory = dict(inventory)
     stone_inventory["cobblestone"] = max(inventory_count(inventory, name) for name in ("cobblestone", "cobbled_deepslate", "blackstone"))
@@ -677,7 +801,7 @@ def ingot_dependency(inventory: dict, count: int, *, table_available: bool = Fal
             return early_craft(stone_inventory, "stone_pickaxe", table_available)
         return action("mine_collect", {"block": "iron_ore", "count": missing, "range": 64},
                       {"raw_iron": missing}, "按当前配方缺口补齐铁矿")
-    if inventory_count(inventory, "furnace") < 1:
+    if not has_furnace(inventory, nearby_owned=nearby_owned_furnace):
         return early_craft(stone_inventory, "furnace", table_available)
     fuel = max(S3_FUEL_BURN, key=lambda name: inventory_count(inventory, name) * S3_FUEL_BURN[name])
     capacity = math.floor(inventory_count(inventory, fuel) * S3_FUEL_BURN[fuel])
@@ -722,7 +846,8 @@ def sustenance(state: dict, *, reserve: int = 0, cook_for: int = 0) -> StepSpec 
     overworld = dimension == "overworld"
     shelter = state.get("shelter") or {}
     surface = state.get("surface_access") or {}
-    mine_station = (state.get("nearby_owned_crafting_table") is True and _s3_needs_surface_route(state)
+    nearby_furnace = state.get("nearby_owned_furnace")
+    mine_station = ((state.get("nearby_owned_crafting_table") is True or nearby_furnace is True) and _s3_needs_surface_route(state)
                     and surface.get("sky_light") == 0)
     sheltered_portal = ((state.get("resource_sites") or {}).get("nether_portal") and surface.get("sky_light") == 0
                         and state.get("overworld_mining_hostiles") == [])
@@ -737,7 +862,7 @@ def sustenance(state: dict, *, reserve: int = 0, cook_for: int = 0) -> StepSpec 
     if (((overworld and reserve and safe_to_cook) or nether_cook) and food >= 14 and isinstance(health, (int, float)) and health > 10
             and not (overworld and cook_for and state.get("overworld_mining_hostiles"))
             and not _danger_now(state) and not (state.get("surface_access") or {}).get("in_water")
-            and inventory_count(inventory, "furnace")):
+            and has_furnace(inventory, nearby_owned=nearby_furnace)):
         fuel = next((name for name in ("coal", "charcoal") if inventory_count(inventory, name) >= (1 if cook_for else 2)), None)
         meats = ("beef", "porkchop", "mutton", "chicken", "salmon", "cod")
         if cook_for:
@@ -775,7 +900,7 @@ def _s5_nearby_food_stock(state: dict, ledger: dict) -> StepSpec | None:
             or state.get("overworld_mining_hostiles") != [] or (state.get("health") or 0) < 16
             or (state.get("food") or 0) < 18 or surface.get("in_water")
             or not (surface.get("dry_footing") or surface.get("connected_land"))
-            or not inventory_count(inventory, "furnace")
+            or not has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace"))
             or not any(inventory_count(inventory, item) for item in ("coal", "charcoal"))):
         return None
     raw_names = ("beef", "porkchop", "mutton", "chicken", "rabbit")
@@ -792,6 +917,10 @@ def _s5_nearby_food_stock(state: dict, ledger: dict) -> StepSpec | None:
 
 def late_method_key(stage: str, step: StepSpec, position: dict | None = None) -> str:
     prefix = stage.lower()
+    if step.verify.get("site") == _S5_FLINT_SURFACE:
+        return f"{prefix}:flint_surface:{step.verify['leg']}:{step.verify['cell']}"
+    if step.verify.get("site") == _S5_GRAVEL_RECOVERY:
+        return f"{prefix}:gravel_recovery:{step.verify['gravel_failure']}:{step.verify['leg']}"
     if step.verify.get("site") == "s5_supply_ascent_detour":
         stop = step.arguments["avoid_positions"][0]
         return f"{prefix}:supply_ascent_detour:{stop['x']}:{stop['y']}:{stop['z']}"
@@ -936,7 +1065,8 @@ def _s5_respawn_loadout(state: dict, ledger: dict, cursor: int) -> StepSpec | No
         return action("craft", {"item": "iron_sword", "count": 1}, {"iron_sword": 1}, "补做铁剑", 60)
     if not has_shield and ingots >= 1:
         return early_planks(inventory, 6, "盾牌") or action("craft", {"item": "shield", "count": 1}, {"shield": 1}, "补做盾牌", 60)
-    return ingot_dependency(inventory, 2 * int(not has_sword) + int(not has_shield), table_available=table)
+    return ingot_dependency(inventory, 2 * int(not has_sword) + int(not has_shield), table_available=table,
+                            nearby_owned_furnace=state.get("nearby_owned_furnace"))
 
 
 def _s5_pearl_batch(inventory: dict) -> StepSpec:
@@ -1147,7 +1277,7 @@ def choose_s5_action(state: dict[str, Any], ledger: dict[str, Any]) -> tuple[Ste
                 and state.get("is_day") is False and state.get("food", 0) >= 12
                 and isinstance(health, (int, float)) and health > 10 and not _danger_now(state)
                 and cursor < 6 and not rods and not inventory_count(inventory, "flint_and_steel")):
-            dependency = ingot_dependency(inventory, 1)
+            dependency = ingot_dependency(inventory, 1, nearby_owned_furnace=state.get("nearby_owned_furnace"))
             if dependency and dependency.tool == "smelt_batch":
                 return dependency, None
             if dependency is None and inventory_count(inventory, "flint"):
@@ -1212,7 +1342,7 @@ def choose_s5_action(state: dict[str, Any], ledger: dict[str, Any]) -> tuple[Ste
                             {"type": "position", "target": beside, "radius": 3}, effect_class="replan"), None
         return replace(S5_STEPS[5], arguments={"resume_site": site}), 5
     if inventory_count(inventory, "flint_and_steel") < 1:
-        dependency = ingot_dependency(inventory, 1)
+        dependency = ingot_dependency(inventory, 1, nearby_owned_furnace=state.get("nearby_owned_furnace"))
         if dependency:
             return dependency, None
         if inventory_count(inventory, "flint") < 1:
@@ -1223,7 +1353,7 @@ def choose_s5_action(state: dict[str, Any], ledger: dict[str, Any]) -> tuple[Ste
             ledger["s5_rebuild_pickaxe"] = True
             return None, None
         if not inventory_count(inventory, "water_bucket") and not inventory_count(inventory, "bucket"):
-            dependency = ingot_dependency(inventory, 3)
+            dependency = ingot_dependency(inventory, 3, nearby_owned_furnace=state.get("nearby_owned_furnace"))
             if dependency:
                 return dependency, None
             if not inventory_count(inventory, "crafting_table"):

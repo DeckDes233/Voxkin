@@ -164,8 +164,17 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         bot.setControlState('back', along < -threshold);
         bot.setControlState('right', across > threshold);
         bot.setControlState('left', across < -threshold);
-      } else {
-        await bot.look(Math.atan2(-dx, -dz), 0, true);
+      } else if (forward) {
+        if (!bot.entity.onGround && distance <= 0.28 && Math.floor(pos.x) === p.x && Math.floor(pos.z) === p.z) {
+          forward = false;
+        } else {
+          const targetYaw = Math.atan2(-dx, -dz);
+          const yaw = bot.entity.yaw;
+          const turn = Math.atan2(Math.sin(targetYaw - yaw), Math.cos(targetYaw - yaw));
+          if (!Number.isFinite(turn) || Math.abs(turn) > 0.035 || Math.abs(bot.entity.pitch) > 0.035) {
+            await bot.look(Number.isFinite(turn) ? yaw + turn : targetYaw, 0, true);
+          }
+        }
       }
       if (ctx.interrupted) return 'cancelled';
       if (ledge) bot.setControlState('sneak', !descending);
@@ -292,13 +301,19 @@ export async function followDryGround(ctx, parents, target, check) {
   }
   if (!dryFootCell(ctx.bot, ctx.bot.entity.position).equals(start)) return 'unreachable';
   path.reverse();
-  for (let i = 0; i < path.length; i++) {
-    if (i % 3 !== 2 && i !== path.length - 1) continue;
+  for (let first = 0; first < path.length;) {
     check();
-    const p = path[i];
-    if (!dryMiningFooting(ctx.bot, p)) return 'unreachable';
-    const outcome = await ctx.walkOnce(p.x, p.y, p.z, 0, 5000);
+    const previous = first === 0 ? start : path[first - 1];
+    const heading = path[first].minus(previous);
+    let end = first;
+    while (end < path.length - 1 && end - first < 7 && path[end + 1].minus(path[end]).equals(heading)) end++;
+    for (let i = first; i <= end; i++) {
+      if (!dryMiningFooting(ctx.bot, path[i])) return 'unreachable';
+    }
+    const p = path[end];
+    const outcome = await ctx.walkOnce(p.x, p.y, p.z, 0, 5000 + (end - first) * 400);
     if (outcome !== 'reached') return outcome;
+    first = end + 1;
   }
   return 'reached';
 }

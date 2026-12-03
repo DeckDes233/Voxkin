@@ -18,7 +18,10 @@ from voxkin.agent.cognitive_recovery import (
 )
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
-from voxkin.agent.late_game_methods import choose_s5_action, choose_s6_action, late_method_key, prepare_late_action, s5_supply_ascent_detour
+from voxkin.agent.late_game_methods import (
+    _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key, prepare_late_action,
+    s5_supply_ascent_detour,
+)
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, review, site_method
@@ -470,6 +473,28 @@ class GoalSupervisor:
         return (replace(step, arguments={**step.arguments, "range": 128, "surface_wood": True}),
                 f"s3:wood_after_relocation:{move}")
 
+    def _flint_surface_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        if (self.goal.stage != "S5" or self.task_id is None
+                or str(world.get("dimension")).removeprefix("minecraft:") != "overworld"):
+            return None
+        now = time.time()
+        used = self.state["counters"]["actions"]
+        budget = self.state["budget"]
+        window = (self.state.get("progress_watchdog") or {}).get("action_limit", budget["max_actions"])
+        if ((not monitor.get("review_reason") and used < min(window, monitor["window_end"])
+             and now < self.state["deadline_at"] and monitor["phase"] not in {"RECOVERING", "ESCALATING"})
+                or max(used, monitor["dispatches"]) >= budget["hard_actions"] or now >= absolute_deadline(self.state)):
+            return None
+        planned = dict(self.state)
+        step, index = choose_s5_action(world, planned)
+        step, _ = prepare_late_action(step, index, world, planned)
+        if step is None or step.verify.get("site") != _S5_FLINT_SURFACE:
+            return None
+        key = late_method_key("S5", step, world.get("position"))
+        if self._method_failure_count(key) >= self.goal.budget.max_attempts_per_method:
+            return None
+        return step, key
+
     def stop(self, reason: str = "user_stop") -> None:
         self.invalidate_decision()
         persisted = self.store.load_goal_state(self.task_id) if self.task_id is not None else None
@@ -766,8 +791,9 @@ class GoalSupervisor:
                 recovery_step = None
                 monitor = self.state.get("autonomy")
                 wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None else None
-                if wood_probe:
-                    recovery_step, probe_key = wood_probe
+                local_repair = wood_probe or (self._flint_surface_before_review(state, monitor) if monitor is not None else None)
+                if local_repair:
+                    recovery_step, recovery_key = local_repair
                 elif monitor is not None:
                     disposition, recovery_step = review(self.state, state, time.time(),
                                                         terrain_detour=lambda: self._s5_terrain_detour(state))
@@ -786,7 +812,7 @@ class GoalSupervisor:
                           else choose_supply_opportunity(self.goal.stage, state, self.state))
                 if recovery_step is not None:
                     step = recovery_step
-                    method_key = (probe_key if wood_probe else monitor.pop("local_stage_method", None)
+                    method_key = (recovery_key if local_repair else monitor.pop("local_stage_method", None)
                                   or f"autonomy:recovery:{step.tool}")
                     step_index = None
                 elif supply is not None:
@@ -1219,7 +1245,7 @@ class GoalSupervisor:
                     step_index = None
                 if monitor is not None:
                     method_key = site_method(monitor, step, method_key, state)
-                if wood_probe is None and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
+                if not local_repair and step.verify.get("site") != _S5_FLINT_SURFACE and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
                         or (self.interrupts_enabled and self.state.get("cognitive_failures"))
                         or self._method_failure_count(method_key) >= self.goal.budget.max_attempts_per_method):
@@ -1623,6 +1649,18 @@ class GoalSupervisor:
         status: str,
         data: dict[str, Any],
     ) -> tuple[bool, str]:
+        if condition.get("site") == _S5_FLINT_SURFACE and condition.get("leg") != "gravel":
+            observation = _fresh_terminal_observation(pending, data)
+            access = (observation or {}).get("surface_access") or {}
+            exposed = (type(access.get("sky_light")) is int and access["sky_light"] >= 12
+                       and (access.get("connected_land") is True or access.get("dry_footing") is True))
+            on_dry_ground = (not access.get("in_water") and
+                             (exposed or condition.get("leg") not in {"exit", "shore"} and access.get("covered_footing") is True))
+            if (status != "succeeded" or pending.get("receipt_confirmed") is not True or not _fresh_terminal_state(pending, status, state)
+                    or str((observation or {}).get("dimension")).removeprefix("minecraft:") != "overworld" or not on_dry_ground):
+                return False, "上行或换岸后缺少主世界干地的新鲜回执"
+            if condition.get("type") in {"min_height", "position"}:
+                return self._verify_method_condition(condition, observation)
         if condition.get("type") == FORTRESS_RECOVERY_SURVEY:
             measured = status == "succeeded" and fortress_recovery_survey_verified(condition, pending, data)
             return measured, "已确认当前脚位的要塞观察" if measured else "原地侦察缺少同一脚位的新鲜干地回执"
@@ -1656,7 +1694,17 @@ class GoalSupervisor:
                 if (not self._finite_position(hazard) or math.hypot(end["x"] - hazard["x"], end["z"] - hazard["z"]) < 7
                         or (observation.get("surface_access") or {}).get("in_water")):
                     return False, "尚未在离进水点足够远的干地确认新矿道"
-            return status == "succeeded" and distance >= 4, f"已观察到水平位移 {distance:.1f} 格"
+            if condition.get("site") == _S5_GRAVEL_RECOVERY:
+                access = observation.get("surface_access") or {}
+                if (str(observation.get("dimension")).removeprefix("minecraft:") != "overworld"
+                        or access.get("covered_footing") is not True or access.get("in_water")):
+                    return False, "横移后缺少有顶干地回执"
+                target = condition.get("gravel_target")
+                if (self._finite_position(target)
+                        and math.hypot(end["x"] - target["x"] - 0.5, end["z"] - target["z"] - 0.5) > 1.5):
+                    return False, "实际横移后尚未到已观察的砂砾旁"
+            minimum = condition.get("min_distance", 4) if condition.get("site") == _S5_GRAVEL_RECOVERY else 4
+            return status == "succeeded" and distance >= minimum, f"已观察到水平位移 {distance:.1f} 格"
         if condition.get("type") in {"surface_ascent_relocation", "cognitive_relocation", "autonomy_relocation"} or (self._method_stage, condition.get("type")) in {
             ("S3", "s3_mining_relocation"), ("S3", "s3_wood_relocation"), ("S2", "s2_wool_relocation"), ("S2", "s3_wood_relocation"),
             ("S4", "s3_wood_relocation"), ("S5", "s3_wood_relocation"), ("S6", "s3_wood_relocation"),
@@ -3009,7 +3057,8 @@ class GoalSupervisor:
             self._save_recovered_wood(pending, data)
         self._record_s5_portal_transition(pending, data)
         condition = pending.get("expected_condition") or {}
-        if condition.get("site") == "s5_supply_ascent_detour" and pending.get("receipt_confirmed") is True:
+        if (condition.get("site") in {"s5_supply_ascent_detour", _S5_GRAVEL_RECOVERY, _S5_FLINT_SURFACE}
+                and pending.get("receipt_confirmed") is True):
             history = self.state.setdefault("action_history", [])
             if not any(row.get("action_id") == pending.get("action_id") for row in history):
                 history.append({**pending, "resolved_at": time.time()})
@@ -3503,9 +3552,27 @@ class GoalSupervisor:
         safety = data.get("safety_interruption") or {}
         expected = (history.get("expected_condition") or {}).get("type")
         horizontal = expected == "always" and history.get("method_key") == "s4:ore_horizontal_fallback"
+        terminal = _fresh_terminal_observation(history, data)
         if (history.get("receipt_confirmed") is not True or history.get("status") != "preempted"
-                or (expected != "s4_depth_reached" and not horizontal)
-                or not _fresh_terminal_observation(history, data) or data.get("preempt_cause") != "safety_priority"
+                or (expected != "s4_depth_reached" and not horizontal) or not terminal):
+            return False
+        if data.get("preempt_cause") == "player_priority" and expected == "s4_depth_reached":
+            end, now = terminal.get("position"), current.get("position")
+            access = current.get("surface_access") or {}
+            revision = self._maybe_int(current.get("revision"))
+            # 玩家暂停时的终态只用于确认已到过的落脚点。按新高度规划下一条矿道。
+            return (
+                str(history.get("method_key") or "").startswith("s4:descend:")
+                and current.get("session_id") == terminal.get("session_id")
+                and revision is not None and revision >= int(terminal["revision"])
+                and terminal.get("ready") is True and terminal.get("alive") is True
+                and str(terminal.get("dimension")).removeprefix("minecraft:") == "overworld"
+                and self._state_usable(current)[0]
+                and (access.get("dry_footing") is True or access.get("covered_footing") is True)
+                and self._finite_position(end) and self._finite_position(now)
+                and math.dist([end[k] for k in "xyz"], [now[k] for k in "xyz"]) <= 2
+            )
+        if (data.get("preempt_cause") != "safety_priority"
                 or not safety.get("safety_action_id")
                 or not self._finite_position(safety.get("position"))):
             return False
@@ -5083,6 +5150,13 @@ class GoalSupervisor:
             self.state["pending_action"] = None
             record_original_attempt(self.store, self.task_id, self.state, pending, data)
             record_action_progress(self.state, pending, data, time.time())
+            if step.verify.get("site") == _S5_FLINT_SURFACE and pending.get("receipt_confirmed") is True:
+                # 寻路可能只确认水平接近。保留未达站位的实测回执，下一轮选阶梯或其它路径。
+                history = self.state.setdefault("action_history", [])
+                if not any(row.get("action_id") == action_id for row in history):
+                    history.append({**pending, "status": "failed", "reported_status": status,
+                                    "verification_error": reason, "resolved_at": time.time()})
+                    del history[:-128]
             if (
                 self.goal.stage == "S6"
                 and step.tool == "throw_eye"

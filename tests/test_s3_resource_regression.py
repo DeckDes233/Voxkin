@@ -1,6 +1,6 @@
 import pytest
 
-from voxkin.agent.goal_methods import choose_s3_preflight_action, choose_s3_resource_action
+from voxkin.agent.goal_methods import choose_early_action, choose_s3_preflight_action, choose_s3_resource_action
 
 
 def test_s3_leaves_a_confirmed_small_pocket_by_a_short_stair():
@@ -76,6 +76,16 @@ def test_s3_stick_craft_count_is_desired_output_quantity():
     assert step.tool == "craft"
     assert step.arguments == {"item": "stick", "count": 3}
     assert step.verify == {"type": "inventory", "items": {"stick": 3}}
+
+
+def test_s3_can_smelt_at_owned_furnace_without_adding_one_to_inventory():
+    state = _s3_state({"raw_iron": 10, "crafting_table": 1, "stone_pickaxe": 1, "stone_sword": 1,
+                       "oak_planks": 6, "stick": 3, "mutton": 4, "coal": 4, "cobblestone": 8})
+    state["nearby_owned_furnace"] = True
+    assert choose_s3_preflight_action(state, {}) == (True, None)
+    assert choose_s3_resource_action(state, {}).tool == "smelt_batch"
+    assert choose_early_action("S1", state).verify["items"] == {"furnace": 1}
+    assert "furnace" not in state["inventory"]
 
 
 def test_s3_night_shift_can_use_the_saved_mine_inventory_without_returning_to_surface():

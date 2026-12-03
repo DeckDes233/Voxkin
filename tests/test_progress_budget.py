@@ -277,6 +277,23 @@ def test_stationary_route_failures_and_full_inventory_choose_storage():
     assert code == "" and step.tool == "explore_mining_site"
 
 
+def test_inventory_recovery_keeps_the_discard_site_failure_key():
+    state = monitored()
+    for revision in (2, 3, 4):
+        terminal(state, revision, 0, "goto", {"x": 50, "y": 64, "z": 0}, verified=False)
+    full = dict(world(4, inventory={"rotten_flesh": 4}), resource_sites={"discardable_junk": ["rotten_flesh"]},
+                inventory_free_slots=0, overworld_mining_hostiles=[])
+
+    code, step = review(state, full, 4)
+    assert code == "" and step.tool == "discard_junk"
+    key = state["autonomy"].pop("local_stage_method")
+    assert key == "supply:discard_junk:overworld:0:0:rotten_flesh"
+
+    state["counters"]["method_failures"] = {key: 1}
+    code, step = review(state, full, 5)
+    assert code == "" and step.tool == "explore_mining_site"
+
+
 def test_unreachable_nether_survey_uses_the_stage_detour_before_escalating():
     state = monitored("S5")
     foot = {"x": 0, "y": 88, "z": 0}

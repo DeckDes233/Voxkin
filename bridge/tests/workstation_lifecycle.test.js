@@ -3,16 +3,16 @@ import assert from 'node:assert/strict';
 import { Vec3 } from 'vec3';
 import { retainTemporaryTable, shouldRecoverTemporaryTable, ownedTableNearby } from '../workstation_lifecycle.js';
 
-test('连续合成保留临时工作台，离开前回收，S0 保留库存验收', () => {
+test('连贯生存阶段可保留工作台，玩家合成和 S0 则尽快回收', () => {
   assert.equal(retainTemporaryTable('stage:s0'), false);
   assert.equal(retainTemporaryTable('stage:s1'), true);
-  assert.equal(retainTemporaryTable(''), true);
+  assert.equal(retainTemporaryTable(''), false);
   assert.equal(shouldRecoverTemporaryTable('craft'), false);
   assert.equal(shouldRecoverTemporaryTable('craft_bed'), false);
   assert.equal(shouldRecoverTemporaryTable('swim_out'), false);
   assert.equal(shouldRecoverTemporaryTable('mine_collect'), true);
-  assert.equal(shouldRecoverTemporaryTable('smelt_batch'), true);
-  assert.equal(shouldRecoverTemporaryTable('smelt_batch', {stationary: true}), false);
+  assert.equal(shouldRecoverTemporaryTable('smelt_batch'), false);
+  assert.equal(shouldRecoverTemporaryTable('smelt'), false);
 });
 
 test('只识别同维度、附近且仍实际存在的自放工作台', () => {

@@ -89,13 +89,12 @@ test('smelt_batch synchronizes inventory before verifying furnace output', async
     { item: 'beef', count: 3, output: 'cooked_beef' },
     {
       countItem: (name) => inventory[name] || 0,
-      findFuelItem: () => ({ name: 'coal', type: 803, count: inventory.coal }),
-      nearbyBlock: () => ({ name: 'furnace' }),
+      prepareFurnace: async () => ({ name: 'furnace' }),
       async smeltItem() {
         inventory.beef = 0;
         inventory.coal = 0;
         pendingOutput = true;
-        return '熔炼出 3 个 cooked_beef';
+        return {detail: '熔炼出 3 个 cooked_beef'};
       },
       async syncInventory() {
         syncCount += 1;
@@ -109,31 +108,38 @@ test('smelt_batch synchronizes inventory before verifying furnace output', async
 
   assert.equal(syncCount, 1);
   assert.equal(result.status, 'succeeded');
-  assert.match(result.detail, /cooked_beef，背包共 3 个/);
+  assert.match(result.detail, /背包共 3 个cooked_beef/);
 });
 
-test('smelt_batch pins sufficient non-oak fuel through every furnace round', async () => {
+test('smelt_batch pins one furnace and a sufficient non-oak fuel preference through each round', async () => {
   const inventory = { raw_iron: 9, iron_ingot: 0, coal: 1, spruce_planks: 7 };
   const calls = [];
+  let opens = 0;
+  const station = {name: 'furnace'};
   const result = await skills.smelt_batch.handler({ item: 'raw_iron', count: 9 }, {
     countItem: name => inventory[name] || 0,
-    nearbyBlock: () => ({ name: 'furnace' }),
-    async smeltItem(args) {
+    async prepareFurnace() {
+      opens++;
+      return station;
+    },
+    async smeltItem(args, chosen) {
       calls.push(args);
+      assert.equal(chosen, station);
       assert.equal(args.fuel, 'spruce_planks');
       inventory.spruce_planks -= Math.ceil(args.count / 1.5);
       inventory.raw_iron -= args.count;
       inventory.iron_ingot += args.count;
-      return '已取出铁锭';
+      return {detail: '已取出铁锭'};
     },
   });
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(calls.map(args => args.count), [8, 1]);
   assert.equal(inventory.iron_ingot, 9);
   assert.equal(inventory.coal, 1);
+  assert.equal(opens, 1);
 });
 
-test('stationary smelt_batch uses one local furnace and recovers it only after all output is observed', async () => {
+test('stationary smelt_batch uses one guarded furnace and confirms all output before finishing', async () => {
   const inventory = { raw_iron: 3, coal: 3, iron_ingot: 0 };
   const station = {name: 'furnace'};
   const calls = [];
@@ -141,34 +147,30 @@ test('stationary smelt_batch uses one local furnace and recovers it only after a
   const result = await skills.smelt_batch.handler({item: 'raw_iron', count: 3, fuel: 'coal', stationary: true}, {
     countItem: name => inventory[name] || 0,
     stationaryGuard: () => guard,
-    async openStationSite(name, check) {
-      assert.equal(name, 'furnace');
+    async prepareFurnace(check) {
       assert.equal(check, guard);
       calls.push('place');
-      return {station, placed: true};
+      return station;
     },
     nearbyBlock() { assert.fail('就地生产不得找远处熔炉'); },
     placeInventoryBlock() { assert.fail('就地生产不得走到另一个放置点'); },
     async smeltItem(args, chosen, check) {
-      assert.deepEqual(args, {item: 'raw_iron', count: 3, fuel: 'coal'});
+      assert.deepEqual(args, {item: 'raw_iron', count: 3, fuel: 'coal', output: 'iron_ingot'});
       assert.equal(chosen, station);
       assert.equal(check, guard);
       calls.push('smelt');
       inventory.raw_iron -= 3;
       inventory.coal -= 1;
+      return {detail: '已取出铁锭', fuel_added: {item: 'coal', count: 1}};
     },
     async syncInventory() {
       calls.push('inventory');
       inventory.iron_ingot += 3;
     },
-    async recoverLocalStation(chosen, check) {
-      assert.equal(chosen, station);
-      assert.equal(check, guard);
-      calls.push('recover');
-    },
   });
   assert.equal(result.status, 'succeeded');
-  assert.deepEqual(calls, ['place', 'check', 'smelt', 'inventory', 'recover']);
+  assert.deepEqual(calls, ['place', 'check', 'smelt', 'inventory']);
+  assert.deepEqual(result.data.furnace_batches[0].fuel_added, {item: 'coal', count: 1});
   assert.deepEqual(inventory, {raw_iron: 0, coal: 2, iron_ingot: 3});
 });
 
@@ -178,7 +180,7 @@ test('interrupted stationary smelt leaves the newly placed furnace intact', asyn
   await assert.rejects(skills.smelt_batch.handler({item: 'raw_iron', count: 3, fuel: 'coal', stationary: true}, {
     countItem: name => inventory[name] || 0,
     stationaryGuard: () => () => {},
-    openStationSite: async () => ({station, placed: true}),
+    prepareFurnace: async () => station,
     smeltItem: async () => { throw new Error('安全反射接管'); },
     async recoverLocalStation() { assert.fail('炉内还有材料时不得挖掉熔炉'); },
   }), /安全反射接管/);

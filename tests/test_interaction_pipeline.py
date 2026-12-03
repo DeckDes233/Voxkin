@@ -94,6 +94,9 @@ async def test_player_goal_continues_with_verified_tool_outcomes():
         async def stream_chat(self, messages, tools=None):
             if calls:
                 assert steps[len(calls) - 1][1] in messages[-2]["content"]
+                assert '本轮开工前的背包总数\n{"oak_log":1}' in messages[-2]["content"]
+                if len(calls) == 3:
+                    assert '当前背包总数\n{"crafting_table":1}' in messages[-2]["content"]
             assert messages[-1]["content"] == "用原木做个工作台，放在我旁边。"
             if len(calls) < len(steps):
                 yield LLMDelta(kind="text", text="我在主世界，坐标 0,64,0。背包里还有原木。")
@@ -106,6 +109,8 @@ async def test_player_goal_continues_with_verified_tool_outcomes():
             call, receipt = steps[len(calls)]
             assert (ticket.tool, ticket.arguments, ticket.origin) == (call["name"], call["arguments"], "player")
             calls.append(ticket.tool)
+            if len(calls) == 3:
+                observations["inventory"] = {"crafting_table": 1}
             return ActionResult(str(len(calls)), True, receipt, "succeeded")
 
     pipeline = make_pipeline(PlayerReply([]), ToneTTS(delay_s=0), [], enabled=False)
@@ -118,6 +123,44 @@ async def test_player_goal_continues_with_verified_tool_outcomes():
     assert calls == ["inventory", "craft", "craft", "place_block"]
     assert [row["detail"] for row in summary["meta"]["player_tool_receipts"]] == [row[1] for row in steps]
     assert summary["meta"]["spoken"] == "工作台已放好。"
+
+
+async def test_survival_handoff_replies_without_stopping_until_a_local_action_is_confirmed():
+    class NoModel(ReplyStream):
+        async def stream_chat(self, messages, tools=None):
+            raise AssertionError("本地接手回复不调用模型")
+            yield
+
+    actions = []
+    stops = []
+    dispatched = asyncio.Event()
+
+    class Controller:
+        async def submit(self, ticket):
+            actions.append((ticket.tool, ticket.arguments, ticket.origin))
+            dispatched.set()
+            return ActionResult("arrive", True, "已到附近", "succeeded")
+
+    async def handoff(text, player):
+        assert player == "Alex"
+        if text == "停下":
+            return "我在找钻石，要我现在过来吗？", None
+        assert text == "好"
+        return "好，我现在过来。", {"name": "come_to_player", "arguments": {"player": "Alex"}}
+
+    pipeline = make_pipeline(NoModel([]), ToneTTS(delay_s=0), [], enabled=False)
+    pipeline.set_player_turn_handler(handoff)
+    pipeline.set_action_controller(Controller())
+    pipeline.set_stop_handler(lambda: stops.append(True))
+    try:
+        offer = await pipeline.respond("停下", player="Alex")
+        assert offer["meta"]["spoken"] == "我在找钻石，要我现在过来吗？"
+        assert not stops and not actions and "t2_llm_first_token" not in offer["marks"]
+        await pipeline.respond("好", player="Alex")
+        await asyncio.wait_for(dispatched.wait(), 1)
+        assert actions == [("come_to_player", {"player": "Alex"}, "player")]
+    finally:
+        await pipeline.close()
 
 
 async def test_vkil_interrupt_closes_stream_and_discards_late_same_request_id():

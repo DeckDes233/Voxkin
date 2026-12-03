@@ -227,7 +227,7 @@ def review(state: dict, world: dict, now: float, *,
     if type(slots) is int and slots <= 1:
         supply = choose_supply_opportunity(state["stage"], world, state)
         if supply and supply[0].verify.get("type") == "inventory_free_slots":
-            local = supply[0]
+            local, local_method = supply
     eligible = ((due and not monitor["incident_open"] and monitor["local_recoveries"] < budget["max_local_recoveries"])
                 or (not due and monitor["phase"] == "RECOVERING"))
     recovery_tool = monitor["failed_tool"] or monitor.get("last_search_tool")

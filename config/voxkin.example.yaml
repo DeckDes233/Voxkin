@@ -103,6 +103,7 @@ fast_path:
   action_min_confidence: 0.9
 
 interaction:
+  player_idle_enabled: false
   vkil_enabled: false
   studio_local_ack: false
   adaptive_segments: false

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from itertools import combinations
 
-from voxkin.agent.goal_methods import FOOD_ITEMS, S2_WOOD_BLOCKS, _danger_now, _hunt_closing, _nearby_crafting_table, early_craft
+from voxkin.agent.goal_methods import FOOD_ITEMS, S2_WOOD_BLOCKS, _danger_now, _hunt_closing, _nearby_crafting_table, early_craft, has_furnace
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.runner import StepSpec
+from voxkin.bridge.protocol import safety_holds_executor
 
 
 # 储备是一次采集的软目标；验收保留当前阶段的硬缺口，避免为了囤货卡住进度。
@@ -91,7 +93,8 @@ def _s5_armor_opportunity(state: dict, ledger: dict) -> tuple[StepSpec, str] | N
     ingots = inventory_count(inventory, "iron_ingot")
     fuels = ("coal", "charcoal")
     spare_fuel = max(0, sum(inventory_count(inventory, fuel) for fuel in fuels) - 1)
-    usable_raw = min(inventory_count(inventory, "raw_iron"), spare_fuel * 8) if inventory_count(inventory, "furnace") else 0
+    furnace = has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace"))
+    usable_raw = min(inventory_count(inventory, "raw_iron"), spare_fuel * 8) if furnace else 0
     surplus = ingots + usable_raw - reserve
     if surplus < min(IRON_ARMOR[slot][0] for slot in empty):
         return None
@@ -125,7 +128,7 @@ def _s5_armor_opportunity(state: dict, ledger: dict) -> tuple[StepSpec, str] | N
 def _discard_exit_just_failed(state: dict, ledger: dict) -> bool:
     history = ledger.get("action_history") or []
     last = history[-1] if history else {}
-    if last.get("tool") != "discard_rubble" or last.get("status") != "blocked" or not last.get("receipt_confirmed"):
+    if last.get("tool") not in {"discard_rubble", "discard_junk"} or last.get("status") != "blocked" or not last.get("receipt_confirmed"):
         return False
     data = last.get("result_data") or {}
     if data.get("reason") != "discard_route_unavailable" and "附近没有已观察的干燥路线离开掉落物" not in str(last.get("result_detail")):
@@ -143,6 +146,33 @@ def _discard_exit_just_failed(state: dict, ledger: dict) -> bool:
                and abs(feet[a] - previous[a]) < 0.35 for a in "xyz")
 
 
+def _discard_junk_opportunity(state: dict, ledger: dict, dimension: str, slots: object) -> tuple[StepSpec, str] | None:
+    candidates = state["resource_sites"].get("discardable_junk")
+    health = state.get("health")
+    if (not isinstance(candidates, list) or not candidates or type(slots) is not int or not 0 <= slots <= 2
+            or dimension not in {"overworld", "the_nether"} or type(health) not in (int, float) or not health >= 14
+            or state.get("on_fire") or _danger_now(state) or safety_holds_executor(state)
+            or (state.get("shelter") or {}).get("inside") is True
+            or (state.get("surface_access") or {}).get("in_water") or _discard_exit_just_failed(state, ledger)):
+        return None
+    threats = state.get("nether_mining_hostiles" if dimension == "the_nether" else "overworld_mining_hostiles")
+    feet = state.get("position") or {}
+    if threats != [] or not all(type(feet.get(a)) in (int, float) and math.isfinite(feet[a]) for a in "xz"):
+        return None
+    area = f"{dimension}:{math.floor(feet['x'] / 16)}:{math.floor(feet['z'] / 16)}"
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    for item in candidates:
+        if not isinstance(item, str) or not item:
+            continue
+        key = f"supply:discard_junk:{area}:{item}"
+        if failures.get(key):
+            continue
+        return StepSpec("清理一组低优先级物品，为目标掉落物腾出背包格", "discard_junk", {"item": item},
+                        {"type": "inventory_free_slots", "min": slots + 1}, retries=0, timeout_s=30,
+                        effect_class="replan"), key
+    return None
+
+
 def choose_supply_opportunity(stage: str, state: dict, ledger: dict) -> tuple[StepSpec, str] | None:
     if not supports_resource_policy(state):
         return None
@@ -151,6 +181,9 @@ def choose_supply_opportunity(stage: str, state: dict, ledger: dict) -> tuple[St
     inventory = state.get("inventory") or {}
     slots = state.get("inventory_free_slots")
     dimension = str(state.get("dimension") or "").removeprefix("minecraft:")
+    clear_junk = _discard_junk_opportunity(state, ledger, dimension, slots)
+    if clear_junk:
+        return clear_junk
     if dimension == "the_nether" and any(
             isinstance(threat.get("distance"), (int, float)) and threat["distance"] <= 6
             for threat in (state.get("nether_mining_hostiles") or []) if isinstance(threat, dict)):

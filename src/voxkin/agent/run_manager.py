@@ -83,6 +83,21 @@ class RunManager:
     def running(self) -> bool:
         return self._goal_starting or (self._task is not None and not self._task.done())
 
+    @property
+    def current_task_id(self) -> int | None:
+        return self._task_id
+
+    def goal_outcome(self, task_id: int) -> tuple[str, str]:
+        checkpoint = self._store.load_goal_state(task_id) or {}
+        return checkpoint.get("status") or "", checkpoint.get("block_reason") or ""
+
+    def pause_for_player(self, task_id: int | None, *, explicit: bool = False) -> str:
+        if task_id != self._task_id or self._goal_supervisor is None or not self.running:
+            return ""
+        pending = self._goal_supervisor.snapshot().get("pending_action") or {}
+        self._goal_supervisor.stop("user_stop" if explicit else "player_interaction")
+        return str(pending.get("action_id") or "")
+
     def shelter_restore_hint(self) -> dict[str, Any] | None:
         """返回最近持久化的庇护所锚点，只用于 Bridge 重新观察结构。"""
         return self._store.latest_shelter_hint()
@@ -808,8 +823,9 @@ class RunManager:
             self._goal_supervisor.stop("user_stop")
         if self._task_id is not None:
             goal_state = self._store.load_goal_state(self._task_id)
-            active_statuses = {"active", "waiting", "recovering", "dead", "disconnected", "unknown", "preempted"}
-            if goal_state is not None and goal_state.get("status") in active_statuses:
+            stoppable = {"active", "waiting", "recovering", "dead", "disconnected", "unknown", "preempted", "blocked"}
+            if goal_state is not None and (goal_state.get("status") in stoppable or
+                    (goal_state.get("status") == "paused_by_user" and goal_state.get("block_reason") == "player_interaction")):
                 if self._goal_supervisor is not None and not (self._task is not None and not self._task.done()):
                     self._goal_supervisor.stop("user_stop")
                 goal_state = self._store.load_goal_state(self._task_id) or goal_state

@@ -3,6 +3,7 @@ import {surfaceSkyLight} from './water_escape.js';
 import {findObservedBlocks} from './loaded_block_scan.js';
 import {HOSTILE_MOBS} from './combat_encounter.js';
 import {findGravelWorksite} from './skills/gather.js';
+import {discardableJunkStacks} from './inventory_cleanup.js';
 
 const observedSites = new WeakMap();
 const netherFoodSites = new WeakMap();
@@ -60,6 +61,10 @@ function candidatePositions(bot, origin, sessionId) {
 export function inspectResourceSites(bot, shelter = null, sessionId = null) {
   const result = { beds: [], hay: [], chests: [], golems: [], village_evidence: false };
   const origin = bot?.entity?.position;
+  if (origin && bot.health >= 14 && bot.entity.onGround && !bot.entity.isInWater && !bot.usingHeldItem) {
+    const junk = discardableJunkStacks(bot);
+    if (junk.length && dryMiningFooting(bot, origin)) result.discardable_junk = [...new Set(junk.map(item => item.name))];
+  }
   if (origin && ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension) && bot.food < 18 && bot.findBlocks) {
     result.nether_food = observeNetherFood(bot, origin, sessionId);
     return result;

@@ -211,6 +211,26 @@ def test_cancelled_s4_descent_replans_from_matching_saved_position(tmp_path, sav
     store.close()
 
 
+@pytest.mark.parametrize("matches_position,expected", [(True, True), (False, False)])
+def test_player_preempted_s4_descent_recovers_only_at_the_confirmed_stop(tmp_path, matches_position, expected):
+    terminal = s4_state(y=38, revision=21)
+    current = s4_state(y=37 if matches_position else 42, revision=48, surface_access={"covered_footing": True})
+    store, task = make_store_task(tmp_path)
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: current)
+    supervisor.task_id = task.id
+    interrupted = {"action_id": "player-stopped-shaft", "tool": "strip_mine", "status": "preempted",
+                   "receipt_confirmed": True}
+    history = {**interrupted, "method_key": "s4:descend:6:36", "session_id": terminal["session_id"], "revision": 20,
+               "expected_condition": {"type": "s4_depth_reached", "target_y": 36},
+               "result_data": {"preempt_cause": "player_priority", "observation": terminal}}
+    supervisor.state = saved_s4_state(supervisor, unresolved_action=interrupted, action_history=[history], s4_descent_segments=6)
+
+    assert supervisor._recover_s4_interrupted_mining(interrupted, current) is expected
+    assert supervisor.state["s4_descent_segments"] == 6
+    assert supervisor.state["action_history"][0]["status"] == "preempted"
+    store.close()
+
+
 def s4_state(*, y: float = 59.9, revision: int = 20, **updates) -> dict:
     state = {
         "ready": True,
@@ -598,6 +618,9 @@ def test_s4_uses_cobbled_deepslate_for_furnace_and_planks_for_iron_fuel():
         "fuel": "oak_planks",
     }
     assert fuel_step.verify == {"type": "inventory", "items": {"iron_ingot": 1}}
+    fuel_state["inventory"].pop("furnace")
+    fuel_state["nearby_owned_furnace"] = True
+    assert choose_s4_preflight_action(fuel_state, {"s4_food_reserve_ready": True}) == (False, fuel_step)
 
 
 @pytest.mark.asyncio

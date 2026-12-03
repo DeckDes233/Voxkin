@@ -40,13 +40,16 @@ test('换矿区可沿连通的干燥走廊分段走出，自始至终核实位�
     ? {name: 'stone', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
   const steps = [];
   ctx.walkOnce = async (x,y,z) => {
-    assert.ok(ctx.bot.entity.position.floored().distanceTo(new Vec3(x,y,z)) <= 3);
+    const previous = ctx.bot.entity.position.floored();
+    assert.equal(y, previous.y);
+    assert.equal(z, previous.z);
+    assert.ok(x > previous.x && x - previous.x <= 8);
     ctx.bot.entity.position = new Vec3(x+0.5,y,z+0.5);
     steps.push(x);
     return 'reached';
   };
   const {data} = await skills.explore_mining_site.handler({min_distance: 16, connected_route: true}, ctx);
-  assert.ok(steps.length >= 6 && data.relocation.destination.x - data.relocation.origin.x >= 16);
+  assert.ok(steps.length <= 4 && data.relocation.destination.x - data.relocation.origin.x >= 16);
 });
 
 test('岸边换矿区沿已连通的干地优先上坡', async () => {
@@ -68,6 +71,23 @@ test('补木换区沿连通的干地优先走向已观察的树干', async () =>
   const result = await skills.explore_mining_site.handler({min_distance: 16, connected_route: true, toward}, ctx);
   assert.equal(result.status, 'succeeded');
   assert.ok(result.data.relocation.destination.x < -16);
+});
+
+test('找砂砾时走到已观察的静水岸边，流动浅沟只算普通干地探索', async () => {
+  for (const [level, expectedBank] of [[0, true], [1, false]]) {
+    const ctx = context();
+    ctx.bot.blockAt = p => {
+      if (p.y === 63 && p.x >= 15 && (p.z === 1 || p.z === 2)) return {name: 'water', metadata: level};
+      return p.y < 64 ? {name: 'grass_block', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty', skyLight: 15};
+    };
+    ctx.swimToShore = () => assert.fail('找砂砾沿干岸步行');
+    const {data, status} = await skills.explore_mining_site.handler({min_distance: 8, prefer_riverbank: true}, ctx);
+
+    assert.equal(status, 'succeeded');
+    assert.equal(data.relocation.riverbank, expectedBank);
+    assert.ok(dryMiningFooting(ctx.bot, ctx.bot.entity.position));
+    if (expectedBank) assert.ok(data.relocation.destination.x >= 14);
+  }
 });
 
 test('补木渡水只选择有完整水面和干岸的路线，取消后立即停止划水', async () => {

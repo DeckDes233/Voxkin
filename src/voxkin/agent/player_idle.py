@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any, Callable
+
+from voxkin.agent.actions import ActionError
+from voxkin.agent.arbiter import ActionArbiter
+from voxkin.agent.progress import STAGES, next_stage, stage_by_id
+from voxkin.agent.run_manager import RunManager
+from voxkin.bridge.protocol import safety_holds_executor
+from voxkin.intent import is_stop
+
+
+logger = logging.getLogger(__name__)
+
+SURVIVAL_AFTER_S = 600
+RESUME_AFTER_S = 300
+TAKEOVER_OFFER_S = 45
+TAKEOVER_YES = frozenset({"好", "好的", "好啊", "好呀", "好来吧", "好过来吧", "可以", "行", "来吧", "过来", "过来吧",
+                          "现在过来", "是", "是的", "对", "对的", "确认", "yes", "ok", "okay", "come here"})
+TAKEOVER_NO = frozenset({"不用", "不用了", "不要", "不用过来", "不要过来", "不", "不来", "继续", "你继续", "no"})
+SURVIVAL_ACTIVITY = {
+    "S0": "备木头和工具", "S1": "做石制工具", "S2": "准备过夜", "S3": "准备铁装",
+    "S4": "找钻石", "S5": "准备下界和末影珍珠", "S6": "推进末地通关",
+}
+ACTION_ACTIVITY = {
+    "collect_flint": "找砂砾做打火石", "smelt": "烧东西", "smelt_batch": "烧东西",
+    "deep_mine": "挖矿", "strip_mine": "挖矿道", "sleep_safe": "准备睡觉",
+}
+
+
+class PlayerIdle:
+    """空闲时逐阶段通关，收到玩家肯定答复后才交回执行权。"""
+
+    def __init__(
+        self,
+        arbiter: ActionArbiter,
+        runs: RunManager,
+        world: Callable[[], dict[str, Any]],
+        state_age: Callable[[], float],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._arbiter = arbiter
+        self._runs = runs
+        self._world = world
+        self._state_age = state_age
+        self._clock = clock
+        self._last_interaction = clock()
+        self._seen_world = False
+        self._idle_delay_s = SURVIVAL_AFTER_S
+        self._takeover_offers: dict[str, float] = {}
+        self._stage = STAGES[0].id
+        self._task_id: int | None = None
+        self._pursuit_stopped = False
+        saved = self._runs.status()
+        if saved.get("goal_status") == "paused_by_user":
+            self._stage = saved["stage"]
+            self._task_id = saved["task_id"]
+            if saved.get("blocked_reason") == "player_interaction":
+                self._idle_delay_s = RESUME_AFTER_S
+            else:
+                self._pursuit_stopped = True
+        self._survival_requested = False
+        self._resume_requested = False
+        self._blocked_at: tuple[Any, ...] | None = None
+        self._phase = "survival_paused" if self._pursuit_stopped else "waiting"
+
+    @property
+    def owns_run(self) -> bool:
+        return self._task_id is not None and self._runs.current_task_id == self._task_id
+
+    @property
+    def driving_survival(self) -> bool:
+        return not self._pursuit_stopped and (self._survival_requested or (self.owns_run and self._runs.running))
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "phase": self._phase,
+            "elapsed_s": round(self._clock() - self._last_interaction, 1) if self._seen_world else 0,
+            "idle_delay_s": self._idle_delay_s,
+            "survival_requested": self._survival_requested,
+            "survival_stage": self._stage if self._task_id is not None else None,
+            "survival_task_id": self._task_id,
+        }
+
+    async def start_survival(self) -> dict[str, Any]:
+        if self._runs.running and not self.owns_run:
+            raise ValueError("另一个 Minecraft 任务正在运行")
+        if not self._stage:
+            return self.status()
+        self._restore_checkpoint()
+        self._takeover_offers.clear()
+        self._survival_requested = True
+        self._resume_requested = not self._runs.running
+        self._pursuit_stopped = False
+        self._blocked_at = None
+        self._phase = "survival" if self._runs.running else "survival_requested"
+        return self.status()
+
+    def stop_survival(self) -> None:
+        self._takeover_offers.clear()
+        self._survival_requested = False
+        self._resume_requested = False
+        self._blocked_at = None
+        self._pursuit_stopped = True
+        self._phase = "survival_paused"
+
+    def _restore_checkpoint(self) -> None:
+        if self._task_id is None and self._stage:
+            saved = self._runs.status()
+            if saved.get("goal_status") and saved.get("task_id") is not None and stage_by_id(saved.get("stage", "")):
+                self._stage = saved["stage"]
+                self._task_id = saved["task_id"]
+
+    async def player_turn(self, text: str, player: str) -> tuple[str, dict[str, Any] | None]:
+        answer = text.casefold().replace("，", "").replace(",", "").strip(" \t\r\n。！？、!?.")
+        now = self._clock()
+        self._takeover_offers = {name: expires for name, expires in self._takeover_offers.items() if now <= expires}
+        if player in self._takeover_offers and answer in TAKEOVER_YES:
+            await self.player_interaction(takeover=True)
+            return "好，我现在过来。", {"name": "come_to_player", "arguments": {"player": player} if player else {}}
+        if player in self._takeover_offers and answer in TAKEOVER_NO:
+            self._takeover_offers.pop(player)
+            return "好，我继续。", None
+        if self.driving_survival:
+            self._takeover_offers[player] = now + TAKEOVER_OFFER_S
+            activity = self._current_activity()
+            return f"我在{activity}，要我现在过来吗？", None
+        await self.player_interaction(stop=is_stop(text))
+        return "", None
+
+    def _current_activity(self) -> str:
+        pending = (self._runs.status().get("pending_action") or {}) if self.owns_run else {}
+        tool = pending.get("tool")
+        args = pending.get("arguments") or {}
+        if args.get("prefer_riverbank") or args.get("riverbank_only"):
+            return "沿河岸找砂砾"
+        if tool == "strip_mine" and args.get("rise"):
+            return "沿台阶往上走"
+        return ACTION_ACTIVITY.get(tool) or SURVIVAL_ACTIVITY.get(self._stage, "继续生存")
+
+    async def player_interaction(self, *, stop: bool = False, takeover: bool = False) -> None:
+        self._last_interaction = self._clock()
+        self._takeover_offers.clear()
+        if takeover:
+            self._idle_delay_s = RESUME_AFTER_S
+        if stop and (self._survival_requested or self.owns_run):
+            self._pursuit_stopped = True
+        self._survival_requested = False
+        self._resume_requested = False
+        self._blocked_at = None
+        self._phase = "waiting"
+        if self.owns_run and self._runs.running:
+            action_id = self._runs.pause_for_player(self._task_id, explicit=stop)
+            if action_id:
+                await self._arbiter.cancel(action_id, "玩家接手，保留通关检查点", "preempted")
+
+    def _ready(self, world: dict[str, Any]) -> bool:
+        executor = world.get("executor") or {}
+        action = str(executor.get("active_action_id") or "")
+        return bool(
+            world.get("ready") is True and world.get("alive") is True and world.get("session_id")
+            and 0 <= self._state_age() <= 15 and (not action or action.startswith("wander-"))
+            and not safety_holds_executor(world)
+        )
+
+    @staticmethod
+    def _evidence(world: dict[str, Any]) -> tuple[Any, ...]:
+        position = world.get("position") or {}
+        region = tuple(int(position.get(axis, 0)) // 8 for axis in "xyz")
+        inventory = tuple(sorted((world.get("inventory") or {}).items()))
+        return (world.get("session_id"), world.get("dimension"), region, inventory,
+                world.get("health"), world.get("is_day"))
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except (ActionError, KeyError, ValueError) as error:
+                logger.warning("玩家空闲任务暂缓：%s", error)
+            await asyncio.sleep(1)
+
+    async def tick(self) -> None:
+        world = self._world() or {}
+        if not self._seen_world:
+            if not world.get("ready") or not world.get("session_id"):
+                return
+            self._seen_world = True
+            self._last_interaction = self._clock()
+        elapsed = self._clock() - self._last_interaction
+        if self._pursuit_stopped or not self._stage or self._runs.running or not self._ready(world):
+            return
+        if not self._survival_requested and elapsed < self._idle_delay_s:
+            return
+        if not self._survival_requested:
+            self._restore_checkpoint()
+            if self._task_id is not None:
+                outcome, _ = self._runs.goal_outcome(self._task_id)
+                self._resume_requested = outcome in {"active", "waiting", "recovering", "blocked", "failed",
+                                                     "disconnected", "preempted", "dead", "unknown"}
+            self._survival_requested = True
+        await self._advance_survival(world)
+
+    async def _advance_survival(self, world: dict[str, Any]) -> None:
+        resume_requested = self._resume_requested
+        self._resume_requested = False
+        if self._task_id is not None:
+            outcome, reason = self._runs.goal_outcome(self._task_id)
+            if outcome == "done":
+                following = next_stage(self._stage)
+                self._stage = following.id if following else ""
+                self._task_id = None
+                self._blocked_at = None
+                if not self._stage:
+                    self._survival_requested = False
+                    self._phase = "complete"
+                    return
+            elif resume_requested or (outcome == "paused_by_user" and reason == "player_interaction"):
+                self._phase = "survival"
+                await self._runs.resume(self._task_id)
+                return
+            elif outcome in {"blocked", "failed", "disconnected", "preempted", "recovering", "waiting"}:
+                evidence = self._evidence(world)
+                if self._blocked_at is None:
+                    self._blocked_at = evidence
+                elif self._blocked_at != evidence:
+                    self._blocked_at = None
+                    self._phase = "survival"
+                    await self._runs.resume(self._task_id)
+                    return
+                self._phase = "survival_blocked"
+                return
+            else:
+                self._survival_requested = False
+                self._pursuit_stopped = outcome in {"paused_by_user", "cancelled"}
+                self._phase = "survival_paused"
+                return
+        self._phase = "survival"
+        saved = await self._runs.start(self._stage, budget_mode="adaptive")
+        self._task_id = saved.get("task_id")

@@ -90,6 +90,7 @@ def run_core(workspace):
     from voxkin.__main__ import run_serve
     from voxkin.config import load_config
     config = load_config()
+    config.interaction.player_idle_enabled = True
     # 对话记忆继续使用仓库配置；任务数据库留在本次会话目录。
     memory = Path(config.memory.db_path)
     if not memory.is_absolute():

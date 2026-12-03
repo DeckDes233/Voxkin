@@ -8,7 +8,7 @@ import entityFactory from 'prismarine-entity';
 import itemFactory from 'prismarine-item';
 import { Vec3 } from 'vec3';
 import WorldSync from 'prismarine-world/src/worldsync.js';
-import { findNetherGroundRoute, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
+import { findNetherGroundRoute, followDryGround, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
@@ -38,6 +38,44 @@ function stairWorld(blockAt) {
   const ctx = {bot, sleep: async () => physics.simulatePlayer(new physicsModule.PlayerState(bot, controls), world).apply(bot)};
   return {ctx, bot, controls};
 }
+
+test('角色靠近目标中心且仍在落下时不转身，落地后才确认抵达', async () => {
+  const {ctx, bot, controls} = stairWorld(p => p.y <= 60 ? 'stone' : 'air');
+  bot.entity.position = new Vec3(1.73, 61.12, 0.5);
+  bot.entity.velocity.y = -0.2;
+  bot.entity.yaw = -Math.PI / 2;
+  bot.entity.onGround = false;
+  const look = bot.look;
+  let turns = 0;
+  bot.look = async (...args) => { turns++; await look.apply(bot, args); };
+
+  assert.equal(await walkDryCell(ctx, new Vec3(1, 61, 0), 'overworld'), 'reached');
+  assert.equal(turns, 0);
+  assert.equal(bot.entity.onGround, true);
+  assert.equal(controls.forward, false);
+});
+
+test('连通干地沿直线合并路点，仅在转角和终点结束寻路', async () => {
+  const {ctx, bot} = stairWorld(p => p.y <= 60 ? 'stone' : 'air');
+  const parents = new Map();
+  let previous = new Vec3(0, 61, 0);
+  for (const [dx, dz, steps] of [[1, 0, 8], [0, 1, 4]]) {
+    for (let i = 0; i < steps; i++) {
+      const next = previous.offset(dx, 0, dz);
+      parents.set(next.toString(), previous);
+      previous = next;
+    }
+  }
+  const arrivals = [];
+  ctx.walkOnce = async (x, y, z) => {
+    arrivals.push([x, y, z]);
+    bot.entity.position = new Vec3(x + 0.5, y, z + 0.5);
+    return 'reached';
+  };
+
+  assert.equal(await followDryGround(ctx, parents, previous, () => {}), 'reached');
+  assert.deepEqual(arrivals, [[8, 61, 0], [8, 61, 4]]);
+});
 
 test('有记录的旧圆石柱旁逐格开可回走的台阶，按 Java 碰撞下到原矿道', async () => {
   const mined = new Set(), exit = {x:0,z:0,low:57,high:65};

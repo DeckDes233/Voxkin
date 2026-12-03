@@ -24,6 +24,31 @@ def test_full_mining_inventory_stores_excess_before_collecting_new_drops():
     assert choose_supply_opportunity("S5", state, {}) is None
 
 
+def test_slot_pressure_discards_observed_junk_before_storing_building_material():
+    state = world(cobblestone=384, chest=1, acacia_sapling=4)
+    state.update(inventory_free_slots=1, overworld_mining_hostiles=[], surface_access={"covered_footing": True})
+    state["resource_sites"]["discardable_junk"] = ["acacia_sapling"]
+
+    step, key = choose_supply_opportunity("S4", state, {})
+    assert step.tool == "discard_junk" and step.arguments == {"item": "acacia_sapling"}
+    assert step.verify == {"type": "inventory_free_slots", "min": 2}
+    assert choose_supply_opportunity("S4", state, {"counters": {"method_failures": {key: 1}}})[0].tool == "store_items"
+    assert choose_supply_opportunity("S4", {**state, "inventory_free_slots": 3}, {}) is None
+
+
+def test_junk_is_skipped_with_an_unobserved_or_dangerous_exit():
+    state = world(rotten_flesh=4)
+    state.update(inventory_free_slots=0, overworld_mining_hostiles=[])
+    state["resource_sites"]["discardable_junk"] = ["rotten_flesh"]
+    assert choose_supply_opportunity("S5", state, {})[0].tool == "discard_junk"
+    failed_exit = {"tool": "discard_junk", "status": "blocked", "receipt_confirmed": True,
+                   "result_data": {"reason": "discard_route_unavailable", "observation": deepcopy({**state, "time": 100})}}
+    assert choose_supply_opportunity("S5", {**state, "time": 105}, {"action_history": [failed_exit]}) is None
+    assert choose_supply_opportunity("S5", {**state, "overworld_mining_hostiles": None}, {}) is None
+    state["overworld_mining_hostiles"] = [{"name": "creeper", "distance": 3}]
+    assert choose_supply_opportunity("S5", state, {}) is None
+
+
 def test_full_nether_inventory_preserves_wood_and_avoids_repeated_drops_in_one_chunk():
     state = world(basalt=384, oak_planks=4, diamond=3)
     state.update(dimension="the_nether", inventory_free_slots=0)

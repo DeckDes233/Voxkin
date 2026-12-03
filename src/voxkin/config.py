@@ -158,6 +158,7 @@ class InteractionConfig:
     adaptive_segments: bool = False
     tts_preconnect: bool = False
     deepseek_non_thinking: bool = False
+    player_idle_enabled: bool = False
 
 
 @dataclass
@@ -177,7 +178,8 @@ class VoxkinConfig:
     def validate(self) -> None:
         if type(self.llm.reuse_connections) is not bool:
             raise ValueError("llm.reuse_connections 必须是布尔值")
-        for name in ("vkil_enabled", "studio_local_ack", "adaptive_segments", "tts_preconnect", "deepseek_non_thinking"):
+        for name in ("vkil_enabled", "studio_local_ack", "adaptive_segments", "tts_preconnect", "deepseek_non_thinking",
+                     "player_idle_enabled"):
             if type(getattr(self.interaction, name)) is not bool:
                 raise ValueError(f"interaction.{name} 必须是布尔值")
         if self.llm.provider not in {"openai_compat", "scripted"}:

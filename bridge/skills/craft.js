@@ -476,8 +476,7 @@ function faceVector(reference, dx, dy, dz) {
   return { x: dx, y: dy, z: dz };
 }
 
-// 找一把最顺手的燃料。必须跟 ctx.smeltItem 里的 findFuelItem 选到同一个，
-// 否则核算出来的燃料量和熔炉真正烧的燃料对不上。
+// 用背包配出整批偏好的燃料种类。炉内已有热量由窗口回执核对。
 function pickFuel(ctx, rounds = [1], preferred = '') {
   const items = Object.keys(FUEL_BURN).map(name => ({ name, count: countOf(ctx, name) }));
   const fuel = selectFuel(items, rounds, preferred);
@@ -621,30 +620,6 @@ function planSet(ctx, steps) {
     }
   }
   return { shortages, wood, direct };
-}
-
-// 回收自己放下的熔炉：挖掉并捡回来。
-async function recoverFurnace(ctx, furnace) {
-  const position = furnace.position;
-  try {
-    if (typeof ctx.breakBlock === 'function') {
-      await ctx.breakBlock({ x: position.x, y: position.y, z: position.z });
-    } else if (ctx.bot && typeof ctx.bot.dig === 'function') {
-      await ctx.bot.dig(furnace);
-    } else {
-      return;
-    }
-  } catch (error) {
-    logOf(ctx, '回收熔炉失败', error.message);
-    return;
-  }
-  if (typeof ctx.collectDrops === 'function') {
-    try {
-      await ctx.collectDrops(4, 'furnace');
-    } catch (error) {
-      logOf(ctx, '捡熔炉失败', error.message);
-    }
-  }
 }
 
 // ===== 技能 =====
@@ -791,7 +766,7 @@ async function placeBed(ctx, bedItem) {
 export const skills = {
   smelt_batch: {
     description:
-      '批量熔炼矿石或生食：先算燃料够不够，再放熔炉、投料、等进度、取出产物，结束后回收熔炉。',
+      '优先复用安全附近的自用熔炉和余火，按炉内状态补燃料并取出产物。',
     parameters: [
       {
         name: 'item',
@@ -814,91 +789,39 @@ export const skills = {
         default: null,
         description: '期望的产物 ID，缺省按内置熔炼表推导。',
       },
-      { name: 'fuel', type: 'string', required: false, description: '指定本批燃料物品，省略时选择库存足够的可燃材料。' },
+      { name: 'fuel', type: 'string', required: false, description: '需要补燃料时优先指定物品；余火足够可直接使用。' },
       { name: 'stationary', type: 'boolean', required: false, default: false, description: '留在干燥掩护内，只使用可直接触及的熔炉。' },
     ],
     handler: async (args, ctx) => {
       const name = String(args.item || '').trim();
       if (!name) throw new Error('要熔炼什么？请给出原料 ID');
       const count = toCount(args.count, 1, 64);
-      const outputName = String(args.output || '').trim() || SMELT_MAP[name];
-      if (!outputName) throw new Error(`没有 ${labelOf(ctx, name)} 的熔炼配方`);
-      if (typeof ctx.smeltItem !== 'function') throw new Error('桥接没有提供熔炉接口');
-
-      // 1) 原料够不够
-      const have = countOf(ctx, name);
-      if (have <= 0) throw new Error(`背包里没有${labelOf(ctx, name)}`);
-      if (have < count) {
-        throw new Error(`材料不够，还差 ${count - have} 个${labelOf(ctx, name)}`);
+      const output = SMELT_MAP[name];
+      if (!output || (args.output && args.output !== output)) {
+        throw new Error(`没有对应 ${labelOf(ctx, name)} 和 ${args.output || '结果'} 的熔炉配方`);
       }
 
-      // 2) 燃料核算：每一轮都要单独加一次燃料，燃料量按轮累加
       const rounds = smeltRounds(count);
-      const fuel = pickFuel(ctx, rounds, String(args.fuel || ''));
-      if (!fuel) throw new Error('没有燃料（煤、木炭或木板）');
-      const needFuel = fuelNeededForRounds(rounds, fuel.name);
-      const haveFuel = countOf(ctx, fuel.name);
-      if (haveFuel < needFuel) {
-        throw new Error(
-          `燃料不够，还差 ${needFuel - haveFuel} 个${labelOf(ctx, fuel.name)}` +
-          `（熔炼 ${count} 个${labelOf(ctx, name)} 需要 ${needFuel} 个，背包里只有 ${haveFuel} 个）`
-        );
-      }
-
-      // 3) 熔炉：附近有就直接用，没有就自己放一个，结束时回收
+      // 有足够背包燃料时优先统一燃料种类，具体补多少只看已打开熔炉的服务端读数。
+      const fuel = String(args.fuel || '') || pickFuel(ctx, rounds)?.name || '';
       const check = args.stationary === true ? ctx.stationaryGuard() : null;
-      let furnace;
-      let placed = false;
-      if (check) {
-        const site = await ctx.openStationSite('furnace', check);
-        furnace = site.station;
-        placed = site.placed;
-        if (!furnace) throw new Error('没有收到就地熔炉的方块回执');
-      } else {
-        furnace = typeof ctx.nearbyBlock === 'function' ? ctx.nearbyBlock('furnace', 16) : null;
+      const furnace = await ctx.prepareFurnace(check);
+      const receipts = [];
+      const details = [];
+      for (const size of rounds) {
+        check?.();
+        const before = countOf(ctx, output);
+        const {detail, ...receipt} = await ctx.smeltItem({item: name, count: size, fuel, output}, furnace, check);
+        if (countOf(ctx, output) - before < size && typeof ctx.syncInventory === 'function') await ctx.syncInventory();
+        const gained = countOf(ctx, output) - before;
+        if (gained < size) throw new Error(`熔炼 ${labelOf(ctx, name)} 后只取到 ${gained}/${size} 个${labelOf(ctx, output)}`);
+        receipts.push(receipt);
+        details.push(detail);
       }
-      if (!furnace) {
-        if (countOf(ctx, 'furnace') <= 0) throw new Error('附近没有熔炉，背包里也没有熔炉');
-        if (typeof ctx.placeInventoryBlock !== 'function') {
-          throw new Error('附近没有熔炉，背包里也没有熔炉');
-        }
-        furnace = await ctx.placeInventoryBlock('furnace', '熔炉', 4);
-        placed = true;
-      }
-
-      const produced = [];
-      try {
-        for (const size of rounds) {
-          // 上一轮烧掉了燃料，每轮都要重新核对
-          const nowFuel = pickFuel(ctx, [size], fuel.name);
-          if (!nowFuel) throw new Error('没有燃料（煤、木炭或木板）');
-          const need = fuelNeeded(size, nowFuel.name);
-          const stock = countOf(ctx, nowFuel.name);
-          if (stock < need) {
-            throw new Error(`燃料不够，还差 ${need - stock} 个${labelOf(ctx, nowFuel.name)}`);
-          }
-          check?.();
-          const before = countOf(ctx, outputName);
-          const detail = await ctx.smeltItem({ item: name, count: size, fuel: fuel.name }, furnace, check);
-          if (typeof ctx.syncInventory === 'function') await ctx.syncInventory();
-          const after = countOf(ctx, outputName);
-          if (after - before < size) {
-            throw new Error(`熔炼 ${labelOf(ctx, name)} 后只取到 ${after - before}/${size} 个${labelOf(ctx, outputName)}`);
-          }
-          produced.push(detail);
-        }
-      } finally {
-        if (placed && furnace) {
-          if (!check) await recoverFurnace(ctx, furnace);
-          else if (produced.length === rounds.length) await ctx.recoverLocalStation(furnace, check);
-        }
-      }
-
       return {
-        detail:
-          `熔炼出 ${count} 个${labelOf(ctx, outputName)}，背包共 ${countOf(ctx, outputName)} 个` +
-          `（这批预留 ${needFuel} 个${labelOf(ctx, fuel.name)}）；${produced.join('；')}`,
+        detail: `熔炼后背包共 ${countOf(ctx, output)} 个${labelOf(ctx, output)}。 ${details.join('，')}`,
         status: 'succeeded',
+        data: {furnace_batches: receipts},
       };
     },
   },
