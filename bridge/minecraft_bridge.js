@@ -26,7 +26,7 @@ import { dragonCloudThreatens, dragonProjectileThreatens, dragonThreat, isDragon
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
-import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
+import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
@@ -305,6 +305,8 @@ let lastHealth = null;
 let escapeBusy = false;
 let lastCreeperWarnAt = 0;
 const closeThreatWatch = new CloseThreatWatch();
+// 同一伤害进入本地队列后仍能核对实体对象，引用不会发到 Core。
+const MINING_ARROW_HIT = Symbol('miningArrowHit');
 const engagedSpiders = new Set();
 let wanderActionId = '';
 let armorTimer = null;
@@ -3792,6 +3794,12 @@ async function runLocalSafety(event, data, token) {
     if (hostile.name === 'wither_skeleton' && await defendWitherSkeleton(buildSkillContext(null, token), hostile)) return;
     if (hostile.name === 'magma_cube' && ['hostile_nearby', 'damage'].includes(event)
         && await holdDryGroundAgainstMagmaCube(hostile, token)) return;
+    const shot = data[MINING_ARROW_HIT];
+    if (overworld && shot?.source === hostile && shot.body === bot.entity && shot.sessionId === sessionId) {
+      const covered = await retreatFromMiningArrow(buildSkillContext(null, token), retreatFrom);
+      if (token.cancelled || covered) return;
+      return {status: 'blocked', detail: '中箭后尚未确认抵达干地掩体'};
+    }
     const exposedToWither = hostile.name === 'wither_skeleton' && (bot.health <= 16 || !combatEquipment(bot).combat_ready);
     const archer = exposedOverworldArcher(bot);
     const exposedToArcher = archer && (bot.health <= 12 ||
@@ -3839,7 +3847,7 @@ function queueArmorMaintenance() {
   });
 }
 
-function onDamaged(source) {
+function onDamaged(source, projectile = null) {
   const now = Date.now();
   if (now - lastHurtAt < 1200) return;
   lastHurtAt = now;
@@ -3879,6 +3887,7 @@ function onDamaged(source) {
     source_id: Number.isInteger(source?.id) ? source.id : null,
     source_type: String(source?.type || ''),
     source_name: String(source?.name || ''),
+    ...(projectile ? {projectile: projectile.name, [MINING_ARROW_HIT]: {source, body: bot.entity, sessionId}} : {}),
     health: bot.health,
     food: bot.food,
     position: {
@@ -4506,6 +4515,7 @@ function createBot() {
     socket.send(JSON.stringify({ type: 'chat', player: username, text: message }));
   });
 
+  listenForMiningArrowHits(bot, () => executor.active?.tool, onDamaged);
   bot.on('entityHurt', (entity, source) => {
     if (!bot.entity || !entity) return;
     if (entity.name === 'spider' && source === bot.entity) engagedSpiders.add(entity);

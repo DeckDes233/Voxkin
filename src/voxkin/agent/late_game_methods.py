@@ -13,6 +13,7 @@ from voxkin.agent.goals import inventory_count
 from voxkin.agent.plans import S5_STEPS, S6_STEPS
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation, _position
 from voxkin.agent.runner import StepSpec
+from voxkin.bridge.protocol import safety_holds_executor
 
 
 def _flint_search_without_reachable_gravel(row: dict) -> bool:
@@ -1120,30 +1121,86 @@ def _s5_pick_replacement(inventory: dict[str, Any], table_available: bool = Fals
     return action("craft", {"item": pick, "count": 1}, {pick: 1}, "用随身材料补做要塞用镐", 60)
 
 
+_S5_FIELD_SWORDS = ("netherite_sword", "diamond_sword", "iron_sword")
+
+
 def _s5_can_scout_with_shield(inventory: dict) -> bool:
     return (inventory_count(inventory, "shield") > 0
-            and any(inventory_count(inventory, item) for item in ("iron_sword", "diamond_sword", "netherite_sword"))
+            and any(inventory_count(inventory, item) for item in _S5_FIELD_SWORDS)
             and any(inventory_count(inventory, item) for item in S3_MINING_PICKAXES)
             and sum(inventory_count(inventory, item) for item in ("cobblestone", "cobbled_deepslate", "blackstone", "netherrack")) >= 16)
+
+
+def _s5_legacy_loadout_missing(state: dict, ledger: dict, cursor: int) -> bool:
+    session = state.get("session_id")
+    stock = state["inventory"]
+    portal = (state.get("resource_sites") or {}).get("nether_portal") or {}
+    if (not session or type(state.get("revision")) is not int or not _position(state.get("position"))
+            or state.get("ready") is not True or state.get("alive") is not True
+            or cursor >= 6 or ledger.get("s5_active_portal") or ledger.get("s5_portal_site")
+            or portal.get("name") == "nether_portal" or inventory_count(stock, "flint_and_steel")
+            or inventory_count(stock, "obsidian") >= 10):
+        return False
+    # 只认同任务另一会话的实际装备回执。旧账本无需补写死亡或重生事件。
+    for row in reversed(ledger.get("action_history") or []):
+        if (row.get("receipt_confirmed") is not True or row.get("status") != "succeeded"
+                or not row.get("action_id") or row.get("session_id") == session):
+            continue
+        observed = _fresh_terminal_observation(row, {"observation": row.get("terminal_observation")}) or {}
+        previous = observed.get("inventory")
+        if (isinstance(previous, dict) and observed.get("alive") is True and observed.get("ready") is True
+                and str(observed.get("dimension") or "").removeprefix("minecraft:") == "overworld"
+                and any(inventory_count(previous, item) for item in S3_MINING_PICKAXES)
+                and any(inventory_count(previous, item) for item in _S5_FIELD_SWORDS)
+                and (inventory_count(previous, "shield") or observed.get("off_hand") == "shield")):
+            return True
+    return False
+
+
+def _s5_bootstrap_pick_on_dry_land(state: dict, ledger: dict, table: bool) -> StepSpec | None:
+    surface = state.get("surface_access") or {}
+    executor = state.get("executor") or {}
+    sky = surface.get("sky_light")
+    if (state.get("ready") is not True or state.get("alive") is not True
+            or state.get("is_day") is not True or _hunt_closing(state)
+            or surface.get("dry_footing") is not True or surface.get("in_water")
+            or type(sky) is not int or sky < 12 or state.get("on_fire") is True
+            or executor.get("safety_active") is not False or safety_holds_executor(state)
+            or executor.get("active_action_id") or _danger_now(state)
+            or state.get("overworld_mining_hostiles") != [] or state.get("overworld_search_hostiles")
+            or not all(type(state.get(key)) in (int, float) and math.isfinite(state[key]) and state[key] >= floor
+                       for key, floor in (("health", 18), ("food", 17)))):
+        return None
+    step = _s5_pick_replacement(state["inventory"], table)
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    if failures.get(late_method_key("S5", step, state.get("position"))):
+        return None
+    if step.tool == "mine_collect" and step.arguments.get("block") == "wood_log":
+        shelter = state.get("shelter") or {}
+        if surface.get("exit") or (shelter.get("inside") is True and shelter.get("sealed") is True):
+            return None
+        return replace(step, arguments={**step.arguments, "range": 8, "surface_wood": True, "within_reach": True},
+                       retries=1, timeout_s=45)
+    return step if step.tool == "craft" else None
 
 
 def _s5_respawn_loadout(state: dict, ledger: dict, cursor: int) -> StepSpec | None:
     inventory = state.get("inventory")
     if not isinstance(inventory, dict):
         return None
-    swords = ("netherite_sword", "diamond_sword", "iron_sword")
     has_pick = any(inventory_count(inventory, item) for item in S3_MINING_PICKAXES)
-    has_sword = any(inventory_count(inventory, item) for item in swords)
+    has_sword = any(inventory_count(inventory, item) for item in _S5_FIELD_SWORDS)
     has_shield = bool(inventory_count(inventory, "shield") or state.get("off_hand") == "shield")
     if has_pick and has_sword and has_shield:
         ledger.pop("s5_rebuilding_field_gear", None)
         return None
     # 旧存档可能只保留已进下界的游标或往返记录；空手且没有远程武器才补认丢装。
     bare = not any(inventory_count(inventory, name) for name in (
-        *S3_MINING_PICKAXES, "wooden_pickaxe", "golden_pickaxe", *swords, "wooden_sword", "stone_sword", "bow", "crossbow",
+        *S3_MINING_PICKAXES, "wooden_pickaxe", "golden_pickaxe", *_S5_FIELD_SWORDS, "wooden_sword", "stone_sword", "bow", "crossbow",
     )) and not has_shield
     if not (ledger.get("s5_rebuilding_field_gear") or type(ledger.get("last_death_at_action")) is int
-            or (bare and (cursor >= 7 or ledger.get("s5_prior_portal_hint")) and state.get("alive") is True)):
+            or (bare and state.get("alive") is True and (cursor >= 7 or ledger.get("s5_prior_portal_hint")
+                                                        or _s5_legacy_loadout_missing(state, ledger, cursor)))):
         return None
     ledger["s5_rebuilding_field_gear"] = True
     supply = sustenance(state, reserve=1)
@@ -1152,7 +1209,7 @@ def _s5_respawn_loadout(state: dict, ledger: dict, cursor: int) -> StepSpec | No
     drops = (state.get("resource_sites") or {}).get("gear_drops") or []
     if (drops and not _danger_now(state) and state.get("overworld_mining_hostiles") == []
             and (state.get("health") or 0) > 12):
-        useful = [*(swords if not has_sword else ()), *(("shield",) if not has_shield else ()),
+        useful = [*(_S5_FIELD_SWORDS if not has_sword else ()), *(("shield",) if not has_shield else ()),
                   *(reversed(S3_MINING_PICKAXES) if not has_pick else ()), "furnace", "crafting_table"]
         failures = (ledger.get("counters") or {}).get("method_failures") or {}
         for name in useful:
@@ -1160,9 +1217,14 @@ def _s5_respawn_loadout(state: dict, ledger: dict, cursor: int) -> StepSpec | No
                 pickup = action("pickup_items", {"item": name, "range": 5}, {name: 1}, "收回附近干地上已看到的装备", 12)
                 if not failures.get(late_method_key("S5", pickup, state.get("position"))):
                     return pickup
-    if supply:
-        return supply
     table = _nearby_crafting_table(state)
+    if supply:
+        if (supply.tool == "hunt_animal" and not has_pick
+                and not any(inventory_count(inventory, tool) for tool in ("wooden_pickaxe", "golden_pickaxe"))):
+            bootstrap = _s5_bootstrap_pick_on_dry_land(state, ledger, table)
+            if bootstrap is not None:
+                return bootstrap
+        return supply
     if not has_pick:
         if inventory_count(inventory, "cobblestone") >= 3:
             return early_craft(inventory, "stone_pickaxe", table)
