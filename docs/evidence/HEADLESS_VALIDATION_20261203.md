@@ -7,7 +7,7 @@
 | 影响 | 验收条款 | 当前判定及解除条件 |
 | --- | --- | --- |
 | 最高 | G1 连续 S0–S6 | 阻塞。基线在 S5 结束。`ebc8d3b` 已在保存点确认上岸和制作，但新自然世界在采石后溺死，续回原 S1 后搜木耗尽。解除条件包括同一新自然世界完成七阶段。 |
-| 高 | DeepSeek 实际执行恢复策略 | 未验收。`11144c6` 真实模型的有效输出是挂起，实机补查来自另一次超时后的本地决策。需关联同一真实模型请求与随后游戏动作或补查，并由真实库存或阶段回执证明原目标进展。 |
+| 高 | DeepSeek 实际执行恢复策略 | `fcba5c3` 已凭同一真实模型请求验证走位及续回原 S5，随后实际采棒仍为 0。解除条件还包括真实库存增加或相关阶段验收。 |
 | 高 | Studio 实时证据 | 已实测阶段、下界、轨迹、真实请求以及挂起结果。仍需核对恢复策略经过实际游戏动作后，同一页面如何显示新进展。 |
 | 高 | 导航反复折返和避险 | 固定地图的基础移动与顺路拾取已通过。单目标折返和自然敌情退避需要可复核的同场实机证据。 |
 | 已通过专项 | G2 玩家拒绝、确认接近及续跑 | `6a6c9a2` 在真实聊天中验证拒绝、接近、同任务恢复及新实物。600 秒自然起跑证据来自旧基线，发布候选需保留相同行为。 |
@@ -154,6 +154,12 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 `agent3_20261204_cognition_branch_options_06` 用 `ebc8d3b42c08e8816589fbc91adfeb015d275c48` 在隔离 Paper 真实构建带顶砖走廊。第一次异常只剩一个未走的北端，模型调用账本记 `single_candidate`。本地 `survey_corridor` 的真动作 `e55108c60717` 到达 (271,57,244)，并由原账本验证。后续真实 DeepSeek `fe9e75e507dc` 获 HTTP 200，选择 `suspend_goal`。本地走位与模型挂起分属不同事件，烈焰棒没有增加。
 
 动态门试验 `agent3_20261204_cognition_dynamic_gates_07` 使用同一冻结候选。开始时两扇门实体封闭。在第三次真实受阻回执后，只通过隔离 Paper 一次打开四个门格。真侦察 `d74ce4b2cd3f` 的确证 rev30 仍在开门前，报告目标 0。开门晚于该次侦察约 0.54 秒。已发出的请求 `31cd41ff48f9` 返回 HTTP 200 与 `suspend_goal`，这轮未观察到开门后的新侦察或物资增加。原始记录在 `cognitive-route-live/work/acceptance/` 的两个试验目录，`dynamic_gates.jsonl` 记录门操作与触发回执。相关真实调用计时记录见 [实际 API 基准](../BENCHMARK_RESULTS.md#ebc8d3b-走廊受控复验)。
+
+### fcba5c3 实际模型选择路线并走到目标
+
+`agent3_20261204_cognition_dynamic_pre_scout_08` 使用 `fcba5c325caee7203f56e63867efb2bdd70b71d3`，隔离 Paper 中两扇实体门起初封闭。在两次实际 RAID 失败后，第三次同路尝试尚在进行时按预定条件开门，Paper 真回执四格变为空气。开门回执早于第三次实际失败约 0.085 秒，早于成功的只读侦察派发约 1.27 秒。真实侦察 `9bdf3644a1b5` 在 revision 32 看到两个可走砖廊，候选为 `survey_corridor` → (276,57,247) 和 `survey_side_passage` → (266,57,247)。
+
+真实 OpenCode DeepSeek 请求 `cbc4fd7ed402` 返回 HTTP 200，选择向东的 `survey_corridor`。同一请求和事件键经安全复核后派发 `67b7a8368379 goto`，Bridge 确认从 (271.5,57,247.5) 到 (276.4210,57,247.5016)，终态 revision 37。账本记录 `cognitive_resume_original` 的 `verified=true`，证据范围 `scope=action`。原 S5 之后真派 `c4b5b90978e5` 继续采棒，回执 `partial` 且未得烈焰棒。该轮 71.2 秒、12 个计费动作、2 次升级，最后耗尽恢复尝试。Paper 关闭保存三界，原玩家文件哈希不变。证据在 `cognitive-fcba-live/work/acceptance/agent3_20261204_cognition_dynamic_pre_scout_08/` 和同轮任务账本。 [真实 API 时间](../BENCHMARK_RESULTS.md#fcba5c3-预先开门的真实模型复验)
 
 ## 固定导航与浏览器
 
