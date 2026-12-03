@@ -1650,6 +1650,7 @@ class GoalSupervisor:
             monitor["dispatches"] = max(0, monitor["dispatches"] - 1)
         if not safety and retry_count < MAX_ADMISSION_RETRIES:
             self._hold_fortress_admission(pending, data)
+            self._release_unstarted_fortress_survey(pending, data)
 
         recovery = self.state.setdefault("recovery", {})
         recovery.update(
@@ -1670,6 +1671,7 @@ class GoalSupervisor:
                 "reason": deferral if safety else "stale_observation",
                 "session_id": baseline_session,
                 "revision": baseline_revision,
+                **({"survey_retry_available": True} if pending.get("survey_reservation_released") else {}),
             },
         )
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
@@ -1706,6 +1708,22 @@ class GoalSupervisor:
         self.state["block_reason"] = ""
         self._save()
         return "retry"
+
+    def _release_unstarted_fortress_survey(self, pending: dict, data: dict) -> None:
+        reserved = pending.get("fortress_survey_reservation")
+        admission = data["admission"]
+        if (not reserved or pending.get("receipt_confirmed") is not True
+                or admission.get("source") not in (None, "bridge") or admission["started"] is not False
+                or admission["reason"] != "stale_observation"):
+            return
+        observed = _fresh_terminal_observation(pending, data) or {}
+        if fortress_survey_site(observed) != reserved or not diagnosis_ready(observed, self.state):
+            return
+        surveyed = self.state.get("s5_recovery_survey_sites") or []
+        if reserved in surveyed:
+            surveyed.remove(reserved)
+            surveyed[:0] = pending.get("fortress_survey_trimmed", [])
+            pending["survey_reservation_released"] = True
 
     def _hold_fortress_admission(self, pending: dict, data: dict) -> None:
         tag = pending.get("cognitive_recovery") or {}
@@ -5190,8 +5208,11 @@ class GoalSupervisor:
             monitor["dispatches"] += 1
         if survey_site:
             surveyed = self.state.setdefault("s5_recovery_survey_sites", [])
-            surveyed.append(survey_site)
-            del surveyed[:-32]
+            if survey_site not in surveyed:
+                pending["fortress_survey_reservation"] = survey_site
+                surveyed.append(survey_site)
+                pending["fortress_survey_trimmed"] = surveyed[:-32]
+                del surveyed[:-32]
         if method_key.startswith("s3:wood_after_relocation:"):
             probed = self.state.setdefault("s3_wood_probed_moves", [])
             probed.append(method_key.rsplit(":", 1)[-1])
