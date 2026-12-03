@@ -20,11 +20,15 @@
 
 本机证据目录为 `agent-3/work/acceptance/agent3_20261203_baseline_03/`。任务结束前的核验使用回环 Studio 只读状态和本轮 SQLite，关服后复算完整结果。前两次尝试在准备隔离配置与解释器时退出，未启动 Paper，排除于实机统计。复跑入口见 [scripts/README.md](../../scripts/README.md)。
 
+### S5 敌对生物下的真实撤退失败
+
+22:58:43，角色在 (-296.5, 28.0, 208.6) 遭 1.9 格外的僵尸打击，安全反射打断正在执行的 `safe_descend`。首次反击判断三只敌对生物的合计风险过高，尝试撤退。此后约 19.4 秒，Bridge 的 `local_damage`、`local_hostile_nearby`、`local_low_health` 合计调用 `pathfinder.stop` 53 次。最后一次伤害前，角色水平只离开约 0.4 格。22:59:02，Paper 确认角色死于僵尸。重生后继续原 S5 task 6 并恢复部分装备。出入口可达性仍需结合关闭后区块和回放核对。 [僵尸追击和普通难度攻击机制](https://minecraft.wiki/w/Zombie) · [死亡掉落及回收机制](https://minecraft.wiki/w/Die)
+
 ## 玩家空闲与接管
 
 试验 `idle_proof_v1` 运行 GitHub `develop` 基线 `40b0a69`，使用独立 Paper Java 1.21.1 世界（种子 20261022）、真实机器人和第二个 Mineflayer 玩家。真实时标观察到空闲 600.8 秒后启动 S0。玩家拒绝接管后，S0 task 1 继续运行。玩家确认后，task 1 暂停为 `paused_by_user/player_interaction`。
 
-确认后的实际接近命令 `come_to_player` 因 Bridge revision 已过期，在启动前被拒绝，玩家接管全链路未通过。300 秒到达时，本地避险仍占用执行器，迟至空闲时标 347.7 秒才续回原 S0 task 1。原任务自动续跑已实测，300 秒时不具备恢复执行条件。反复的 `local_hostile_nearby` 停止调用单列为行为缺陷证据，不算导航改善。Paper 正常关服存盘，退出码 0，清理错误为空。
+确认后的实际接近命令 `come_to_player` 因 Bridge revision 已过期，在启动前被拒绝，玩家接管全链路未通过。300 秒到达时，本地避险仍占用执行器，迟至空闲时标 347.7 秒才续回原 S0 task 1。该时点已确认恢复调度。采到的动作计数仍为 1，运行器随即清理，旧任务尚缺续跑后的新动作回执。300 秒时执行器仍在避险。反复的 `local_hostile_nearby` 停止调用单列为行为缺陷证据，不算导航改善。Paper 正常关服存盘，退出码 0，清理错误为空。
 
 本机证据位于 `integration/work/acceptance/idle_v1/` 的 `result.json` 和 `observations.jsonl`。下一轮需在候选版本上用真实玩家确认接管动作有实际回执，再检查同一任务续跑和避险释放。
 
