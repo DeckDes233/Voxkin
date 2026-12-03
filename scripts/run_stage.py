@@ -1405,6 +1405,21 @@ def wait_for_bridge(
     return False
 
 
+def prepare_fault_fixture(args: argparse.Namespace) -> list[dict]:
+    commands = getattr(args, "fixture_command", ())
+    if not commands:
+        return []
+    server = getattr(args, "_isolated_server_process", None)
+    if (not getattr(args, "saved_world_fixture", False) or not getattr(args, "isolated_mode", False)
+            or not getattr(args, "_natural_run_token", None) or server is None or server.poll() is not None):
+        raise SystemExit("故障布置只允许本次运行自有的隔离存档副本")
+    journal = []
+    for command in commands:
+        response = rcon(args.host, args.rcon_port, args.rcon_password, command)
+        journal.append({"command": command, "paper_response": response, "recorded_at": time.time()})
+    return journal
+
+
 def run_once(args: argparse.Namespace, index: int) -> dict:
     ensure_runtime_marker_allows_launch(getattr(args, "_natural_run_token", None))
     ensure_studio(args)
@@ -1451,6 +1466,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
             "detail": bridge_restart_failure_detail(restart_block)
             if restart_block is not None else "桥接未连接",
         }
+    fixture_setup = prepare_fault_fixture(args)
     stages = stages_for(args)
     stage_records = []
     initial_observation = natural_observation(args.studio) if natural else None
@@ -1528,6 +1544,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
         "steps_total": result.get("steps_total"),
         "detail": result.get("detail"),
         "stages": stage_records,
+        **({"fixture_setup": fixture_setup} if fixture_setup else {}),
         **({
             "initial_observation": initial_observation,
             "stages_not_started": list(stages[len(stage_records):]),
@@ -1630,6 +1647,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="仅隔离模式：复制已正常关闭的自然世界，从原阶段任务和剩余预算继续至 S6")
     parser.add_argument("--saved-world-fixture", action="store_true",
                         help="仅隔离模式：复制已正常保存的三界和玩家状态，以新账本执行指定阶段的故障复现")
+    parser.add_argument("--fixture-command", action="append", default=[],
+                        help="仅存档复现：Bridge 就绪后、建新任务前执行一次复制世界的 Paper 布置指令，可重复")
     parser.add_argument("--brain-config", type=Path,
                         help="仅隔离模式：Studio 子进程读取外部私有 YAML 的 llm 和 brain")
     parser.add_argument("--isolate-port", type=int, default=ISOLATED_GAME_PORT)
@@ -1654,6 +1673,11 @@ def main() -> int:
     args = build_parser().parse_args()
     natural_resume = getattr(args, "natural_resume", None)
     saved_world_fixture = getattr(args, "saved_world_fixture", False)
+    commands = getattr(args, "fixture_command", ())
+    if commands and (not saved_world_fixture or len(commands) > 32
+                     or any(not command.strip() or len(command) > 1024
+                            or any(ord(char) < 32 for char in command) for command in commands)):
+        raise SystemExit("故障布置需要存档复现模式，每轮最多 32 条非空的单行指令")
 
     if saved_world_fixture:
         if (args.natural_start or natural_resume is not None

@@ -1343,3 +1343,28 @@ def test_saved_world_fixture_rejects_continuous_natural_acceptance(monkeypatch):
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", lambda _self: args)
     with pytest.raises(SystemExit, match="只能运行单个阶段"):
         run_stage.main()
+
+
+def test_fault_fixture_commands_require_the_runner_owned_isolation(monkeypatch):
+    args = argparse.Namespace(
+        fixture_command=["gamerule doMobSpawning false"], saved_world_fixture=True, isolated_mode=True,
+        host="127.0.0.1", rcon_port=26789, rcon_password="fixture-only",
+    )
+    calls = []
+    monkeypatch.setattr(run_stage, "rcon", lambda *a: calls.append(a) or "changed")
+    with pytest.raises(SystemExit, match="自有的隔离存档副本"):
+        run_stage.prepare_fault_fixture(args)
+    assert calls == []
+    args._natural_run_token = "owned"
+    args._isolated_server_process = argparse.Namespace(poll=lambda: None)
+    assert run_stage.prepare_fault_fixture(args)[0]["paper_response"] == "changed"
+    assert calls == [("127.0.0.1", 26789, "fixture-only", "gamerule doMobSpawning false")]
+
+
+def test_natural_chain_rejects_pre_stage_fault_injection(monkeypatch):
+    args = run_stage.build_parser().parse_args([
+        "--natural-start", "--chain-s0-s6", "--fixture-command", "gamerule doMobSpawning false",
+    ])
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", lambda _self: args)
+    with pytest.raises(SystemExit, match="故障布置需要存档复现模式"):
+        run_stage.main()

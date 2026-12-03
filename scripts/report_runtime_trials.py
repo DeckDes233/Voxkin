@@ -457,6 +457,7 @@ def summarize_stage_runs(kind, report_path, summary):
             "world_start": summary.get("world_start"),
             "budget_mode": summary.get("budget_mode"),
             "run_evidence": evidence or None,
+            "fixture_setup": record.get("fixture_setup"),
             "initial_observation": record.get("initial_observation"),
             "stages_not_started": [stage for stage in planned if stage not in reached],
             "natural_chain_evidence": natural_chain_evidence(summary, record, checkpoints, evidence, planned),
