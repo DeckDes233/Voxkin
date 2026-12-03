@@ -82,13 +82,17 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 同任务后来用 `de8f86db9e09` 再次熔炼并取得制作所需物资，`3e4ded67dad3` 和 `d0e504a83ce1` 分别核验铁镐和盾入包。炉槽及回执的合并证据在 `natural-live-v6/work/acceptance/agent3_20261204_integrated_natural_04/agent3_furnace_read_only_snapshot.json`。
 
-### 3b9839f 同一炉的暂停布景未抓到中断
+### 同一座熔炉的暂停与续跑
 
 `agent3_20261204_furnace_pause_recovery_01` 使用 `3b9839ff1b75886b9794d671fc1101c402a691b5` 和一个新的隔离 Paper 世界。S0、S1 真做出工具后，专项只加入原铁 16 和煤 2。S3 task 3 放置自用熔炉 (3,64,99)，`68e024f78103` 和 `2977818c477f` 分别正常炼得 8 锭、1 锭，随后角色实际收回这座已空熔炉。
 
 观察器在规定窗口内没有同时捕获同炉在途动作、已扣背包原铁和槽内部分成品。未触发正式暂停，`recover_owned` 本轮未得到实机验收。Paper 正常退出 0、保存三界，原种子哈希和工具摘要前后一致。本机证据在 `cognitive-v7-live/work/acceptance/agent3_20261204_furnace_pause_recovery_01/`。
 
 `agent3_20261204_furnace_pause_recovery_02` 使用 `ef611247d23f2137c221aabd959674f2f7a5c156`，用服务器背包取代熔炼中的客户端背包采样。S3 task 3 实际放置同一炉 (0,64,104)，首次观察到自用炉、动作 `ff453d75a9e0` 与当前执行器相符后，辅助工具未读到预期的炉槽文本并停止。未触发任务暂停。Paper 关服保存的同炉 NBT 确认槽 0 原铁 7、槽 2 铁锭 1，证明炉内确有部分成品。Paper 退出 0、保存三界，原种子哈希一致。本机证据在 `furnace-recovery-live-v8/work/acceptance/agent3_20261204_furnace_pause_recovery_02/`。 [Minecraft Java 熔炉槽位](https://minecraft.wiki/w/Block_entity_format#furnace)
+
+`agent3_20261204_furnace_pause_recovery_03` 用同一精确提交重跑，正式通过熔炉中断专项。新隔离世界中的 S0、S1 实际做出工具，随后只加入原铁 16 和煤 2。04:07:59，Paper 逐槽确认原动作 `87a29f9384f2` 正在自放熔炉 (-2,64,99) 中熔炼，槽 0 原铁 7、槽 2 铁锭 1，角色实际背包剩原铁 8、铁锭 0。Studio 正常暂停同一 S3 task 3，Bridge 回执原动作 `cancelled`。04:09:09，任务仍暂停，Paper 同一炉只剩槽 2 的 8 个铁锭。
+
+恢复后，同任务、同一 Bridge 会话的新 `smelt_batch` 动作 `dac95b31eb12` 带 `recover_owned=true`。动作 04:09:11 实际取得同一自用炉的 8 个铁锭，无新增原料或燃料。SQLite 启动和成功事件为 85、87，终态 revision 110 仍持原铁 8、铁锭 8。Paper 于 04:09:18 退出 0 并保存三界，关闭后独立 NBT 读取确认同一炉物品槽全空、角色原铁 8 和铁锭 8。源种子哈希相同。证据在 `furnace-recovery-live-v8/work/acceptance/agent3_20261204_furnace_pause_recovery_03/`，其中 `result.json` 记录真回执。观察器 SHA256 为 `be6c142510c761c89407772dc7f27ff6bb6e48518e47cb2dbf76cd2071c576f7`。结束条件是取回该批成品，S3 阶段仍未完成。
 
 ### db42b54 自然链在地下补桶时结束
 
