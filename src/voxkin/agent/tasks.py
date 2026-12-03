@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import sys
 import time
@@ -11,6 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from voxkin.config import BrainConfig
+
+
+def _cognitive_label(value: object) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_:.@/-]{1,128}", value) else None
 
 
 @dataclass(frozen=True)
@@ -91,7 +96,9 @@ class TaskStore:
                 request_id text primary key, task_id integer not null, layer text not null,
                 fault text not null, event_key text not null, started real not null,
                 outcome text not null, tokens integer, cost_usd real,
-                input_tokens integer, output_tokens integer
+                input_tokens integer, output_tokens integer,
+                provider text, requested_model text, model text, http_status integer,
+                ttft_ms real, elapsed_ms real, candidate_id text
             );
             create index if not exists cognitive_task_calls on cognitive_calls(task_id, fault, started);
             create table if not exists recovery_experiences (
@@ -109,11 +116,15 @@ class TaskStore:
             create table if not exists run_queue_requests (request_id text primary key, task_id integer not null);
             """
         )
-        columns = {row["name"] for row in self._connection.execute("pragma table_info(cognitive_calls)")}
-        for column in ("input_tokens", "output_tokens"):
-            if column not in columns:
-                self._connection.execute(f"alter table cognitive_calls add column {column} integer")
-        self._connection.commit()
+        additions = {"input_tokens": "integer", "output_tokens": "integer", "provider": "text",
+                     "requested_model": "text", "model": "text", "http_status": "integer",
+                     "ttft_ms": "real", "elapsed_ms": "real", "candidate_id": "text"}
+        with self._connection:
+            self._connection.execute("begin immediate")
+            columns = {row["name"] for row in self._connection.execute("pragma table_info(cognitive_calls)")}
+            for column, sql_type in additions.items():
+                if column not in columns:
+                    self._connection.execute(f"alter table cognitive_calls add column {column} {sql_type}")
 
     @contextmanager
     def _cognitive_transaction(self):
@@ -127,8 +138,10 @@ class TaskStore:
         finally:
             self._connection.execute(f"pragma busy_timeout={int(previous)}")
 
-    def admit_cognitive_call(self, task_id: int, request_id: str, layer: str, fault: str, event_key: str, config: BrainConfig) -> str:
+    def admit_cognitive_call(self, task_id: int, request_id: str, layer: str, fault: str, event_key: str,
+                             config: BrainConfig, *, identity: dict | None = None) -> str:
         now = time.time()
+        identity = identity or {}
         # 同一数据库中并发的入口共用调用上限；未知用量不能被当作零成本放行下一次调用。
         with self._cognitive_transaction():
             totals = self.cognitive_usage(task_id)
@@ -148,9 +161,12 @@ class TaskStore:
                     return "circuit_open"
                 if row[1] is not None and now - row[1] < config.interrupt_cooldown_s:
                     return "cooldown"
-            self._connection.execute("insert into cognitive_calls(request_id,task_id,layer,fault,event_key,started,outcome) "
-                                     "values(?,?,?,?,?,?,'started')",
-                                     (request_id, task_id, layer, fault, event_key, now))
+            self._connection.execute(
+                "insert into cognitive_calls(request_id,task_id,layer,fault,event_key,started,outcome,provider,requested_model) "
+                "values(?,?,?,?,?,?,'started',?,?)",
+                (request_id, task_id, layer, fault, event_key, now,
+                 _cognitive_label(identity.get("provider")), _cognitive_label(identity.get("requested_model"))),
+            )
         return "admitted"
 
     def finish_cognitive_call(self, request_id: str, outcome: str, usage: dict) -> None:
@@ -161,10 +177,21 @@ class TaskStore:
         input_tokens, output_tokens = count("prompt_tokens"), count("completion_tokens")
         if tokens is None and input_tokens is not None and output_tokens is not None:
             tokens = input_tokens + output_tokens
+
+        def duration(key):
+            value = usage.get(key)
+            return float(value) if type(value) in (float, int) and 0 <= value <= sys.float_info.max else None
+
         cost = float(cost) if type(cost) in (float, int) and 0 <= cost <= sys.float_info.max else None
+        status = usage.get("http_status")
+        status = status if type(status) is int and 100 <= status <= 599 else None
         with self._cognitive_transaction():
-            self._connection.execute("update cognitive_calls set outcome=?,tokens=?,cost_usd=?,input_tokens=?,output_tokens=? where request_id=?",
-                                     (outcome, tokens, cost, input_tokens, output_tokens, request_id))
+            self._connection.execute(
+                "update cognitive_calls set outcome=?,tokens=?,cost_usd=?,input_tokens=?,output_tokens=?,model=?,"
+                "http_status=?,ttft_ms=?,elapsed_ms=?,candidate_id=? where request_id=?",
+                (outcome, tokens, cost, input_tokens, output_tokens, _cognitive_label(usage.get("model")),
+                 status, duration("ttft_ms"), duration("elapsed_ms"), _cognitive_label(usage.get("candidate_id")), request_id),
+            )
 
     def cognitive_usage(self, task_id: int) -> dict:
         return dict(self._connection.execute(
