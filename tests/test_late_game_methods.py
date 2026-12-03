@@ -639,6 +639,126 @@ def test_s5_respawn_rebuilds_from_current_inventory_keeps_fortress_cursor_and_bu
     assert "s5_rebuilding_field_gear" not in ledger
 
 
+def old_s5_equipment_checkpoint():
+    observed = world(diamond_pickaxe=1, iron_sword=1, shield=1)
+    observed.update(session_id="before-respawn", revision=62)
+    return {
+        "stage": "S5", "method_index": 0, "counters": {"actions": 16, "method_failures": {}},
+        "budget": {"mode": "adaptive", "hard_actions": 384},
+        "action_history": [{"action_id": "46db33442c5b", "tool": "strip_mine", "status": "succeeded",
+                            "receipt_confirmed": True, "session_id": "before-respawn", "revision": 56,
+                            "result_data": {"observation": observed}}],
+    }
+
+
+def test_s5_old_checkpoint_rebuilds_lost_tools_before_hunting_at_safe_dry_daylight():
+    ledger = old_s5_equipment_checkpoint()
+    original = deepcopy(ledger)
+    state = world(string=1)
+    state.update(revision=22, food=17, health=19, time=4000, overworld_mining_hostiles=[],
+                 surface_access={"dry_footing": True, "connected_land": True, "sky_light": 15})
+    step, index = choose_s5_action(state, ledger)
+    assert index is None and step.tool == "mine_collect"
+    assert step.arguments == {"block": "wood_log", "count": 1, "range": 8, "surface_wood": True, "within_reach": True}
+    assert prepare_late_action(step, index, state, ledger) == (step, index)
+    assert ledger == {**original, "s5_rebuilding_field_gear": True}
+
+    ledger["counters"]["method_failures"][late_method_key("S5", step, state["position"])] = 1
+    assert choose_s5_action(state, ledger)[0].tool == "hunt_animal"
+    state["inventory"] = {"oak_log": 1}
+    step, _ = choose_s5_action(state, ledger)
+    assert step.tool == "craft" and step.arguments["item"] == "oak_planks"
+    state["inventory"] = {"crafting_table": 1, "oak_planks": 3, "stick": 2}
+    step, _ = choose_s5_action(state, ledger)
+    assert step.tool == "craft" and step.arguments["item"] == "wooden_pickaxe"
+    state["inventory"] = {"wooden_pickaxe": 1}
+    assert choose_s5_action(state, ledger)[0].tool == "hunt_animal"
+
+
+@pytest.mark.asyncio
+async def test_s5_legacy_checkpoint_local_wood_failure_returns_to_food_through_supervisor(tmp_path):
+    ledger = old_s5_equipment_checkpoint()
+    state = world()
+    state.update(revision=22, time=4000, overworld_mining_hostiles=[],
+                 surface_access={"dry_footing": True, "connected_land": True, "sky_light": 15})
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("补回 S5 装备", "S5", initial_goal_state=ledger)
+    actions = []
+
+    async def dispatch(tool, args, timeout_s, *, action_id, **kwargs):
+        actions.append((tool, args))
+        state["revision"] += 1
+        if tool == "mine_collect":
+            return ActionResult(action_id, False, detail="手边没有可采原木", status="blocked",
+                                data={"reason": "resource_not_found", "observation": dict(state)})
+        return ActionResult(action_id, False, detail="Bridge 断开", status="disconnected")
+
+    try:
+        result = await GoalSupervisor(GOALS["S5"], store, dispatch, lambda: state).run(task.id, resume=True)
+        assert result["status"] == "disconnected"
+        assert [tool for tool, _ in actions] == ["mine_collect", "hunt_animal"]
+        assert actions[0][1]["within_reach"] is True and actions[0][1]["range"] == 8
+        persisted = store.load_goal_state(task.id)
+        assert persisted["s5_rebuilding_field_gear"] is True
+        assert "last_death_at_action" not in persisted and "pending_respawn" not in persisted
+        assert persisted["counters"]["method_failures"]["s5:mine_collect:wood_log"] == 1
+        assert not any(event["kind"] == "player_death" for event in store.events(task.id))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("missing_proof", ["no_receipt", "same_session", "old_revision", "no_shield", "unready",
+                                           "armed", "observed_portal", "portal_material"])
+def test_s5_old_checkpoint_only_adopts_rebuild_with_confirmed_lost_loadout(missing_proof):
+    ledger = old_s5_equipment_checkpoint()
+    state = world()
+    old = ledger["action_history"][0]
+    observed = old["result_data"]["observation"]
+    if missing_proof == "no_receipt":
+        old["receipt_confirmed"] = False
+    elif missing_proof == "same_session":
+        state["session_id"] = old["session_id"]
+    elif missing_proof == "old_revision":
+        observed["revision"] = old["revision"]
+    elif missing_proof == "no_shield":
+        observed["inventory"].pop("shield")
+    elif missing_proof == "unready":
+        state["ready"] = False
+    elif missing_proof == "armed":
+        state["inventory"] = {"stone_sword": 1}
+    elif missing_proof == "observed_portal":
+        state["resource_sites"] = {"nether_portal": {"name": "nether_portal", "x": 0, "y": 64, "z": 1}}
+    elif missing_proof == "portal_material":
+        state["inventory"] = {"obsidian": 10}
+    choose_s5_action(state, ledger)
+    assert "s5_rebuilding_field_gear" not in ledger
+
+
+@pytest.mark.parametrize("priority", ["eat", "low_food", "threat", "night", "handoff", "wet"])
+def test_s5_old_checkpoint_keeps_survival_ahead_of_tool_bootstrap(priority):
+    ledger = old_s5_equipment_checkpoint()
+    state = world()
+    state.update(overworld_mining_hostiles=[], surface_access={"dry_footing": True, "sky_light": 15})
+    if priority == "eat":
+        state.update(food=17, inventory={"cooked_beef": 1})
+    elif priority == "low_food":
+        state["food"] = 12
+    elif priority == "threat":
+        state["overworld_mining_hostiles"] = [{"name": "skeleton", "distance": 6}]
+    elif priority == "night":
+        state["is_day"] = False
+    elif priority == "handoff":
+        state["executor"]["safety_handoff_pending"] = True
+    elif priority == "wet":
+        state["surface_access"]["in_water"] = True
+    step, index = choose_s5_action(state, ledger)
+    assert ledger["s5_rebuilding_field_gear"] is True
+    assert step.tool == ("eat_if_hungry" if priority == "eat" else "hunt_animal")
+    if priority == "night":
+        assert prepare_late_action(step, index, state, ledger) == (None, None)
+
+
 def test_s5_recovers_visible_gear_only_at_a_safe_site_and_reuses_better_tools():
     state = world(porkchop=3, diamond_pickaxe=1, crafting_table=1, oak_planks=6, iron_ingot=1)
     state.update(resource_sites={"gear_drops": ["diamond_sword", "shield"]}, overworld_mining_hostiles=[])
