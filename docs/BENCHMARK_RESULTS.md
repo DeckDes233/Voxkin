@@ -641,3 +641,15 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 | **中位数** | **1155.26** | **981.87** | 相同 4/4 |
 
 这组本机样本首块中位数提前约 173 ms。只覆盖该引擎版本、单句和当前参考音频。原始逐轮时标和 PCM 哈希保存在本机试验目录 `work/tts_dec03_pilot/result.json`。已有部署可在 `tts.parallel_infer` 显式选择 `false`，字段省略时沿用已安装服务的默认值。
+
+### 真实 WebSocket 首块复测
+
+2026-12-04 03:35（北京时间），复用同一本地 GPT-SoVITS、参考音频、`cut5`、批大小 1 和固定随机种子。生产 `ConversationPipeline` 收到固定文本替身的回复，生产 `WebSocketAudioSink` 通过回环 WebSocket 发送 32 kHz PCM。两个模式分别预热一次，交错测量 6 对短回复，包含 2 对双句。客户端核对每个分块的字节数，并以同一 WebSocket 的有序结束标记确认收到整轮。
+
+| 指标中位数 | `parallel_infer: true` | `parallel_infer: false` |
+| --- | ---: | ---: |
+| 合成开始到首 PCM | 846.3 ms | 670.2 ms |
+| 文本提交到回环客户端首 PCM | 847.3 ms | 671.2 ms |
+| 文本提交到回环客户端末 PCM | 1681.2 ms | 1442.7 ms |
+
+6 对整段 PCM 的 SHA-256 全部逐对相同。本机这组样本的回环首块中位数相差 176.1 ms。入口是固定文字，输出时标来自回环客户端，不含 STT、真实 LLM 或声卡首音。原始分块统计和摘要保存于本机 `work/tts_ws_pairs_20261204/result.json`。
