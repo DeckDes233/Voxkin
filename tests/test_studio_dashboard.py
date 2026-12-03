@@ -193,6 +193,42 @@ async def test_studio_dashboard_in_browser(studio):
                 finally:
                     stage_ledger.close()
                 await expect(page.locator("#cognitionModel")).to_contain_text("selected · 未再次调用")
+
+                # 模型答复已作废，同名本地观察另行验收。后续记录还会把作废事件挤出最近列表。
+                stage_ledger = TaskStore(Path("data/tasks.db"))
+                model_request = "model-observe-test"
+                incident = "observation-changed-incident"
+                try:
+                    assert stage_ledger.admit_cognitive_call(task_id, model_request, "L2", "STALE_ADMISSION",
+                                                            incident, BrainConfig(max_calls_per_task=8)) == "admitted"
+                    stage_ledger.finish_cognitive_call(model_request, "completed", {"prompt_tokens": 100, "completion_tokens": 7})
+                    columns = {row["name"] for row in stage_ledger._connection.execute("pragma table_info(cognitive_calls)")}
+                    if "candidate_id" not in columns:
+                        stage_ledger._connection.execute("alter table cognitive_calls add column candidate_id text")
+                    stage_ledger._connection.execute("update cognitive_calls set candidate_id=? where request_id=?",
+                                                     ("observe_here", model_request))
+                    stage_ledger.log_event(task_id, "cognitive_recovery_invalidated", {
+                        "event_key": incident, "request_id": model_request, "reason": "observation_changed",
+                    })
+                    for _ in range(16):
+                        stage_ledger.log_event(task_id, "cognitive_call_skipped", {
+                            "event_key": incident, "reason": "observation_pending",
+                        })
+                    stage_ledger.log_event(task_id, "cognitive_diagnosis_selected", {
+                        "event_key": incident, "request_id": None, "candidate": "observe_here", "source": "local",
+                    })
+                    stage_ledger.log_event(task_id, "cognitive_diagnosis_observed", {
+                        "event_key": incident, "request_id": None, "candidate": "observe_here",
+                        "action_id": "local-observe-test", "status": "succeeded", "verified": True,
+                    })
+                finally:
+                    stage_ledger.close()
+                await expect(page.locator("#cognitionSuggestion")).to_have_text("observe_here · 观察变化，方案作废，未派发")
+                await expect(page.locator("#cognitionOutcome")).to_contain_text("observe_here · 本地选择 · 诊断观察已确认")
+                dashboard = (await (await client.get("/api/run/status?view=dashboard")).json())["dashboard"]["cognitive"]
+                assert all(row["kind"] != "cognitive_recovery_invalidated" for row in dashboard["events"])
+                assert dashboard["latest_request_events"][0]["payload"]["request_id"] == model_request
+
                 await page.locator("#feedFilter").select_option("")
                 await page.locator("#feedSearch").fill("")
                 for index in range(165):
