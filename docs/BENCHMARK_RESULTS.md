@@ -681,6 +681,10 @@ Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次
 
 在 Paper Java 1.21.1 实机试验 `agent3_20261204_s5_fortress_safety_wait_01` 中，OpenCode Go 的 `deepseek-v4.1-flash` 实际请求 `656d02f160e6` 返回 HTTP 200。SQLite `cognitive_calls` 记录首 token 1494.90 ms、总时长 1608.86 ms、输入 909 token、输出 22 token、供应商账本 USD 0。模型选择 `suspend_goal`，账本以此挂起。该请求发生在标记烈焰人已清理、侦察恢复和后续真实采棒失败之后。该轮没有模型派发的物理动作，也没有烈焰棒增加。 [独立实机证据](evidence/HEADLESS_VALIDATION_20261203.md#4a2425a-延迟旧要塞侦察触发真实安全拒绝)
 
+### 0a2f675 双原生出口的真实模型复验
+
+Paper Java 1.21.1 实机试验 `agent3_20261204_cognition_native_exits_13` 只发送一次真实 OpenCode Go `deepseek-v4.1-flash` 请求。`3b6f1e86a3a5` 返回 HTTP 200，SQLite 实测首 token 1765.02 ms、完成响应 1872.23 ms、输入 846 token、输出 26 token，供应商账本 USD 0。模型选择 `survey_corridor` 后，真实 Bridge `2af30429ab35` 在 2.477 秒核验走位成功。原任务另一次实际采棒 `5b17c6e6b4a5` 的真实库存 0→0，恢复证据为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#0a2f675-真实模型再次改道原任务物资为零)
+
 ### 6fbfe6e 两侧原生出口的模型重验
 
 真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
