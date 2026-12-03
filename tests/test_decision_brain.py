@@ -13,6 +13,37 @@ from voxkin.llm.openai_compat import OpenAICompatLLM
 OPTIONS = {"forage": "去已观察的岸边补木", "return": "沿旧路返回营地"}
 
 
+@pytest.mark.asyncio
+async def test_fast_structured_request_is_specific_to_supported_model_and_decision():
+    payloads = []
+    async def chat(request):
+        payloads.append(await request.json())
+        return web.Response(text='data: {"choices":[{"delta":{"content":"{}"}}]}\n\ndata: [DONE]\n\n',
+                            content_type='text/event-stream')
+    app = web.Application()
+    app.router.add_post('/v1/chat/completions', chat)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, '127.0.0.1', 0).start()
+    cfg = LLMConfig(base_url=f'http://127.0.0.1:{runner.addresses[0][1]}/v1', model='deepseek-v4.1-flash', api_key='fixture')
+    llm = OpenAICompatLLM(cfg)
+    try:
+        messages = [{"role": "user", "content": "choose JSON"}]
+        for request in (llm.stream_decision, llm.stream_chat):
+            assert any(d.text == '{}' for d in [d async for d in request(messages)])
+        cfg.model = 'custom-compatible'
+        assert any(d.text == '{}' for d in [d async for d in llm.stream_decision(messages)])
+        assert payloads[0]["thinking"] == {"type": "disabled"}
+        assert payloads[0]["response_format"] == {"type": "json_object"} and payloads[0]["max_tokens"] == 96
+        assert payloads[0]["stream_options"] == {"include_usage": True}
+        for plain in payloads[1:]:
+            assert all(k not in plain for k in ("thinking", "response_format", "stream_options"))
+            assert plain["max_tokens"] == cfg.max_tokens
+    finally:
+        await llm.close()
+        await runner.cleanup()
+
+
 class DelayedLLM:
     def __init__(self, reply=None):
         self.reply = reply or (lambda token: json.dumps({"decision_id": token, "candidate_id": "forage"}))

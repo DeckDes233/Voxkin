@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Vec3 } from 'vec3';
 
 import { createSkillInvoker } from '../skill_invoker.js';
 import { skills as combatSkills } from '../skills/combat.js';
-import { isDragonPerched, isEndDimension, skills } from '../skills/end.js';
+import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEndDimension, skills } from '../skills/end.js';
 
 function makePosition(x = 0, y = 64, z = 0) {
   return {
@@ -140,7 +141,8 @@ test('fight_dragon rejects a custom dimension whose identifier merely contains e
   );
 });
 
-test('activate_end_portal reports success after the server activates all frames and changes dimension', async () => {
+for (const mode of ['visible', 'saved_s6', 'other_goal']) {
+test(`activate_end_portal verifies actual frames and dimension with ${mode}`, async () => {
   const frameOffsets = [
     [-1, -2], [0, -2], [1, -2],
     [-2, -1], [-2, 0], [-2, 1],
@@ -153,9 +155,10 @@ test('activate_end_portal reports success after the server activates all frames 
     _properties: { eye: false },
   }));
   const portal = { name: 'end_portal', position: makeBlockPosition(0, 63, 0) };
-  const botPosition = makePosition();
+  const botPosition = new Vec3(0,64,0);
   let eyes = 12;
   let portalGenerated = false;
+  let approached = null;
   const bot = {
     game: { dimension: 'minecraft:overworld' },
     entity: { position: botPosition, yaw: 0 },
@@ -172,7 +175,7 @@ test('activate_end_portal reports success after the server activates all frames 
       eyes -= 1;
       portalGenerated = frames.every((entry) => entry._properties.eye);
     },
-    canSeeBlock: () => true,
+    canSeeBlock: (block) => mode === 'visible' || block === portal || frames.indexOf(block) < 3 || block === approached,
     blockAt(position) {
       return frames.find((frame) =>
         frame.position.x === position.x &&
@@ -192,12 +195,15 @@ test('activate_end_portal reports success after the server activates all frames 
   };
   const ctx = {
     bot,
+    goalId: mode === 'saved_s6' ? 'stage:s6' : 'player',
     interrupted: false,
     countItem(name) {
       return name === 'ender_eye' ? eyes : 0;
     },
     async sleep() {},
-    async travelTo() {},
+    async travelTo(x,y,z) {
+      approached = frames.find(frame => frame.position.x === x && frame.position.y === y && frame.position.z === z);
+    },
     async walkOnce() {
       bot.game.dimension = 'minecraft:the_end';
     },
@@ -206,9 +212,17 @@ test('activate_end_portal reports success after the server activates all frames 
   let result;
   await withFakeClock(async ({ sleep }) => {
     ctx.sleep = sleep;
-    result = await skills.activate_end_portal.handler({ radius: 8, timeout_s: 20 }, ctx);
+    const args = { radius: 8, timeout_s: 20 };
+    if (mode !== 'visible') args.observed_frames = frames.map(({position:{x,y,z}}) => ({x,y,z}));
+    result = await skills.activate_end_portal.handler(args, ctx);
   });
 
+  if (mode === 'other_goal') {
+    assert.equal(eyes, 12);
+    assert.equal(result.status, 'partial');
+    assert.equal(result.data.frames.length, 3);
+    return;
+  }
   assert.equal(eyes, 0);
   assert.equal(frames.filter((frame) => frame._properties.eye).length, 12);
   assert.equal(portalGenerated, true);
@@ -216,6 +230,7 @@ test('activate_end_portal reports success after the server activates all frames 
   assert.equal(result.status, 'succeeded');
   assert.match(result.detail, /进入末地/);
 });
+}
 
 test('return_home succeeds only after the return portal reaches the overworld', async () => {
   const { bot, ctx } = makeContext({ portal: true });
@@ -227,6 +242,49 @@ test('return_home succeeds only after the return portal reaches the overworld', 
 
   assert.equal(result.status, 'succeeded');
   assert.match(result.detail, /回到主世界/);
+});
+
+test('return_home waits for the observed exit to generate after dragon death', async () => {
+  const {blocks, bot, ctx, dragonEntity} = makeContext();
+  dragonEntity.health = 0;
+  ctx.walkOnce = async () => {
+    assert.equal(blocks.length, 1);
+    bot.game.dimension = 'minecraft:overworld';
+  };
+  await withFakeClock(async ({sleep}) => {
+    let elapsed = 0;
+    ctx.sleep = async ms => {
+      elapsed += ms;
+      if (elapsed >= 10000 && !blocks.length) blocks.push({name: 'end_portal', position: makePosition(1, 63, 0)});
+      await sleep(ms);
+    };
+    const result = await skills.return_home.handler({timeout_s: 30}, ctx);
+    assert.equal(result.status, 'succeeded');
+    assert.match(result.detail, /回到主世界/);
+  });
+});
+
+test('return_home walks to dry bedrock beside the portal and crosses from above', async () => {
+  const {blocks, bot, ctx} = makeContext({dragon: false, portal: true});
+  blocks[0].position = new Vec3(1, 63, 0);
+  bot.entity.position = new Vec3(2.5, 63, -1.5);
+  bot.world = {raycast: () => null};
+  bot.pathfinder = {movements: {}};
+  bot.blockAt = position => {
+    if (position.y === 63 && position.x === 1 && position.z === 0) return {name: 'end_portal', boundingBox: 'empty'};
+    if (position.y === 63 && position.x === 2 && position.z === 0) return {name: 'bedrock', boundingBox: 'block'};
+    return {name: 'air', boundingBox: 'empty'};
+  };
+  ctx.travelTo = async () => assert.fail('不能把门块作为普通寻路终点');
+  ctx.walkOnce = async (x, y, z, radius) => {
+    assert.deepEqual([x, y, z, radius], [2, 64, 0, 0]);
+    bot.entity.position = new Vec3(2.5, 64, 0.5);
+  };
+  bot.lookAt = async () => {};
+  bot.setControlState = (control, enabled) => {
+    if (control === 'forward' && enabled) bot.game.dimension = 'minecraft:overworld';
+  };
+  assert.equal((await skills.return_home.handler({}, ctx)).status, 'succeeded');
 });
 
 test('return_home rejects a portal transition to the wrong dimension', async () => {
@@ -310,7 +368,7 @@ test('throw_eye reports an estimate as partial until stronghold frames are found
     assert.equal(result.status, 'partial');
     assert.match(result.detail, /两次投掷推算要塞大约在/);
     assert.match(result.detail, /已到达要塞估算点/);
-    assert.deepEqual(destinations.at(-1), { x: 0, y: 64, z: 96 });
+    assert.deepEqual(destinations.at(-1), { x: 0, y: 64, z: 200 });
   });
 });
 
@@ -356,6 +414,69 @@ test('throw_eye does not claim it reached the estimate when travel made no progr
     assert.equal(result.status, 'partial');
     assert.match(result.detail, /无法到达要塞估算点/);
     assert.doesNotMatch(result.detail, /已到达要塞估算点/);
+  });
+});
+
+test('S6 saves the first bearing instead of spending more eyes at the same location', async () => {
+  let uses = 0;
+  const bot = {
+    game: {dimension: 'minecraft:overworld'}, entity: {position: makePosition(), yaw: 0}, entities: {},
+    inventory: {items: () => [{name: 'ender_eye'}]},
+    async equip() {}, async look() {}, async activateItem() {
+      uses++;
+      bot.entities[uses] = {id: uses, name: 'eye_of_ender', position: makePosition(0, 72, 12)};
+    },
+    findBlocks: () => [], blockAt: () => null,
+  };
+  await withFakeClock(async ({sleep}) => {
+    const moves = [];
+    const ctx = {bot, sleep, countItem: () => 24 - uses, async walkOnce(x, y, z) {
+      moves.push({x, y, z});
+      return 'unreachable';
+    }};
+    const args = {count: 12, advance: 200, timeout_s: 20};
+    const first = await skills.throw_eye.handler(args, ctx);
+    const saved = first.data.stronghold_search;
+    assert.equal(saved.phase, 'bearing');
+    assert.equal(saved.eye_accounting.throws_completed, 1);
+    assert.equal(saved.eye_accounting.inventory_after, 23);
+    assert.equal(uses, 1);
+    assert.deepEqual(moves.splice(0), [{x: 0, y: 64, z: 200}]);
+    const resumed = await skills.throw_eye.handler({...args, resume_search: {...saved, search_id: 'first'}}, ctx);
+    assert.equal(resumed.data.stronghold_search.phase, 'blocked');
+    assert.equal(uses, 1);
+    assert.deepEqual(moves.map(p => [p.x, p.z]), [[0, 32], [-16, 16], [16, 16]]);
+  });
+});
+
+test('S6 brackets a reversed eye direction instead of walking a fixed stride back and forth', async () => {
+  let uses = 0;
+  const bot = {
+    game: {dimension: 'minecraft:overworld'}, entity: {position: makePosition(), yaw: 0}, entities: {},
+    inventory: {items: () => [{name: 'ender_eye'}]},
+    async equip() {}, async look() {}, async activateItem() {
+      const {x, y, z} = bot.entity.position;
+      uses++;
+      bot.entities[uses] = {id: uses, name: 'eye_of_ender', position: makePosition(x, y + 8, z + 12 * Math.sign(150 - z))};
+    },
+    findBlocks: () => [], blockAt: () => null,
+  };
+  await withFakeClock(async ({sleep}) => {
+    const stops = [];
+    const args = {count: 3, advance: 200, timeout_s: 20};
+    const ctx = {bot, sleep, async walkOnce(x, y, z) {
+      bot.entity.position = makePosition(x, y, z);
+      stops.push(z);
+      if (stops.length === 2) await sleep(12000);
+      return 'reached';
+    }};
+    const first = await skills.throw_eye.handler(args, ctx);
+    const saved = first.data.stronghold_search;
+    assert.equal(saved.phase, 'bearing');
+    assert.equal(saved.eye_accounting.throws_completed, 2);
+    assert.deepEqual(saved.evidence.prior_bearings, [{x: 0, z: 0, dx: 0, dz: 1}]);
+    await skills.throw_eye.handler({...args, resume_search: {...saved, search_id: 'first'}}, ctx);
+    assert.deepEqual(stops, [200, 100, 150]);
   });
 });
 
@@ -448,6 +569,48 @@ test('an injured fighter without arrows recovers before attacking a perched drag
   assert.deepEqual(actions, ['retreat', 'attack']);
 });
 
+test('Java 1.21.1 melee attacks the reachable perched head from outside the body', async () => {
+  const { bot, ctx, dragonEntity } = makeContext();
+  bot.version = '1.21.1';
+  bot.registry = { entitiesByName: { ender_dragon: { metadataKeys: ['phase'] } } };
+  bot.entity.position = new Vec3(8.5, 62, 0);
+  bot.blockAt = p => p.y === 61 ? {name: 'end_stone'} : {name: 'air'};
+  dragonEntity.position = new Vec3(0, 64, 0);
+  dragonEntity.metadata = [6];
+  dragonEntity.yaw = Math.PI / 2;
+  ctx.equipWeapon = async () => {};
+  bot.lookAt = async point => assert.ok(point.distanceTo(new Vec3(6.5, 63.5, 0)) < 0.01);
+  bot.attack = target => {
+    assert.equal(target.id, dragonEntity.id + 1);
+    dragonEntity.health = 0;
+  };
+  assert.equal((await skills.fight_dragon.handler({ timeout_s: 30 }, ctx)).status, 'succeeded');
+});
+
+test('a high perched head is attacked only after the bot actually jumps into range', async () => {
+  const { bot, ctx, dragonEntity } = makeContext();
+  bot.version = '1.21.1';
+  bot.registry = { entitiesByName: { ender_dragon: { metadataKeys: ['phase'] } } };
+  bot.entity.position = new Vec3(8.5, 61, 0);
+  bot.entity.onGround = true;
+  bot.blockAt = p => p.y === 60 ? {name: 'end_stone', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+  dragonEntity.position = new Vec3(0, 66, 0);
+  dragonEntity.metadata = [6];
+  dragonEntity.yaw = Math.PI / 2;
+  ctx.equipWeapon = async () => {};
+  bot.lookAt = async () => {};
+  const controls = [];
+  bot.setControlState = (control, active) => controls.push([control, active]);
+  ctx.sleep = async () => { if (controls[0]?.[1]) bot.entity.position.y = 62; };
+  bot.attack = target => {
+    assert.equal(bot.entity.position.y, 62);
+    assert.equal(target.id, dragonEntity.id + 1);
+    dragonEntity.health = 0;
+  };
+  assert.equal((await skills.fight_dragon.handler({ timeout_s: 30 }, ctx)).status, 'succeeded');
+  assert.deepEqual(controls, [['jump', true], ['jump', false]]);
+});
+
 test('a wounded fighter without arrows does not return to the podium during flight', async () => {
   const { bot, ctx, dragonEntity } = makeContext();
   bot.health = 12;
@@ -510,6 +673,45 @@ test('fight_dragon reports a structured kill event when dragon health reaches ze
     events: ['ender_dragon_killed'],
     evidence: 'dragon_health_zero',
   });
+});
+
+test('fight_dragon evades a nearby breath cloud when the dragon flies out of range', async () => {
+  const {bot, ctx, dragonEntity} = makeContext();
+  const original = dragonEntity.position;
+  const cloud = {id: 81, name: 'area_effect_cloud', position: bot.entity.position.offset(2, 0, 0)};
+  ctx.manageDragonCombatHazards = () => {
+    dragonEntity.position = new Vec3(original.x + 100, original.y, original.z);
+    bot.entities[cloud.id] = cloud;
+  };
+  let avoided = false;
+  ctx.evadeDragon = async threat => {
+    assert.equal(threat, cloud);
+    avoided = true;
+    delete bot.entities[cloud.id];
+    dragonEntity.position = original;
+    dragonEntity.health = 0;
+  };
+  await withFakeClock(async ({sleep}) => {
+    ctx.sleep = sleep;
+    const result = await skills.fight_dragon.handler({timeout_s: 30}, ctx);
+    assert.equal(result.status, 'succeeded');
+  });
+  assert.equal(avoided, true);
+});
+
+test('dragon breath checks the observed cloud radius and the fireball trajectory', () => {
+  const feet = new Vec3(0, 62, 0);
+  const cloud = {position: new Vec3(7, 62, 0), metadata: [3]};
+  const bot = {registry: {entitiesByName: {area_effect_cloud: {metadataKeys: ['radius']}}}};
+  assert.equal(dragonCloudThreatens(cloud, feet, bot), false);
+  cloud.metadata[0] = 7;
+  assert.equal(dragonCloudThreatens(cloud, feet, bot), true);
+  cloud.position.y = 66;
+  assert.equal(dragonCloudThreatens(cloud, feet, bot), false);
+  const projectile = {position: new Vec3(10, 63, 0), velocity: new Vec3(0.7, 0, 0)};
+  assert.equal(dragonProjectileThreatens(projectile, feet), false);
+  projectile.velocity.x = -0.7;
+  assert.equal(dragonProjectileThreatens(projectile, feet), true);
 });
 
 test('fight_dragon refuses to approach crystals without a ranged weapon', async () => {
@@ -979,6 +1181,46 @@ test('throw_eye invalidates the previous frame scan when safe_descend fails afte
   assert.deepEqual(search.scan.frames, []);
   assert.equal(search.resume_allowed, false);
   assert.equal(search.search_id, 's6-search-test');
+});
+
+test('a stationary wet shaft is bypassed only through observed dry ground and keeps the eye ledger', async () => {
+  const bot = {
+    game: {dimension: 'minecraft:overworld'}, entity: {position: new Vec3(10.5, 64, 20.5), onGround: true},
+    health: 20, entities: {}, pathfinder: {movements: {}}, findBlocks: () => [],
+    blockAt(p) {
+      if (p.z !== 20 || p.x < 10 || p.x > 14) return null;
+      if (p.x === 10 && p.y === 62) return {name: 'water', boundingBox: 'empty'};
+      if (p.y <= 63) return {name: 'stone', boundingBox: 'block'};
+      return {name: 'air', boundingBox: 'empty'};
+    },
+  };
+  // 竖井入口侧墙可确认，角色可走的地面仍只有这一条。
+  const corridor = bot.blockAt.bind(bot);
+  bot.blockAt = p => corridor(p) || (p.y <= 63 ? {name: 'stone', boundingBox: 'block'} : null);
+  let descents = 0;
+  const walked = [];
+  const ctx = {
+    bot, findHostile: () => null,
+    async runSkill() { descents++; throw new Error('下方竖井连通水层 (10, 62, 20)，保留隔水方块，需换位下探'); },
+    async walkOnce(x, y, z) {
+      assert.equal(bot.pathfinder.movements.canDig, false);
+      walked.push({x, y, z});
+      bot.entity.position = new Vec3(x + 0.5, y, z + 0.5);
+      return 'reached';
+    },
+  };
+  const original = makeStrongholdSearch();
+  const result = await skills.throw_eye.handler({resume_search: original}, ctx);
+  const search = result.data.stronghold_search;
+  assert.equal(search.phase, 'descend');
+  assert.equal(search.descent.layers_completed, original.descent.layers_completed);
+  assert.equal(search.eye_accounting, original.eye_accounting);
+  assert.deepEqual(search.descent.shaft_detours, [{x: 10, y: 64, z: 20}]);
+  assert.equal(search.position.x, 13.5);
+  assert.equal(search.position.y, 64);
+  assert.equal(search.scan.fresh, true);
+  assert.equal(descents, 1);
+  assert.deepEqual(walked, [{x: 13, y: 64, z: 20}]);
 });
 
 test('throw_eye continuation caps each segment at eight layers', async () => {

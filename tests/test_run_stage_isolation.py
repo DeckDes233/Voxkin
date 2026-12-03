@@ -125,6 +125,142 @@ def test_prepare_isolated_copies_server_and_sanitizes_runtime(tmp_path, monkeypa
     assert args.studio == "http://127.0.0.1:8766"
 
 
+def test_natural_start_copies_only_paper_assets_and_inherits_actual_world_seed(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    monkeypatch.setattr(run_stage, "port_open", lambda *_args, **_kwargs: False)
+    source = make_server(tmp_path / "source")
+    settings = (source / "server.properties").read_text(encoding="utf-8")
+    settings += "level-name=current\nlevel-seed=old-property\ngamemode=creative\nenable-command-block=true\n"
+    (source / "server.properties").write_text(settings, encoding="utf-8")
+    for name in ("current", "world_nether", "world_the_end", "plugins", ".voxkin-studio", "libraries"):
+        (source / name).mkdir()
+        (source / name / "old.dat").write_bytes(b"old")
+    (source / "current/level.dat").write_bytes(b"NBT fixture")
+    config = tmp_path / "config/voxkin.yaml"
+    config.parent.mkdir()
+    config.write_text("tts:\n  engine: gpt_sovits\n  manage_service: true\n", encoding="utf-8")
+
+    def read_seed(command, **_):
+        assert command[-1] == str(source / "current/level.dat")
+        return argparse.Namespace(stdout="-801234567890")
+
+    monkeypatch.setattr(run_stage.subprocess, "run", read_seed)
+    args = run_stage.build_parser().parse_args(["--natural-start", "--isolate-from", str(source),
+                                               "--isolate-target", "work/mc/fresh"])
+    run_stage.prepare_isolated(args)
+    target = Path(args.server_dir)
+    assert args.natural_seed == "-801234567890"
+    assert (target / "libraries/old.dat").exists()
+    for name in ("current", "world", "world_nether", "world_the_end", "plugins", ".voxkin-studio/old.dat"):
+        assert not (target / name).exists()
+    copied = (target / "server.properties").read_text(encoding="utf-8")
+    assert "level-seed=-801234567890\n" in copied
+    assert "gamemode=survival\n" in copied
+    assert "difficulty=normal\n" in copied
+    assert "enable-command-block=false\n" in copied
+    studio_config = (target / ".voxkin-studio/voxkin.yaml").read_text(encoding="utf-8")
+    assert "engine: silent\n" in studio_config and "manage_service: false\n" in studio_config
+    assert (source / "server.properties").read_text(encoding="utf-8") == settings
+    assert (source / ".voxkin-studio/old.dat").read_bytes() == b"old"
+
+
+def test_private_brain_config_is_loaded_from_environment_only_in_child(tmp_path, monkeypatch):
+    config = tmp_path / "isolated.yaml"
+    config.write_text("llm:\n  api_key_env: UNEXPECTED_LLM_KEY\nserver:\n  port: 19234\n"
+                      "tts:\n  engine: silent\n", encoding="utf-8")
+    monkeypatch.setenv("UNEXPECTED_LLM_KEY", "not-available-to-isolated")
+    monkeypatch.delenv("VOXKIN_ISOLATED_BRAIN_CONFIG", raising=False)
+    assert not run_stage.read_isolated_studio_config(config).llm.resolve_api_key()
+
+    private = tmp_path / "private.yaml"
+    private.write_text("llm:\n  api_key: fixture-only\n  model: test-model\n"
+                       "brain:\n  timeout_s: 3\nserver:\n  port: 9999\n", encoding="utf-8")
+    opt_in = run_stage.isolated_studio_environment({}, private)
+    monkeypatch.setenv("VOXKIN_ISOLATED_BRAIN_CONFIG", opt_in["VOXKIN_ISOLATED_BRAIN_CONFIG"])
+    loaded = run_stage.read_isolated_studio_config(config)
+    assert loaded.llm.resolve_api_key() == "fixture-only"
+    assert loaded.llm.model == "test-model"
+    assert loaded.brain.timeout_s == 3
+    assert loaded.server.port == 19234 and loaded.tts.engine == "silent"
+    command = run_stage.studio_launch_command(Path("python"), config)
+    assert "fixture-only" not in str(command) and str(private) not in command
+    assert "fixture-only" not in config.read_text(encoding="utf-8")
+
+
+def test_natural_run_does_not_reset_or_inject_server_rules(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    for name in ("ensure_studio", "ensure_bridge", "stop_server", "start_server"):
+        monkeypatch.setattr(run_stage, name, lambda *_args: None)
+    monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_args, **_kwargs: False)
+    for name in ("reset_world", "apply_world_rules", "rcon"):
+        monkeypatch.setattr(run_stage, name, lambda *_args, **_kwargs: pytest.fail("注入了自然模式禁用的动作"))
+    args = argparse.Namespace(natural_start=True, studio="http://127.0.0.1:19234",
+                              stage="S0", difficulty="normal", runs=1)
+    assert run_stage.run_once(args, 1)["status"] == "bridge_unavailable"
+
+
+@pytest.mark.parametrize("flag", ["cleanup_pending", "runtime_blocked", "runtime_active"])
+def test_runner_marker_blocks_live_start(tmp_path, monkeypatch, flag):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    marker = tmp_path / "work/refactor_validation_20261027/active_progress.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({flag: True}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="progress marker"):
+        run_stage.ensure_runtime_marker_allows_launch()
+
+
+def test_natural_claim_shares_launch_lock_and_preserves_other_marker_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    old = {"runtime_active": False, "cleanup_pending": False, "paused_trial": {"status": "waiting"}}
+    run_stage.write_runtime_marker(old)
+    args = run_stage.build_parser().parse_args(["--natural-start", "--isolate-target", "work/mc/fresh"])
+    with run_stage.natural_launch_claim(args):
+        recorded = run_stage.read_runtime_marker()
+        assert recorded[run_stage.NATURAL_CLAIM]["pid"] == os.getpid()
+        assert recorded[run_stage.NATURAL_CLAIM]["ports"]["game"] == 25666
+        run_stage.ensure_runtime_marker_allows_launch(args._natural_run_token)
+        with pytest.raises(SystemExit, match="认领"):
+            run_stage.ensure_runtime_marker_allows_launch()
+        with pytest.raises(SystemExit, match="启动命令"):
+            with run_stage.natural_launch_claim(args):
+                pytest.fail("启动锁可被第二次认领")
+        recorded["another_trial"] = {"result": "saved"}
+        run_stage.write_runtime_marker(recorded)
+    assert run_stage.read_runtime_marker() == {**old, "another_trial": {"result": "saved"}}
+
+
+def test_natural_claim_retains_marker_when_cleanup_or_ports_are_unconfirmed(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    args = run_stage.build_parser().parse_args(["--natural-start", "--isolate-target", "work/mc/fresh"])
+    with run_stage.natural_launch_claim(args):
+        args._cleanup_errors = [{"resource": "Paper server"}]
+    assert run_stage.NATURAL_CLAIM in run_stage.read_runtime_marker()
+    with pytest.raises(SystemExit, match="已有自然生存运行认领"):
+        with run_stage.natural_launch_claim(args):
+            pytest.fail("异常后遗留认领不能自动回收")
+
+    run_stage.write_runtime_marker({})
+    args._cleanup_errors = []
+    args.isolated_mode = True
+    monkeypatch.setattr(run_stage, "port_open", lambda *_args, **_kwargs: True)
+    with pytest.raises(SystemExit, match="端口在监听"):
+        with run_stage.natural_launch_claim(args):
+            pass
+    assert run_stage.NATURAL_CLAIM in run_stage.read_runtime_marker()
+
+
+def test_natural_stage_timeout_defaults_to_goal_wall_clock_and_honors_short_diagnostic():
+    args = run_stage.build_parser().parse_args(["--natural-start", "--chain-s0-s6"])
+    run_stage.configure_isolated_run(args)
+    assert run_stage.stage_outer_timeout(args, "S2") == 1800 + run_stage.STAGE_FINISH_GRACE_S
+    assert run_stage.stage_outer_timeout(args, "S5") == 14400 + run_stage.STAGE_FINISH_GRACE_S
+    args.budget_mode = "adaptive"
+    assert run_stage.stage_outer_timeout(args, "S2") == 21600 + run_stage.STAGE_FINISH_GRACE_S
+    args.stage_timeout = 12
+    run_stage.configure_isolated_run(args)
+    assert run_stage.stage_outer_timeout(args, "S5") == 12
+
+
 def test_chain_survival_uses_ordered_stages():
     assert run_stage.stages_for(argparse.Namespace(stage="S2", chain_survival=True)) == (
         "S0", "S1", "S2", "M3_SHELTER", "M3_SLEEP", "M3_SLEEP", "M3_SLEEP", "M3_EXIT"
@@ -307,6 +443,15 @@ def test_goal_budget_deadline_is_respected_but_done_wins(monkeypatch):
     assert result["ok"] is True
     assert final is completed
     assert history == []
+
+
+def test_runner_defers_adaptive_window_to_supervisor():
+    parser = run_stage.build_parser()
+    assert parser.parse_args([]).budget_mode == "acceptance"
+    assert parser.parse_args(["--budget-mode", "adaptive"]).budget_mode == "adaptive"
+    reviewing = goal_status("recovering", used=24, limit=24, deadline_at=1.0)
+    reviewing["action_budget"]["mode"] = "adaptive"
+    assert run_stage.goal_budget_exhausted(reviewing, now=2.0) == (False, "")
 
 
 class FakeProcess:
@@ -858,6 +1003,7 @@ def test_wait_for_bridge_waits_for_authoritative_state_ready(monkeypatch):
 def test_run_once_times_out_without_starting_stage_when_state_never_ready(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
     clock = {"now": 0.0}
     bridge_polls = []
     http_calls = []
@@ -928,6 +1074,141 @@ def _make_continuation_source(path: Path) -> Path:
     return source
 
 
+@pytest.fixture
+def natural_resume(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    monkeypatch.setattr(run_stage, "port_open", lambda *_a, **_kw: False)
+    source = _make_continuation_source(tmp_path / "work/mc/source")
+    with (source / "server.properties").open("a", encoding="utf-8") as stream:
+        stream.write("level-name=world\ngamemode=survival\ndifficulty=normal\nenable-command-block=false\n")
+    for name in ("world_nether", "world_the_end", "world/playerdata", "logs"):
+        (source / name).mkdir()
+    for name in ("world_nether/level.dat", "world_the_end/level.dat", "world/playerdata/player.dat"):
+        (source / name).write_bytes(b"saved data")
+    (source / "logs/latest.log").write_text(
+        "[Server thread/INFO]: Done (2s)!\n[Server thread/INFO]: Stopping server\n"
+        + "".join(f"[Server thread/INFO]: ThreadedAnvilChunkStorage ({name}): All chunks are saved\n"
+                  for name in ("world", "DIM-1", "DIM1")), encoding="utf-8")
+    db = source / ".voxkin-studio/data/tasks.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE tasks SET stage='S5'")
+        connection.execute("UPDATE goal_states SET payload=?", (json.dumps({
+            "goal_id": "stage:s5", "status": "paused_by_user", "paused_at": 1000,
+            "deadline_at": 1001, "budget": {"mode": "adaptive"}, "autonomy": {"hard_deadline_at": 1300},
+            "counters": {"actions": 4}, "pending_action": {"action_id": "unknown"},
+        }),))
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/voxkin.yaml").write_text("server: {}\n", encoding="utf-8")
+    (source / ".voxkin-studio/private.yaml").write_text("private placeholder", encoding="utf-8")
+    args = run_stage.build_parser().parse_args(["--natural-resume", "4", "--isolate-from", str(source),
+                                               "--isolate-target", "work/mc/resumed"])
+    return source, db, args
+
+
+def test_natural_resume_copies_exact_ledger_and_reaches_s6_without_world_changes(natural_resume, monkeypatch):
+    source, _, args = natural_resume
+    args.output = source.parent / "stage_summary.json"
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", lambda _self: args)
+    monkeypatch.setattr(run_stage, "node_version", lambda _node: "test")
+    for name in ("ensure_studio", "ensure_bridge", "stop_server", "start_server"):
+        monkeypatch.setattr(run_stage, name, lambda *_a: None)
+    for name in ("reset_world", "apply_world_rules", "rcon"):
+        monkeypatch.setattr(run_stage, name, lambda *_a, **_k: pytest.fail("不得注入世界动作"))
+    calls = []
+    monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_a, **_k: True)
+    monkeypatch.setattr(run_stage, "http_json", lambda url, payload, **_k: calls.append((url.rsplit("/", 1)[-1], payload)))
+    monkeypatch.setattr(run_stage, "wait_for_stage_result", lambda *_a: (
+        {"ok": True}, [], {"stage_complete": True, "task_id": 3 + len(calls)}))
+    assert run_stage.main() == 0
+    summary = json.loads(args.output.read_text(encoding="utf-8"))
+    assert summary["budget_mode"] == "adaptive"
+    assert summary["continuation"]["source_unchanged"]
+    assert summary["continuation"]["resumed_task_id"] == 4
+    stages = summary["records"][0]["stages"]
+    assert [record["task_id"] for record in stages] == [4, 5]
+    assert stages[0]["outer_timeout_s"] == 300 + run_stage.STAGE_FINISH_GRACE_S
+    assert Path(summary["task_database"]).name == "tasks.db"
+    assert run_stage.NATURAL_CLAIM not in run_stage.read_runtime_marker()
+    target = Path(args.server_dir)
+    assert run_stage.continuation_manifest(target, 4, natural=True) == args._source_continuation_manifest
+    assert not (target / ".voxkin-studio/private.yaml").exists()
+    assert not (target / "logs/latest.log").exists()
+    assert calls == [("resume", {"task_id": 4}), ("start", {"stage": "S6", "budget_mode": "adaptive"})]
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    ("detached", "同目录"), ("running", "仍在监听"), ("unclean", "正常关服"),
+    ("wal", "检查点"), ("expired", "剩余预算"), ("blocked", "状态不允许"),
+    ("dispatch_limit", "剩余预算"),
+])
+def test_natural_resume_refuses_invalid_sources(natural_resume, monkeypatch, failure, message):
+    import sqlite3
+
+    source, db, args = natural_resume
+    if failure == "detached":
+        db.rename(source.parent / "external.db")
+    elif failure == "running":
+        monkeypatch.setattr(run_stage, "port_open", lambda *_a, **_kw: True)
+    elif failure == "unclean":
+        log = source / "logs/latest.log"
+        log.write_text(log.read_text(encoding="utf-8") + "[Server thread/INFO]: Done (2s)!\n", encoding="utf-8")
+    elif failure == "wal":
+        db.with_suffix(".db-wal").touch()
+    else:
+        with sqlite3.connect(db) as connection:
+            payload = json.loads(connection.execute("SELECT payload FROM goal_states").fetchone()[0])
+            if failure == "expired":
+                payload["autonomy"]["hard_deadline_at"] = 1000
+            elif failure == "dispatch_limit":
+                payload["autonomy"]["dispatches"] = 384
+            else:
+                payload["status"] = "blocked"
+            connection.execute("UPDATE goal_states SET payload=?", (json.dumps(payload),))
+    with pytest.raises(SystemExit, match=message):
+        run_stage.validate_natural_resume_source(args)
+
+
+def test_natural_resume_preserves_a_suspended_tasks_remaining_budget(natural_resume):
+    import sqlite3
+
+    _, db, args = natural_resume
+    deadline = run_stage.time.time() + 600
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE tasks SET status='blocked'")
+        payload = json.loads(connection.execute("SELECT payload FROM goal_states").fetchone()[0])
+        payload.update(status="blocked", block_reason="budget_recovery_exhausted")
+        payload["autonomy"].update(phase="SUSPENDED", hard_deadline_at=deadline, dispatches=31)
+        connection.execute("UPDATE goal_states SET payload=?", (json.dumps(payload),))
+    run_stage.validate_natural_resume_source(args)
+    assert args.budget_mode == "adaptive"
+    assert args._source_continuation_manifest["hard_deadline_at"] == deadline
+    assert args._source_continuation_manifest["autonomy_dispatches"] == 31
+    assert args._source_continuation_manifest["counters"]["actions"] == 4
+
+
+@pytest.mark.parametrize("effect", ["replan", "non_replayable"])
+def test_natural_resume_reconciles_saved_replan_action_after_supervisor_exception(natural_resume, effect):
+    import sqlite3
+
+    _, db, args = natural_resume
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE tasks SET status='failed'")
+        payload = json.loads(connection.execute("SELECT payload FROM goal_states").fetchone()[0])
+        payload.update(status="failed", recovery={"reason": "supervisor_failure"},
+                       pending_action={"tool": "goto", "action_id": "old-action", "effect_class": effect})
+        payload["autonomy"].update(phase="FAILED", hard_deadline_at=run_stage.time.time() + 600, dispatches=28)
+        connection.execute("UPDATE goal_states SET payload=?", (json.dumps(payload),))
+    if effect == "non_replayable":
+        with pytest.raises(SystemExit, match="状态不允许"):
+            run_stage.validate_natural_resume_source(args)
+        return
+    run_stage.validate_natural_resume_source(args)
+    assert args._source_continuation_manifest["pending_action"]["action_id"] == "old-action"
+    assert args._source_continuation_manifest["autonomy_dispatches"] == 28
+
+
 def test_continuation_copies_world_db_and_preserves_pending(tmp_path, monkeypatch):
     monkeypatch.setattr(run_stage, "ROOT", tmp_path)
     monkeypatch.setattr(run_stage, "port_open", lambda *_a, **_kw: False)
@@ -946,7 +1227,9 @@ def test_continuation_copies_world_db_and_preserves_pending(tmp_path, monkeypatc
     assert original["deadline_at"] == 12345
 
 
-def test_continuation_never_resets_world_or_changes_rules_and_resumes_before_s4(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["acceptance", "adaptive"])
+def test_continuation_never_resets_world_or_changes_rules_and_resumes_before_s4(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
     calls = []
     monkeypatch.setattr(run_stage, "ensure_studio", lambda _a: None)
     monkeypatch.setattr(run_stage, "ensure_bridge", lambda _a: None)
@@ -960,14 +1243,15 @@ def test_continuation_never_resets_world_or_changes_rules_and_resumes_before_s4(
         {"ok": True, "status": "done"}, [], {"stage_complete": True, "goal": {"status": "done", "goal_id": f"stage:{stage.lower()}"}}
     ))
     args = argparse.Namespace(studio="http://127.0.0.1:8874", server_dir=str(tmp_path), isolated_mode=True,
-        continue_task=4, runs=1, difficulty="normal", stage_timeout=60, stage="S3")
+        continue_task=4, runs=1, difficulty="normal", stage_timeout=60, stage="S3", budget_mode=mode)
     result = run_stage.run_once(args, 1)
     assert result["ok"] is True
     assert calls == [("http://127.0.0.1:8874/api/run/resume", {"task_id": 4}),
-                     ("http://127.0.0.1:8874/api/run/start", {"stage": "S4"})]
+                     ("http://127.0.0.1:8874/api/run/start", {"stage": "S4", **({"budget_mode": mode} if mode == "adaptive" else {})})]
 
 
 def test_continuation_failed_s3_does_not_start_s4(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
     calls = []
     for name in ("ensure_studio", "ensure_bridge", "stop_server"):
         monkeypatch.setattr(run_stage, name, lambda *_a: None)

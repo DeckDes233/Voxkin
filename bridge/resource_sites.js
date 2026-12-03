@@ -1,8 +1,45 @@
 import {dryMiningFooting} from './dry_footing.js';
 import {surfaceSkyLight} from './water_escape.js';
 import {findObservedBlocks} from './loaded_block_scan.js';
+import {HOSTILE_MOBS} from './combat_encounter.js';
+import {findGravelWorksite} from './skills/gather.js';
 
 const observedSites = new WeakMap();
+const netherFoodSites = new WeakMap();
+const fieldGear = new Set(['iron_sword', 'diamond_sword', 'netherite_sword', 'shield', 'stone_pickaxe',
+  'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe', 'furnace', 'crafting_table']);
+
+export function droppedItemName(entity) {
+  try {
+    return entity?.getDroppedItem?.()?.name || '';
+  } catch {
+    return '';
+  }
+}
+
+export function collectedEntityLabel(entity) {
+  if (entity?.name === 'experience_orb') return '经验球';
+  const item = droppedItemName(entity);
+  if (item) return item;
+  const id = Number.isInteger(entity?.id) ? ` #${entity.id}` : '';
+  return `${entity?.name || '未识别实体'}${id}`;
+}
+
+function observeNetherFood(bot, origin, sessionId) {
+  const previous = netherFoodSites.get(bot);
+  const now = performance.now();
+  if (previous && previous.sessionId === sessionId && previous.world === bot.world && now - previous.at < 12000 &&
+      previous.origin.distanceTo(origin) < 5) return previous.sites;
+  const sites = {};
+  for (const name of ['red_mushroom', 'brown_mushroom', 'crimson_stem', 'warped_stem']) {
+    const entry = bot.registry?.blocksByName?.[name];
+    if (!entry) continue;
+    const [position] = findObservedBlocks(bot, [entry], 64, 1);
+    if (position) sites[name] = {x: position.x, y: position.y, z: position.z};
+  }
+  netherFoodSites.set(bot, {world: bot.world, origin: origin.clone(), sessionId, at: now, sites});
+  return sites;
+}
 
 function candidatePositions(bot, origin, sessionId) {
   const now = performance.now();
@@ -12,7 +49,7 @@ function candidatePositions(bot, origin, sessionId) {
     return previous.positions;
   }
   const blocks = Object.values(bot.registry?.blocksByName || {})
-    .filter(b => b.name === 'bell' || b.name === 'hay_block' || b.name === 'chest' || /_bed$/.test(b.name));
+    .filter(b => b.name === 'bell' || b.name === 'hay_block' || b.name === 'chest' || b.name === 'nether_portal' || /_bed$/.test(b.name));
   const positions = findObservedBlocks(bot, blocks, 32, 64);
   if (sessionId) observedSites.set(bot, { sessionId, dimension: bot.game.dimension, world: bot.world, at: now,
     x: origin.x, y: origin.y, z: origin.z, positions });
@@ -23,12 +60,21 @@ function candidatePositions(bot, origin, sessionId) {
 export function inspectResourceSites(bot, shelter = null, sessionId = null) {
   const result = { beds: [], hay: [], chests: [], golems: [], village_evidence: false };
   const origin = bot?.entity?.position;
+  if (origin && ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension) && bot.food < 18 && bot.findBlocks) {
+    result.nether_food = observeNetherFood(bot, origin, sessionId);
+    return result;
+  }
   if (!origin || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) {
     if (bot) observedSites.delete(bot);
     return result;
   }
   const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
   const items = bot.inventory?.items?.() ?? [];
+  if (bot.world?.raycast && items.some(item => item.name === 'gravel' && item.count > 0) &&
+      items.filter(item => item.name === 'flint').reduce((total, item) => total + item.count, 0) < 16) {
+    const site = findGravelWorksite(bot);
+    result.gravel_worksite = site ? {x: site.position.x, y: site.position.y, z: site.position.z, kind: site.kind} : null;
+  }
   const carryingBucket = items.some(item => item.name === 'bucket');
   if (bot.time?.isDay && items.some(item => item.name === 'oak_sapling') && dryMiningFooting(bot, origin)) {
     const feet = origin.floored();
@@ -59,6 +105,50 @@ export function inspectResourceSites(bot, shelter = null, sessionId = null) {
     }
   }
   const entities = Object.values(bot.entities || {}).filter(e => e?.position && e.isValid !== false);
+  const rangedDrops = new Set();
+  const gearDrops = new Set();
+  for (const entity of entities) {
+    if (entity.name !== 'item' || !entity.position.floored || distance(entity.position, origin) > 5 ||
+        Math.abs(entity.position.y - origin.y) > 1 || !dryMiningFooting(bot, entity.position)) continue;
+    const name = droppedItemName(entity);
+    if (['bow', 'arrow', 'string', 'feather'].includes(name)) rangedDrops.add(name);
+    if (fieldGear.has(name) && !gearDrops.has(name) && origin.floored && bot.world?.raycast) {
+      const here = origin.floored(), there = entity.position.floored();
+      const eye = origin.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+      const ray = entity.position.offset(0, 0.15, 0).minus(eye), reach = ray.norm();
+      if (here.y !== there.y || reach && bot.world.raycast(eye, ray.scaled(1 / reach), reach)) continue;
+      // 在同层验证一条不跳跃的短路线；执行拾取时仍要重新核对敌人、实地和入包。
+      const dryRoute = axes => {
+        const cell = here.clone();
+        if (!dryMiningFooting(bot, cell)) return false;
+        for (const axis of axes) {
+          while (cell[axis] !== there[axis]) {
+            cell[axis] += Math.sign(there[axis] - cell[axis]);
+            if (!dryMiningFooting(bot, cell)) return false;
+          }
+        }
+        return true;
+      };
+      if (dryRoute(['x', 'z']) || dryRoute(['z', 'x'])) gearDrops.add(name);
+    }
+  }
+  if (rangedDrops.size) result.ranged_drops = [...rangedDrops];
+  if (gearDrops.size) result.gear_drops = [...gearDrops];
+  const reachableSpider = entity => {
+    const p = entity.position, reach = distance(p, origin);
+    if (reach > 26 || Math.abs(p.y - origin.y) > 2.5 || !p.floored || !dryMiningFooting(bot, p)) return false;
+    if (reach <= 18) return true;
+    if (!bot.world?.raycast || entities.some(other => other !== entity && HOSTILE_MOBS.has(other.name) &&
+        distance(other.position, p) <= 8)) return false;
+    const eye = origin.offset(0, bot.entity.eyeHeight ?? 1.62, 0), ray = p.offset(0, 0.55, 0).minus(eye);
+    const length = ray.norm();
+    return length > 0 && !bot.world.raycast(eye, ray.scaled(1 / length), length);
+  };
+  result.combat_materials = {
+    string: entities.some(e => e.name === 'spider' && distance(e.position, origin) <= 32 && Math.abs(e.position.y - origin.y) <= 4),
+    feather: entities.some(e => e.name === 'chicken' && distance(e.position, origin) <= 32 && Math.abs(e.position.y - origin.y) <= 4),
+    local_spider: entities.some(e => e.name === 'spider' && reachableSpider(e)),
+  };
   const anchors = entities.filter(e => e.name === 'villager' && distance(e.position, origin) <= 48).map(e => e.position);
   const protectedSite = p => shelter?.position && Math.hypot(p.x - shelter.position.x, p.z - shelter.position.z) <= 8;
   if (typeof bot.findBlocks === 'function') {
@@ -71,6 +161,7 @@ export function inspectResourceSites(bot, shelter = null, sessionId = null) {
       const site = { name: block.name, x: p.x, y: p.y, z: p.z };
       const village = anchors.some(anchor => distance(anchor, p) <= 48);
       if (block.name === 'hay_block') result.hay.push(site);
+      if (block.name === 'nether_portal') result.nether_portal ??= site;
       if (/_bed$/.test(block.name)) {
         const properties = block.getProperties?.() || {};
         if (properties.occupied !== true && properties.occupied !== 'true' && properties.part !== 'head') {

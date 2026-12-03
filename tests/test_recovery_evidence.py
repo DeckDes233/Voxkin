@@ -43,8 +43,7 @@ def test_confirmed_local_exhaustion_crosses_region_boundary_but_not_new_sites(tm
 
     wide, wide_key = supervisor._plan_surface_wood_search(request, state, key)
     assert wide.arguments["range"] == 128 and wide_key != key
-    fork = major_fork(stage, wide, wide_key, state, supervisor.state)
-    assert fork and fork.options["continue_task"] == wide and fork.options["relocate_wood"].tool == "explore_mining_site"
+    assert major_fork(stage, wide, wide_key, state, supervisor.state) is None
     supervisor.state["action_history"].append(empty_search(128))
     relocation, _ = supervisor._plan_surface_wood_search(request, state, key)
     assert relocation.tool == "explore_mining_site" and relocation.verify["type"] == "s3_wood_relocation"

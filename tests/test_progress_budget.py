@@ -5,8 +5,11 @@ import time
 import pytest
 
 from voxkin.agent.goal_supervisor import GoalSupervisor
+from voxkin.agent.actions import ActionError
 from voxkin.agent.goals import GOALS, goal_for_stage
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
+from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, review
+from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult
 
@@ -15,6 +18,7 @@ def world(revision=1, *, x=0, inventory=None):
     return {
         "session_id": "dev", "revision": revision, "ready": True, "alive": True, "health": 20, "food": 20,
         "dimension": "overworld", "position": {"x": x, "y": 64, "z": 0},
+        "is_day": True, "surface_access": {"connected_land": True},
         "inventory": inventory or {}, "executor": {"active_action_id": None, "safety_active": False},
     }
 
@@ -150,6 +154,386 @@ async def test_supervisor_renews_only_the_adaptive_window(tmp_path, mode, expect
     store.close()
 
 
+def monitored(stage="S5"):
+    state = adaptive_state(stage)
+    state["created_at"] = 0
+    initialize_monitor(state)
+    observe_progress(state, world(), 0)
+    return state
+
+
+def terminal(state, revision, x, tool, args, *, verified, inventory=None):
+    before = state["autonomy"]["verified_progress"]
+    state["counters"]["actions"] += 1
+    action = {"action_id": str(revision), "method_key": tool, "session_id": "dev", "revision": revision - 1,
+              "tool": tool, "arguments": args, "receipt_confirmed": True, "started_at": revision - 1,
+              "budget_phase": state["autonomy"]["phase"], "progress_before": before, "timeout_s": 60}
+    record_action_progress(state, action, {"observation": world(revision, x=x, inventory=inventory)}, revision,
+                           verified=verified)
+
+
+def test_s5_only_new_confirmed_bridge_landings_renew_a_bounded_window():
+    state = monitored()
+    observe_progress(state, {**world(2), "dimension": "the_nether"}, 2)
+    monitor = state["autonomy"]
+    baseline = monitor["verified_progress"]
+    hard = state["budget"]["hard_actions"]
+    state["counters"]["method_failures"] = {"scout": 3, "collect_rods": 4}
+
+    def cross(revision, x, direction=1, *, supports=True, visited=True):
+        dest = x + 2 * direction
+        position = lambda n: {"x": n, "y": 64, "z": 0}
+        row = {"landed": position(dest), "departure": [[x, 64, 0], [x, 64, 1]],
+               "arrival": [[dest, 64, 0], [dest, 64, 1]],
+               "supports": [[x + direction, 63, 0, "cobblestone"]] if supports else []}
+        route = {"dimension": "minecraft:the_nether", "origin": position(x), "crossings": [row],
+                 "visited": [position(dest)] if visited else []}
+        obs = {**world(revision, x=dest), "dimension": "the_nether"}
+        pending = {"action_id": str(revision), "method_key": "scout", "tool": "raid_fortress", "arguments": {"scout_only": True},
+                   "receipt_confirmed": True, "session_id": "dev", "revision": revision - 1,
+                   "progress_before": monitor["verified_progress"], "baseline_position": position(x)}
+        state["counters"]["actions"] += 1
+        record_action_progress(state, pending, {"observation": obs, "fortress_evidence": {
+            "dimension": "minecraft:the_nether", "route": route}}, revision)
+
+    cross(3, 0, supports=False)
+    cross(4, 0, visited=False)
+    assert state["counters"]["method_failures"] == {"scout": 3, "collect_rods": 4}
+    cross(5, 0)
+    assert state["counters"]["method_failures"] == {"scout": 0, "collect_rods": 4}
+    cross(6, 2, -1)
+    cross(7, 0)
+    assert monitor["verified_progress"] == baseline + 1
+    assert monitor["ineffective_actions"] == 4
+    assert state["progress_watchdog"]["last_progress"] == "fortress_new_bank"
+    for revision, x in enumerate((2, 4, 6, 8, 10), 8):
+        cross(revision, x)
+    assert monitor["fortress_banks"]["credits"] == 3
+    assert monitor["verified_progress"] == baseline + 3
+    assert state["budget"]["hard_actions"] == hard
+
+
+def test_s5_respawn_closes_only_the_old_nether_navigation_incident():
+    state = monitored()
+    state.update(last_death_at_action=4, cognitive_signal="REPEATED_SEQUENCE")
+    monitor = state["autonomy"]
+    monitor.update(phase="ESCALATING", review_reason="REPEATED_SEQUENCE", reason="REPEATED_SEQUENCE",
+                   escalations=1, local_recoveries=1, recent_routes=[
+                       {"route": ["minecraft:the_nether", "raid_fortress", "", [128, 28, 125], []]}])
+    assert review(state, world(5), 5) == ("", None)
+    assert monitor["escalations"] == 1 and monitor["local_recoveries"] == 1
+    assert monitor["verified_progress"] == 0 and "cognitive_signal" not in state
+    assert review(state, world(6), monitor["hard_deadline_at"]) == ("budget_hard_limit", None)
+
+
+def test_repeated_routes_trigger_recovery_then_escalation():
+    state = monitored()
+    house = {"x": 50, "y": 64, "z": 0}
+    for revision, x in enumerate((0, 8, 0, 8), 2):
+        terminal(state, revision, x, "goto", house, verified=False)
+    monitor = state["autonomy"]
+    assert monitor["repeated_routes"] == 1 and monitor["first_livelock_s"] == 4
+    assert monitor["target_distance"] == 42
+    disposition, step = review(state, world(5, x=8), 5)
+    assert disposition == "" and step.tool == "explore_mining_site"
+    terminal(state, 6, 8, step.tool, step.arguments, verified=False)
+    assert review(state, world(6, x=8), 6) == ("interrupt", None)
+    assert monitor["phase"] == "ESCALATING" and monitor["local_recoveries"] == 1
+    for revision in (7, 8):
+        terminal(state, revision, 8, "goto", house, verified=False)
+        code, _ = review(state, world(revision), revision)
+    assert code == "budget_recovery_exhausted"
+    assert monitor["escalations"] == 2
+
+
+def test_stationary_mining_and_resource_specific_progress():
+    state = monitored()
+    for revision in range(2, 8):
+        terminal(state, revision, 0, "strip_mine", {}, verified=True)
+    monitor = state["autonomy"]
+    assert monitor["repeated_routes"] == monitor["ineffective_actions"] == 0
+    terminal(state, 8, 0, "hunt_material", {"item": "feather"}, verified=False)
+    observe_progress(state, world(9, inventory={"bread": 4, "oak_log": 8}), 9)
+    assert monitor["verified_progress"] == 0
+    terminal(state, 10, 0, "hunt_material", {"item": "feather"}, verified=True, inventory={"feather": 1})
+    assert monitor["verified_progress"] == 1 and monitor["phase"] == "PROGRESSING"
+
+
+def test_stationary_route_failures_and_full_inventory_choose_storage():
+    state = monitored()
+    for revision in (2, 3, 4):
+        terminal(state, revision, 0, "goto", {"x": 50, "y": 64, "z": 0}, verified=False)
+    full = dict(world(4, inventory={"cobblestone": 640, "crafting_table": 1, "oak_log": 4}),
+                resource_sites={}, inventory_free_slots=0)
+    code, step = review(state, full, 4)
+    assert state["autonomy"]["repeated_routes"] == 1
+    assert code == "" and step.tool == "store_items"
+    assert step.verify == {"type": "inventory_free_slots", "min": 2}
+
+    no_storage = monitored()
+    for revision in (2, 3, 4):
+        terminal(no_storage, revision, 0, "goto", {"x": 50, "y": 64, "z": 0}, verified=False)
+    code, step = review(no_storage, dict(world(4), inventory_free_slots=1), 4)
+    assert code == "" and step.tool == "explore_mining_site"
+
+
+def test_unreachable_nether_survey_uses_the_stage_detour_before_escalating():
+    state = monitored("S5")
+    foot = {"x": 0, "y": 88, "z": 0}
+    pos = {"x": 0.5, "y": 88, "z": 0.5}
+    obs = dict(world(9, inventory={"diamond_pickaxe": 1, "cobblestone": 64, "cooked_chicken": 8,
+                                  "bow": 1, "arrow": 32}), dimension="the_nether", nether_footing=foot,
+               nether_mining_hostiles=[], position=pos, inventory_free_slots=1)
+    supervisor = GoalSupervisor(GOALS["S5"], None, None, lambda: obs)
+    supervisor.state = state
+    base = "s5:raid_fortress:default:chunk:0:0"
+    gallery = f"{base}:gallery:0:22:0"
+    state["action_history"] = []
+    for i, key in enumerate((base, gallery, gallery + ":branch"), 1):
+        end = dict(obs, revision=i + 1)
+        data = {"observation": end, "fortress_evidence": {"observed_blocks": [], "route": {
+            "origin": foot, "dimension": "the_nether", "attempted_waypoints": 0, "terrain_exhausted": True}}}
+        state["action_history"].append({"tool": "raid_fortress", "status": "blocked", "receipt_confirmed": True,
+                                        "action_id": str(i), "session_id": "dev", "revision": i, "method_key": key,
+                                        "result_data": data, "baseline_position": pos, "terminal_observation": end})
+    monitor = state["autonomy"]
+    monitor.update(review_reason="NAV_LIVELOCK", failed_tool="raid_fortress")
+    code, step = review(state, obs, 10, terrain_detour=lambda: supervisor._s5_terrain_detour(obs))
+    assert code == "" and step.tool == "strip_mine"
+    assert step.verify["type"] == "position" and step.verify["dimension"] == "the_nether"
+    assert monitor["local_stage_method"].startswith(base + ":passage:")
+    assert monitor["local_recoveries"] == 1 and monitor["escalations"] == 0
+    for changed in ({"session_id": "another"}, {"on_fire": True}, {"health": 6}, {"nether_mining_hostiles": [{}]},
+                    {"nether_footing": dict(foot, x=1)}, {"revision": 2}):
+        assert supervisor._s5_terrain_detour(dict(obs, **changed)) is None
+    state["action_history"][-1]["receipt_confirmed"] = False
+    assert supervisor._s5_terrain_detour(obs) is None
+
+
+def test_s5_empty_patrol_and_repeated_scout_at_one_footing_select_local_recovery():
+    state = monitored()
+    monitor = state["autonomy"]
+    feet = {"x": 270, "y": 57, "z": 249}
+    pos = {"x": 270.39, "y": 57, "z": 249.52}
+    for revision, tool in enumerate(("raid_fortress", "collect_blaze_rods", "collect_blaze_rods", "raid_fortress",
+                                     "collect_blaze_rods", "raid_fortress", "collect_blaze_rods", "raid_fortress"), 2):
+        state["counters"]["actions"] += 1
+        obs = dict(world(revision), dimension="the_nether", position=pos, nether_footing=feet,
+                   nether_mining_hostiles=[], inventory_free_slots=9)
+        data = {"observation": obs}
+        if tool == "collect_blaze_rods" and revision > 3:
+            data.update(reason="fortress_approach_required", blaze_evidence=[], patrol={"attempted": 0, "visited": []})
+        action = {"action_id": str(revision), "tool": tool, "receipt_confirmed": True,
+                  "session_id": "dev", "revision": revision - 1, "progress_before": monitor["verified_progress"]}
+        record_action_progress(state, action, data, revision, verified=tool == "raid_fortress")
+        code, step = review(state, obs, revision)
+        if step:
+            break
+    assert code == "" and step.tool == "explore_mining_site"
+    assert monitor["local_recoveries"] == 1 and monitor["escalations"] == 0
+    assert monitor["empty_patrol_count"] >= 2 and monitor["objective"] == "blaze_rod"
+    assert step.arguments["connected_route"] and step.arguments["avoid_positions"] == [pos]
+    assert step.verify == {"type": "autonomy_relocation", "min_distance": 16, "dimension": "the_nether"}
+    code, step = review(state, dict(obs, health=4), revision)
+    assert code == "interrupt" and step is None
+
+
+def test_hard_limits_survive_progress_and_refunded_actions():
+    state = monitored()
+    monitor = state["autonomy"]
+    state["budget"]["hard_actions"] = 30
+    monitor["dispatches"] = 30
+    state["counters"]["actions"] = 20
+    observe_progress(state, world(2, inventory={"blaze_rod": 2}), 300)
+    assert review(state, world(2), 300) == ("budget_hard_limit", None)
+    assert state["progress_watchdog"]["action_limit"] == 30
+    monitor["dispatches"] = 20
+    assert review(state, world(2), monitor["hard_deadline_at"]) == ("budget_hard_limit", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paid", [False, True])
+async def test_fortress_escalation_accepts_only_fresh_footing_and_preserves_budget(tmp_path, paid):
+    store = TaskStore(tmp_path / "fortress.db")
+    store.initialize()
+    try:
+        task = store.create_task("找烈焰棒", "S5")
+        goal = goal_for_stage("S5", budget_mode="adaptive")
+        feet = {"x": 266, "y": 56, "z": 259}
+        destination = {**feet, "z": 253}
+        obs = dict(world(3), dimension="the_nether", nether_footing=feet, nether_mining_hostiles=[],
+                   position={"x": 266.5, "y": 56, "z": 259.39})
+        commands = []
+
+        async def dispatch(tool, args, timeout_s, **kwargs):
+            commands.append((tool, args))
+            obs["revision"] += 1
+            return ActionResult(kwargs["action_id"], True, "已原地观察", "succeeded", tool, {
+                "observation": dict(obs),
+                "fortress_recovery": {"origin": feet, "targets": [{"position": destination, "fortress_floor": True}]},
+            })
+
+        supervisor = GoalSupervisor(goal, store, dispatch, lambda: obs)
+        supervisor.task_id = task.id
+        state = supervisor.state = supervisor._new_state()
+        state["counters"]["actions"] = 24
+        initialize_monitor(state)
+        now = time.time()
+        observe_progress(state, obs, now)
+        monitor = state["autonomy"]
+        monitor.update(review_reason="STAGNATION" if paid else "", failed_tool="collect_blaze_rods",
+                       phase="STAGNATING" if paid else "PROGRESSING", escalations=2 if paid else 0,
+                       incident_open=paid, window_end=32 if paid else 24,
+                       ineffective_actions=0 if paid else state["budget"]["batch_actions"])
+        state["s5_fortress_approach_required"] = True
+        if paid:
+            state["cognitive_signal"] = "STAGNATION"
+            state["cognitive_checkpoint"] = {"event": "archive-32", "original_goal": goal.goal_id,
+                "facts": {"interrupt": "STAGNATION", "fortress_recovery_status": "no_current_survey",
+                          "position": feet, "stage": "S5", "dimension": "the_nether"}}
+        state["s5_cognitive_survey"] = {"origin": feet, "session": "expired", "recorded": now,
+                                        "revision": 1, "targets": [{"position": {**feet, "z": 260}}]}
+        hard_deadline = monitor["hard_deadline_at"]
+        disposition, step = review(state, obs, now)
+        assert disposition == "" and step.arguments == {"recovery_survey_only": True}
+        assert monitor["review_reason"] == ("STAGNATION" if paid else "REPEATED_FAILURE")
+        assert monitor["escalations"] == (2 if paid else 0) and monitor["dispatches"] == 24
+        assert await supervisor._execute_step(step, monitor.pop("local_stage_method"), None) == "done"
+        assert commands == [("raid_fortress", {"recovery_survey_only": True})]
+        assert monitor["dispatches"] == state["counters"]["actions"] == 25
+        assert state["s5_fortress_approach_required"] and monitor["verified_progress"] == 0
+        assert state["s5_cognitive_survey"]["session"] == obs["session_id"]
+        assert review(state, obs, now + 1) == ("interrupt", None)
+        assert monitor["escalations"] == (2 if paid else 1)
+        assert monitor["hard_deadline_at"] == hard_deadline
+        supervisor.request_cognitive_interrupt(monitor["reason"])
+        collect = StepSpec("采棒", "collect_blaze_rods", {"count": 2}, {"type": "inventory", "items": {"blaze_rod": 2}})
+        selected, _, _ = await supervisor._select_strategy(collect, "rods", None, obs)
+        assert selected.tool == "goto" and selected.verify["target"] == destination
+        assert store.cognitive_usage(task.id)["calls"] == 0
+        # 同一会话、同一脚位的新 revision 不能让已经派出的诊断重发。
+        state.pop("s5_cognitive_survey")
+        obs["revision"] += 1
+        monitor.update(review_reason="STAGNATION", phase="STAGNATING")
+        decision, step = review(state, obs, now + 2)
+        assert step is None and decision in {"interrupt", "budget_recovery_exhausted"}
+        monitor["dispatches"] = state["budget"]["hard_actions"]
+        assert review(state, obs, now + 3) == ("budget_hard_limit", None)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_recovers_after_blocked_wood_then_finishes_same_goal(tmp_path):
+    store = TaskStore(tmp_path / "recover.db")
+    store.initialize()
+    task = store.create_task("S0", "S0")
+    state = world(inventory={"stick": 2})
+    called = []
+
+    async def dispatch(tool, arguments, timeout_s=0, *, action_id, **kwargs):
+        called.append(tool)
+        state["revision"] += 1
+        data = {}
+        if tool == "mine_collect" and "explore_mining_site" not in called:
+            return ActionResult(action_id, False, status="blocked", data={"reason": "resource_not_found",
+                                                                         "observation": dict(state)})
+        if tool == "explore_mining_site":
+            origin = dict(state["position"])
+            state["position"] = {**origin, "x": 20}
+            data["relocation"] = {"origin": origin, "destination": dict(state["position"])}
+        elif tool == "mine_collect":
+            state["inventory"]["oak_log"] = 3
+        elif tool == "craft":
+            item = arguments["item"]
+            state["inventory"][item] = state["inventory"].get(item, 0) + arguments["count"]
+        data["observation"] = dict(state)
+        return ActionResult(action_id, True, status="succeeded", data=data)
+
+    goal = goal_for_stage("S0", budget_mode="adaptive")
+    supervisor = GoalSupervisor(replace(goal, budget=replace(goal.budget, max_actions=2)), store, dispatch, lambda: state)
+    result = await supervisor.run(task.id)
+    saved = store.load_goal_state(task.id)
+    assert result["status"] == "done", (result, called)
+    assert called[:4] == ["mine_collect", "mine_collect", "explore_mining_site", "mine_collect"]
+    assert saved["autonomy"]["phase"] == "COMPLETED"
+    assert saved["autonomy"]["local_recoveries"] == saved["autonomy"]["verified_local_recoveries"] == 1
+    assert saved["autonomy"]["dispatches"] == len(called)
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_local_safety_admission_never_charges_a_wire_dispatch(tmp_path):
+    store = TaskStore(tmp_path / "safety-admission.db")
+    store.initialize()
+    task = store.create_task("S0", "S0")
+    state = world(inventory={"crafting_table": 1, "oak_planks": 3, "stick": 2})
+
+    async def dispatch(tool, args, timeout_s, *, action_id, **kwargs):
+        state.update(ready=False, revision=state["revision"] + 1,
+                     executor={"active_action_id": None, "safety_active": False, "safety_handoff_pending": True})
+        raise ActionError("反射已接管", status="blocked", action_id=action_id, data={
+            "admission": {"started": False, "retryable": True, "reason": "safety_active", "source": "core"},
+            "observation": dict(state)})
+
+    supervisor = GoalSupervisor(goal_for_stage("S0", budget_mode="adaptive"), store, dispatch, lambda: state)
+    assert (await supervisor.run(task.id))["status"] == "waiting"
+    saved = store.load_goal_state(task.id)
+    assert saved["autonomy"]["dispatches"] == saved["counters"]["actions"] == 0
+    assert saved["autonomy"]["local_recoveries"] == 0 and not saved["counters"]["admission_retries"]
+    store.close()
+
+
+def test_successful_scout_preserves_actual_failed_rod_action_and_repairs_saved_attribution():
+    state = adaptive_state("S5")
+    state["created_at"] = 0
+    initialize_monitor(state)
+    m = state["autonomy"]
+    st = world(114)
+    st.update(session_id="trial26", dimension="the_nether", position={"x": 259.357, "y": 56, "z": 253.5},
+              nether_mining_hostiles=[])
+    failure = {"action_id": "6cec8cdd5f90", "tool": "collect_blaze_rods", "method_key": "rods",
+               "status": "partial", "receipt_confirmed": True}
+    record_terminal(state, failure, st, {"reason": "fortress_approach_required", "patrol": {"attempted": 1}},
+                    verified=False, now=10)
+    record_terminal(state, {"action_id": "18c0de60b2c2", "tool": "raid_fortress", "method_key": "gallery"},
+                    dict(st, revision=118), {"events": ["fortress_route_found"]}, verified=True, now=11)
+    assert (m["failed_tool"], m["failed_action_id"], m["last_method"]) == ("collect_blaze_rods", "6cec8cdd5f90", "rods")
+    assert m["last_search_tool"] == "raid_fortress"
+    m.update(phase="SUSPENDED", failed_tool="raid_fortress", last_method="gallery", escalations=1)
+    del m["failed_action_id"]
+    state.update(action_history=[failure], cognitive_checkpoint={"facts": {"failed_actions": ["6cec8cdd5f90"]}})
+    initialize_monitor(state)
+    assert (m["failed_tool"], m["last_method"], m["escalations"]) == ("collect_blaze_rods", "rods", 1)
+
+
+@pytest.mark.asyncio
+async def test_repeated_admission_rejection_resamples_without_charging_physical_actions(tmp_path):
+    store = TaskStore(tmp_path / "admission.db")
+    store.initialize()
+    task = store.create_task("S0", "S0")
+    state = world(inventory={"crafting_table": 1, "oak_planks": 3, "stick": 2})
+    calls = []
+
+    async def dispatch(tool, args, timeout_s, *, action_id, **kwargs):
+        calls.append(tool)
+        state["revision"] += 1
+        if len(calls) <= 3:
+            raise ActionError("过期的世界观察", status="blocked", action_id=action_id, receipt_confirmed=True,
+                              data={"admission": {"started": False, "retryable": True, "reason": "stale_observation"}})
+        state["inventory"]["wooden_pickaxe"] = 1
+        return ActionResult(action_id, True, status="succeeded", data={"observation": dict(state)})
+
+    supervisor = GoalSupervisor(goal_for_stage("S0", budget_mode="adaptive"), store, dispatch, lambda: state)
+    result = await supervisor.run(task.id)
+    saved = store.load_goal_state(task.id)
+    assert result["status"] == "done"
+    assert saved["counters"]["actions"] == 1 and saved["autonomy"]["dispatches"] == 4
+    assert saved["autonomy"]["verified_local_recoveries"] == 1
+    assert not saved["autonomy"]["ineffective_actions"]
+    store.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_resume_uses_persisted_budget_without_refilling(tmp_path, legacy):
@@ -159,6 +543,7 @@ async def test_resume_uses_persisted_budget_without_refilling(tmp_path, legacy):
     mode, other = ("acceptance", "adaptive") if legacy else ("adaptive", "acceptance")
     goal = goal_for_stage("S0", budget_mode=mode)
     seed = GoalSupervisor(goal, store, None, world)._new_state()
+    seed["budget"].pop("policy_version")
     seed["counters"]["actions"] = goal.budget.max_actions
     if legacy:
         seed["budget"].pop("mode")
@@ -193,6 +578,7 @@ async def test_reconnect_neither_renews_idle_watchdog_nor_resumes_paused_goal(tm
     goal = goal_for_stage("S0", budget_mode="adaptive")
     supervisor = GoalSupervisor(goal, store, None, lambda: dict(world(), session_id="reconnected"))
     seed = supervisor._new_state()
+    seed["budget"].pop("policy_version")
     observe_progress(seed, world(100), time.time())
     seed["counters"]["actions"] = seed["progress_watchdog"]["action_limit"]
     seed["status"] = "paused_by_user"

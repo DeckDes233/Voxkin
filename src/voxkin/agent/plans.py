@@ -464,6 +464,7 @@ S6_STEPS: tuple[StepSpec, ...] = (
         {"type": "inventory", "items": {"bow": 1, "arrow": 64}},
         retries=1,
         timeout_s=300,
+        effect_class="replan",
     ),
     StepSpec(
         "把 12 根烈焰棒磨成 24 份烈焰粉",
@@ -508,7 +509,7 @@ S6_STEPS: tuple[StepSpec, ...] = (
     StepSpec(
         "打碎水晶并击杀末影龙",
         "fight_dragon",
-        {"radius": 64, "timeout_s": 300},
+        {"radius": 96, "timeout_s": 280},
         {"type": "result_event", "event": "ender_dragon_killed"},
         retries=1,
         timeout_s=310,

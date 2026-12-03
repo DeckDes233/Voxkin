@@ -11,6 +11,8 @@ test('连续合成保留临时工作台，离开前回收，S0 保留库存验�
   assert.equal(shouldRecoverTemporaryTable('craft_bed'), false);
   assert.equal(shouldRecoverTemporaryTable('swim_out'), false);
   assert.equal(shouldRecoverTemporaryTable('mine_collect'), true);
+  assert.equal(shouldRecoverTemporaryTable('smelt_batch'), true);
+  assert.equal(shouldRecoverTemporaryTable('smelt_batch', {stationary: true}), false);
 });
 
 test('只识别同维度、附近且仍实际存在的自放工作台', () => {

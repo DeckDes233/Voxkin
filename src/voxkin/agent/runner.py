@@ -69,6 +69,13 @@ class Verifier:
         if kind == "inventory_free_slots":
             free = state.get("inventory_free_slots")
             return isinstance(free, int) and free >= rule["min"], f"背包空格 {free}，目标至少 {rule['min']}"
+        if kind == "armor_slot":
+            slot = rule["slot"]
+            worn = (state.get("armor_slots") or {}).get(slot)
+            item = rule.get("item")
+            equipped = worn == item if item else isinstance(worn, str) and worn.endswith(f"_{slot}")
+            carried = bool(item and rule.get("allow_carried") and self._inventory_count(state.get("inventory") or {}, item))
+            return equipped or carried, f"装备槽 {slot} 为 {worn}，背包含目标护甲 {carried}"
         if kind == "result_event":
             event = str(rule.get("event") or "")
             events = (result_data or {}).get("events") or []
@@ -101,6 +108,8 @@ class Verifier:
             target = rule["y"]
             return isinstance(y, (int, float)) and y >= target, f"实际高度 {y}，目标至少 {target}"
         if kind == "position":
+            if rule.get("dimension") and _dimension_id(state.get("dimension")) != _dimension_id(rule["dimension"]):
+                return False, "尚未确认在指定维度"
             position = state.get("position") or {}
             target = rule.get("target") or {}
             radius = float(rule.get("radius", 2.0))

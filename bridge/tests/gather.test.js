@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Vec3 } from 'vec3';
+import WorldSync from 'prismarine-world/src/worldsync.js';
 
-import { directionFromYaw, observeNetherPassages, skills, surfaceWoodRoute } from '../skills/gather.js';
+import { directionFromYaw, findGravelWorksite, findObsidianMold, observeNetherPassages, skills, surfaceWoodRoute } from '../skills/gather.js';
 import { facingFromYaw } from '../skills/nether.js';
 import { scanSurfaceLogs } from '../surface_wood_scan.js';
 import { reachableDryGround } from '../dry_footing.js';
@@ -99,6 +100,29 @@ function makeContext({ position = { x: 0, y: 10, z: 0 }, health = 20, blocks = n
   return ctx;
 }
 
+test('缺粮时在下界按干地约束走到实测蘑菇，随后恢复原寻路设置', async () => {
+  const ctx = makeContext({health: 3});
+  const target = new Vec3(8, 10, 0);
+  const movements = {canDig: true, allowSprinting: true, exclusionAreasStep: []};
+  ctx.bot.game = {dimension: 'the_nether'};
+  ctx.bot.pathfinder = {movements};
+  ctx.registry.blocksByName.red_mushroom = {id: 12, drops: [13]};
+  ctx.registry.items[13] = {id: 13, name: 'red_mushroom'};
+  ctx.blocks.set('8,10,0', {name: 'red_mushroom', position: target, boundingBox: 'empty'});
+  ctx.bot.findBlocks = () => [target];
+  ctx.travelToBlock = async point => {
+    assert.equal(point, target);
+    assert.equal(movements.canDig, false);
+    assert.equal(movements.allowSprinting, false);
+    ctx.bot.entity.position = new Vec3(7, 10, 0);
+    return 'reached';
+  };
+  ctx.collectDrops = async () => { ctx.inventory.red_mushroom = 1; };
+  assert.equal((await skills.mine_collect.handler({block: 'red_mushroom', count: 1}, ctx)).status, 'succeeded');
+  assert.equal(movements.canDig, true);
+  assert.equal(movements.allowSprinting, true);
+});
+
 test('近处埋藏铁矿按支撑面逐步开巷并核对掉落，不走远程寻路', async () => {
   const ctx = makeContext({position: {x: 0.5, y: 10, z: 0.5}});
   const target = new Vec3(8, 10, 0);
@@ -122,6 +146,59 @@ test('近处埋藏铁矿按支撑面逐步开巷并核对掉落，不走远程�
   assert.equal((await skills.mine_collect.handler({block: 'iron_ore', count: 1}, ctx)).status, 'succeeded');
   assert.ok(ctx.bot.entity.position.x > 3);
   assert.deepEqual(ctx.digs.at(-1), {x: 8, y: 10, z: 0});
+});
+
+function observedIronWorld(ctx, nameAt) {
+  ctx.bot.game = {dimension:'overworld'};
+  ctx.bot.blockAt = point => {
+    const p=point.floored(), known=ctx.blocks.get([p.x,p.y,p.z].join(','));
+    const name=known?.name || nameAt(p);
+    if (!name) return null;
+    const empty=['air','cave_air','water'].includes(name);
+    return {name,position:p,boundingBox:empty?'empty':'block',shapes:empty?[]:[[0,0,0,1,1,1]]};
+  };
+  ctx.bot.world={raycast:WorldSync.prototype.raycast,getBlock:p=>ctx.bot.blockAt(p)};
+}
+
+test('S3 八个远处铁矿共用一份已加载干地，不逐块对着岩壁启动 A*', async () => {
+  const ctx=makeContext({position:{x:-33.5,y:54,z:121.5}});
+  const points=[[-48,58,135],[-49,59,135],[-48,58,136],[-49,59,136],[-25,66,105],[-24,66,105],[-50,47,130],[-50,47,131]]
+    .map(([x,y,z])=>new Vec3(x,y,z));
+  const ores=new Set(points.map(p=>p.toString()));
+  observedIronWorld(ctx,p=>ores.has(p.toString())?'iron_ore':
+    p.x===-34 && p.z===121 && [54,55].includes(p.y)?'cave_air':'bedrock');
+  ctx.inventory.raw_iron=3;
+  ctx.bot.findBlocks=()=>points;
+  ctx.travelToBlock=()=>assert.fail('没有连通立足点，不应发起远程寻路');
+  ctx.exploreResource=()=>assert.fail('应把矿区阻塞交还给 S3');
+  await assert.rejects(skills.mine_collect.handler({block:'iron_ore',count:24,minimum_count:9,range:64},ctx), e=>{
+    assert.equal(e.data.reason,'ore_route_stalled');
+    assert.equal(e.data.resource_search.route_scans,1);
+    assert.equal(e.data.resource_search.failed_positions.length,8);
+    assert.equal(e.data.resource_search.inventory_count,3);
+    return true;
+  });
+  assert.equal(ctx.digs.length,0);
+});
+
+test('远处铁矿优先走矿壁旁真实干路，逐步靠近可见面再挖取入包', async () => {
+  const ctx=makeContext({position:{x:.5,y:10,z:.5}}), target=new Vec3(24,10,0);
+  observedIronWorld(ctx,p=>p.equals(target)?'iron_ore':
+    p.z===0 && p.x>=0 && p.x<24 && p.y>=10 && p.y<=12?'cave_air':'stone');
+  ctx.bot.findBlocks=()=>ctx.bot.blockAt(target).name==='iron_ore'?[target]:[];
+  ctx.travelToBlock=()=>assert.fail('应走已确认的巷道');
+  let walked=0;
+  ctx.walkOnce=async(x,y,z)=>{
+    const at=new Vec3(x,y,z);
+    assert.equal(at.distanceTo(ctx.bot.entity.position.floored()),1);
+    assert.equal(ctx.bot.blockAt(at).name,'cave_air');
+    ctx.bot.entity.position=at.offset(.5,0,.5);
+    walked++;
+    return 'reached';
+  };
+  ctx.collectDrops=async()=>{assert.deepEqual(ctx.digs,[{x:24,y:10,z:0}]);ctx.inventory.raw_iron=1;return {};};
+  assert.equal((await skills.mine_collect.handler({block:'iron_ore',count:1,range:64},ctx)).status,'succeeded');
+  assert.ok(walked>=20);
 });
 
 test('bulk iron accepts the explicit minimum after a finite search, while the strict target still fails', async () => {
@@ -362,6 +439,34 @@ test('128 格扫描找到足量原木后只访问仍可能有更近原木的区�
   assert.deepEqual(seen, [[0, 0]]);
 });
 
+test('地表宽搜落空时只报告已加载的远树方向，保留零采集结果', async () => {
+  const Chunk = (await import('prismarine-chunk')).default('1.21.1');
+  const registry = (await import('prismarine-registry')).default('1.21.1');
+  const ctx = makeContext({position: {x: 0.5, y: 64, z: 0.5}});
+  const column = new Chunk();
+  const oak = registry.blocksByName.oak_log;
+  ctx.registry.blocksByName.oak_log = oak;
+  ctx.bot.game = {dimension: 'overworld'};
+  ctx.bot.time = {isDay: true};
+  ctx.bot.world = {getColumn: (x, z) => x === 8 && z === 0 ? column : null};
+  column.setBlockStateId(new Vec3(3, 64, 0), oak.minStateId);
+  ctx.blocks.set('131,64,1', {name: 'air', skyLight: 15, boundingBox: 'empty'});
+
+  const args = {block: 'wood_log', count: 1, range: 128, surface_wood: true};
+  await assert.rejects(skills.mine_collect.handler(args, ctx), error => {
+    assert.equal(error.data.reason, 'resource_not_found');
+    assert.deepEqual(error.data.resource_search.frontier_trunk, {x: 131, y: 64, z: 0});
+    assert.equal(error.data.resource_search.inventory_count, 0);
+    return true;
+  });
+  ctx.bot.time.isDay = false;
+  await assert.rejects(skills.mine_collect.handler(args, ctx), error => {
+    assert.equal(error.data.resource_search.frontier_trunk, undefined);
+    return true;
+  });
+  assert.deepEqual(ctx.digs, []);
+});
+
 test('密集原木搜索期间事件循环可接收取消', async () => {
   const section = { palette: [1], get: () => 1 };
   const column = { minY: -64, sections: Array(24).fill(section) };
@@ -421,6 +526,44 @@ test('水平开巷保留挡住上方含水层的顶板', async () => {
   assert.equal(ctx.bot.entity.position.y, 52);
 });
 
+test('低顶横移能从含水顶板下通过，逐格确认干地', async () => {
+  const ctx = makeContext({position: {x: 91, y: 52, z: 23}});
+  ctx.bot.game = {dimension: 'overworld'};
+  for (const y of [52, 53]) {
+    ctx.blocks.set(`91,${y},23`, {name: 'air', position: new Vec3(91, y, 23), boundingBox: 'empty'});
+  }
+  ctx.blocks.set('91,55,23', {name: 'water', position: new Vec3(91, 55, 23), boundingBox: 'empty'});
+  const action = {direction: 'west', length: 2, branches: 0, torchInterval: 0, keep_roof: true};
+  assert.equal((await skills.strip_mine.handler(action, ctx)).status, 'succeeded');
+  assert.deepEqual(ctx.bot.entity.position, new Vec3(89, 52, 23));
+  assert.ok(ctx.digs.every(p => p.y < 54));
+  ctx.blocks.set('88,51,23', {name: 'air', position: new Vec3(88, 51, 23), boundingBox: 'empty'});
+  await assert.rejects(skills.strip_mine.handler(action, ctx), /缺少安全支撑/);
+  assert.deepEqual(ctx.bot.entity.position, new Vec3(89, 52, 23));
+});
+
+test('下界开巷保留岩浆下的顶板，接触开口的岩浆仍会阻止前进', async () => {
+  const ctx = makeContext();
+  ctx.bot.game = {dimension: 'the_nether'};
+  const blockAt = ctx.bot.blockAt;
+  ctx.bot.blockAt = point => {
+    const block = blockAt(point);
+    return block.name === 'stone' ? {...block, name: 'basalt', canHarvest: () => false} : block;
+  };
+  for (const y of [10, 11]) {
+    ctx.blocks.set(`0,${y},0`, {name: 'air', position: new Vec3(0, y, 0), boundingBox: 'empty'});
+  }
+  ctx.blocks.set('1,13,0', {name: 'lava', position: new Vec3(1, 13, 0), boundingBox: 'empty'});
+  const action = {direction: 'east', length: 1, branches: 0, torchInterval: 0};
+  await assert.rejects(skills.strip_mine.handler(action, ctx), /工具不能采得/);
+  assert.equal((await skills.strip_mine.handler({...action, clear_by_hand: true}, ctx)).status, 'succeeded');
+  assert.deepEqual(ctx.bot.entity.position, new Vec3(1, 10, 0));
+  assert.ok(ctx.digs.every(p => p.y < 12));
+  ctx.blocks.set('2,12,0', {name: 'lava', position: new Vec3(2, 12, 0), boundingBox: 'empty'});
+  await assert.rejects(skills.strip_mine.handler(action, ctx), /缺少安全支撑或开挖会暴露危险/);
+  assert.deepEqual(ctx.bot.entity.position, new Vec3(1, 10, 0));
+});
+
 test('用石镐开台阶，把唯一的铁镐留给确实需要铁镐的矿石', async () => {
   const ctx = makeContext();
   const iron = {name: 'iron_pickaxe', type: 81, slot: 36, maxDurability: 250, durabilityUsed: 127};
@@ -440,6 +583,33 @@ test('用石镐开台阶，把唯一的铁镐留给确实需要铁镐的矿石',
   assert.ok(used.every(([name, tool]) => name !== 'stone' || tool === 'stone_pickaxe'));
 });
 
+test('下界狭窄台阶先垫实有掉落风险的侧边，再确认上行', async () => {
+  const ctx = makeContext();
+  ctx.bot.game = {dimension: 'the_nether'};
+  ctx.inventory.cobblestone = 4;
+  for (const y of [8, 9, 10, 11]) {
+    ctx.blocks.set(`1,${y},-1`, {name: 'air', position: new Vec3(1, y, -1), boundingBox: 'empty'});
+  }
+  const placed = [];
+  ctx.placeBlock = async ({x, y, z, block}) => {
+    placed.push([x, y, z]);
+    ctx.inventory.cobblestone--;
+    ctx.blocks.set(`${x},${y},${z}`, {name: block, position: new Vec3(x, y, z), boundingBox: 'block'});
+  };
+  assert.equal((await skills.strip_mine.handler({rise: 1, direction: 'east', fill_gaps: true}, ctx)).status, 'succeeded');
+  assert.deepEqual(placed, [[1, 10, -1]]);
+  assert.deepEqual(ctx.bot.entity.position, new Vec3(1, 11, 0));
+});
+
+test('下界下探前没有观察到低处干地时保留脚下支撑', async () => {
+  const ctx = makeContext();
+  ctx.bot.game = {dimension: 'the_nether'};
+  await assert.rejects(skills.strip_mine.handler({shaft: 6, require_exit_bank: true}, ctx),
+    error => error.data?.reason === 'no_exit_bank');
+  assert.equal(ctx.digs.length, 0);
+  assert.equal(ctx.bot.entity.position.y, 10);
+});
+
 test('上行台阶逐层验证站位，头顶有沙砾时不挖', async () => {
   const ctx = makeContext();
   const result = await skills.strip_mine.handler({rise: 3, direction: 'east'}, ctx);
@@ -455,7 +625,12 @@ test('上行台阶逐层验证站位，头顶有沙砾时不挖', async () => {
   for (const [x, z] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
     blocked.blocks.set(`${x},9,${z}`, {name: 'air', position: new Vec3(x, 9, z), boundingBox: 'empty'});
   }
-  await assert.rejects(skills.strip_mine.handler({rise: 1, direction: 'east'}, blocked), /未找到有支撑/);
+  await assert.rejects(skills.strip_mine.handler({rise: 1, direction: 'east'}, blocked), error => {
+    assert.match(error.message, /未找到有支撑/);
+    assert.equal(error.data.reason, 'no_safe_ascent');
+    assert.equal(error.data.phase, 'safe_stop');
+    return true;
+  });
   assert.equal(blocked.digs.length, 0);
 });
 
@@ -474,6 +649,21 @@ test('分两段下矿，转身后仍能沿有净空的原台阶步行返回', as
   assert.equal(ctx.bot.entity.position.y, start.y - 6);
   const {points} = await reachableDryGround(ctx, 150, 12);
   assert.ok(points.some(p => p.equals(start)));
+});
+
+test('上行先查可走出的方向，转向后保留整片含水顶板', async () => {
+  const ctx = makeContext();
+  ctx.bot.game = {dimension: 'overworld'};
+  for (let x = -8; x <= 1; x++) {
+    for (let z = -8; z <= 8; z++) {
+      const p = new Vec3(x, 13, z);
+      ctx.blocks.set([p.x, p.y, p.z].join(','), {name: 'water', boundingBox: 'empty', position: p});
+    }
+  }
+  const outcome = await skills.strip_mine.handler({rise: 1, direction: 'west'}, ctx);
+  assert.equal(outcome.status, 'succeeded');
+  assert.ok(ctx.bot.entity.position.x >= 2 && ctx.bot.entity.position.y === 11);
+  assert.ok(ctx.digs.every(p => p.y < 12 || p.x >= 2));
 });
 
 test('补圆石时保留支撑沙砾的普通石头', async () => {
@@ -719,6 +909,119 @@ test('collect_flint mines only as much gravel as needed and verifies flint inven
   assert.match(result.detail, /挖了 3 块砂砾，获得 1 个燧石/);
 });
 
+function gravelStaircase() {
+  const ctx = makeContext({position: {x: 0.5, y: 10, z: 0.5}});
+  ctx.inventory.gravel = 3;
+  const set = (x, y, z, name) => ctx.blocks.set([x, y, z].join(','), {
+    position: new Vec3(x, y, z), name, boundingBox: ['air', 'cave_air'].includes(name) ? 'empty' : 'block',
+  });
+  for (let z = -2; z <= 2; z++) {
+    set(0, 10 - z, z, 'cave_air');
+    set(0, 11 - z, z, 'cave_air');
+  }
+  set(1, 11, 0, 'diamond_ore');
+  ctx.bot.world = {raycast: WorldSync.prototype.raycast, getBlock(point) {
+    const block = ctx.bot.blockAt(point.floored());
+    if (!block) return null;
+    return {...block, shapes: block.boundingBox === 'empty' ? [] : [[0, 0, 0, 1, 1, 1]]};
+  }};
+  return {ctx, set};
+}
+
+test('窄矿阶只挖一格侧壁并复用石架，普通放置与挖掘后等到燧石入包', async () => {
+  const {ctx, set} = gravelStaircase();
+  let rolls = 0, waiting = false;
+  ctx.placeBlock = async ({block, x, y, z}) => {
+    assert.deepEqual([x, y, z], [-1, 11, 0]);
+    assert.equal(findGravelWorksite(ctx.bot).kind, 'shelf');
+    assert.equal(ctx.bot.blockAt(new Vec3(x, y - 1, z)).name, 'stone');
+    ctx.inventory.gravel--;
+    set(x, y, z, block);
+    waiting = true;
+  };
+  ctx.sleep = async () => {
+    if (!waiting) return;
+    waiting = false;
+    if (++rolls === 3) ctx.inventory.flint = 1;
+    else ctx.inventory.gravel++;
+  };
+  const result = await skills.collect_flint.handler({count: 1}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.gravel_search.worksite.kind, 'sidewall');
+  assert.equal(result.data.gravel_search.broken, 3);
+  assert.equal(ctx.digs.length, 4);
+  assert.ok(ctx.digs.every(({x,y,z}) => x === -1 && y === 11 && z === 0));
+  assert.equal(ctx.countItem('flint'), 1);
+  assert.equal(ctx.countItem('gravel'), 2);
+});
+
+test('矿阶的矿石、危险面、未知邻格、无视线和被占的原有壁龛都不作为砂砾工作位', async () => {
+  for (const unsafe of ['lava', 'waterlogged', 'gravel', 'unloaded', 'ore', 'occupied', 'blind']) {
+    const {ctx, set} = gravelStaircase();
+    if (unsafe === 'lava') set(-1, 11, 1, 'lava');
+    if (unsafe === 'waterlogged') ctx.blocks.set('-1,11,1', {name: 'oak_stairs', getProperties: () => ({waterlogged: true})});
+    if (unsafe === 'gravel') set(-1, 12, 0, 'gravel');
+    if (unsafe === 'ore') set(-1, 11, 0, 'iron_ore');
+    if (unsafe === 'unloaded') {
+      const blockAt = ctx.bot.blockAt;
+      ctx.bot.blockAt = p => p.equals(new Vec3(-1, 11, 1)) ? null : blockAt(p);
+    }
+    if (unsafe === 'occupied') {
+      set(-1, 11, 0, 'cave_air');
+      ctx.bot.entities = {7: {type: 'player', position: new Vec3(-0.5, 11, 0.5)}};
+    }
+    if (unsafe === 'blind') ctx.bot.world.raycast = () => null;
+    ctx.placeBlock = () => assert.fail('不应放置砂砾');
+    assert.equal(findGravelWorksite(ctx.bot), null, unsafe);
+    await assert.rejects(skills.collect_flint.handler({count: 1}, ctx),
+      e => e.data?.reason === 'gravel_no_dry_worksite' && !e.data.gravel_search.broken);
+    assert.equal(ctx.digs.length, 0);
+  }
+});
+
+test('放置后方块没变为砂砾，不挖第二块围岩或报告燧石', async () => {
+  const {ctx} = gravelStaircase();
+  ctx.placeBlock = async () => {};
+  await assert.rejects(skills.collect_flint.handler({count: 1}, ctx), e => e.data.gravel_search.broken === 0);
+  assert.equal(ctx.digs.length, 1);
+  assert.equal(ctx.countItem('flint'), 0);
+});
+
+test('从矿阶落稳才开始工作，铜矿顶板保持原样，取消后不落砂砾', async () => {
+  const {ctx, set} = gravelStaircase();
+  set(-1, 12, 0, 'copper_ore');
+  ctx.bot.entity.onGround = false;
+  assert.equal(findGravelWorksite(ctx.bot), null);
+  let ticks = 0;
+  ctx.sleep = async () => { if (++ticks === 3) ctx.bot.entity.onGround = true; };
+  const dig = ctx.bot.dig;
+  ctx.bot.dig = async block => {
+    assert.ok(ctx.bot.entity.onGround);
+    assert.equal(block.name, 'stone');
+    await dig(block);
+    ctx.interrupted = true;
+  };
+  ctx.placeBlock = () => assert.fail('取消后不能继续放置');
+  await assert.rejects(skills.collect_flint.handler({count: 1}, ctx), /取消/);
+  assert.equal(ticks, 3);
+  assert.equal(ctx.bot.blockAt(new Vec3(-1, 12, 0)).name, 'copper_ore');
+});
+
+test('平坦空地实际能绕行临时砂砾，经过洞穴空气的单宽通道不能摆放', () => {
+  const {ctx, set} = gravelStaircase();
+  for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+    set(x, 9, z, 'dirt');
+    set(x, 10, z, 'cave_air');
+    set(x, 11, z, 'cave_air');
+  }
+  assert.equal(findGravelWorksite(ctx.bot).kind, 'open_ground');
+  for (const x of [-1, 1]) for (let z = -2; z <= 2; z++) {
+    set(x, 10, z, 'iron_ore');
+    set(x, 11, z, 'iron_ore');
+  }
+  assert.equal(findGravelWorksite(ctx.bot), null);
+});
+
 test('collect_flint fails when the bounded gravel search yields no flint', async () => {
   const ctx = makeContext({ position: { x: 0, y: 0, z: 0 } });
   const positions = [0, 1].map((x) => new Vec3(x, 0, 0));
@@ -808,6 +1111,7 @@ function makeBucketContext({ flowingWater = false } = {}) {
   });
   blocks.set(positionKey(sourceWater), makeBlock('water', sourceWater, flowingWater ? 1 : 0));
   blocks.set(positionKey(lavaSource), makeBlock('lava', lavaSource));
+  blocks.set('4,0,0', makeBlock('stone', { x: 4, y: 0, z: 0 }));
   blocks.set('4,2,0', makeBlock('air', { x: 4, y: 2, z: 0 }));
   blocks.set('4,3,0', makeBlock('stone', { x: 4, y: 3, z: 0 }));
   let heldItem = null;
@@ -993,6 +1297,56 @@ test('collect_obsidian casts one still lava source, reclaims water, and verifies
   assert.match(result.detail, /安全浇铸后采集/);
 });
 
+test('a swept caster later reclaims the exact roof-covered source from a connected dry bank', async () => {
+  const {ctx, blocks, inventory} = makeBucketContext();
+  blocks.delete('2,1,0');
+  ctx.bot.world = {raycast() { return blocks.get('4,3,0'); }};
+  const interact = ctx.bot.activateBlock.bind(ctx.bot);
+  let reclaimed = 0;
+  ctx.bot.activateBlock = async (block, face) => {
+    if (block.name === 'water') reclaimed++;
+    await interact(block, face);
+    if (face?.y === -1) ctx.bot.entity.position = new Vec3(-1.4, 1, 0.5);
+  };
+  await assert.rejects(skills.collect_obsidian.handler({count: 1, range: 16}, ctx), error => {
+    assert.deepEqual(error.data.source, {x: 4, y: 2, z: 0});
+    return error.data.reason === 'casting_water_not_reclaimed';
+  });
+  assert.equal(inventory.water_bucket, 0);
+  assert.equal(reclaimed, 0);
+  assert.equal(blocks.get('4,3,0').name, 'stone');
+  assert.equal(blocks.get('4,2,0').name, 'water');
+
+  // 与存档一致，靠岸后最邻近的干地能看见水源近侧，但水源中心超出 4.5 格。
+  ctx.bot.entity.position = new Vec3(1.5, 2, 4.5);
+  for (const x of [1, 2]) {
+    blocks.set(`${x},1,4`, {name: 'stone', position: new Vec3(x, 1, 4), boundingBox: 'block'});
+  }
+  ctx.bot.pathfinder = {movements: {}};
+  ctx.bot.world.raycast = () => null;
+  let aim;
+  ctx.bot.lookAt = async (point) => { aim = point; };
+  ctx.bot.activateItem = () => {
+    assert.ok(aim.distanceTo(new Vec3(4.1, 2.55, 0.9)) < 0.001);
+    assert.ok(aim.distanceTo(ctx.bot.entity.position.offset(0, 1.62, 0)) <= 4.5);
+    reclaimed++;
+    return interact(blocks.get('4,2,0'));
+  };
+  const walked = [];
+  ctx.walkOnce = async (x, y, z) => {
+    assert.equal(ctx.bot.pathfinder.movements.canDig, false);
+    walked.push([x, y, z]);
+    ctx.bot.entity.position = new Vec3(x + 0.5, y, z + 0.5);
+    return 'reached';
+  };
+  const result = await skills.fill_water_bucket.handler({range: 16}, ctx);
+  assert.match(result.detail, /收回先前放下的浇铸水源/);
+  assert.deepEqual(walked, [[2, 2, 4]]);
+  assert.equal(reclaimed, 1);
+  assert.equal(inventory.water_bucket, 1);
+  assert.equal(blocks.get('4,2,0').name, 'air');
+});
+
 test('collect_obsidian explores again after its initial lava source cannot be reached', async () => {
   const { ctx, blocks, inventory } = makeBucketContext();
   ctx.inventory.water_bucket = 0;
@@ -1005,6 +1359,7 @@ test('collect_obsidian explores again after its initial lava source cannot be re
     getProperties: () => ({ level: 0 }),
   });
   blocks.set('8,1,0', makeBlock('lava', { x: 8, y: 1, z: 0 }));
+  blocks.set('8,0,0', makeBlock('stone', { x: 8, y: 0, z: 0 }));
   const activateBlock = ctx.bot.activateBlock;
   ctx.bot.activateBlock = async (block, face) => {
     if (block.position.x === 12 && face?.y === -1) {
@@ -1039,6 +1394,7 @@ test('collect_obsidian explores again after its initial lava source cannot be re
     lavaExplorations += 1;
     if (lavaExplorations === 1) {
       blocks.set('12,1,0', makeBlock('lava', { x: 12, y: 1, z: 0 }));
+      blocks.set('12,0,0', makeBlock('stone', { x: 12, y: 0, z: 0 }));
       blocks.set('12,2,0', makeBlock('air', { x: 12, y: 2, z: 0 }));
       blocks.set('12,3,0', makeBlock('stone', { x: 12, y: 3, z: 0 }));
       return 'reached';
@@ -1052,6 +1408,191 @@ test('collect_obsidian explores again after its initial lava source cannot be re
   assert.deepEqual(attempts, [8, 12]);
   assert.equal(lavaExplorations, 1);
   assert.equal(ctx.countItem('obsidian'), 1);
+  assert.equal(ctx.countItem('water_bucket'), 1);
+});
+
+test('地下岩浆扫描找不到已加载的岩浆时保留原地', async () => {
+  const { ctx, blocks, inventory } = makeBucketContext();
+  inventory.water_bucket = 1;
+  blocks.delete('4,1,0');
+  let explored = false;
+  ctx.exploreResource = async () => { explored = true; return 'no_target'; };
+  await assert.rejects(
+    skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, ctx),
+    /静止岩浆源耗尽/,
+  );
+  assert.equal(explored, false);
+});
+
+test('黑曜石浇铸保留装满的水桶，跳过脚下仍有熔岩的双层矿点', async () => {
+  const {ctx, blocks, lavaSource} = makeBucketContext();
+  blocks.set('4,0,0', {...blocks.get('4,1,0'), position: lavaSource.offset(0, -1, 0)});
+  ctx.bot.activateBlock = async () => assert.fail('不能为不可安全拾取的双层岩浆放水');
+  ctx.travelToBlock = async () => assert.fail('无需靠近没有实底的矿点');
+  await assert.rejects(skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, ctx),
+    /静止岩浆源耗尽/);
+  assert.equal(ctx.countItem('water_bucket'), 1);
+  assert.equal(ctx.countItem('obsidian'), 0);
+});
+
+test('已有黑曜石有实底时先从目标顶面移到干燥侧台，再开采和核验拾取', async () => {
+  const {ctx, blocks, lavaSource} = makeBucketContext();
+  blocks.set('4,1,0', {...blocks.get('4,1,0'), name: 'obsidian'});
+  blocks.delete('4,3,0');
+  blocks.set('3,1,0', {...blocks.get('4,0,0'), position: new Vec3(3, 1, 0)});
+  ctx.bot.pathfinder = {movements: {}};
+  ctx.bot.entity.position = new Vec3(4.5, 2, 0.5);
+  const walked = [];
+  ctx.walkOnce = async (x, y, z) => {
+    walked.push([x, y, z]);
+    ctx.bot.entity.position = new Vec3(x + 0.5, y, z + 0.5);
+    return 'reached';
+  };
+  const dig = ctx.bot.dig;
+  ctx.bot.dig = async block => {
+    assert.ok(!ctx.bot.entity.position.floored().equals(lavaSource.offset(0, 1, 0)));
+    await dig(block);
+  };
+  const result = await skills.collect_obsidian.handler({count: 1, range: 16}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(walked, [[3, 2, 0]]);
+  assert.equal(ctx.countItem('obsidian'), 1);
+});
+
+test('collect_obsidian water_only 装满桶即停止，无需钻石镐或搜索岩浆', async () => {
+  const {ctx} = makeBucketContext();
+  ctx.inventory.diamond_pickaxe = 0;
+  ctx.inventory.water_bucket = 0;
+  const findBlocks = ctx.bot.findBlocks;
+  ctx.bot.findBlocks = args => {
+    assert.equal(args.matching, ctx.bot.registry.blocksByName.water.id);
+    return findBlocks(args);
+  };
+  const result = await skills.collect_obsidian.handler({water_only: true, range: 16}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(ctx.countItem('water_bucket'), 1);
+  assert.equal(ctx.countItem('bucket'), 0);
+});
+
+function makeDeepLavaContext({level = 0, cancelAfterWater = false, cancelAfterLava = false, collect = true} = {}) {
+  const {ctx, blocks, inventory} = makeBucketContext();
+  blocks.clear();
+  inventory.bucket = 0;
+  const set = (position, name, level = 0) => {
+    const shapes = ['air', 'water', 'lava'].includes(name) ? [] : [[0, 0, 0, 1, 1, 1]];
+    blocks.set(`${position.x},${position.y},${position.z}`, {
+      name, position, shapes, boundingBox: shapes.length ? 'block' : 'empty', getProperties: () => ({level}),
+    });
+  };
+  for (let x = -5; x <= 5; x++) for (let z = -4; z <= 4; z++) {
+    for (let y = -1; y <= 4; y++) set(new Vec3(x,y,z), y <= 0 ? 'deepslate' : 'air');
+  }
+  const source = new Vec3(3, 0, 0);
+  set(source, 'lava', level);
+  set(source.offset(0,-1,0), 'lava');
+  ctx.bot.world = {getBlock: p => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`), raycast: WorldSync.prototype.raycast};
+  ctx.bot.dig = async block => set(block.position, 'air');
+  ctx.bot.entity.position = new Vec3(0.5, 1, 0.5);
+  const mold = findObsidianMold(ctx.bot);
+  assert.ok(mold);
+  const events = [];
+  let held, aim;
+  ctx.bot.equip = async item => { held = item.name; };
+  ctx.bot.lookAt = async point => { aim = point; };
+  ctx.bot.activateItem = () => {
+    const at = aim.floored();
+    events.push(held);
+    if (held === 'water_bucket') {
+      assert.ok(at.equals(mold.water));
+      set(at, 'water');
+      set(mold.cast, 'water', 1);
+      inventory.water_bucket--;
+      inventory.bucket++;
+      if (cancelAfterWater) ctx.interrupted = true;
+    } else if (held === 'bucket' && at.equals(source)) {
+      assert.equal(ctx.bot.blockAt(at).getProperties().level, 0);
+      set(at, 'air');
+      inventory.bucket--;
+      inventory.lava_bucket = 1;
+      if (cancelAfterLava) ctx.interrupted = true;
+    } else if (held === 'lava_bucket') {
+      assert.ok(at.equals(mold.cast));
+      assert.equal(ctx.bot.blockAt(mold.water).name, 'water');
+      set(at, 'obsidian');
+      inventory.lava_bucket--;
+      inventory.bucket++;
+    } else {
+      assert.equal(held, 'bucket');
+      assert.ok(at.equals(mold.water));
+      set(at, 'air');
+      inventory.bucket--;
+      inventory.water_bucket++;
+    }
+  };
+  if (!collect) ctx.collectDrops = async () => ({missed: ['obsidian']});
+  return {ctx, events, mold, source};
+}
+
+test('搬运深池静止源进围挡，回收原水，再核验黑曜石入包', async () => {
+  const {ctx, events, source, mold} = makeDeepLavaContext();
+  const result = await skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(events, ['water_bucket', 'bucket', 'lava_bucket', 'bucket']);
+  assert.equal(ctx.countItem('water_bucket'), 1);
+  assert.equal(ctx.countItem('obsidian'), 1);
+  assert.equal(ctx.bot.blockAt(source.offset(0,-1,0)).name, 'lava');
+  assert.equal(ctx.bot.blockAt(mold.cast).name, 'air');
+});
+
+test('搬运浇铸拒绝流动源，缺少拾取回执也不能通过', async () => {
+  const flowing = makeDeepLavaContext({level: 1});
+  await assert.rejects(skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, flowing.ctx));
+  assert.deepEqual(flowing.events, []);
+  const missing = makeDeepLavaContext({collect: false});
+  await assert.rejects(skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, missing.ctx));
+  assert.equal(missing.ctx.countItem('obsidian'), 0);
+  assert.equal(missing.ctx.countItem('water_bucket'), 1);
+});
+
+test('搬运浇铸取消后停在围挡，下一条正常补水可收回原水', async () => {
+  const {ctx, events, mold} = makeDeepLavaContext({cancelAfterWater: true});
+  await assert.rejects(skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, ctx), /取消/);
+  assert.deepEqual(events, ['water_bucket']);
+  assert.equal(ctx.bot.blockAt(mold.water).name, 'water');
+  ctx.interrupted = false;
+  const result = await skills.fill_water_bucket.handler({range: 16}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(events, ['water_bucket', 'bucket']);
+  assert.equal(ctx.countItem('water_bucket'), 1);
+});
+
+test('已装岩浆后被取消，复做动作把保留的岩浆桶浇进原围挡', async () => {
+  const {ctx, events} = makeDeepLavaContext({cancelAfterLava: true});
+  const collect = () => skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, ctx);
+  await assert.rejects(collect(), /取消/);
+  assert.equal(ctx.countItem('lava_bucket'), 1);
+  assert.deepEqual(events, ['water_bucket', 'bucket']);
+  ctx.interrupted = false;
+  assert.equal((await collect()).status, 'succeeded');
+  assert.deepEqual(events, ['water_bucket', 'bucket', 'lava_bucket', 'bucket']);
+  assert.equal(ctx.countItem('obsidian'), 1);
+  assert.equal(ctx.countItem('water_bucket'), 1);
+});
+
+test('从干地打开岩浆源上方的岩顶后浇水，保留隔离岩浆的侧壁', async () => {
+  const { ctx, blocks, inventory } = makeBucketContext();
+  inventory.water_bucket = 1;
+  const roof = {name: 'stone', boundingBox: 'block', position: new Vec3(4, 2, 0)};
+  const bank = {name: 'stone', boundingBox: 'block', position: new Vec3(0, 0, 0)};
+  blocks.set('4,2,0', roof);
+  blocks.set('0,0,0', bank);
+  ctx.bot.canSeeBlock = () => true;
+  const digs = [];
+  const dig = ctx.bot.dig;
+  ctx.bot.dig = async block => { digs.push(block.name); await dig(block); };
+  const result = await skills.collect_obsidian.handler({count: 1, range: 16, loaded_lava_only: true}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(digs, ['stone', 'obsidian']);
   assert.equal(ctx.countItem('water_bucket'), 1);
 });
 
@@ -1080,7 +1621,12 @@ test('collect_obsidian rechecks hostile mobs after approaching lava', async () =
 
   await assert.rejects(
     skills.collect_obsidian.handler({ count: 1, range: 16 }, ctx),
-    /靠近岩浆后发现敌对生物/,
+    error => {
+      assert.match(error.message, /靠近岩浆后发现敌对生物/);
+      assert.equal(error.data.reason, 'nearby_hostiles');
+      assert.deepEqual(error.data.hostiles, [{ name: 'zombie' }]);
+      return true;
+    },
   );
   assert.equal(blocks.get('4,1,0').name, 'lava');
   assert.equal(ctx.countItem('water_bucket'), 1);
@@ -1431,6 +1977,31 @@ test('mine_collect 的总库存目标跨越 64 堆叠边界', async () => {
   await skills.mine_collect.handler({block:'dirt',count:65},ctx);
   assert.equal(ctx.digs.length,1);
   await assert.rejects(skills.mine_collect.handler({block:'dirt',count:2305},ctx), /1-2304/);
+});
+
+test('通用采集复用当前区域候选，方块变化或换位后仍核对实际目标和库存', async () => {
+  const ctx = makeContext();
+  ctx.registry.blocksByName.dirt = {id: 31, name: 'dirt', drops: [32]};
+  ctx.registry.items[32] = {id: 32, name: 'dirt'};
+  const positions = [new Vec3(1,10,0), new Vec3(2,10,0), new Vec3(3,10,0), new Vec3(6,10,0)];
+  for (const position of positions) ctx.blocks.set(`${position.x},10,0`, {name: 'dirt', position, boundingBox: 'block'});
+  const origins = [];
+  ctx.bot.findBlocks = () => {
+    origins.push(ctx.bot.entity.position.x);
+    return positions.filter(p => ctx.blocks.get(`${p.x},10,0`)?.name === 'dirt');
+  };
+  ctx.collectDrops = async () => {
+    const next = (ctx.inventory.dirt || 0) + 1;
+    ctx.inventory.dirt = next;
+    if (next === 1) ctx.blocks.set('2,10,0', {name: 'lava', position: positions[1], boundingBox: 'empty'});
+    if (next === 2) ctx.bot.entity.position = new Vec3(5,10,0);
+  };
+  const result = await skills.mine_collect.handler({block: 'dirt', count: 3, range: 16}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(origins, [0, 5]);
+  assert.equal(ctx.blocks.get('2,10,0').name, 'lava');
+  assert.equal(ctx.digs.length, 3);
+  assert.equal(ctx.inventory.dirt, 3);
 });
 test('mine_collect 拒绝越界最低门槛且未达门槛不报成功', async () => {
   const ctx = makeContext();

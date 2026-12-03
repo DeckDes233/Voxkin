@@ -36,6 +36,24 @@ def test_percentile_interpolates():
     assert percentile([], 0.5) is None
 
 
+def test_audio_and_render_have_distinct_endpoints_and_sample_counts():
+    store = MetricsStore()
+    for i in range(2):
+        turn = TurnTimeline.start()
+        turn.mark("t0_speech_end", 1)
+        turn.mark("t5_first_audio", 2 + i)
+        if i:
+            turn.mark("vkil_first_instruction", 1.25)
+            turn.mark("persona_rendered", 1.5)
+        store.add(turn)
+    summary = store.aggregate()
+    assert summary["ttfa_ms"]["n"] == 2
+    assert summary["ttfa_ms"]["p95"] == 1950
+    assert summary["ttfi_ms"]["p50"] == 250
+    assert summary["ttfm_ack_ms"]["n"] == 1
+    assert summary["ttfm_ack_ms"]["p99"] == 500
+
+
 def test_metrics_store_keeps_recent_and_aggregates():
     store = MetricsStore(capacity=2)
     for index in range(3):
@@ -50,6 +68,22 @@ def test_metrics_store_keeps_recent_and_aggregates():
     aggregate = store.aggregate()
     assert aggregate["count"] == 2
     assert aggregate["first_audible_ms"]["p50"] == 2000.0
+
+
+def test_action_receipt_before_turn_finish_keeps_one_complete_record():
+    store = MetricsStore()
+    turn = TurnTimeline("reused", created_at=1.0)
+    turn.mark("t0_speech_end", 10.0)
+    turn.mark("t8_action_done", 11.0)
+    store.update(turn)
+    turn.mark("t5_first_audio", 12.0)
+    store.add(turn)
+    assert store.aggregate()["count"] == 1
+    assert store.recent()[0]["ttfa_ms"] == 2000.0
+
+    store.add(TurnTimeline("reused", created_at=2.0))
+    assert store.aggregate()["count"] == 2
+    assert store.recent()[1]["ttfa_ms"] == 2000.0
 
 
 async def test_event_hub_drops_oldest_when_full():

@@ -11,8 +11,11 @@
 
 // ------------------------------------------------------------------ 常量
 
-import { dryMiningFooting, miningRouteExclusion } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, followDryGround, miningRouteExclusion, reachableDryGround, withDryGroundMovement } from '../dry_footing.js';
+import { waterLike } from '../water_escape.js';
 import { dragonHealth } from '../world_observation.js';
+import { CORRIDOR_SEGMENT_STEPS, exploreStrongholdCorridor, seeStrongholdMasonry, validCorridor } from '../stronghold_corridor.js';
+import { findObservedBlocks } from '../loaded_block_scan.js';
 
 const END_DIMENSION = 'minecraft:the_end';
 const OVERWORLD_DIMENSION = 'minecraft:overworld';
@@ -225,6 +228,30 @@ function findEntity(ctx, name, radius) {
   return findEntities(ctx, name, radius)[0] || null;
 }
 
+export function dragonProjectileThreatens(projectile, feet) {
+  const displacement = feet.offset(0, 0.8, 0).minus(projectile.position);
+  const speed = projectile.velocity?.norm() || 0;
+  if (displacement.norm() < 6 || speed < 0.03) return true;
+  const ticks = displacement.dot(projectile.velocity) / (speed * speed);
+  return ticks > 0 && ticks < 24 && displacement.minus(projectile.velocity.scaled(ticks)).norm() < 5;
+}
+
+export function dragonCloudThreatens(cloud, feet, bot, buffer = 1.2) {
+  const height = cloud.position.y - feet.y;
+  if (height < -1 || height > 2.4) return false;
+  const index = bot.registry?.entitiesByName?.area_effect_cloud?.metadataKeys?.indexOf('radius');
+  const radius = cloud.metadata?.[index];
+  const extent = Number.isFinite(radius) && radius > 0 ? radius : 5;
+  return Math.hypot(feet.x - cloud.position.x, feet.z - cloud.position.z) < extent + buffer;
+}
+
+function dragonThreat(ctx) {
+  const bot = botOf(ctx), feet = bot.entity.position;
+  const cloud = findEntities(ctx, 'area_effect_cloud', 11).find(entity => dragonCloudThreatens(entity, feet, bot));
+  if (cloud) return cloud;
+  return findEntities(ctx, 'dragon_fireball', 14).find(projectile => dragonProjectileThreatens(projectile, feet));
+}
+
 function eyeEntities(ctx) {
   const bot = botOf(ctx);
   return Object.values(bot.entities || {}).filter(
@@ -274,6 +301,14 @@ function findFramesNearby(ctx, radius) {
     .filter((block) => block && block.name === FRAME_BLOCK);
 }
 
+function recheckSeenRing(ctx, visible, seen) {
+  if (ctx.goalId !== 'stage:s6' || !truePortalRing(seen) ||
+      !visible.some(block => seen.some(p => ['x','y','z'].every(axis => p[axis] === block.position[axis])))) return visible;
+  const bot = botOf(ctx), origin = bot.entity.position.floored();
+  const frames = seen.map(p => bot.blockAt(origin.offset(p.x-origin.x,p.y-origin.y,p.z-origin.z),false));
+  return frames.every(block => block?.name === FRAME_BLOCK) ? frames : visible;
+}
+
 function countItemIfKnown(ctx, name) {
   if (typeof ctx.countItem === 'function') {
     try {
@@ -305,7 +340,9 @@ function scanFramesFresh(ctx, radius = S6_FRAME_RADIUS) {
   }
   let positions = [];
   try {
-    if (typeof bot.findBlocks === 'function') {
+    if (bot.registry?.blocksByName?.[FRAME_BLOCK] && bot.world?.getColumn) {
+      positions = findObservedBlocks(bot,[bot.registry.blocksByName[FRAME_BLOCK]],radius,32);
+    } else if (typeof bot.findBlocks === 'function') {
       positions = bot.findBlocks({
         point: bot.entity.position,
         matching: (block) => Boolean(block && block.name === FRAME_BLOCK),
@@ -360,6 +397,30 @@ function scanFramesFresh(ctx, radius = S6_FRAME_RADIUS) {
     radius,
     frames,
   };
+}
+
+function truePortalRing(positions) {
+  if (!Array.isArray(positions) || positions.length !== PORTAL_FRAME_COUNT ||
+      !positions.every(p => p && ['x','y','z'].every(axis => Number.isSafeInteger(p[axis])))) return false;
+  const x = Math.min(...positions.map(p => p.x)), z = Math.min(...positions.map(p => p.z));
+  const cells = new Set(positions.map(p => [p.x,p.y,p.z].join(',')));
+  const y = positions[0].y;
+  for (let i = 1; i <= 3; i++) {
+    if (!cells.has([x+i,y,z].join(',')) || !cells.has([x+i,y,z+4].join(',')) ||
+        !cells.has([x,y,z+i].join(',')) || !cells.has([x+4,y,z+i].join(','))) return false;
+  }
+  return true;
+}
+
+function recordPortalViews(sightings, scan, stand) {
+  if (!scan.fresh || !scan.stable || !scan.line_of_sight) return scan;
+  for (const frame of scan.frames) {
+    if (sightings.length >= PORTAL_FRAME_COUNT || sightings.some(view =>
+      ['x','y','z'].every(axis => view.frame[axis] === frame[axis]))) continue;
+    sightings.push({frame,stand});
+  }
+  const ring = sightings.map(({frame}) => frame);
+  return {...scan, frames:truePortalRing(ring) ? ring : [], source:'corridor_views'};
 }
 
 function eyeAccounting(ctx, throwsCompleted, inventoryBefore) {
@@ -444,7 +505,7 @@ function blockedSearchReceipt(search, reason, allowExplicitResume = false) {
     Number.isInteger(layers) &&
     Number.isInteger(maximum) &&
     layers >= 0 &&
-    layers < maximum &&
+    (layers < maximum || validCorridor(search.corridor)) &&
     maximum <= S6_MAX_DESCENT_LAYERS
   );
   return searchReceipt('partial', `要塞下探已停止：${reason}`, {
@@ -462,6 +523,46 @@ function freshFrameSearch(search, scan, ctx) {
     position: copyPosition(botOf(ctx).entity.position),
     scan,
   };
+}
+
+function shaftCells(bot, feet) {
+  return [[0, -1, 0], [0, -2, 0], [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1]]
+    .map(([x, y, z]) => bot.blockAt(feet.offset(x, y, z), false));
+}
+
+async function bypassWetStrongholdShaft(ctx, search, before) {
+  const bot = botOf(ctx);
+  if (!bot.pathfinder?.movements || !bot.entity.onGround || !isOverworldDimension(currentDimension(ctx))
+      || Number(bot.health) <= S6_MIN_DESCENT_HEALTH || ctx.findHostile(12)) return null;
+  const here = dryFootCell(bot, bot.entity.position);
+  const previous = search.descent.shaft_detours || [];
+  if (!Array.isArray(previous) || previous.length >= 6 || previous.some(p => !finitePosition(p))
+      || !['x', 'y', 'z'].every(axis => here[axis] === Math.floor(before[axis]))
+      || !dryMiningFooting(bot, here) || !shaftCells(bot, here).some(waterLike)) return null;
+
+  const {points, parents} = await reachableDryGround(ctx, 160, 8);
+  const anchor = search.evidence.throw_origin;
+  const target = points.filter(p => {
+    if (p.y !== here.y || p.distanceTo(here) < 3 || Math.hypot(p.x - anchor.x, p.z - anchor.z) > 20
+        || previous.some(old => Math.hypot(p.x - old.x, p.z - old.z) < 3)) return false;
+    const cells = shaftCells(bot, p);
+    return cells.every(block => block && !waterLike(block) && block.name !== 'lava')
+      && cells[0].boundingBox === 'block' && cells[1].boundingBox === 'block'
+      && !miningRouteExclusion(bot, {position: p.offset(0, -1, 0)});
+  }).sort((a, b) => a.distanceTo(here) - b.distanceTo(here))[0];
+  if (!target) return null;
+  const outcome = await withDryGroundMovement(bot, () => followDryGround(ctx, parents, target,
+    () => throwIfInterrupted(ctx, '避开要塞竖井水层')), true);
+  if (outcome !== 'reached' || !bot.entity.onGround || !isOverworldDimension(currentDimension(ctx))
+      || !dryFootCell(bot, bot.entity.position).equals(target) || !dryMiningFooting(bot, target)) return null;
+  const scan = scanFramesFresh(ctx, S6_FRAME_RADIUS);
+  const updated = {...freshFrameSearch(search, scan, ctx),
+    descent: {...search.descent, shaft_detours: [...previous, copyPosition(here)]}};
+  if (!scan.fresh || !scan.stable) return blockedSearchReceipt(updated, '避开水层后未取得稳定的主世界门框扫描', true);
+  if (scan.frames.length) {
+    return searchReceipt('succeeded', `避开水层后发现 ${scan.frames.length} 个可见门框`, {...updated, phase: 'frames_found'});
+  }
+  return searchReceipt('partial', '沿连通干地避开竖井水层，下一回合从实到位置继续下探', updated);
 }
 
 async function continueStrongholdSearch(raw, ctx) {
@@ -494,6 +595,11 @@ async function continueStrongholdSearch(raw, ctx) {
   }
 
   const bot = botOf(ctx);
+  if (search.corridor) {
+    if (!validCorridor(search.corridor)) return blockedSearchReceipt(search, 'invalid_corridor_checkpoint');
+    // 每次派发只附上这次真实到达的落脚点，避免把上一次实际走过的步数重复入账。
+    search = {...search, corridor_trail: [search.corridor.path.at(-1)]};
+  }
   const savedPosition = search.position;
   const currentPosition = copyPosition(bot.entity.position);
   if (
@@ -522,7 +628,7 @@ async function continueStrongholdSearch(raw, ctx) {
   if (!scan.fresh || !scan.stable) {
     return blockedSearchReceipt({ ...search, scan, position: currentPosition }, 'fresh frame scan 未取得可重查的门框区块与稳定主世界维度', true);
   }
-  if (scan.frames.length > 0) {
+  if (scan.frames.length > 0 && !search.corridor && !seeStrongholdMasonry(bot)) {
     return searchReceipt('succeeded', `fresh scan 在 ${scan.radius} 格内观察到 ${scan.frames.length} 个末地门框架`, {
       ...freshFrameSearch(search, scan, ctx),
       phase: 'frames_found',
@@ -531,12 +637,13 @@ async function continueStrongholdSearch(raw, ctx) {
 
   const descent = search.descent || {};
   const layersBefore = Number(descent.layers_completed);
-  const remainingBudget = S6_MAX_DESCENT_LAYERS - layersBefore;
-  if (remainingBudget <= 0) return blockedSearchReceipt(search, `已达到 ${S6_MAX_DESCENT_LAYERS} 层下探预算`);
+  const maximum = Math.min(S6_MAX_DESCENT_LAYERS, Number(descent.max_layers));
 
   let layersCompleted = layersBefore;
-  const segmentLimit = Math.min(S6_DESCENT_SEGMENT_LAYERS, remainingBudget);
-  for (let index = 0; index < segmentLimit; index += 1) {
+  const portalViews = Array.isArray(search.portal_sightings) && search.portal_sightings.length <= PORTAL_FRAME_COUNT
+    ? search.portal_sightings.filter(view => finitePosition(view?.frame) && finitePosition(view?.stand)) : [];
+  const segmentLimit = Math.min(S6_DESCENT_SEGMENT_LAYERS, Number(descent.segment_layers), maximum - layersBefore);
+  for (let index = 0; index <= segmentLimit; index += 1) {
     throwIfInterrupted(ctx, '继续搜索要塞');
     if (!isOverworldDimension(currentDimension(ctx))) {
       return blockedSearchReceipt({ ...search, descent: { ...descent, layers_completed: layersCompleted } }, '下探过程中维度发生变化');
@@ -549,6 +656,33 @@ async function continueStrongholdSearch(raw, ctx) {
     if (nearbyHostile) {
       return blockedSearchReceipt({ ...search, descent: { ...descent, layers_completed: layersCompleted } }, `出现敌对生物 ${String(nearbyHostile.name || '未知')}，停止下探`, true);
     }
+    let lastFooting = null;
+    const trail = [];
+    const interior = await exploreStrongholdCorridor(ctx, search.corridor, corridor => {
+      trail.push({...corridor.path.at(-1)});
+      lastFooting = {
+        ...search, corridor: {...corridor, path: [...corridor.path], visited: [...corridor.visited],
+          parents: [...corridor.parents], deferred: [...corridor.deferred]},
+        corridor_trail: [...trail], position: copyPosition(bot.entity.position),
+        portal_sightings: [...portalViews],
+        descent: {...descent, layers_completed: layersCompleted},
+      };
+      ctx.reportProgress?.('corridor_observed', '已确认要塞内的实际落脚点', (trail.length - 1) / CORRIDOR_SEGMENT_STEPS,
+        {stronghold_search: lastFooting});
+    }, corridor => recordPortalViews(portalViews, scanFramesFresh(ctx,12), corridor.path.at(-1)));
+    if (interior) {
+      const result = lastFooting || search;
+      if (interior.stop) {
+        return blockedSearchReceipt(result, interior.stop, !['invalid_corridor_checkpoint', 'corridor_step_limit', 'corridor_exhausted'].includes(interior.stop));
+      }
+      const fresh = interior.scan || recordPortalViews(portalViews, scanFramesFresh(ctx,12), interior.state.path.at(-1));
+      const updated = freshFrameSearch(result, fresh, ctx);
+      if (!fresh.fresh || !fresh.stable) return blockedSearchReceipt(updated, '要塞走廊现场门框观察未确认', true);
+      if (fresh.frames.length) return searchReceipt('succeeded', `沿已观察要塞通路亲眼发现 ${fresh.frames.length} 个末地门框`, updated);
+      return searchReceipt('partial', `本段已走到要塞内新落脚点，累计确认 ${interior.state.steps} 步`, updated);
+    }
+    if (layersCompleted >= maximum) return blockedSearchReceipt(search, `已达到 ${maximum} 层下探预算`);
+    if (index === segmentLimit) break;
     const before = copyPosition(bot.entity.position);
     const beforeY = Math.floor(before.y);
     if (beforeY <= -64) {
@@ -564,6 +698,11 @@ async function continueStrongholdSearch(raw, ctx) {
       throwIfInterrupted(ctx, '继续搜索要塞');
     } catch (error) {
       throwIfInterrupted(ctx, '继续搜索要塞');
+      const detail = String((error && error.message) || error);
+      if (/竖井连通水层|脚下.*格是水/.test(detail)) {
+        const bypass = await bypassWetStrongholdShaft(ctx, {...search, descent: {...descent, layers_completed: layersCompleted}}, before);
+        if (bypass) return bypass;
+      }
       return blockedSearchReceipt({
         ...search,
         position: copyPosition(bot.entity.position),
@@ -575,12 +714,14 @@ async function continueStrongholdSearch(raw, ctx) {
           frames: [],
         },
         descent: { ...descent, layers_completed: layersCompleted },
-      }, `safe_descend 停止：${String((error && error.message) || error)}`);
+      }, `safe_descend 停止：${detail}`);
     }
     const after = copyPosition(bot.entity.position);
     const afterY = Math.floor(after.y);
+    const layers = beforeY - afterY;
+    const masonryLanding = layers === 2 && after.y >= before.y - 2 && seeStrongholdMasonry(bot);
     if (
-      afterY !== beforeY - 1 ||
+      (layers !== 1 && !masonryLanding) || layersCompleted + layers > maximum ||
       Math.floor(after.x) !== Math.floor(before.x) ||
       Math.floor(after.z) !== Math.floor(before.z)
     ) {
@@ -597,7 +738,7 @@ async function continueStrongholdSearch(raw, ctx) {
         descent: { ...descent, layers_completed: layersCompleted },
       }, '下降后未确认只向下移动一层且水平位置未变');
     }
-    layersCompleted += 1;
+    layersCompleted += layers;
     scan = scanFramesFresh(ctx, S6_FRAME_RADIUS);
     const updated = {
       ...search,
@@ -608,7 +749,7 @@ async function continueStrongholdSearch(raw, ctx) {
     if (!scan.fresh || !scan.stable) {
       return blockedSearchReceipt(updated, 'fresh frame scan 未取得可重查的门框区块与稳定主世界维度', true);
     }
-    if (scan.frames.length > 0) {
+    if (scan.frames.length > 0 && !seeStrongholdMasonry(bot)) {
       return searchReceipt('succeeded', `下探 ${layersCompleted} 层后在 ${scan.radius} 格内观察到 ${scan.frames.length} 个末地门框架`, {
         ...updated,
         phase: 'frames_found',
@@ -733,7 +874,7 @@ async function throwEye(args, ctx) {
   }
 
   const maxThrows = clampNumber(args.count, DEFAULT_EYE_THROWS, 1, 12);
-  const advance = Math.min(96, clampNumber(args.advance, 0, 0, 256));
+  const advance = clampNumber(args.advance, 0, 0, 256);
   const frameRadius = clampNumber(args.frame_radius, 24, 8, 64);
   const timeoutMs = clampNumber(args.timeout_s, 180, 20, 300) * 1000;
   const deadline = Date.now() + timeoutMs;
@@ -742,6 +883,7 @@ async function throwEye(args, ctx) {
   let lastDirection = null;
   const throwRecords = [];
   const notes = [];
+  let lastBearing = null;
   const inventoryBefore = bearing?.eye_accounting?.inventory_before ?? countItemIfKnown(ctx, EYE_ITEM);
   let overheadEvidence = null;
   let lastFrameScan = null;
@@ -772,9 +914,24 @@ async function throwEye(args, ctx) {
     const scan = scanFramesFresh(ctx, S6_FRAME_RADIUS);
     if (!scan.fresh || !scan.stable) throw new Error('续跑前无法确认当前主世界区块');
     if (scan.frames.length) return searchReceipt('succeeded', '恢复时在附近观察到末地门框', makeSearch('frames_found', scan));
-    if (Math.hypot(bot.entity.position.x - origin.x, bot.entity.position.z - origin.z) < 8 &&
-        !await moveToward(ctx, origin.x + direction.dx * 32, origin.z + direction.dz * 32)) {
-      return searchReceipt('partial', '恢复时未走到新投眼地点', { ...bearing, phase: 'blocked', resume_allowed: false });
+    const movedFromThrow = () => Math.hypot(bot.entity.position.x - origin.x, bot.entity.position.z - origin.z) >= 8;
+    if (!movedFromThrow()) {
+      for (const side of [0, 1, -1]) {
+        const forward = side === 0 ? 32 : 16;
+        const x = origin.x + direction.dx * forward - direction.dz * side * 16;
+        const z = origin.z + direction.dz * forward + direction.dx * side * 16;
+        await moveToward(ctx, x, z);
+        if (movedFromThrow()) break;
+      }
+      if (!movedFromThrow()) return searchReceipt('partial', '恢复时未走到新投眼地点，已保留未用的末影之眼', {
+        ...bearing, phase: 'blocked', resume_allowed: false, stop_reason: '直行与两侧改线均未到达新投眼地点',
+      });
+    }
+    if (Array.isArray(old.prior_bearings)) {
+      for (const ray of old.prior_bearings.slice(-(MAX_THROW_RECORDS - 1))) {
+        const previous = ray && normalizeVector(ray.dx, ray.dz);
+        if (previous && Number.isFinite(ray.x) && Number.isFinite(ray.z)) throwRecords.push({x: ray.x, z: ray.z, ...previous});
+      }
     }
     throwRecords.push({ x: origin.x, z: origin.z, ...direction });
   }
@@ -786,6 +943,7 @@ async function throwEye(args, ctx) {
         throw new Error(`没有${labelOf(ctx, EYE_ITEM)}，先合成末影之眼再找要塞`);
       }
       notes.push('末影之眼用完了');
+      lastBearing = null;
       break;
     }
 
@@ -800,6 +958,7 @@ async function throwEye(args, ctx) {
     ctx.reportProgress?.('throwing_eye', '正在投掷末影之眼', 0);
     await activateOnce(ctx);
     throws += 1;
+    lastBearing = null;
 
     const observed = await trackEye(ctx, knownIds, 4800);
     throwIfInterrupted(ctx, '寻找要塞');
@@ -837,8 +996,10 @@ async function throwEye(args, ctx) {
       const checkpoint = makeSearch(overheadEvidence ? 'descend' : throws < maxThrows ? 'bearing' : 'blocked', lastFrameScan);
       checkpoint.throw_limit = maxThrows;
       if (!overheadEvidence) {
-        checkpoint.evidence = { kind: 'eye_bearing', throw_origin: origin, eye_position: observed.position };
+        checkpoint.evidence = {kind: 'eye_bearing', throw_origin: origin, eye_position: observed.position,
+          prior_bearings: throwRecords.slice(0, -1)};
         checkpoint.stop_reason = '沿已观察的投眼方向移动时中断';
+        if (checkpoint.phase === 'bearing') lastBearing = checkpoint;
       }
       ctx.reportProgress?.('eye_observed', '已记录末影之眼轨迹与实际库存', 0, { stronghold_search: checkpoint });
     }
@@ -878,7 +1039,7 @@ async function throwEye(args, ctx) {
 
     const estimate = estimatedPosition();
     if (!direction) break;
-    if (advance > 0 && estimate && estimate.distance <= advance + frameRadius) {
+    if (advance > 0 && estimate && Math.hypot(estimate.x - origin.x, estimate.z - origin.z) <= advance + frameRadius) {
       const moved = await moveToward(ctx, estimate.x, estimate.z, 4);
       throwIfInterrupted(ctx, '寻找要塞');
       if (moved) {
@@ -901,11 +1062,20 @@ async function throwEye(args, ctx) {
         notes.push(`无法到达要塞估算点 (${estimate.x}, ${estimate.z})`);
       }
     } else if (advance > 0 && Date.now() < deadline) {
-      const targetX = origin.x + direction.dx * advance;
-      const targetZ = origin.z + direction.dz * advance;
+      const opposite = throwRecords.slice(0, -1).filter(record => {
+        const dx = record.x - origin.x, dz = record.z - origin.z;
+        return record.dx * direction.dx + record.dz * direction.dz < -0.8
+          && dx * direction.dx + dz * direction.dz > 0 && dx * record.dx + dz * record.dz < 0;
+      }).sort((a, b) => Math.hypot(a.x - origin.x, a.z - origin.z) - Math.hypot(b.x - origin.x, b.z - origin.z))[0];
+      const targetX = opposite ? (origin.x + opposite.x) / 2 : origin.x + direction.dx * advance;
+      const targetZ = opposite ? (origin.z + opposite.z) / 2 : origin.z + direction.dz * advance;
       const moved = await moveToward(ctx, targetX, targetZ, 4);
       throwIfInterrupted(ctx, '寻找要塞');
-      if (!moved) notes.push(`朝要塞方向走 ${advance} 格失败`);
+      if (!moved) notes.push('未走到实测投眼方向上的新地点');
+    }
+    if (advance > 0 && Math.hypot(bot.entity.position.x - origin.x, bot.entity.position.z - origin.z) < 8) {
+      notes.push('仍在上次投眼点附近，先改路线再投');
+      break;
     }
   }
 
@@ -919,9 +1089,14 @@ async function throwEye(args, ctx) {
       ? `(${lastDirection.dx.toFixed(2)}, ${lastDirection.dz.toFixed(2)})`
       : '未知');
   const guess = estimate
-    ? `；两次投掷推算要塞大约在 (${estimate.x}, ${estimate.z})，距最后一次起点约 ${estimate.distance} 格`
+    ? `；两次投掷推算要塞大约在 (${estimate.x}, ${estimate.z})`
     : '；投掷方向太接近，还推算不出要塞坐标，换个位置再投';
   const tail = notes.length ? `；${notes.join('，')}` : '';
+  if (advance > 0 && lastBearing) {
+    return searchReceipt('partial', `${head}${guess}${tail}`, {
+      ...lastBearing, position: copyPosition(bot.entity.position), stop_reason: '沿实测投眼方向从新地点续跑',
+    });
+  }
   const phase = overheadEvidence ? 'descend' : 'blocked';
   const reason = overheadEvidence
     ? ''
@@ -953,8 +1128,8 @@ async function reachFrameFromOutside(ctx, frame, frames) {
   }
   const movements = bot.pathfinder.movements;
   const previous = { exclusionAreasStep: movements.exclusionAreasStep, exclusionAreasBreak: movements.exclusionAreasBreak,
-    allowParkour: movements.allowParkour, maxDropDown: movements.maxDropDown };
-  Object.assign(movements, { allowParkour: false, maxDropDown: 1,
+    canDig: movements.canDig, allowParkour: movements.allowParkour, maxDropDown: movements.maxDropDown };
+  Object.assign(movements, { canDig: false, allowParkour: false, maxDropDown: 1,
     exclusionAreasStep: [...(previous.exclusionAreasStep || []), b => !b?.position || (inside(b.position) && b.position.y <= floor + 1) ? 100 : miningRouteExclusion(bot, b)],
     exclusionAreasBreak: [...(previous.exclusionAreasBreak || []), b => !b?.position || (inside(b.position) && b.position.y <= floor) ? 100 : 0] });
   try {
@@ -973,7 +1148,8 @@ async function reachFrameFromOutside(ctx, frame, frames) {
 async function insertEye(ctx, frame, frames) {
   throwIfInterrupted(ctx, '激活末地门');
   const bot = botOf(ctx);
-  if (bot.pathfinder?.movements && bot.world?.raycast && ctx.walkOnce) {
+  const verifiedApproach = bot.pathfinder?.movements && bot.world?.raycast && ctx.walkOnce;
+  if (verifiedApproach) {
     if (!await reachFrameFromOutside(ctx, frame, frames)) return false;
   } else {
     try {
@@ -987,6 +1163,7 @@ async function insertEye(ctx, frame, frames) {
   if (!eye) return false;
   await bot.equip(eye, 'hand');
   const fresh = bot.blockAt(frame.position) || frame;
+  if (!verifiedApproach && !bot.canSeeBlock?.(fresh)) return false;
   await bot.lookAt(fresh.position.offset(0.5, 0.5, 0.5), true);
 
   const before = frameHasEye(fresh);
@@ -1048,15 +1225,26 @@ async function crossPortalSurface(ctx, center, y, expected) {
   }
 }
 
-async function enterEndPortal(ctx, portal, expectedDimension, timeoutMs) {
+async function enterEndPortal(ctx, portal, expectedDimension, timeoutMs, seenFrames = null) {
   throwIfInterrupted(ctx, '进入末地');
   const bot = botOf(ctx);
   const x = Math.floor(portal.x);
   const y = Math.floor(portal.y);
   const z = Math.floor(portal.z);
   if (expectedDimension === END_DIMENSION && bot.world?.raycast && bot.pathfinder?.movements && ctx.walkOnce) {
-    const frames = findFramesNearby(ctx, 16);
-    const tiles = findBlockPositions(ctx, PORTAL_BLOCK, 16, 9);
+    const frames = recheckSeenRing(ctx, findFramesNearby(ctx,16), seenFrames);
+    let tiles = findBlockPositions(ctx, PORTAL_BLOCK, 16, 9);
+    if (tiles.length && seenFrames && frames.length === PORTAL_FRAME_COUNT) {
+      const minX = Math.min(...frames.map(frame => frame.position.x));
+      const minZ = Math.min(...frames.map(frame => frame.position.z));
+      const ringY = frames[0].position.y;
+      const interior = [];
+      for (let dx = 1; dx < 4; dx++) for (let dz = 1; dz < 4; dz++) {
+        const tile = frames[0].position.offset(minX+dx-frames[0].position.x,0,minZ+dz-frames[0].position.z);
+        if (bot.blockAt(tile,false)?.name === PORTAL_BLOCK) interior.push(tile);
+      }
+      if (y === ringY && interior.some(tile => tile.x === x && tile.z === z)) tiles = interior;
+    }
     if (frames.length !== PORTAL_FRAME_COUNT || tiles.length !== 9) return false;
     const center = tiles.reduce((p, tile) => p.plus(tile), tiles[0].scaled(0)).scaled(1 / tiles.length).offset(0.5, 0, 0.5);
     if (await crossPortalSurface(ctx, center, y, expectedDimension)) return true;
@@ -1131,6 +1319,7 @@ async function activateEndPortal(args, ctx) {
   if (frames.length < PORTAL_FRAME_COUNT && radius < 64) {
     frames = findFramesNearby(ctx, Math.min(radius * 2, 64));
   }
+  frames = recheckSeenRing(ctx, frames, args.observed_frames);
   if (frames.length === 0) {
     throw new Error(`附近 ${radius} 格内没有末地门框架，先用 throw_eye 找到要塞`);
   }
@@ -1173,7 +1362,7 @@ async function activateEndPortal(args, ctx) {
     }
   }
 
-  frames = findFramesNearby(ctx, Math.min(radius * 2, 64));
+  frames = recheckSeenRing(ctx, findFramesNearby(ctx, Math.min(radius * 2, 64)), args.observed_frames);
   const filledAfter = frames.filter(frameHasEye).length;
   if (filledAfter < PORTAL_FRAME_COUNT) {
     throw new Error(
@@ -1196,6 +1385,7 @@ async function activateEndPortal(args, ctx) {
     portal,
     END_DIMENSION,
     Math.max(5000, deadline - Date.now()),
+    args.observed_frames,
   );
   if (!entered) {
     throw new Error('末地门已激活，但走进门后没有切到末地');
@@ -1287,15 +1477,52 @@ async function clearCrystals(ctx, radius, deadline) {
   return { broken: broken.size, failed, left, notes };
 }
 
-async function moveToArenaCenter(ctx) {
+async function moveToDragonStagingPosition(ctx, turn = 0) {
   const bot = botOf(ctx);
   const position = bot.entity.position;
-  if (Math.hypot(position.x, position.z) <= 10) return;
+  const distance = Math.hypot(position.x, position.z);
+  if (!turn && distance >= 11 && distance <= 14) return;
   try {
-    await ctx.travelTo(0, Math.floor(position.y), 0, 6);
+    const angle = Math.atan2(position.z, position.x) + turn;
+    const x = 13 * Math.cos(angle), z = 13 * Math.sin(angle);
+    if (!ctx.walkOnce || !position.floored) return;
+    const level = position.offset(x - position.x, 0, z - position.z).floored();
+    const clouds = findEntities(ctx, 'area_effect_cloud', 22);
+    const stand = [0, -1, 1, -2, 2, -3, 3].map(dy => level.offset(0, dy, 0))
+      .find(candidate => dryMiningFooting(bot, candidate) && clouds.every(cloud => candidate.distanceTo(cloud.position) >= 6));
+    if (stand) await withDryGroundMovement(bot, () => ctx.walkOnce(stand.x, stand.y, stand.z, 1, 2100));
   } catch (error) {
     log(ctx, '回中央祭坛失败', error.message);
   }
+}
+
+async function recoverSpentArrow(ctx, attempted) {
+  const bot = botOf(ctx);
+  const before = countItemIfKnown(ctx, 'arrow');
+  if (before == null || before >= 12 || !ctx.walkOnce || !bot.pathfinder?.movements) return false;
+  const clouds = findEntities(ctx, 'area_effect_cloud', 22);
+  for (const arrow of findEntities(ctx, 'arrow', 15)) {
+    if (attempted.has(arrow.id) || !arrow.position.floored || Math.hypot(arrow.position.x, arrow.position.z) < 13) continue;
+    const cell = arrow.position.floored();
+    const stand = [0, 1, -1].map(dy => cell.offset(0, dy, 0)).find(p =>
+      dryMiningFooting(bot, p) && !besideDrop(bot, p) && clouds.every(cloud => p.distanceTo(cloud.position) >= 7));
+    if (!stand) continue;
+    const position = arrow.position.clone();
+    await sleepMs(ctx, 150);
+    throwIfInterrupted(ctx, '回收射落的箭');
+    if (arrow.isValid === false || arrow.position.distanceTo(position) > 0.05) continue;
+    attempted.add(arrow.id);
+    await withDryGroundMovement(bot, () => {
+      bot.pathfinder.movements.exclusionAreasStep.push(block =>
+        !block?.position || Math.hypot(block.position.x, block.position.z) < 12 ? 1000 : 0);
+      return ctx.walkOnce(stand.x, stand.y, stand.z, 0, 2400);
+    });
+    throwIfInterrupted(ctx, '回收射落的箭');
+    await sleepMs(ctx, 200);
+    if ((countItemIfKnown(ctx, 'arrow') ?? before) > before) log(ctx, '在外圈回收了射落的箭');
+    return true;
+  }
+  return false;
 }
 
 async function reachEndIsland(ctx, deadline) {
@@ -1391,33 +1618,148 @@ function centralPortalState(bot) {
   return fullyLoaded ? false : null;
 }
 
-async function strikePerchedDragon(ctx, dragon) {
+function perchedHead(bot, dragon) {
+  // Java 1.21.1 的龙头由主实体的姿态重建，服务端在主实体之后首先创建头部。
+  const phaseIndex = bot.registry?.entitiesByName?.ender_dragon?.metadataKeys?.indexOf('phase');
+  const phase = dragon.metadata?.[phaseIndex];
+  if (bot.version !== '1.21.1' || !Number.isInteger(dragon.id) || !Number.isFinite(dragon.yaw) ||
+      !Number.isInteger(phase) || phase < 5 || phase > 7) return null;
+  const id = dragon.id + 1;
+  if (bot.entities?.[id]?.name && bot.entities[id].name !== 'ender_dragon') return null;
+  return {id, position: dragon.position.offset(Math.sin(dragon.yaw) * 6.5, -0.5, Math.cos(dragon.yaw) * 6.5)};
+}
+
+async function strikePerchedDragon(ctx, dragon, mayApproach = true) {
   const bot = botOf(ctx);
   if (!bot.attack || !ctx.equipWeapon || !ctx.walkOnce) {
     if (ctx.approach) await ctx.approach(dragon);
     return ctx.attackEntity(dragon);
   }
-  const p = dragon.position.floored(), feet = bot.entity.position;
-  const eye = feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
-  const body = dragon.position.offset(0, 0.6, 0);
-  if (eye.distanceTo(body) <= 3) {
+  const head = perchedHead(bot, dragon);
+  const target = head || dragon;
+  const point = head?.position || dragon.position.offset(0, 0.6, 0);
+  const p = point.floored(), feet = bot.entity.position;
+  const eyeHeight = bot.entity.eyeHeight ?? 1.62;
+  const eye = feet.offset(0, eyeHeight, 0);
+  const wingClearance = (standing, aim = point) => {
+    if (!head || standing.y + 1.8 < dragon.position.y - 2.1) return Infinity;
+    const sideX = (aim.z - dragon.position.z) * 4.5 / 6.5;
+    const sideZ = (dragon.position.x - aim.x) * 4.5 / 6.5;
+    return Math.min(...[-1, 1].map(sign => Math.max(
+      Math.abs(standing.x - dragon.position.x - sign * sideX),
+      Math.abs(standing.z - dragon.position.z - sign * sideZ)))) - 6.35;
+  };
+  const canStrike = (vantage, aim = point) => {
+    if (head) {
+      const dx = vantage.x - aim.x, dz = vantage.z - aim.z;
+      const forwardX = (aim.x - dragon.position.x) / 6.5, forwardZ = (aim.z - dragon.position.z) / 6.5;
+      // 龙颈同样能碰撞伤人，宽度比龙头大。站在龙颈的外沿之外。
+      const neckClearance = Math.max(Math.abs(dx + forwardX), Math.abs(dz + forwardZ));
+      if (neckClearance < 2.65 || forwardX * dx + forwardZ * dz < 1.6 ||
+          wingClearance(vantage.offset(0, -eyeHeight, 0), aim) < 0) return false;
+    }
+    // 射程从眼睛量到龙头碰撞箱边缘。给略有延迟的姿态留一小段余量。
+    const edge = head ? aim.offset(...['x', 'y', 'z'].map(axis => Math.max(-0.4, Math.min(0.4, vantage[axis] - aim[axis])))) : aim;
+    const ray = edge.minus(vantage), distance = ray.norm();
+    return distance > 0 && distance <= 2.9 &&
+      (!bot.world?.raycast || !bot.world.raycast(vantage, ray.scaled(1 / distance), distance));
+  };
+  const hasHeadroom = stand => bot.blockAt(stand.offset(0, 2, 0), false)?.boundingBox === 'empty';
+  const mayJump = head && bot.entity.onGround && hasHeadroom(feet.floored()) && canStrike(eye.offset(0, 1, 0));
+  if (canStrike(eye) || mayJump) {
+    const before = dragonHealth(bot, dragon);
+    const held = bot.heldItem?.name;
+    await ctx.equipWeapon();
+    // 换武器后先等挥砍冷却。靠近期间已经持剑时可以直接攻击。
+    if (held !== bot.heldItem?.name) await sleepMs(ctx, 650);
+    throwIfInterrupted(ctx, '末地战斗');
+    let struck = false;
+    try {
+      if (mayJump && !canStrike(eye)) bot.setControlState('jump', true);
+      for (let sample = 0; sample < (mayJump ? 7 : 1); sample++) {
+        throwIfInterrupted(ctx, '末地战斗');
+        if (!isDragonPerched(dragon, bot) || dragonThreat(ctx)) return;
+        const aim = head ? perchedHead(bot, dragon)?.position : point;
+        const actualEye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+        if (aim && canStrike(actualEye, aim)) {
+          await bot.lookAt(aim, true);
+          throwIfInterrupted(ctx, '末地战斗');
+          bot.attack(target);
+          log(ctx, '尝试攻击末影龙', {part: head ? target.id : null, weapon: bot.heldItem?.name, aim: copyPosition(aim),
+            bot: copyPosition(bot.entity.position)});
+          struck = true;
+          break;
+        }
+        await sleepMs(ctx, 50);
+      }
+    } finally {
+      if (mayJump) bot.setControlState('jump', false);
+    }
+    if (!struck) return;
+    // 龙息可能在挥剑后出现。早点结束等待，让当前战斗立刻绕开。
+    for (let tick = 0; tick < 7 && !dragonThreat(ctx); tick++) {
+      await sleepMs(ctx, 100);
+      throwIfInterrupted(ctx, '末地战斗');
+    }
+    const after = dragonHealth(bot, dragon);
+    if (Number.isFinite(before) && Number.isFinite(after) && after < before) {
+      const detail = `${head ? '龙头' : '近战'}命中，末影龙血量 ${before.toFixed(1)} → ${after.toFixed(1)}`;
+      log(ctx, detail);
+      return detail;
+    }
+  } else if (mayApproach) {
+    // 从龙头外侧靠近。有支撑、无遮挡，且远离龙身和中央基岩柱。
     await ctx.equipWeapon();
     throwIfInterrupted(ctx, '末地战斗');
-    await bot.lookAt(body, true);
-    bot.attack(dragon);
-  } else {
-    // 龙停在基岩柱上方。走到柱边实际可站立的台阶，不追逐空中的实体坐标。
-    const steps = [];
-    for (const [dx, dz] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]]) {
-      for (let dy = 0; dy >= -4; dy--) {
-        const stand = p.offset(dx, dy, dz);
-        if (!dryMiningFooting(bot, stand)) continue;
-        if (stand.offset(0.5, 1.62, 0.5).distanceTo(body) <= 3) steps.push(stand);
-        break;
+    const stances = [];
+    const clouds = findEntities(ctx, 'area_effect_cloud', 18);
+    const currentCell = feet.floored();
+    for (let dx = -3; dx <= 3; dx++) {
+      for (let dz = -3; dz <= 3; dz++) {
+        for (let dy = 0; dy >= -5; dy--) {
+          const stand = p.offset(dx, dy, dz), center = stand.offset(0.5, 0, 0.5);
+          if (stand.x === currentCell.x && stand.y === currentCell.y && stand.z === currentCell.z) continue;
+          if (clouds.some(cloud => dragonCloudThreatens(cloud, center, bot)) || !dryMiningFooting(bot, stand)) continue;
+          const view = center.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+          if (!canStrike(view) && !(head && hasHeadroom(stand) && canStrike(view.offset(0, 1, 0)))) continue;
+          stances.push(stand);
+          break;
+        }
       }
     }
-    steps.sort((a, b) => a.distanceTo(feet) - b.distanceTo(feet));
-    if (steps.length) await ctx.walkOnce(steps[0].x, steps[0].y, steps[0].z, 0, 3000);
+    stances.sort((left, right) => left.distanceTo(feet) - right.distanceTo(feet));
+    if (stances.length) {
+      const [stand] = stances;
+      const radius = p => Math.hypot(p.x - dragon.position.x, p.z - dragon.position.z);
+      const angle = p => Math.atan2(p.z - dragon.position.z, p.x - dragon.position.x);
+      const facing = angle(feet), angleDelta = angle(stand) - facing;
+      const turn = Math.atan2(Math.sin(angleDelta), Math.cos(angleDelta));
+      let waypoint = stand;
+      if (Math.abs(turn) > 0.55 && radius(feet) > 9) {
+        // 先沿外圈绕到龙头一侧，每小段都重新读朝向，避免寻路横穿双翼。
+        const direction = facing + Math.sign(turn) * 0.5;
+        const column = feet.offset(dragon.position.x + 12.5 * Math.cos(direction) - feet.x, 0,
+          dragon.position.z + 12.5 * Math.sin(direction) - feet.z).floored();
+        const arc = [0, 1, -1, 2, -2, 3, -3].map(height => column.offset(0, height, 0)).find(p =>
+          dryMiningFooting(bot, p) && !besideDrop(bot, p) && clouds.every(cloud => p.distanceTo(cloud.position) >= 7));
+        if (arc) waypoint = arc;
+      }
+      const minimumRadius = Math.min(8.3, radius(feet));
+      const minimumWingClearance = Math.min(0, wingClearance(feet));
+      const arrived = await withDryGroundMovement(bot, () => {
+        // 站位安全也不能从龙身下面抄近路。已经靠内时允许往外退出。
+        bot.pathfinder.movements.exclusionAreasStep.push(block => {
+          if (!block?.position) return 1000;
+          const center = block.position.offset(0.5, 0, 0.5);
+          return radius(center) < minimumRadius - 0.35 || wingClearance(center) < minimumWingClearance - 0.15 ? 1000 : 0;
+        });
+        return ctx.walkOnce(waypoint.x, waypoint.y, waypoint.z, 0, waypoint === stand ? 2000 : 2400);
+      });
+      if (arrived === 'reached' && waypoint === stand && isDragonPerched(dragon, bot)) {
+        log(ctx, '已走到龙头外侧', {aim: copyPosition(point), bot: copyPosition(bot.entity.position)});
+        return strikePerchedDragon(ctx, dragon, false);
+      }
+    }
   }
 }
 
@@ -1429,9 +1771,15 @@ async function fightDragon(args, ctx) {
   }
 
   const radius = clampNumber(args.radius, DEFAULT_DRAGON_RADIUS, 16, 128);
-  const timeoutMs = clampNumber(args.timeout_s, 240, 30, 300) * 1000;
+  // 在外层 300 秒的动作截止前主动结束，留下已验证的龙血量变化。
+  const timeoutMs = clampNumber(args.timeout_s, 240, 30, 280) * 1000;
   const deadline = Date.now() + timeoutMs;
   const notes = [];
+  // 刚被打飞时，空中的一格不能作为出生平台或主岛的下一处落脚点。
+  while (bot.entity.onGround === false && Date.now() < deadline - timeoutMs + 5000) {
+    await sleepMs(ctx, 100);
+    throwIfInterrupted(ctx, '末地战斗落地检查');
+  }
   const pumpkin = findItem(ctx, 'carved_pumpkin');
   if (pumpkin && bot.inventory.slots?.[5]?.name !== 'carved_pumpkin') await bot.equip(pumpkin, 'head');
   const onIsland = bot.entity.position.floored && bot.blockAt?.(bot.entity.position.floored().offset(0, -1, 0))?.name === 'end_stone';
@@ -1475,14 +1823,43 @@ async function fightDragon(args, ctx) {
         (notes.length ? `（${notes.slice(-3).join('，')}）` : ''),
     );
   }
+  ctx.manageDragonCombatHazards?.();
 
   let lastDetail = '';
   let lastHealth = dragonHealth(bot, dragon);
   const startingHealth = lastHealth;
+  let lastPerched;
+  let perchAttackUntil = null;
+  let perchHits = 0;
+  let unproductivePerches = 0;
+  let nextTurn = Math.PI / 3;
+  const attemptedArrows = new Set();
   while (Date.now() < deadline) {
     throwIfInterrupted(ctx, '末地战斗');
     if (!isEndDimension(currentDimension(ctx))) throw new Error('战斗期间离开末地，需要重新观察战场');
     dragon = findEntity(ctx, DRAGON_ENTITY, radius);
+    if (dragon) {
+      lastHealth = dragonHealth(bot, dragon);
+      if (Number.isFinite(lastHealth) && lastHealth <= 0) {
+        return {
+          detail: `末影龙血量归零，打碎 ${crystalResult.broken} 个末地水晶`,
+          status: 'succeeded',
+          data: { events: ['ender_dragon_killed'], evidence: 'dragon_health_zero' },
+        };
+      }
+    }
+    const threat = dragonThreat(ctx);
+    if (threat) {
+      try {
+        if (ctx.evadeDragon) await ctx.evadeDragon(threat);
+        else await ctx.retreatFrom(threat);
+      } catch (error) {
+        throwIfInterrupted(ctx, '末地战斗');
+        notes.push(`躲龙息失败：${error.message}`);
+      }
+      await sleepMs(ctx, 250);
+      continue;
+    }
     if (!dragon) {
       const returnPortalPresentNow = centralPortalState(bot);
       if (returnPortalPresentNow && returnPortalPresentAtStart === false) {
@@ -1500,15 +1877,6 @@ async function fightDragon(args, ctx) {
       await sleepMs(ctx, 500);
       continue;
     }
-    lastHealth = dragonHealth(bot, dragon);
-    if (Number.isFinite(lastHealth) && lastHealth <= 0) {
-      return {
-        detail: `末影龙血量归零，打碎 ${crystalResult.broken} 个末地水晶`,
-        status: 'succeeded',
-        data: { events: ['ender_dragon_killed'], evidence: 'dragon_health_zero' },
-      };
-    }
-
     const health = Number(bot.health);
     if (health <= 6) {
       if (typeof ctx.findFoodForEating === 'function' && typeof ctx.eatFood === 'function') {
@@ -1533,24 +1901,30 @@ async function fightDragon(args, ctx) {
       }
     }
 
-    const threat =
-      findEntity(ctx, 'dragon_fireball', 12) || findEntity(ctx, 'area_effect_cloud', 8);
-    if (threat) {
-      try {
-        await ctx.retreatFrom(threat);
-      } catch (error) {
-        throwIfInterrupted(ctx, '末地战斗');
-        notes.push(`躲龙息失败：${error.message}`);
-      }
-      await sleepMs(ctx, 500);
-      continue;
-    }
-
     const perched = isDragonPerched(dragon, bot);
     const distance = distanceToBot(ctx, dragon);
+    if (perched !== lastPerched) {
+      if (lastPerched && perchAttackUntil !== null) {
+        unproductivePerches = perchHits > 0 ? 0 : unproductivePerches + 1;
+      }
+      lastPerched = perched;
+      perchAttackUntil = null;
+      perchHits = 0;
+      log(ctx, perched ? '龙已降落' : '龙在飞行', {health: lastHealth, distance: Math.round(distance),
+        dragon: copyPosition(dragon.position), bot: copyPosition(bot.entity.position)});
+    }
     try {
       const ranged = ctx.findRangedWeapon?.();
       const canRecover = bot.food >= 18 || Boolean(ctx.findFoodForEating?.());
+      if (!perched && distance < 13 && dragon.position.y - bot.entity.position.y < 5.5 && ctx.evadeDragon) {
+        await ctx.evadeDragon(dragon);
+        await sleepMs(ctx, 250);
+        continue;
+      }
+      if (!perched && bot.food < 18 && distance >= 14) {
+        const food = ctx.findFoodForEating?.();
+        if (food && ctx.eatFood) await ctx.eatFood({ item: food.name, count: 1 });
+      }
       if (bot.health < 18 && (perched || !ranged) && (canRecover || ranged) && ctx.evadeDragon) {
         await ctx.evadeDragon(dragon);
         if (bot.food < 20 && distanceToBot(ctx, dragon) >= 15 && !findEntity(ctx, 'area_effect_cloud', 10)) {
@@ -1561,21 +1935,42 @@ async function fightDragon(args, ctx) {
         continue;
       }
       if (perched) {
-        const detail = await strikePerchedDragon(ctx, dragon);
-        if (detail) lastDetail = detail;
-      } else {
-        if (ranged && typeof ctx.shootAt === 'function' && distance > 5) {
-          const shot = await ctx.shootAt(dragon);
-          if (!shot) notes.push('龙在射程外，射击没有命中');
+        if (await recoverSpentArrow(ctx, attemptedArrows)) {
+          continue;
+        } else if ((ranged && Number(ranged.arrows?.count) >= 4) || distance > 16 || perchHits >= 3 ||
+            (perchAttackUntil !== null && Date.now() >= perchAttackUntil)) {
+          await moveToDragonStagingPosition(ctx);
         } else {
-          await moveToArenaCenter(ctx);
+          // 给走近和挥剑留几秒。过了这一轮的机会就撤回外圈，等下一次降落。
+          perchAttackUntil ??= Date.now() + 12000;
+          const detail = await strikePerchedDragon(ctx, dragon);
+          if (detail) {
+            lastDetail = detail;
+            perchHits++;
+            perchAttackUntil = Math.min(perchAttackUntil, Date.now() + 4500);
+          }
+        }
+      } else {
+        if (ranged && typeof ctx.shootAt === 'function' && distance > 5 && distance <= 34) {
+          const shot = await ctx.shootAt(dragon);
+          if (!shot) notes.push('本次未确认可用的射击窗口');
+        } else {
+          if (!ranged) await ctx.equipWeapon?.();
+          if (!ranged && unproductivePerches >= 2 && bot.health >= 18 && distance >= 16) {
+            // 两次没够到，换到外圈另一侧，下一次降落时再寻找可站的位置。
+            await moveToDragonStagingPosition(ctx, nextTurn);
+            nextTurn = -nextTurn;
+            unproductivePerches = 0;
+          } else {
+            await moveToDragonStagingPosition(ctx);
+          }
         }
       }
     } catch (error) {
       throwIfInterrupted(ctx, '末地战斗');
       notes.push(`攻击失败：${error.message}`);
     }
-    await sleepMs(ctx, 500);
+    if (!dragonThreat(ctx)) await sleepMs(ctx, 350);
   }
 
   if (!Number.isFinite(lastHealth)) throw new Error('战斗结束时没有观察到龙的生命值或新出现的返回门');
@@ -1593,6 +1988,32 @@ async function fightDragon(args, ctx) {
 
 // ------------------------------------------------------------------ 技能：返回主世界
 
+async function leaveThroughFountain(ctx, portals, deadline) {
+  const bot = botOf(ctx);
+  const edges = [];
+  for (const portal of portals) {
+    for (const [dx, dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const rim = portal.offset(dx, 0, dz);
+      if (bot.blockAt(rim, false)?.name === 'bedrock' && dryMiningFooting(bot, rim.offset(0, 1, 0))) {
+        edges.push({rim, portal});
+      }
+    }
+  }
+  edges.sort((a, b) => a.rim.distanceTo(bot.entity.position) - b.rim.distanceTo(bot.entity.position));
+  for (const {rim, portal} of edges) {
+    if (Date.now() >= deadline) break;
+    throwIfInterrupted(ctx, '进入返回门');
+    const center = portal.offset(0.5, 0, 0.5);
+    if (await crossPortalSurface(ctx, center, portal.y, OVERWORLD_DIMENSION)) return portal;
+    const walkMs = Math.min(5000, Math.max(1, deadline - Date.now()));
+    await withDryGroundMovement(bot, () => ctx.walkOnce(rim.x, rim.y + 1, rim.z, 0, walkMs), true);
+    if (isExpectedDimension(ctx, OVERWORLD_DIMENSION)) return portal;
+    if (bot.blockAt(portal, false)?.name === PORTAL_BLOCK &&
+        await crossPortalSurface(ctx, center, portal.y, OVERWORLD_DIMENSION)) return portal;
+  }
+  return null;
+}
+
 async function returnHome(args, ctx) {
   throwIfInterrupted(ctx, '返回主世界');
   const bot = botOf(ctx);
@@ -1609,6 +2030,7 @@ async function returnHome(args, ctx) {
   }
 
   const timeoutMs = clampNumber(args.timeout_s, 60, 10, 180) * 1000;
+  const deadline = Date.now() + timeoutMs;
   const position = bot.entity.position;
   if (Math.hypot(position.x, position.z) > 48) {
     try {
@@ -1619,19 +2041,30 @@ async function returnHome(args, ctx) {
     }
   }
 
-  let portals = findBlockPositions(ctx, PORTAL_BLOCK, 48, 8);
-  if (portals.length === 0) portals = findBlockPositions(ctx, PORTAL_BLOCK, 96, 8);
+  let portals = findBlockPositions(ctx, PORTAL_BLOCK, 48, 24);
+  if (portals.length === 0) portals = findBlockPositions(ctx, PORTAL_BLOCK, 96, 24);
+  // Java 1.21.1 会先播放龙的死亡动画，再生成中央返回门。
+  const waitUntil = Math.min(deadline - 1000, Date.now() + 20000);
+  while (!portals.length && Date.now() < waitUntil) {
+    const dragon = findEntity(ctx, DRAGON_ENTITY, 96);
+    if (dragon && dragonHealth(bot, dragon) > 0) break;
+    await sleepMs(ctx, 400);
+    throwIfInterrupted(ctx, '等待中央返回门');
+    if (centralPortalState(bot) === true) portals = findBlockPositions(ctx, PORTAL_BLOCK, 96, 24);
+  }
   if (portals.length === 0) {
     throw new Error('附近没有返回传送门，末影龙还活着时不会出现');
   }
 
   const origin = bot.entity.position;
   portals.sort((a, b) => origin.distanceTo(a) - origin.distanceTo(b));
-  const portal = portals[0];
-  const entered = await enterEndPortal(ctx, portal, OVERWORLD_DIMENSION, timeoutMs);
-  if (!entered) {
-    throw new Error('走进了返回传送门，但没有回到主世界');
+  let portal;
+  if (bot.world?.raycast && bot.pathfinder?.movements && ctx.walkOnce) {
+    portal = await leaveThroughFountain(ctx, portals, deadline);
+  } else if (await enterEndPortal(ctx, portals[0], OVERWORLD_DIMENSION, Math.max(1000, deadline - Date.now()))) {
+    portal = portals[0];
   }
+  if (!portal) throw new Error('沿返回门外沿尝试后仍没有回到主世界');
   const now = botOf(ctx).entity.position;
   return {
     detail:
@@ -1670,7 +2103,7 @@ export const skills = {
       '打末影龙：先打碎末地水晶阻止回血，再在龙停到中央祭坛时近战、在空中时用弓射；血量低会进食后撤，躲开龙息与火球，龙死后回报实际剩余血量。',
     parameters: [
       { name: 'radius', type: 'number', required: false, default: DEFAULT_DRAGON_RADIUS, description: '搜索末影龙与水晶的半径，范围 16-128 格。' },
-      { name: 'timeout_s', type: 'number', required: false, default: 240, description: '整场战斗的最长用时，范围 30-300 秒。' },
+      { name: 'timeout_s', type: 'number', required: false, default: 240, description: '整场战斗的最长用时，范围 30-280 秒。' },
     ],
     handler: fightDragon,
   },

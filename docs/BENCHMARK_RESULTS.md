@@ -2,6 +2,219 @@
 
 所有数字来自本机真实运行。标注「本地测试 LLM」的结果不包含真实网络与真实模型的首 token 延迟。
 
+## 玩家版上机语音与 DeepSeek 检查（2026-12-03）
+
+在本机 Windows 暂停无人值守生存评测后，独立启动玩家版 Studio。语音配置使用 faster-whisper small（CPU、int8）、GPT-SoVITS v2Pro 的 Theresa 权重（本机 CUDA、FP16）和 48 kHz 默认扬声器。对话和候选决策都用 OpenCode Go 路由的真实 `deepseek-v4.1-flash`。短样本开启 VKIL、普通对话非思考开关和决策 JSON 校验。
+
+| 检查 | 输入和测量范围 | 实测回执 |
+| --- | --- | --- |
+| 麦克风设备 | Studio 启动本机输入，加载本地模型 | 麦克风任务持续运行，识别模型已加载 |
+| STT | 一条已保存的 16 kHz 合成 WAV，经实际 Studio 识别接口 | “请用一句话介绍月亮。”，解码 1442.6 ms |
+| 对话和扬声器 | 一次短文字问题，调用真实模型，用刚启动的 TTS 第一次合成 | 首正文 3217.5 ms，首块可播放 PCM 9642.8 ms，设备首写入口 9643.7 ms。收到 VKIL 和语音播放标记 |
+| 结构化决策 | 从两个本地候选中通过实际 `DecisionBrain` 请求选一个，未派发游戏动作 | 1.912 s，经校验返回 `WEST` |
+| 玩家世界接入 | 用户开启的 Minecraft Java 1.21.1 Fabric 局域网世界，端口 25565 | Bridge 已连接，实际世界观察 `ready=true`，在主世界看到一名约 3.1 格外的玩家。机器人空闲，等待玩家指令 |
+
+STT 单次识别使用文件。播放按声卡写入时标计。文字回合、WAV 识别和决策请求并行发起，每项各一条，并于游戏接入前完成。配置和原始回执保存在 `work/quickstart_player/playable_dec03/`，音频与模型样本见 `voice_probe.json`，连接观察见 `join_receipt.json`。[路由说明](https://opencode.ai/docs/console/go/)
+
+### 真人可加入的 Minecraft 世界
+
+17:18 北京时间，Voxkin 用常规玩家身份进入用户开放的 Minecraft Java 1.21.1 Fabric 局域网世界 `127.0.0.1:25565`。Bridge 确认主世界区块可见，状态为 `ready`，出生位置 `(-1.5, 102, 8.5)`，血量和饱食均为 20。17:19 的现场快照看到一位真人角色，Studio 仍开启麦克风和扬声器。未派发阶段任务，角色可接收玩家的普通聊天。连接回执在同目录 `join_receipt.json`，具体行动由玩家在世界里发起。
+
+### 玩家现场交互回执
+
+复核至北京时间 17:26:22 的 Bridge 控制台及同一 Studio 会话第 1–17 回合。指标原表有 22 条记录，同一回合的早期动作回执与语音终态重复计数。按回合去重，有 14 条麦克风输入产生了可播放 PCM。语音结束至首块 PCM 的中位数为 5.40 秒，识别、模型首正文与正文送 TTS 至首块 PCM 的中位数分别为 2.13、2.04、1.30 秒。最慢的一轮为 24.02 秒，其中从 VAD 封句到识别完成用了 18.88 秒。指标止于 PCM 或设备时标，原始口语音频没有保留。
+
+| 玩家尝试 | 实际回执 | 已定位原因 |
+| --- | --- | --- |
+| 砍树 | 17:21:26 确认 9 块橡木原木入包 | 实际采集成功，个别掉落物寻路重试后停止 |
+| 跟随 | 17:22:09、17:22:15、17:23:15 三次均以 5 秒超时结束 | 前台等整个跟随结束才回执。一次本地快路和模型重复派发，空参数去重键尾部的分隔符被当成参数 |
+| 挖煤、补做镐子 | 17:23:30 找到附近五个煤矿。随后查到 9 块原木和 2 根木棍 | 当轮工具结果加入后续对话的最近动作记录。查矿或查库存结束后，当前指令没有续做制作与采矿。1.21.1 的普通煤矿可用木镐采集。[煤矿机制](https://minecraft.wiki/w/Coal_ore) |
+| 做、放工作台 | 17:25:58 入包 8 块木板，17:26:21 放置因缺少工作台被拒 | 木板是中间材料，终态未达到工作台入包 |
+| 游戏聊天 | YSM 的模型切换提示进入一次文字对话 | Mineflayer 的默认文本匹配可将系统消息送到 `chat` 转发入口，现场包来源未留存 |
+
+代码已修复跟随启动的回执边界、空参数重复派发及早期回执重复计数。用确定性替身复核了跟随在模拟 7 秒后仍能移动、收到新动作后取消、被安全动作抢占。现场会话继续运行，新版跟随待上机验证。去重后的采样回执在 `work/quickstart_player/playable_dec03/interaction_audit.json`。
+
+### 玩家任务续做与持续避险（2026-12-03）
+
+| 场景 | 验证环境 | 观察结果 |
+| --- | --- | --- |
+| 进服问候和闲逛 | 用户的 Java 1.21.1 Fabric 局域网世界，原 Minecraft 进程继续运行 | 18:02:33 进服，18:02:35 发出游戏内问候，18:02:37 开始闲逛。18:03:00 的动作实际走了约 4.7 格，观察血量 20。 |
+| 用一根橡木做工作台 | 真实 DeepSeek V4.1 Flash，桥接库存、动作与音频使用隔离夹具 | 首次直接合成工作台被材料回执挡住。模型接着做木板，再合成工作台并得到入包确认。共 4 个工具步骤，整轮 15.95 秒。 |
+| 存 3 个苹果并核对箱内数量 | 同一真实模型与隔离夹具 | 修正了储物工具参数，最后存入并读取箱子，终态确认 3 个苹果。共 8 个工具步骤，整轮 39.94 秒。 |
+| 连续撤退 | 使用生产撤退调度和确定性敌人与位移夹具 | 第一段移动完成后仍能观察到追兵，继续执行到第三段。连续观察到目标脱离后才结束该安全动作。 |
+| 挖三填一 | 生产封洞逻辑和内存方块、库存与位移夹具 | 下方为空洞时拒绝开挖。完整土层逐格下到第三格，确认站稳及封顶。真人局中的封洞和出洞仍需实际遇敌样本。 |
+
+玩家任务续做共用游戏技能清单。模型每轮选择一个技能，下一轮看到该技能的真实结果和更新后的世界状态。隔离探针使用实际 DeepSeek 回复与模拟游戏回执，侧重验证按回执纠错和组合技能。原始结果见 `work/quickstart_player/playable_dec03/g2_deepseek_probe.json` 与 `restart_receipt.json`。[苦力怕机制](https://minecraft.wiki/w/Creeper) · [应急庇护所机制](https://minecraft.wiki/w/Tutorial%3AShelter_types#Emergency_shelter)
+
+## S5 两种恢复策略的真实模型对照（2026-12-03）
+
+读取 Paper 存档 `local_dec03_live_cognitive_13` 的 S5 失败观察，在离线回放中将角色放在相邻的实测掩体 `(270,56,250)`。生产调度器从“先到连通要塞走廊巡查”和“守刷怪笼，确认新棒入包”中选择。三次分别使用同一真实模型 `deepseek-v4.1-flash`，每行一次 API 请求，游戏派发均为 0。耗时从进入调度器选择函数计到取得可执行候选，包括模型、传输、验证和回退。结果适用于此次回放。
+
+| 决策参数 | 等待上限 | 实际等待 | 调度器结果 | 输入 / 输出 tokens | 费用 |
+| --- | ---: | ---: | --- | --- | --- |
+| 原文本生成参数 | 4 s | 4.005 s | 超时，本地选走廊 | 未知 / 未知 | 未知 |
+| 原文本生成参数，加长等待 | 20 s | 12.530 s | 输出达到 800 上限，校验无有效候选，本地选走廊 | 421 / 800 | 未知 |
+| 决策专用非思考、JSON 输出 | 4 s | 2.014 s | 模型返回 `survey_corridor`，调度器通过校验 | 395 / 22 | 未知 |
+
+12:11 北京时间用同一存档和模型另发一次请求，验证费用落账。等待上限 8 秒，2.254 秒收到合法的 `survey_corridor`，共 413 tokens，游戏派发 0 次。SQLite 记录余额费用 **USD 0**、未知费用条数 **0**。这一次走 Go 订阅，余额扣款和套餐额度分别统计。前三个旧结果缺少余额费用字段。原始报告位于 `work/cognitive_probe_dec03/actual-cost-reread-1210.json`。[服务端计费定义](https://opencode.ai/docs/console/api/inference/#cost)
+
+原始结果分别位于 `work/cognitive_probe_dec03/real_fortress_k269vasx/`、`real_fortress_8p7msihj/`、`real_fortress_h12av45r/` 中的 `result.json` 和 SQLite `cognitive_calls`。可用自己的配置重跑下列命令，原模式加 `--legacy`，延长该次等待再加 `--timeout 20`。每次运行会向指定模型发起一次请求。[认知中断与候选条件](COGNITIVE_INTERRUPTS.md)
+
+```powershell
+.\.venv\Scripts\python.exe tools\bench_cognitive_fork.py --config <模型配置路径> --task-db work\live_adaptive_20261122\local_dec03_live_cognitive_13\core\data\tasks.db
+```
+
+## 角色交互的四种输出方式（2026-12-03）
+
+本次使用 OpenCode Go 已配置的真实 `deepseek-v4.1-flash`、本机 RTX 4060 上的 GPT-SoVITS v2Pro 和 Windows 默认 PortAudio 输出。每轮用相同文字请角色温柔地说「别着急，我们可以先把桌上的彩笔排好，再一起画出你喜欢的小花。」不加载记忆、动作工具或预录语音。GPT-SoVITS 先实际合成一次「你好」预热。浏览器使用无头 Edge 155，实际加载 Studio 页面、样式和角色渲染器，通过本机 WebSocket 接收表演并回传带请求 ID 的绘制回执。
+
+| 模式 | 首次表现和语音的来源 |
+| --- | --- |
+| D，原有文本 | 使用兼容配置，模型直接流式输出，沿用原有分句，输出语音。 |
+| A，短指令 | 模型输出表演头和台词。运行时在控制头闭合后驱动角色，按首段短、后段长的策略提交 TTS。 |
+| B，一次工具调用 | 工具参数同时包含行为与台词，等参数收全、校验通过后交给同一运行时。 |
+| C，完整工具循环 | 先校验工具参数并提交表演，再把本地结果发回模型，第二个流提供台词。 |
+
+四种模式共用 SSE 计时客户端、温度 0、256 输出 token 上限和真实 TTS/播放器。B/C 是基准用的对照适配器。计时从 Core 收到文字开始，TTFT 取首个非空正文或工具名/参数片段，TTFI 取第一条有效表演指令，TTFA 取第一块可播放 PCM，TTFM 取 Core 收到浏览器双 `requestAnimationFrame` 回执的时刻。声卡写入开始取扬声器线程准备提交首块 PCM 的回调，续写下溢取 PortAudio 的真实返回值。此轮未采集麦克风回录或测量物理屏幕光子。
+
+每种模式各尝试 4 回合，顺序以 DABC、ABCD、BCDA、CDAB 轮换。下表单位为毫秒，每格依次列出 P50 / P95 / P99，按排序样本线性插值。D 的有效延迟样本为 3，其余三种均为 4。D 的第三轮 HTTP 200，256 个生成 token 全部用于推理，未返回可朗读文字。表中高分位只描述这次小样本。
+
+| 模式（有语音 / 尝试） | 首个外部输出 TTFT | 首个有效行为 TTFI | 首个浏览器绘制回执 TTFM | 首块可播放音频 TTFA | 首次声卡写入开始 |
+| --- | --- | --- | --- | --- | --- |
+| D（3/4） | 2265 / 2501 / 2522 | 无表演 | 无表演 | 4324 / 4492 / 4507 | 4327 / 4496 / 4511 |
+| A（4/4） | 2500 / 4502 / 4779 | 2519 / 4527 / 4808 | 2524 / 4544 / 4826 | 4666 / 6642 / 6888 | 4670 / 6645 / 6891 |
+| B（4/4） | 1677 / 2544 / 2655 | 2015 / 2842 / 2927 | 2023 / 2848 / 2933 | 3901 / 5084 / 5207 | 3905 / 5088 / 5210 |
+| C（4/4） | 1723 / 1847 / 1847 | 1828 / 1973 / 1974 | 1833 / 1979 / 1980 | 6419 / 6750 / 6793 | 6423 / 6754 / 6797 |
+
+| 模式 | 调用数 | 输入 / 输出 token 总数 | 其中推理 / 命中缓存 token¹ | 服务返回的 list_cost / allowance 总和² | 非法表演帧 / 收到帧 | 本地 VKIL 解析中位数 | 续写下溢 / 续写次数 |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| D | 4 | 324 / 773 | 716 / 0 | 0.00102480 / 0.00061488 | 0 / 0 | 不适用 | 0 / 12 |
+| A | 4 | 576 / 634 | 545 / 256 | 0.00085834 / 0.00051500 | 0 / 4 | 0.079 ms | 0 / 16 |
+| B | 4 | 1728 / 506 | 222 / 1152 | 0.00078690 / 0.00047214 | 0 / 4 | 0.043 ms | 0 / 15 |
+| C | 8 | 2180 / 851 | 623 / 1792 | 0.00114834 / 0.00068900 | 0 / 4 | 0.098 ms | 0 / 16 |
+
+¹ 推理属于输出，缓存命中属于输入。缓存读数来自 `prompt_tokens_details.cached_tokens`，测试共用固定系统前缀，未人为强制冷缓存。² OpenCode Go 将本组所有调用的 `usage.cost` 报为 0；表中另列服务返回的标价与套餐额度用量，月订阅费用单独计收。B/C 的解析耗时只覆盖本地 VKIL，时间不含上游网络收集工具参数。所有 15 个有声音的回合都正确返回了指定台词。Realtek MME 以 48 kHz 播放，首次写入下溢为 0/15。续写下溢衡量的是声卡报告的供音不足，实际听感未测。[订阅路由](https://opencode.ai/docs/console/go/) · [DeepSeek 前缀缓存](https://api-docs.deepseek.com/guides/kv_cache/) · [GPT-SoVITS 流式响应接口](https://github.com/RVC-Boss/GPT-SoVITS/blob/main/api_v2.py)
+
+本组 B 的首音中位数最低，C 虽先收到绘制回执，首音仍要等第二次模型调用。四种模式的首音均超过 800 ms，单靠控制头的解析优化无法填平这个差距。复现需安装 Python 可选依赖 `playwright`、`sounddevice`，准备 Edge、已运行的 GPT-SoVITS、参考音频和可用的兼容模型配置。示例命令如下，输出文件必须是新文件。原始 16 条记录在 `work/interaction_dec03/main.jsonl`。
+
+```powershell
+.\.venv\Scripts\python.exe tools/bench_interaction.py --llm-config "私有配置.yaml" --tts-url http://127.0.0.1:19880 --rounds 4 --output work/interaction_rerun.jsonl
+```
+
+### Studio 本地确认表情（文字提交）
+
+在本机无头 Edge 打开正常 Studio 首页，启用 `interaction.vkil_enabled` 和 `interaction.studio_local_ack`；通过正式 `/api/say` 和 WebSocket 提交同一条文字 20 次。固定模型替身在约 330 ms 后发出表演帧，用来观察界面交接。音频使用测试替身。这组数据只衡量浏览器本地确认，无法用于估计真实模型或音频时延。
+
+| 测量区间 | P50 ms | P95 ms | 样本范围 ms |
+| --- | ---: | ---: | ---: |
+| 浏览器点击发送 → 本地表情双帧回调 | 14.4 | 16.7 | 12.1–17.0 |
+| 服务端收到文字回合 → 本地表情回执返回服务端 | 15.3 | 18.6 | 11.1–20.3 |
+
+双帧回调给浏览器一次绘制机会，未测物理屏幕。浏览器还验证了模型接手、用户打断，以及旧回合的开始、结束和取消事件无法覆盖复用 `request_id` 的新回合。上表不包含 VAD 或 STT。语音回合的 `studio_local_ack_ms` 使用 VoiceLoop 估算的最后有声帧为起点，会包含静音尾与识别耗时，本组未测该语音指标。原始结果和截图在 `work/studio_local_ack_bench/`。
+
+同机另测了关闭本地确认时的乱序事件。在一个回合收到完成、失败、取消或打断后，才发该回合的第一张表情。改动前，四种情况都错误显示了 B05；修复后四种都保持中性。已结束回合的迟到音频也不会再点亮播放器提示。人为延迟角色注册表时，先到的 B03 能在加载后显示；复用同一请求编号的新回合也能显示自己的 B02。该组使用真实 Edge 和 Studio WebSocket 注入事件。附带 5 次正常点击的确认时间 P50 为 13.7 ms，P95 为 14.2 ms。原始对照在 `work/studio_persona_validation/late-before.json`、`late-after.json`，含注册表延迟的复跑在 `work/studio_persona_lifecycle_1236/result.json`。[复跑工具](../tools/bench_studio_local_ack.py)
+
+安装 Python `playwright` 和 Microsoft Edge 后，从仓库运行以下命令。工具默认使用 Edge 的 `msedge` 通道，也可用 `--edge` 指定可执行文件。输出目录必须是新目录。工具启动独立的本地 Studio，固定模型和静音 TTS，无需配置 API 密钥或连接 Minecraft。
+
+```powershell
+.\.venv\Scripts\python.exe tools/bench_studio_local_ack.py --rounds 20 --output work/studio_local_ack_rerun
+```
+
+### 合成语音经 VAD、识别、模型和声卡的完整回合
+
+同一套配置另有一组独立的语音输入测试。Windows Huihui SAPI 离线生成 4 条中性中文 WAV，按 16 kHz、每帧 512 样本和真实时间送入生产 `VoiceLoop`。VAD 以最后判为有声的帧估算说话结束，其后设 640 ms 静音阈值。本机 faster-whisper small 以 CPU/int8 识别，真实模型回复含 VKIL，GPT-SoVITS 的 PCM 送往 Realtek。4/4 次生成语音，4 次首写与 11 次续写均无下溢。原始逐轮时标、输入和输出 WAV 见 `work/studio_voice_bench/result.json` 同目录，复现脚本为 `voice_bench.py`。
+
+| 4 条合成语音，全程实时时钟 | P50 ms | P95 ms | P99 ms |
+| --- | ---: | ---: | ---: |
+| 最后有声帧 → VAD 宣告结束 | 640.2 | 640.5 | 640.6 |
+| VAD 结束 → STT 解码完成 | 1576.6 | 1767.4 | 1778.8 |
+| STT 解码完成 → 首个 LLM 正文片段 | 2541.2 | 2833.0 | 2845.2 |
+| 最后有声帧 → 首条有效表演指令 | 4787.6 | 5175.0 | 5176.0 |
+| 最后有声帧 → 首块可播放 PCM | 6105.5 | 6638.8 | 6672.5 |
+| 最后有声帧 → 设备首写入口 | 6106.6 | 6639.9 | 6673.6 |
+
+#### 普通对话的 DeepSeek 非思考开关
+
+2026-12-03 03:28–03:31 UTC，使用上述四条内容及 SHA-256 全部相同的 WAV。每组复用生产 `VoiceLoop`、CPU/int8 faster-whisper small、同一真实 OpenCode Go `deepseek-v4.1-flash` 路由和同一个本地 GPT-SoVITS 进程。音频通过 48 kHz Realtek 输出，每组 4 次首写、两组共 23 次续写，均未报告下溢。先开后关各一轮四条，未随机交错，开组首条包含刚重启的 TTS 第一次合成。首写时标来自驱动写入入口。默认模式和关闭开关均由上游选择思考模式。
+
+| 测量区间 | 关闭 P50 / P95 ms | 开启 P50 / P95 ms |
+| --- | ---: | ---: |
+| STT 完成 → 首个 LLM 正文片段（TTFT） | 3788.4 / 4903.6 | 1752.2 / 2142.9 |
+| 最后有声帧 → 首块可播放 PCM（TTFA） | 7268.6 / 8265.9 | 5458.3 / 6939.3 |
+| 最后有声帧 → 设备首写入口 | 7269.4 / 8266.8 | 5459.3 / 6940.6 |
+
+两组均 4/4 生成正文和语音。API 报告的逐轮推理 token 从 109、92、84、255 降为 0、0、0、0。新对照中，开启后 TTFT 中位数缩短约 2.04 秒，TTFA 中位数缩短约 1.81 秒。与上面的非同期基线相比，开启组的 TTFA 中位数也更短（5.46 对 6.11 秒），P95 多约 0.30 秒，开组最长一轮主要耗在 TTS 首块合成（3.10 秒）。样本量仅四条，尾部结果受单次启动和模型回包波动影响，不据此推断稳定收益。逐轮时间、usage、输出 WAV 和复测脚本在 `work/studio_voice_deepseek_non_thinking/` 和 `work/studio_voice_deepseek_default/`。 [开关配置](../config/README.md) · [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
+
+#### LLM 连接复用
+
+2026-12-03 12:28 北京时间，i9-14900HX、Windows build 22631、Python 3.10.0、aiohttp 3.11.11。对同一 OpenCode Go 订阅和真实 `deepseek-v4.1-flash` 发短中文代码审查状态请求，仅改变客户端是否允许 HTTP/1.1 连接复用。每种模式独占一个贯穿测试的 ClientSession，共享模型、会话头、温度 0、24 输出 token 上限和关闭思考的参数。各预热一次，后续三对按关/开、开/关、关/开依次发出。每次均收到指定短句，API 报告 16 输入、4 输出 token，余额扣款 USD 0。全程没有调用 STT、TTS 或游戏。[OpenCode Go 路由](https://opencode.ai/docs/console/go/) · [aiohttp 连接追踪事件](https://docs.aiohttp.org/en/v3.11.11/tracing_reference.html#connection-acquiring)
+
+| 轮次 | 关闭：握手 / 首正文 ms | 允许复用：建连情况 / 首正文 ms |
+| --- | ---: | ---: |
+| 1 | 新建 334.4 / 1688.7 | 新建 321.4 / 1776.2 |
+| 2 | 新建 343.9 / 1744.3 | 新建 332.8 / 1834.8 |
+| 3 | 新建 347.8 / 1679.8 | 复用 / 2018.7 |
+| 首正文 P50，N=3/种 | **1688.7** | **1834.8** |
+
+「建连」为客户端连接创建开始至完成，含必要的 DNS、TCP 和 TLS。首正文从发起请求计到解析出第一个含非空正文的 SSE 片段。在允许复用的预热与第 1 轮，收到 `[DONE]` 时 HTTP 消息还没有结束，客户端及时退出并释放未读流。第 2 轮收齐 HTTP 消息，第 3 轮触发真实的连接复用事件。这一轮省去了建连，首正文仍较慢。三对样本没有显示首正文改善，无法用于估算语音首音。原始脱敏时间戳与 usage 在 `work/llm_transport_dec03/go-flash.json`。测试脚本退出时，Windows 异步 TLS transport 报一次事件循环已关闭。八条回执均已完整写入。复测脚本现在在关闭 TLS 会话后留出 250 毫秒收尾，另用本机 HTTPS 服务在两种模式下各发两次请求，验证了关闭过程无警告。[复现脚本](../tools/bench_llm_transport.py) · [aiohttp 的 TLS 关闭说明](https://docs.aiohttp.org/en/v3.11.11/client_advanced.html#graceful-shutdown)
+
+同机额外启动回环 aiohttp HTTP 服务，直接记录服务端观察到的客户端源端口。两种模式各收到 13 次 POST，无重复请求。关闭时用了 13 个源端口，开启时用了 5 个。完整 HTTP EOF 后的下一请求复用了原端口，包括缺少 SSE `[DONE]` 但 HTTP 正常收尾的兼容情形。已收到 `[DONE]` 但服务端保持 HTTP 消息未完成、读到半途取消、读超时和分块响应异常截断，四种情形下下一请求都使用新端口。原始端口在 `work/llm_transport_dec03/local-ports.json`。2026-10-21 的提交同时给 LLM 和 TTS 设置了 `force_close=True`，提交与同期基准均没有注明当时针对的故障。默认继续逐请求关闭，显式选择复用时由 aiohttp 管理连接生命周期。[原提交](https://github.com/DeckDes233/Voxkin/commit/96b9bb2e15ccb6410dbc2c31b291d948effa0007) · [回环回归](../tests/test_llm_connections.py) · [aiohttp 响应释放规则](https://docs.aiohttp.org/en/v3.11.11/client_reference.html#aiohttp.ClientResponse.release)
+
+#### 真实 GPT-SoVITS 下行断流
+
+2026-12-03 03:51 UTC。生产对话管线使用两句确定性中文文本驱动，同一台本地 GPT-SoVITS 实例和同一 Realtek MME 48 kHz 输出贯穿两轮。没有发起真实 LLM 请求。独立回环代理透传真引擎的 WAV 头和首块 16,384 字节单声道 32 kHz PCM，其中 6,015 个样本非零。收到第一轮设备写入入口的回执后，代理只断开当前下游 TCP 连接，未发送 HTTP 流结束标记。
+
+| 回合 | 送给播放端的真实 PCM | 文本提交到首个 PCM / 首个设备写入 | 回执 |
+| --- | ---: | ---: | --- |
+| 断流回合 | 16,384 字节，0.256 秒 | 2921.3 / 2922.0 ms | 断开后约 0.6 ms 发出 `tts_failed`，随后以 `degraded=true` 结束文本回合 |
+| 恢复回合 | 337,920 字节，5.280 秒 | 3048.5 / 3050.9 ms | 原实例上的新合成请求成功，语音无错误 |
+
+服务端日志只有两次成功收到的 `POST /tts`，每轮一次。管线没有重试第一轮。两轮送给播放端的 PCM 哈希各自等于代理透传的上游字节，第一轮没有 PCM 在第二个请求发起后入队。Realtek 共 2 次首写和 3 次续写，均未报告下溢。该测试观察的是本机下行断流和设备写入，未测声学回环，也未关闭 TTS 进程模拟服务崩溃。复现脚本、事件/PCM 账本、两轮 WAV 和真实引擎日志位于 `work/studio_voice_gptsovits_disconnect/`。 [GPT-SoVITS 流接口](https://github.com/RVC-Boss/GPT-SoVITS/blob/main/api_v2.py)
+
+#### HTTP 正常结束时的 WAV 完整性与恢复
+
+2026-12-03 12:46 北京时间，在同一台 Windows 22631、CPython 3.10.0、aiohttp 3.11.11 上，用上节真实 GPT-SoVITS 的恢复录音回放。文件含 337,920 字节单声道 32 kHz PCM，SHA-256 为 `5a30a1882e8cf59136107c3cdb12bcb544c63596d906bf948cb146612da7099b`。本机的 `api_v2.py` 先发空 WAV 头（RIFF 长度 36、data 长度 0），再陆续发原始 PCM。回放服务据此构造流头，还构造了含奇数长度附加块的标准 RIFF 文件。测试使用真实 HTTP 回环、生产适配器和内存采样收集器，未发起 LLM 请求、重新合成或写入声卡。[GPT-SoVITS 流接口](https://github.com/RVC-Boss/GPT-SoVITS/blob/main/api_v2.py) · [Microsoft RIFF 块与对齐](https://learn.microsoft.com/en-us/windows/win32/xaudio2/resource-interchange-file-format--riff-)
+
+| 同一音轨和包形，每种实现 12 次请求 | 修改前 | 修改后 |
+| --- | --- | --- |
+| 固定长度 WAV、api_v2 零长度流头 | 2/2 完整 | 2/2 完整 |
+| 头部分片且包含 `JUNK`、`LIST`，或 `data` 后有附加块 | 前者在头部报错，后者多输出了 12 字节 | 2/2 输出的 PCM 与源哈希一致 |
+| HTTP 正常结束，分别发送半个头、仅流头、半个尾采样、短于声明长度的 PCM | 4/4 静默结束 | 4/4 报合成错误，各保留 0、0、64、64 字节有效 PCM |
+| 四种错误后，各发一次完整的新请求 | 4/4 完整 | 4/4 完整，未重新请求旧音频 |
+
+在四种合法包形中，服务端发完一整个采样和下一个采样的首字节后，等待客户端交付音频才放行余下数据。新适配器四次都先交付了一个完整采样，最终输出均为 168,960 个采样。读取头部最多使用 64 KiB。对于长度未知的 api_v2 流，如果生成端恰好在完整采样后正常结束，接收方无法仅凭 WAV 判断原句是否说完。
+
+另用仓库断流代理接入同一段回放，在确认内存输出接收第一轮的 16,384 字节后切断连接，第二轮从带附加块的完整 WAV 收到 337,920 字节。管线记下首轮 `tts_failed`，次轮恢复，代理两轮的音频哈希都与内存输出匹配。回放脚本、旧实现快照和逐请求账本在 `work/tts_wav_replay_dec03/`。合成测试波形的回归用例可用 `python -m pytest tests/test_gpt_sovits_wav.py tests/test_interaction_pipeline.py -q` 复跑。[流式解码测试](../tests/test_gpt_sovits_wav.py)
+
+#### 从仓库复跑
+
+准备外部 YAML、已运行的 GPT-SoVITS 服务和每个文件只有一句话的 16 kHz 单声道 16 位 PCM WAV。YAML 由工具独立读取，包含本地语音模型、参考音频与所需的 LLM 配置。密钥可沿用环境变量。参数 `--tts-url` 指向本次要测的实例。参数 `--device` 可显式选择 PortAudio 输出设备，省略时使用 YAML 或系统默认。报告记录输入文件名和哈希、模型与设备、时间线和首写统计，无需保存原始语音或模型对话正文。
+
+```powershell
+# $privateConfig、$ttsEndpoint 和各 WAV 为本机已有路径或地址。
+.\.venv\Scripts\python.exe tools\bench_voice.py voice --config $privateConfig --tts-url $ttsEndpoint --mode both --wav sample1.wav sample2.wav sample3.wav sample4.wav --output work/voice_rerun.json
+.\.venv\Scripts\python.exe tools\bench_voice.py disconnect --config $privateConfig --tts-url $ttsEndpoint --output work/tts_disconnect_rerun.json
+```
+
+`--mode both` 先按默认请求跑一遍，再开启非思考模式跑同样的输入；每份 WAV 每组各用一个模型回合。只跑一组可选 `default` 或 `fast`。如果只需用一个 WAV 冒烟并检查识别、TTS 和设备写入，用 `--mode default --fixed-reply "[B00]收到测试。"`，这不会发起付费请求。断流命令使用固定文本和临时回环代理，不启动也不关闭上游服务。选择带真实 GPT-SoVITS 的端点，才能复验真实引擎恢复。 [复跑工具](../tools/bench_voice.py)
+
+新入口用一条合成 WAV 通过实际 VAD、faster-whisper、固定文本、GPT-SoVITS 和 Realtek 冒烟。再用同一 TTS 实例验证断流选项，首轮转发 16,384 字节后断开，次轮完成 134,400 字节 PCM，哈希和回合隔离校验通过。两个命令均无付费模型调用。输出记录为 `work/bench_voice_cli_smoke/voice.json` 和 `work/bench_voice_cli_smoke/disconnect.json`。
+
+### 词表和服务端约束
+
+用 DeepSeek-V4.1-Flash 官方 `tokenizer.json` 对控制头独立编码，关闭自动添加特殊 token。同时让上述真实模型逐字复述每个控制头，6/6 次原样返回。每个控制头测一次；表内输出计数来自服务端 usage。「非推理」为输出计数减去已报告的推理计数。它和本地对可见文本的分词数有时相差 1，接口没有进一步拆分。[官方词表](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/tokenizer.json)
+
+| 控制头 | 词表 token | API 输入 | API 输出 | 其中推理 | 非推理 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `[3]` | 3 | 47 | 25 | 21 | 4 |
+| `[B03]` | 3 | 48 | 22 | 19 | 3 |
+| `[reassure]` | 5 | 49 | 27 | 22 | 5 |
+| `[REASSURE]` | 6 | 50 | 114 | 107 | 7 |
+| `[listen]` | 3 | 47 | 19 | 16 | 3 |
+| `[H8,N]` | 4 | 49 | 24 | 20 | 4 |
+
+对同一个只允许 `{"behavior":"B03"}` 的工具，交替提交 `strict:false` 和 `strict:true`。两组各 3/3 次通过本地校验，非流式完整请求的中位数分别为 1952.4 ms 和 1993.5 ms。另一次 `response_format=json_schema` 严格请求返回 HTTP 200，内容符合 schema，用时 2118.7 ms。路由接收这些参数且样本均合法；观测接口没有提供底层 grammar 或 token 屏蔽轨迹。测试仍依赖本地校验。独立词表的 SHA-256 为 `c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b`。复现用 `tools/bench_interaction.py --llm-config 私有配置.yaml --probe-tokenizer tokenizer.json --output work/probes_rerun.json`，原始样本在 `work/interaction_dec03/probes.json`。[上游工具调用与 strict 模式](https://api-docs.deepseek.com/guides/tool_calls/)
+
 ## Minecraft 状态快照与进度查询（2026-11-27）
 
 ### Bridge 地下出口观察
@@ -309,6 +522,17 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 
 逐轮指标、模型与导出文件 SHA-256、WAV 与 GPU CSV 路径、DirectML 失败摘要和源码核对见 [Qwen3-TTS-GGUF 本机评估](research/QWEN3_TTS_GGUF_20261026.md)。主要原始记录：`work/tts_qwen3_20261026/results/run_cold_short.json`、`run_cold_long.json`、`run_warm_warmset.json`、`postwarm-short-process/run_cold_short.json`；GPU 采样：`work/tts_qwen3_20261026/results/gpu_warm_set.csv` 与同目录冷启动 CSV。
 
+### Qwen3-TTS 语气指令样音（2026-12-03）
+
+从本机向官方托管的 Qwen3-TTS Demo 提交两次真实合成。模型选 1.7B CustomVoice，两次均用 Vivian 普通话朗读「我找到回家的路了，我们一起走吧。」，改变语气和语速指令。两份返回都通过 24 kHz、单声道、16-bit PCM 和 SHA-256 校验。[官方演示](https://huggingface.co/spaces/Qwen/Qwen3-TTS) · [模型卡](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
+
+| 指令 | 音频时长 | 平均电平 | 提交至完整 WAV 写入 |
+| --- | ---: | ---: | ---: |
+| 平静、温柔、慢说 | 4.00 s | −15.46 dBFS | 7.95 s |
+| 开心、兴奋、抑扬顿挫 | 2.40 s | −15.43 dBFS | 8.26 s |
+
+耗时包含远端排队、合成和客户端下载。演示未固定随机种子，两条样音供试听，表格只报告听得到的信号时长和电平。原始 WAV 和指标在 `work/qwen_emotion_20261203/official-demo/`。玩家版当前使用本机 GPT-SoVITS。
+
 ## 14. GoalSupervisor 实机阶段运行与受控抢占观测（2026-10-26–27）
 
 本节记录 Paper 隔离世界里的阶段完成/阻断用时和受控路径，不是语音、LLM、TTS 或 STT 性能基准。S0/S1、r14、r15、r16、r17、r18b、r20、r22、r23、r24 均直接调用阶段运行接口，没有发起 LLM 请求。r05 由 `fault_injection.py` 直接调用 `/api/run/start`，隔离配置没有 API key、LLM base URL 指向不可达的 `127.0.0.1:1/v1`，且 TTS 设为 `silent`，没有调用 LLM 或 TTS。
@@ -341,3 +565,16 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 为使时间口径可复核，故障注入时刻定义为 RCON `summon_near_bot` 命令成功返回并记入日志的时间；“安全接管”定义为后续轮询首次观察到 `executor.safety_active=true`；“恢复目标”定义为轮询首次同时观察到 Bridge ready、bot 存活、安全状态结束且新 action ID 已成为 active action。按该定义，从僵尸召唤命令返回到首次观察到安全接管为 3.275 s，到首次观察到新目标动作派发为 17.468 s。两者都是包含状态轮询间隔的受控观察间隔，不是精确游戏帧时延，也不代表一般场景性能。
 
 原始记录：`work/refactor_validation_20261026/refactor_validation_20261026_r05_attack_rcon.jsonl`（注入时间）、`refactor_validation_20261026_r05_attack_assertions.json`（条件时间与断言）、`refactor_validation_20261026_r05_attack_observations.jsonl`（状态轮询）。7 项受控断言验证旧 `mine_collect` 被抢占、安全动作结束后按新观察派发新目标动作。世界预置了白羊毛、木板和工作台，并注入了 Zombie；bot 通过抗性效果避免死亡。因此该计时只适用于此夹具。
+
+### 2026-12-03 自然 S2 采泥土
+
+`local_dec03_fresh_adaptive_31` 使用真实 Paper 1.21.1、Node 22.23.4 和配置的真实 LLM（adaptive）。单动作区间取 SQLite 的派发与终态，库存按 Bridge 回执核对。
+
+| 动作 | 背包 | 时间 | 同一动作内的细节 |
+|---|---|---|---|
+| `157c8e2bdef6`，目标 31 | 0 → 31，挖 39 格 | 158.512 s，每块净增 5.11 s | 首块 8.021 s，39 条挖后进度，其中 12 段库存未增或减少，间隔合计 61.474 s |
+| `51fe75f4ef55`，目标 29 | 27 → 29，挖 2 格 | 22.307 s | 首块 19.601 s，第二块间隔 2.677 s |
+
+原始数据在 `work/mc/local_dec03_fresh_adaptive_31/.voxkin-studio/`，`data/tasks.db` 事件 101–142、154–158，另见 `logs/bridge.out.log`。Bridge 在 04:59:45.268、05:01:13.517 UTC 两次报泥土拾取寻路超时，分别在 0.205 和 0.213 秒后输出拾取日志。S3 两次生铁超时至拾取日志分别相隔 0.216 和 2.448 秒。拾取日志在函数收尾时汇总，无法还原物品进背包的准确时刻。旧代码每块都重扫全范围。寻路返回后固定等待 400 毫秒，即使已收到库存增加仍请求全包刷新。Java 版泥土硬度 0.5，这些动作时间还包括寻路、拾取和对账。[Minecraft Wiki 泥土](https://minecraft.wiki/w/Dirt)
+
+程序回放在 Node 22.23.2 使用 Mineflayer-pathfinder 的实际 `goto` 和替身库存事件。第 25 毫秒安排一次入包，路径本身一直等待。五组对照中，旧路径等到设置的 250 毫秒超时，实际返回范围 250.758–280.508 毫秒，新路径在库存增量后返回，范围 31.292–47.955 毫秒。另一个无移动的 39 格替身采集回放，候选扫描 39 次降至 1 次，仍核对 39 块库存。原始输出 `work/replay_s2_pickup31.json`。程序回放未使用 Paper、真实移动、网络或 LLM，未测量新代码的实机改善。[拾取回归](../bridge/tests/pathfinder_control.test.js) · [采集回归](../bridge/tests/gather.test.js)

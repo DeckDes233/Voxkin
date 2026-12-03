@@ -9,6 +9,23 @@ from voxkin.agent.arbiter import ActionArbiter, ActionTicket
 from voxkin.bridge.protocol import ActionProgress, ActionResult, parse_chat
 
 
+@pytest.mark.parametrize("active,held", [(True, False), (False, True)])
+async def test_safety_claim_rejects_before_transport_even_if_snapshot_advertises_ready(active, held):
+    dispatcher = ActionDispatcher(require_protocol=True)
+    sent = []
+
+    async def sender(message):
+        sent.append(message)
+
+    dispatcher.attach(sender)
+    dispatcher.update_state({"session_id": "world", "revision": 604, "ready": True,
+                             "executor": {"safety_active": active, "safety_handoff_pending": held}})
+    with pytest.raises(ActionError) as error:
+        await dispatcher.dispatch_result("strip_mine", {"rise": 6}, action_id="ascent")
+    assert error.value.data["admission"] == {"started": False, "retryable": True, "reason": "safety_active", "source": "core"}
+    assert error.value.action_id == "ascent" and sent == []
+
+
 async def test_dispatch_waits_for_result():
     dispatcher = ActionDispatcher(default_timeout_s=5)
     sent: list[dict] = []

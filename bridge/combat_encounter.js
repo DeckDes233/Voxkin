@@ -1,17 +1,18 @@
 // 自动战斗共享的威胁评估；实体元数据索引由当前版本的 registry 提供。
+export const MINE_HOSTILE_RADIUS = 8;
 export const HOSTILE_MOBS = new Set([
   'zombie', 'skeleton', 'spider', 'creeper', 'witch', 'enderman', 'slime',
   'magma_cube', 'pillager', 'vindicator', 'drowned', 'husk', 'stray',
   'phantom', 'blaze', 'ghast', 'zoglin', 'hoglin', 'piglin_brute', 'warden',
   'guardian', 'elder_guardian', 'shulker', 'silverfish', 'endermite', 'vex',
-  'ravager', 'evoker', 'illusioner', 'wither',
+  'ravager', 'evoker', 'illusioner', 'wither_skeleton', 'wither',
 ]);
 
-const RANGED_THREATS = new Set([
+export const RANGED_THREATS = new Set([
   'blaze', 'ghast', 'wither', 'pillager', 'skeleton', 'stray',
   'crossbow_illager', 'evoker', 'witch', 'guardian', 'elder_guardian',
 ]);
-const HEAVY_THREATS = new Set(['warden', 'ravager', 'wither', 'elder_guardian', 'piglin_brute']);
+const HEAVY_THREATS = new Set(['warden', 'ravager', 'wither', 'wither_skeleton', 'elder_guardian', 'piglin_brute']);
 const CREEPER_ALERT_RANGE = 12;
 const WARDEN_AVOID_RANGE = 16;
 const HEAVY_AVOID_RANGE = 10;
@@ -200,7 +201,24 @@ export function zombieBehindFloor(bot, entity) {
 }
 
 export function magmaCubeAboveCeiling(bot, entity, feet = bot.entity?.position) {
-  return entity?.name === 'magma_cube' && twoSolidLayers(bot, entity.position, feet);
+  if (entity?.name !== 'magma_cube' || !feet?.floored || !entity.position) return false;
+  if (twoSolidLayers(bot, entity.position, feet)) return true;
+  if (entity.position.y - feet.y < 4) return false;
+  const rayCover = twoSolidLayers(bot, entity.position, feet, 0, 1.8, 4);
+  const base = feet.floored();
+  // 低顶巷道也可能有两层挡住跳落路线。先确认脚边上方有连续屋顶。
+  let layers = 0;
+  for (let height = 2; height <= 4 && base.y + height < entity.position.y; height++) {
+    let sealed = true;
+    for (let dx = -1; dx <= 1 && sealed; dx++) {
+      for (let dz = -1; dz <= 1 && sealed; dz++) {
+        sealed = fullCollisionBlock(bot.blockAt(base.offset(dx, height, dz), false));
+      }
+    }
+    layers = sealed ? layers + 1 : 0;
+    if ((height <= 3 && sealed && rayCover) || layers >= 2) return true;
+  }
+  return false;
 }
 
 export function creeperBehindRock(bot, entity) {
@@ -209,6 +227,101 @@ export function creeperBehindRock(bot, entity) {
   const mob = entity.position;
   if (!feet || !mob || Math.abs(feet.y - mob.y) < 6 || Math.hypot(feet.x - mob.x, feet.z - mob.z) > 6) return false;
   return feet.y > mob.y ? twoSolidLayers(bot, feet, mob, 1) : twoSolidLayers(bot, mob, feet, 1);
+}
+
+export function witherSkeletonBehindRock(bot, entity) {
+  if (entity?.name !== 'wither_skeleton') return false;
+  const feet = bot.entity?.position, mob = entity.position;
+  if (!feet?.offset || !mob?.offset || typeof bot.blockAt !== 'function') return false;
+  const dx = mob.x - feet.x, dz = mob.z - feet.z, horizontal = Math.hypot(dx, dz);
+  if (horizontal > 12) return false;
+  if (mob.y > feet.y ? twoSolidLayers(bot, mob, feet, 1, 1.8, 4) : twoSolidLayers(bot, feet, mob, 1, 2.4, 5)) return true;
+  if (horizontal < 5 || closingSpeed(entity, feet) > 0.2) return false;
+  const axis = Math.abs(dx) >= Math.abs(dz) ? 'x' : 'z';
+  const side = axis === 'x' ? 'z' : 'x';
+  const direction = Math.sign(mob[axis] - feet[axis]);
+  const start = feet.floored(), finish = mob.floored();
+  // 平缓高差时拦路的可能是沿水平方向延伸的砖层。站近或敌人开始靠近就恢复警戒。
+  for (let column = start[axis] + 2 * direction; (finish[axis] - column) * direction >= 2; column += direction) {
+    const t = (column + 0.5 - feet[axis]) / (mob[axis] - feet[axis]);
+    const cross = Math.floor(feet[side] + t * (mob[side] - feet[side]));
+    const height = Math.floor(feet.y + t * (mob.y - feet.y));
+    const wall = axis === 'x' ? start.offset(column - start.x, height - start.y, cross - start.z)
+                              : start.offset(cross - start.x, height - start.y, column - start.z);
+    let covered = true;
+    for (let length = 0; length < 2 && covered; length++) for (let width = -1; width <= 1 && covered; width++) {
+      for (let y = 0; y <= 1 && covered; y++) {
+        const point = axis === 'x' ? wall.offset(length * direction, y, width) : wall.offset(width, y, length * direction);
+        covered = fullCollisionBlock(bot.blockAt(point, false));
+      }
+    }
+    if (covered) return true;
+  }
+  return false;
+}
+
+export function blazeBehindCover(bot, entity, feet = bot.entity.position) {
+  if (entity?.name !== 'blaze' || !entity.position?.offset || !bot.world?.raycast) return false;
+  const eye = feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  return [0.55, 1.5].every(height => {
+    const ray = entity.position.offset(0, height, 0).minus(eye);
+    const length = ray.norm();
+    return length > 0 && bot.world.raycast(eye, ray.scaled(1 / length), length);
+  });
+}
+
+export function blazeRangedAim(bot, entity, ranged, feet = bot.entity.position) {
+  if (ranged?.bow?.name !== 'bow' || ranged.arrows?.name !== 'arrow' || ranged.arrows.count === 0 ||
+      entity?.name !== 'blaze' || entity.isValid === false || confirmedBlazeDeath(entity) ||
+      !entity.position?.offset || !bot.world?.raycast) return null;
+  const distance = feet.distanceTo(entity.position);
+  if (distance < 3.5 || distance > 16 || blazeBehindCover(bot, entity, feet)) return null;
+  return bowTrajectoryAim(bot, entity, feet, [0.9, 1.4, 0.5]);
+}
+
+export function bowTrajectoryAim(bot, entity, feet, heights, obstruction = null) {
+  const distance = feet.distanceTo(entity.position);
+  const eye = feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  const launch = eye.offset(0, -0.1, 0);
+  const rangeAt = ticks => (1 - 0.99 ** ticks) / 0.01;
+  const dropAt = ticks => 5 * (ticks - rangeAt(ticks));
+  const motion = entity.velocity?.scaled?.(distance / 2.8);
+  const predicted = motion ? entity.position.plus(motion) : entity.position;
+  for (const height of heights) {
+    const target = predicted.offset(0, height, 0);
+    const displacement = target.minus(launch);
+    const velocityAt = ticks => displacement.offset(0, dropAt(ticks), 0).scaled(1 / rangeAt(ticks));
+    let high = 1;
+    while (high < 20 && velocityAt(high).norm() > 3) high++;
+    if (velocityAt(high).norm() > 3) continue;
+    let low = high - 1;
+    for (let i = 0; i < 8; i++) {
+      const middle = (high + low) / 2;
+      if (velocityAt(middle).norm() > 3) low = middle;
+      else high = middle;
+    }
+    const initial = velocityAt(high).normalize().scaled(3);
+    let point = launch, blocked = false;
+    // Java 满弓每 tick 执行位移、空气阻力与重力；逐段检查弧线先碰到什么。
+    for (let tick = 0; tick < high; tick++) {
+      const elapsed = Math.min(high, tick + 1);
+      const next = launch.plus(initial.scaled(rangeAt(elapsed))).offset(0, -dropAt(elapsed), 0);
+      const ray = next.minus(point), length = ray.norm();
+      const direction = ray.scaled(1 / length);
+      if (obstruction?.(point, next) || (length > 0 && bot.world.raycast(point, direction, length, (block, iterator) => {
+        const hit = iterator.intersect(block.shapes, block.position);
+        if (!hit) return false;
+        const along = hit.pos.minus(point).dot(direction);
+        return along >= 0 && along <= length;
+      }))) {
+        blocked = true;
+        break;
+      }
+      point = next;
+    }
+    if (!blocked) return eye.plus(initial);
+  }
+  return null;
 }
 
 function fullCollisionBlock(block) {
@@ -244,11 +357,11 @@ export function magmaCubeBehindCover(bot, entity, feet = bot.entity?.position) {
   return false;
 }
 
-function twoSolidLayers(bot, origin, target, radius = 0) {
-  if (!origin || !target || origin.y - target.y < 6) return false;
+function twoSolidLayers(bot, origin, target, radius = 0, targetHeight = 2, minimumGap = 6) {
+  if (!origin || !target || origin.y - target.y < minimumGap) return false;
   const depth = origin.y - target.y;
   let layers = 0;
-  for (let y = Math.floor(origin.y) - 1; y > target.y + 2; y--) {
+  for (let y = Math.floor(origin.y) - 1; y > target.y + targetHeight; y--) {
     const fraction = (origin.y - y - 0.5) / depth;
     const point = origin.offset((target.x - origin.x) * fraction, y + 0.5 - origin.y, (target.z - origin.z) * fraction);
     const center = point.floored();
@@ -279,7 +392,7 @@ export function assessCombatEncounter({
   const safeRadius = Number.isFinite(maximum) ? Math.max(0, maximum) : 16;
   const threats = [];
   for (const entity of Object.values(entities || {})) {
-    if (!entity || !entity.position || entity.isValid === false) continue;
+    if (!entity || !entity.position || entity.isValid === false || confirmedBlazeDeath(entity)) continue;
     const name = String(entity.name || '').toLowerCase();
     if (!HOSTILE_MOBS.has(name)) continue;
     if (name === 'enderman' && entity !== currentTarget && !endermanIsAggressive(entity, registry)) continue;
@@ -402,4 +515,20 @@ export async function evaluateEncounterStep({
     target: nextTarget,
     switched: Boolean(nextTarget && nextTarget !== currentTarget),
   };
+}
+// Mineflayer 的 entityGone 同时表示卸载与移除，只有死亡状态包能确认死亡。
+const deadBlazes = new WeakSet();
+
+export function confirmedBlazeDeath(entity) {
+  return deadBlazes.has(entity);
+}
+
+export function observeBlazeDeath(bot, onDeath) {
+  const dead = entity => {
+    if (entity?.name !== 'blaze') return;
+    deadBlazes.add(entity);
+    onDeath(entity);
+  };
+  bot.on?.('entityDead', dead);
+  return () => bot.removeListener?.('entityDead', dead);
 }

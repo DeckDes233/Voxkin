@@ -51,6 +51,30 @@ function makeWorld() {
   };
 }
 
+test('下界的返程足迹只记录角色已站稳且可复核的落脚格', () => {
+  const {bot} = makeWorld();
+  bot.entity.position = new Vec3(0.5, 54, 0.5);
+  bot.game.dimension = 'the_nether';
+  bot.entity.onGround = true;
+  let support = 'nether_bricks';
+  bot.blockAt = p => ({name: p.y < 54 ? support : 'air', boundingBox: p.y < 54 && support !== 'lava' ? 'block' : 'empty'});
+  assert.deepEqual(createObservation(bot, {executor: {}}).nether_footing, {x: 0, y: 54, z: 0});
+  bot.entity.onGround = false;
+  assert.equal(createObservation(bot, {executor: {}}).nether_footing, undefined);
+  bot.entity.onGround = true;
+  support = 'lava';
+  assert.equal(createObservation(bot, {executor: {}}).nether_footing, undefined);
+});
+
+test('只有真实实体标志可用时才报告身上燃烧与熄灭', () => {
+  const {bot} = makeWorld();
+  assert.equal(createObservation(bot, {executor: {}}).on_fire, undefined);
+  bot.entity.metadata = [0x01];
+  assert.equal(createObservation(bot, {executor: {}}).on_fire, true);
+  bot.entity.metadata[0] = 0x02;
+  assert.equal(createObservation(bot, {executor: {}}).on_fire, false);
+});
+
 test('主世界取土威胁区分现场敌怪、确认安全和未观察', () => {
   const {bot} = makeWorld();
   for (const hostiles of [[], [{name: '苦力怕', distance: 5.2}]]) {
@@ -185,6 +209,29 @@ test('水底洞穴的返程观察选取近岸干地，跳过亮度充足的水�
   };
   assert.deepEqual(createObservation(bot, {executor: {}}).surface_access,
     {sky_light: 11, exit: {x: 0, y: 63, z: 8}});
+});
+
+test('低亮度观察只在实际站稳且头顶有实心掩护时报告干地', () => {
+  const {bot} = makeWorld();
+  bot.time.isDay = true;
+  bot.entity.position = new Vec3(0.5, 1, 0.5);
+  bot.entity.onGround = true;
+  bot.world = {raycast() { return null; }};
+  let roof = 'stone';
+  bot.blockAt = p => {
+    const name = p.y === 0 ? 'stone' : p.y === 3 ? roof : 'air';
+    const solid = name === 'stone';
+    return {name, skyLight: 0, boundingBox: solid ? 'block' : 'empty', shapes: solid ? [[0, 0, 0, 1, 1, 1]] : []};
+  };
+  const covered = () => createObservation(bot, {executor: {}}).surface_access.covered_footing;
+  assert.equal(covered(), true);
+  bot.entity.onGround = false;
+  assert.equal(covered(), undefined);
+  bot.entity.onGround = true;
+  roof = 'water';
+  assert.equal(covered(), undefined);
+  roof = 'air';
+  assert.equal(covered(), undefined);
 });
 
 test('地下出口先检查支撑面，同一位置的地形变化立即可见', () => {

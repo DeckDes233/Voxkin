@@ -16,6 +16,8 @@ from dev_llm_server import build_app as build_llm_app
 
 from support import ToneTTS
 from voxkin.agent.actions import ActionDispatcher, ActionError
+from voxkin.agent.run_manager import RunManager
+from voxkin.agent.tasks import TaskStore
 from voxkin.audio.sinks import WavDirSink
 from voxkin.config import VoxkinConfig
 from voxkin.events import EventHub, MetricsStore
@@ -252,6 +254,38 @@ async def test_death_event_fails_pending_action_and_respawn_refreshes_state(stac
     assert harness.dispatcher.state_snapshot()["inventory"] == {"oak_log": 1}
     harness.hub.unsubscribe(event_queue)
     await ws.close()
+
+
+async def test_replayed_death_is_acked_without_killing_the_post_respawn_action(stack, tmp_path):
+    harness, client = stack
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    manager = RunManager(harness.dispatcher.dispatch, harness.dispatcher.state_snapshot, AsyncMock(), store)
+    harness.run_manager = manager
+    ws = await client.ws_connect("/ws/bridge?name=lifecycle-replay")
+    await ws.receive_json()
+    try:
+        for event in ("death", "respawn"):
+            await ws.send_json({"type": event, "lifecycle_id": "first-life", "data": {}})
+            assert (await ws.receive_json(timeout=1))["event_type"] == event
+        harness.dispatcher.update_state({
+            "session_id": "respawn", "revision": 2, "ready": True, "alive": True, "health": 20,
+            "executor": {"active_action_id": None, "safety_active": False},
+            "position": {"x": 0, "y": 64, "z": 0},
+        })
+        action = asyncio.create_task(harness.dispatcher.dispatch("collect_blocks", {"block": "oak_log"}))
+        request = await ws.receive_json(timeout=1)
+        for event in ("death", "respawn"):
+            await ws.send_json({"type": event, "lifecycle_id": "first-life", "data": {}})
+            assert (await ws.receive_json(timeout=1))["event_type"] == event
+            assert not action.done()
+        await ws.send_json({"type": "action_result", "action_id": request["action_id"], "ok": True, "detail": "已拾取木头"})
+        assert await asyncio.wait_for(action, 1) == "已拾取木头"
+    finally:
+        await ws.close()
+        await client.close()
+        await manager.close()
+        store.close()
 
 
 async def test_bridge_chat_triggers_turn(stack):

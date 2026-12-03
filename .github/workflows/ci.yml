@@ -28,6 +28,31 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: 运行测试
         run: python -m pytest tests -q
+      - name: 验证安装包里的 Studio 和共享技能清单
+        shell: pwsh
+        run: |
+          $wheelDir = Join-Path $env:RUNNER_TEMP 'voxkin-wheel'
+          $installed = Join-Path $env:RUNNER_TEMP 'voxkin-installed'
+          python -m pip wheel --no-deps . --wheel-dir $wheelDir
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wheel = (Get-ChildItem -LiteralPath $wheelDir -Filter 'voxkin-*.whl').FullName
+          python -m pip install --no-index --no-deps --target $installed $wheel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @'
+          import sys
+          from pathlib import Path
+
+          installed = Path(sys.argv[1]).resolve()
+          sys.path.insert(0, str(installed))
+          from voxkin import server
+          from voxkin.agent.skills import MANIFEST_PATH, load_labels, skill_ids
+
+          package = Path(server.__file__).resolve().parent
+          assert package.is_relative_to(installed) and MANIFEST_PATH.is_relative_to(package)
+          assert "craft" in skill_ids() and load_labels()
+          for asset in ("index.html", "app.js", "persona.js", "style.css"):
+              assert (package / "studio" / asset).is_file(), asset
+          '@ | python -I - $installed
 
   bridge:
     name: 桥接测试（Node 22）
@@ -45,5 +70,5 @@ jobs:
       - name: 运行全部桥接单元测试
         working-directory: bridge
         run: node --test
-      - name: 检查桥接入口语法
-        run: node --check bridge/minecraft_bridge.js
+      - name: 从实际入口加载桥接与技能
+        run: node bridge/minecraft_bridge.js --check-modules

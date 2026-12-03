@@ -41,6 +41,16 @@ def failure_reason(row: dict) -> str | None:
         return "no_dry_retreat"
     if ("格内有敌对生物（" in detail and detail.endswith("），停止采矿")) or detail.endswith("附近有敌对生物，先处理生存恢复"):
         return "nearby_hostiles"
+    if row.get("tool") == "collect_obsidian" and detail.endswith((
+        "附近有敌对生物，停止资源探索", "移动后发现敌对生物，停止资源探索",
+        "附近有敌对生物，停止靠近岩浆浇铸", "寻路后发现敌对生物，停止浇铸", "靠近岩浆后发现敌对生物，停止浇铸",
+    )):
+        return "nearby_hostiles"
+    if row.get("tool") == "strip_mine":
+        if "未找到有支撑的安全上行台阶（已横移 " in detail:
+            return "no_safe_ascent"
+        if "开挖会暴露流体、落块或未知地形" in detail and "已停止挖矿：坐标 " in detail:
+            return "hazard"
     if "太远走不过去" in detail:
         return "surface_route_stalled"
     if "附近" in detail and "一个都没有找到" in detail:
@@ -62,6 +72,7 @@ class SurfaceWoodEvidence:
     avoid: list[dict] = field(default_factory=list)
     searched_range: int = 0
     stalled_here: bool = False
+    frontier_trunk: dict | None = None
 
 
 def surface_wood_evidence(history: list[dict], state: dict) -> SurfaceWoodEvidence:
@@ -115,6 +126,15 @@ def surface_wood_evidence(history: list[dict], state: dict) -> SurfaceWoodEviden
             radius = search.get("range")
             if search.get("attempted") == 0 and not args.get("avoid_positions") and type(radius) is int and 0 < radius <= 128:
                 evidence.searched_range = max(evidence.searched_range, radius)
+                if radius == 128:
+                    observed = search.get("frontier_trunk")
+                    evidence.frontier_trunk = None
+                    if _position(observed):
+                        distance = math.dist(
+                            [math.floor(origin[a]) for a in "xyz"], [observed[a] for a in "xyz"],
+                        )
+                        if radius < distance <= 160:
+                            evidence.frontier_trunk = observed
         elif type(search.get("attempted")) is int and search["attempted"] > 0:
             for target in search.get("failed_positions") or []:
                 if _position(target):

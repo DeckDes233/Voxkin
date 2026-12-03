@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from voxkin.agent.goal_methods import FOOD_ITEMS, _danger_now, _hunt_closing, _is_day, _s3_food_count
@@ -18,6 +18,7 @@ class StrategyFork:
     key: str
     facts: dict[str, Any]
     options: dict[str, StepSpec]
+    wood_scope: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def choices(self, failures: Callable[[str], int], method_key: str, limit: int) -> dict[str, str]:
         return {
@@ -51,16 +52,16 @@ def same_wood_site(origin: dict, world: dict) -> bool:
     return _position(origin) and _position(end) and _same_ground(origin, end)
 
 
-def _local_wood(row: dict) -> bool:
+def _wood_scan(row: dict, *, allow_wide: bool) -> bool:
     args = row.get("arguments") or {}
     radius = args.get("range", 64)
     return (row.get("tool") == "mine_collect" and args.get("surface_wood") is True and args.get("block") == "wood_log"
-            and type(radius) is int and 0 < radius < 128 and bool(row.get("action_id")))
+            and type(radius) is int and 0 < radius <= (128 if allow_wide else 127) and bool(row.get("action_id")))
 
 
-def _wood_failure(world: dict, ledger: dict) -> tuple[dict, str] | None:
+def _wood_failure(world: dict, ledger: dict, *, allow_wide: bool) -> tuple[dict, str] | None:
     for row in reversed(ledger.get("action_history", [])):
-        if not _local_wood(row) or row.get("session_id") != world.get("session_id"):
+        if not _wood_scan(row, allow_wide=allow_wide) or row.get("session_id") != world.get("session_id"):
             continue
         reason = failure_reason(row)
         end = _fresh_terminal_observation(row, row.get("result_data") or {})
@@ -71,6 +72,95 @@ def _wood_failure(world: dict, ledger: dict) -> tuple[dict, str] | None:
             return row, reason
         break
     return None
+
+
+def _empty_wood_scope(row: dict, world: dict, rebuilding_at: int | None) -> dict:
+    search = (row.get("result_data") or {}).get("resource_search")
+    if not isinstance(search, dict):
+        return {}
+    origin, radius = search.get("origin"), search.get("range")
+    inventory = world.get("inventory") or {}
+    carried = inventory_count(inventory, "wood_log")
+    if (search.get("resource") != "wood_log" or search.get("attempted") != 0
+            or (row.get("arguments") or {}).get("avoid_positions") or type(radius) is not int or not 8 <= radius <= 128
+            or not same_wood_site(origin, world) or type(world.get("day")) is not int
+            or type(search.get("inventory_count")) is not int or search["inventory_count"] != carried):
+        return {}
+    planks = sum(count for name, count in inventory.items() if name.endswith("_planks") and type(count) is int)
+    return {"where": origin, "radius": radius, "session": world.get("session_id"), "dimension": world.get("dimension"),
+            "day": world["day"], "stock": [carried, planks], "rebuilding_at": rebuilding_at}
+
+
+def similar_wood_fork(fork: StrategyFork, choices: dict[str, str], ledger: dict) -> bool:
+    if not fork.wood_scope:
+        return False
+    scope = fork.wood_scope
+    details = {name: value for name, value in scope.items() if name != "where"}
+    here = scope["where"]
+    for remembered in reversed(ledger.get("wood_strategy_anchors") or []):
+        if remembered.get("details") != details or remembered.get("choices") != sorted(choices):
+            continue
+        origin = remembered.get("where")
+        # 以第一次咨询的位置为锚。连续走小步不能无限延长相似区域。
+        if (_position(origin) and abs(origin["y"] - here["y"]) <= 16
+                and math.hypot(origin["x"] - here["x"], origin["z"] - here["z"]) <= scope["radius"] * .75):
+            return True
+    return False
+
+
+def remember_wood_fork(fork: StrategyFork, choices: dict[str, str], ledger: dict) -> None:
+    if fork.wood_scope:
+        scope = fork.wood_scope
+        anchors = ledger.setdefault("wood_strategy_anchors", [])
+        anchors.append({"where": scope["where"], "choices": sorted(choices),
+                        "details": {name: value for name, value in scope.items() if name != "where"}})
+        del anchors[:-16]
+
+
+def unsearched_wood_arrival(world: dict, events: list[dict], ledger: dict) -> str | None:
+    launch = next((i for i in reversed(range(len(events))) if events[i]["kind"] == "goal_action_started"), None)
+    if launch is None:
+        return None
+    move = events[launch]["payload"]
+    action_id = move.get("action_id")
+    if (not action_id or action_id in ledger.get("s3_wood_probed_moves", []) or move.get("tool") != "explore_mining_site"
+            or (move.get("arguments") or {}).get("connected_route") is not True):
+        return None
+    followup = ledger.get("cognitive_followup") or {}
+    method = str(move.get("method_key") or "")
+    verified = (followup.get("action_id") == action_id and followup.get("resource") == "wood_log")
+    if not verified and not (method.startswith("s3:wood_search:") and ":relocate" in method):
+        return None
+
+    rows = [row["payload"] for row in events[launch + 1:] if row["payload"].get("action_id") == action_id]
+    if not verified and not any(
+        row["kind"] == "goal_action_finished" and row["payload"].get("action_id") == action_id
+        and row["payload"].get("tool") == "explore_mining_site" and row["payload"].get("status") == "succeeded"
+        and row["payload"].get("condition") == "已在新鲜观察中确认换矿区"
+        for row in events[launch + 1:]
+    ):
+        return None
+    route = next((row["data"]["relocation"] for row in reversed(rows) if row.get("phase") == "relocating"
+                  and (row.get("data") or {}).get("relocation")), {})
+    if verified:
+        evidence = followup["evidence"]
+        origin, destination = evidence.get("before"), evidence.get("after")
+    else:
+        # 旧账本通过动作终态与最后一个已尝试干地验证实际落脚点。
+        origin = route.get("origin")
+        destination = (route.get("attempted_positions") or [None])[-1]
+    here = world["position"]
+    if not _position(origin) or not _position(destination):
+        return None
+    if (any(math.floor(here[a]) != math.floor(destination[a]) for a in "xyz")
+            or math.hypot(here["x"] - origin["x"], here["z"] - origin["z"]) < 16):
+        return None
+    for row in reversed((ledger.get("action_history") or [])[-40:]):
+        if _wood_scan(row, allow_wide=True) and row.get("receipt_confirmed") is True:
+            terminal = _fresh_terminal_observation(row, row.get("result_data") or {}) or {}
+            if terminal.get("dimension") == world.get("dimension") and same_wood_site(terminal.get("position"), world):
+                return None
+    return action_id
 
 
 def safe_to_deliberate(world: dict, *, active_search: str | None = None) -> bool:
@@ -127,28 +217,40 @@ def major_fork(stage: str, step: StepSpec, method_key: str, world: dict, ledger:
         return None
     cell = tuple(pos[a] // 16 for a in "xyz")
     key = f"{stage}:{world.get('session_id')}:{method_key}:{cell}:{death if rebuilding else '-'}"
-    facts = {"stage": stage, "goal": ledger.get("title", stage),
+    facts = {"layer": "L3", "stage": stage, "goal": ledger.get("title", stage),
              "reason": "respawn" if rebuilding else "wood_search" if wide else "relocation",
              "health": world["health"], "food": food, "carried_food": stock, "wood_search_radius": search_range,
              "connected_land": True, "local_method_failures": ledger.get("counters", {}).get("method_failures", {}).get(method_key, 0)}
-    if wide or step.verify.get("type") == "s3_wood_relocation":
+    wood_scope = {}
+    relocating_wood = step.verify.get("type") == "s3_wood_relocation"
+    if wide or relocating_wood:
         if wide:
             required = step.arguments.get("minimum_count", step.arguments.get("count", 1))
             carried = inventory_count(world.get("inventory") or {}, "wood_log")
             if type(required) is not int or carried >= required:
                 return None
             facts.update(required_wood=required, carried_wood=carried)
-        source = (pending_wood, "surface_route_stalled") if pending_wood else _wood_failure(world, ledger)
+        source = ((pending_wood, "surface_route_stalled") if pending_wood
+                  else _wood_failure(world, ledger, allow_wide=relocating_wood))
         if source is None:
             return None
         row, reason = source
-        if not _local_wood(row):
+        if not _wood_scan(row, allow_wide=relocating_wood):
             return None
+        if reason == "resource_not_found":
+            wood_scope = _empty_wood_scope(row, world, death if rebuilding else None)
+            # 窄搜索排除了近处；先让身体检查已加载的远处，观察过完整范围再问策略。
+            if wide and wood_scope:
+                return None
+            # 已观察树木的位置改变时，接近选项也随之改变。
+            toward = step.arguments.get("toward")
+            if wood_scope and _position(toward):
+                wood_scope["toward"] = {axis: math.floor(toward[axis]) for axis in "xyz"}
         key = f"{stage}:{world.get('session_id')}:wood:{row['action_id']}"
         failures = ledger.get("counters", {}).get("method_failures", {}).get(row.get("method_key"), 0)
         facts.update(wood_failure=reason, wood_failure_action_id=row["action_id"], local_search_radius=row["arguments"].get("range", 64),
                      local_method_failures=failures + int(pending_wood is not None))
-    fork = StrategyFork(key, facts, options)
+    fork = StrategyFork(key, facts, options, wood_scope)
     if not include_resolved and fork.resolved(ledger):
         return None
     return fork

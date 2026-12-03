@@ -2,6 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { buildActionResult, mergeActionErrorData, validateActionState } from '../action_response.js';
+import { MINE_HOSTILE_RADIUS } from '../combat_encounter.js';
+
+test('7.07 格的苦力怕阻止开矿，仍允许纯步行撤离；警戒区清空才放行原动作', () => {
+  let distance = 7.07;
+  const current = {sessionId: 'world', revision: 35, ready: true, safetyBlocked: false,
+    miningHostiles: () => distance <= MINE_HOSTILE_RADIUS ? [{name: '苦力怕', distance}] : []};
+  const mining = {tool: 'strip_mine', session_id: 'world', state_revision: 35};
+  assert.equal(validateActionState(mining, current).data.admission.reason, 'mining_hostiles');
+  assert.equal(validateActionState({...mining, tool: 'explore_mining_site'}, current), null);
+  assert.equal(validateActionState({...mining, state_revision: 29}, current).data.admission.reason, 'stale_observation');
+  distance = 8.2;
+  assert.equal(validateActionState(mining, current), null);
+});
 
 test('a latest-state read can cross revisions only within a ready matching session', () => {
   const current = { sessionId: 'world', revision: 4, ready: true, readLatest: true };

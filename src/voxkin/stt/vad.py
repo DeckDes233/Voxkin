@@ -25,6 +25,7 @@ class VadSegmenter:
     _active: bool = False
     _frames: int = 0
     _remainder: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    completed_offsets: list[tuple[int, int]] = field(default_factory=list, init=False)
 
     @classmethod
     def from_config(cls, config: STTConfig) -> "VadSegmenter":
@@ -47,6 +48,7 @@ class VadSegmenter:
         return float(np.sqrt(np.mean(np.square(frame, dtype=np.float64))))
 
     def feed(self, pcm: np.ndarray) -> list[np.ndarray]:
+        self.completed_offsets.clear()
         if pcm.dtype != np.float32:
             pcm = pcm.astype(np.float32) / 32768.0
         data = np.concatenate([self._remainder, pcm]) if self._remainder.size else pcm
@@ -82,11 +84,13 @@ class VadSegmenter:
                 if self._silence_frames >= required:
                     utterance = np.concatenate(self._buffer)
                     utterances.append(utterance)
+                    self.completed_offsets.append((data.size - offset, self._silence_frames * self.frame_size))
                     self._reset()
                     continue
             if len(self._buffer) * self.frame_size > self.sample_rate * self.max_utterance_s:
                 utterance = np.concatenate(self._buffer)
                 utterances.append(utterance)
+                self.completed_offsets.append((data.size - offset, self._silence_frames * self.frame_size))
                 self._reset()
         self._remainder = data[offset:]
         return utterances

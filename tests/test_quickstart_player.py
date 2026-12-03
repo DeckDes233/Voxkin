@@ -50,6 +50,15 @@ def test_other_active_run_is_not_displaced(tmp_path, monkeypatch):
         quickstart.main()
 
 
+def test_stale_natural_runner_claim_blocks_player_launch_even_without_active_flags(tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, {"runtime_active": False, "cleanup_pending": False,
+                                      "natural_stage_run": {"pid": 123}})
+    monkeypatch.setattr(quickstart, "get_json", lambda _path: pytest.fail("已有独立运行认领"))
+    monkeypatch.setattr(quickstart, "launch", lambda *args: pytest.fail("不得启动"))
+    with pytest.raises(SystemExit, match="自然生存运行认领"):
+        quickstart.main()
+
+
 def test_same_target_does_not_bypass_cleanup_pending(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch, {
         "runtime_active": True,

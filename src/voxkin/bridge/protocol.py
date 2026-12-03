@@ -20,6 +20,11 @@ ACTION_STATUSES = (
 
 SUCCESS_STATUSES = ("succeeded", "partial")
 
+
+def safety_holds_executor(observation: dict[str, Any]) -> bool:
+    executor = observation.get("executor")
+    return isinstance(executor, dict) and (executor.get("safety_active") is True or executor.get("safety_handoff_pending") is True)
+
 # 取消范围：只取消一个动作，或取消全部（含正在跑的与排队的）。
 CANCEL_SCOPES = ("action", "all")
 

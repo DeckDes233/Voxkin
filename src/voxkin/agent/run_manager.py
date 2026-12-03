@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -20,6 +21,7 @@ from voxkin.agent.progress import is_complete, stage_by_id
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.runner import StepSpec, TaskRunner, Verifier
 from voxkin.agent.tasks import TaskStore
+from voxkin.bridge.protocol import safety_holds_executor
 
 Dispatch = Callable[..., Awaitable[Any]]
 Announce = Callable[[str], Awaitable[None]]
@@ -46,12 +48,14 @@ class RunManager:
         state_age_provider: Callable[[], float] | None = None,
         cancel_actions: Callable[[str], Awaitable[list[str]]] | None = None,
         brain_factory: Callable[[], DecisionBrain] | None = None,
+        interrupts_enabled: bool | None = None,
     ) -> None:
         self._dispatch = dispatch
         self._action_status = action_status
         self._state_age_provider = state_age_provider
         self._cancel_actions = cancel_actions
         self._brain_factory = brain_factory
+        self._interrupts_enabled = interrupts_enabled
         self._state_provider = state_provider
         self._announce = announce
         self._store = store
@@ -71,7 +75,9 @@ class RunManager:
         self._death_context: dict[str, Any] | None = None
         self._pending_death_task_id: int | None = None
         self._last_death_lifecycle_id = ""
-        self._last_respawn_lifecycle_id = ""
+        self._recent_lifecycles: deque[tuple[str, str]] = deque(maxlen=64)
+        self._queue_waiting = store.has_queued_runs()
+        self._closed = False
 
     @property
     def running(self) -> bool:
@@ -83,7 +89,7 @@ class RunManager:
 
     def status(self, *, studio: bool = False) -> dict[str, Any]:
         if self._task_id is None and self._runner is None:
-            latest_task = self._store.latest_task()
+            latest_task = self._store.latest_task(dispatched_only=True)
             if latest_task is not None:
                 self._task_id = latest_task.id
                 self._stage = latest_task.stage
@@ -136,6 +142,16 @@ class RunManager:
                 "limit": int(watchdog.get("action_limit", goal_budget.get("max_actions", 0))),
             },
         }
+        monitor = (goal_state or {}).get("autonomy")
+        if monitor:
+            common["autonomy"] = _display_fields(monitor, "phase", "reason", "objective", "local_recoveries",
+                                                  "verified_local_recoveries", "escalations", "repeated_routes",
+                                                  "ineffective_actions", "verified_progress", "first_livelock_s",
+                                                  "hard_deadline_at", "dispatches", "action_reviews", "last_window",
+                                                  "repeated_sequences")
+            common["autonomy"]["hard_actions"] = goal_budget.get("hard_actions")
+            if goal_state.get("status") in {"paused_by_user", "cancelled"}:
+                common["autonomy"].update(phase="SUSPENDED", reason=goal_state.get("block_reason") or "user_stop")
         if studio:
             # Studio 只展示当前目标和动作，回执、观察和历史留给完整接口。
             goal = _display_fields(goal_state, "goal_id", "title", "status", "block_reason", "detail")
@@ -151,6 +167,8 @@ class RunManager:
                 "budget": _display_fields(goal_budget, "max_attempts_per_method", "max_elapsed_s"),
             }
         common["action_budget"]["deadline_at"] = (goal_state or {}).get("deadline_at")
+        if task_id is not None:
+            common["cognitive_usage"] = self._store.cognitive_usage(task_id)
         return {
             **common,
             "stage_complete": stage_complete,
@@ -171,7 +189,7 @@ class RunManager:
 
     def on_reflex_event(self, event: dict[str, Any]) -> bool:
         kind = str(event.get("event") or "")
-        if kind not in {"damage", "low_health", "low_oxygen", "critical_hunger", "hostile_nearby", "safety_action"}:
+        if kind not in {"damage", "low_health", "low_oxygen", "end_knockback", "critical_hunger", "hostile_nearby", "safety_action"}:
             return False
         payload = event.get("data")
         if not isinstance(payload, dict):
@@ -202,11 +220,98 @@ class RunManager:
         return self._goal_supervisor.on_progress(progress)
 
     async def wait(self) -> dict[str, Any]:
-        if self._goal_launch_task is not None:
-            await self._goal_launch_task
-        if self._task is not None:
-            await self._task
+        while self.running or (self._queue_waiting and self._schedule_queued(self._state_provider() or {})):
+            current = self._goal_launch_task or self._task
+            if current is None:
+                break
+            try:
+                await asyncio.shield(current)
+            except asyncio.CancelledError:
+                if not current.cancelled():
+                    raise
         return self.status()
+
+    def queue_status(self) -> dict:
+        return self._store.run_queue()
+
+    def enqueue(self, stage: str, *, budget_mode: str = "acceptance", request_id: str | None = None) -> dict:
+        goal = goal_for_stage(stage, budget_mode=budget_mode)
+        if goal is None and (stage not in AUX_PLANS or budget_mode != "acceptance"):
+            raise ValueError("队列需要有效的阶段或辅助任务及相应预算模式")
+        if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id.strip()) <= 128):
+            raise ValueError("request_id 必须是长度不超过 128 的非空字符串")
+        state = ({"goal_id": goal.goal_id, "stage": stage, "title": goal.title, "status": "queued",
+                  "budget": asdict(goal.budget)} if goal else None)
+        task = self._store.create_task(goal.title if goal else stage, stage, initial_goal_state=state,
+                                       queued=True, request_id=request_id)
+        self._queue_waiting = self._store.has_queued_runs()
+        self._schedule_queued(self._state_provider() or {})
+        return {"task_id": task.id, "status": self._store.get_task(task.id).status, **self.queue_status()}
+
+    def cancel_queued(self, task_id: int) -> dict:
+        self._store.cancel_queued_run(task_id)
+        self._queue_waiting = self._store.has_queued_runs()
+        return self.queue_status()
+
+    def resume_queue(self) -> dict:
+        self._store.pause_run_queue(False)
+        self._queue_waiting = self._store.has_queued_runs()
+        self._schedule_queued(self._state_provider() or {})
+        return self.queue_status()
+
+    def _queue_world_ready(self, world: dict) -> bool:
+        ex = world.get("executor") or {}
+        position = world.get("position") or {}
+        if (world.get("ready") is not True or world.get("alive") is not True or not world.get("session_id")
+                or type(world.get("revision")) is not int or ex.get("safety_active") is not False or safety_holds_executor(world)
+                or "active_action_id" not in ex or ex["active_action_id"]
+                or type(world.get("health")) not in (int, float) or not 0 < world["health"] <= 20
+                or not all(type(position.get(a)) in (int, float) and math.isfinite(position[a]) for a in "xyz")):
+            return False
+        age = self._state_age_provider() if self._state_age_provider else 0
+        return type(age) in (int, float) and 0 <= age <= 15
+
+    def _schedule_queued(self, world: dict) -> bool:
+        if self._closed or self.running or not self._queue_waiting or not self._queue_world_ready(world):
+            return False
+        previous = self._store.get_task(self._task_id) if self._task_id is not None else self._store.latest_task(dispatched_only=True)
+        if previous is not None:
+            if previous.status not in {"done", "blocked", "failed", "cancelled"}:
+                return False
+            pending = (self._store.load_goal_state(previous.id) or {}).get("pending_action")
+            if pending and (pending.get("receipt_confirmed") is not True
+                            or pending.get("status") not in {"succeeded", "partial", "failed", "blocked", "cancelled", "preempted"}):
+                return False
+        task = self._store.claim_queued_run()
+        self._queue_waiting = self._store.has_queued_runs()
+        if task is None:
+            return False
+        self._task_id, self._stage = task.id, task.stage
+        self._result = None
+        self._started_at = time.time()
+        self._goal_supervisor = self._runner = None
+        self._goal_starting = True
+        self._goal_launch_task = asyncio.create_task(self._launch_queued(task), name=f"queued-{task.id}")
+        return True
+
+    async def _launch_queued(self, task, *, resume: bool = False) -> None:
+        self._goal_starting = False
+        self._goal_launch_task = None
+        state = self._store.load_goal_state(task.id) or {}
+        if self._closed or self._store.get_task(task.id).status not in {"active", "disconnected"}:
+            return
+        mode = (state.get("budget") or {}).get("mode", "acceptance")
+        goal = goal_for_stage(task.stage, budget_mode=mode)
+        if goal:
+            await self._launch_goal(goal, task.id, resume=resume)
+        else:
+            if resume and self._store.load_checkpoint(task.id) is None:
+                self._store.save_checkpoint(task.id, 0, {"reason": "queued_aux_restart"})
+            await self._launch(AUX_PLANS[task.stage], task.id, from_checkpoint=resume)
+
+    def _on_run_ended(self, finished: asyncio.Task) -> None:
+        if self._queue_waiting and not self._closed and not finished.cancelled() and finished is self._task:
+            self._schedule_queued(self._state_provider() or {})
 
     async def start(self, stage: str = "S0", *, budget_mode: str = "acceptance") -> dict[str, Any]:
         goal = goal_for_stage(stage, budget_mode=budget_mode)
@@ -236,6 +341,8 @@ class RunManager:
             raise KeyError("没有可恢复的活动任务")
         if task.status == "done":
             raise ValueError(f"任务 {task.id} 已完成，不能恢复")
+        if task.status in {"queued", "queue_cancelled"}:
+            raise ValueError("等待中的任务由队列调度，已退出队列的任务需要重新入队")
         goal_state = self._store.load_goal_state(task.id) or {}
         if goal_state.get("status") == "done":
             self._store.set_status(task.id, "done")
@@ -256,7 +363,11 @@ class RunManager:
                 stopped = goal_state.pop("paused_at", goal_state.get("updated_at"))
                 deadline = goal_state.get("deadline_at")
                 if all(type(v) in (int, float) and math.isfinite(v) for v in (stopped, deadline)):
-                    goal_state["deadline_at"] = deadline + max(0.0, time.time() - stopped)
+                    paused_s = max(0.0, time.time() - stopped)
+                    goal_state["deadline_at"] = deadline + paused_s
+                    monitor = goal_state.get("autonomy") or {}
+                    if type(monitor.get("hard_deadline_at")) in (float, int):
+                        monitor["hard_deadline_at"] += paused_s
             goal_state["status"] = "recovering"
             goal_state["block_reason"] = ""
             goal_state.setdefault("recovery", {})["needs_reconcile"] = True
@@ -273,11 +384,27 @@ class RunManager:
         self._stage = task.stage
         return await self._launch(steps, task.id, from_checkpoint=True)
 
+    def accepts_lifecycle(self, kind: str, lifecycle_id: str) -> bool:
+        if not lifecycle_id:
+            return True
+        if (kind, lifecycle_id) in self._recent_lifecycles or ("respawn", lifecycle_id) in self._recent_lifecycles:
+            return False
+        death_id = self._last_death_lifecycle_id
+        if not death_id and self._task_id is not None:
+            saved = self._store.load_goal_state(self._task_id) or {}
+            if saved.get("last_respawn_lifecycle_id") == lifecycle_id:
+                return False
+            death_id = (saved.get("pending_respawn") or {}).get("lifecycle_id")
+        if kind == "respawn":
+            return not death_id or lifecycle_id == death_id
+        return death_id != lifecycle_id
+
     def on_death(self, payload: dict[str, Any]) -> None:
         lifecycle_id = str(payload.get("lifecycle_id") or "")
-        if lifecycle_id and lifecycle_id == self._last_death_lifecycle_id:
+        if not self.accepts_lifecycle("death", lifecycle_id):
             return
         if lifecycle_id:
+            self._recent_lifecycles.append(("death", lifecycle_id))
             self._last_death_lifecycle_id = lifecycle_id
         if self._goal_supervisor is not None:
             self._goal_supervisor.interrupt_decision(payload)
@@ -293,9 +420,11 @@ class RunManager:
                 if task.status != "done":
                     self._store.complete_goal(task_id, goal_state)
             elif goal_state is not None and not goal_state_blocks_automatic_transition(goal_status):
+                task_status = self._store.get_task(task_id).status
+                if task_status == "paused" or goal_state_blocks_automatic_transition(task_status):
+                    return
                 goal_state["last_death_at_action"] = (goal_state.get("counters") or {}).get("actions", 0)
-                if self._goal_supervisor is not None and self._goal_supervisor.task_id == task_id:
-                    self._goal_supervisor.state["last_death_at_action"] = goal_state["last_death_at_action"]
+                goal_state["pending_respawn"] = {key: payload.get(key) for key in ("lifecycle_id", "session_id", "revision")}
                 recovery = goal_state.setdefault("recovery", {})
                 recovery.update(
                     {
@@ -309,29 +438,25 @@ class RunManager:
                     goal_state["method_index"] = 0
                 goal_state["status"] = "dead"
                 goal_state["block_reason"] = "角色死亡；等待重生后用新鲜观察重算目标依赖"
-                self._store.save_goal_state(task_id, goal_state)
-                self._store.set_status(task_id, "dead")
+                self._store.save_goal_state(task_id, goal_state, task_status="dead")
+                if self._goal_supervisor is not None and self._goal_supervisor.task_id == task_id:
+                    for key in ("last_death_at_action", "pending_respawn", "recovery", "status", "block_reason"):
+                        self._goal_supervisor.state[key] = goal_state[key]
         if task_id is not None and self._runner is not None:
             self._runner.interrupt("dead", "玩家角色死亡，任务在当前步骤暂停")
 
     def on_respawn(self, payload: dict[str, Any]) -> None:
         lifecycle_id = str(payload.get("lifecycle_id") or "")
-        if lifecycle_id and lifecycle_id == self._last_respawn_lifecycle_id:
-            return
-        if (
-            lifecycle_id
-            and self._last_death_lifecycle_id
-            and lifecycle_id != self._last_death_lifecycle_id
-        ):
+        if not self.accepts_lifecycle("respawn", lifecycle_id):
             return
         if lifecycle_id:
-            self._last_respawn_lifecycle_id = lifecycle_id
+            self._recent_lifecycles.append(("respawn", lifecycle_id))
         self._death_context = None
+        task_id = self._pending_death_task_id
+        self._pending_death_task_id = None
         if self._task_id is not None and self._store.load_goal_state(self._task_id) is not None:
             self.on_state_update(payload)
             return
-        task_id = self._pending_death_task_id
-        self._pending_death_task_id = None
         if task_id is None:
             return
         checkpoint = self._store.load_checkpoint(task_id)
@@ -404,6 +529,7 @@ class RunManager:
         task_id: int,
         from_checkpoint: bool,
     ) -> dict[str, Any]:
+        self._goal_supervisor = None
         self._runs_dir.mkdir(parents=True, exist_ok=True)
         logger = RunLogger(self._runs_dir / f"{self._stage}-{int(time.time())}.jsonl")
         self._runner = TaskRunner(
@@ -419,9 +545,11 @@ class RunManager:
         self._task = asyncio.create_task(
             self._run(steps, task_id, from_checkpoint), name=f"run-{self._stage}"
         )
+        self._task.add_done_callback(self._on_run_ended)
         return self.status()
 
     async def _launch_goal(self, goal, task_id: int, *, resume: bool) -> dict[str, Any]:
+        self._runner = None
         self._goal_starting = False
         self._goal_launch_task = None
         self._runs_dir.mkdir(parents=True, exist_ok=True)
@@ -436,6 +564,7 @@ class RunManager:
             observation_event=self._observation_event,
             require_protocol=True,
             decision_brain=self._brain_factory() if self._brain_factory else None,
+            interrupts_enabled=self._interrupts_enabled,
         )
         self._started_at = time.time()
         self._result = None
@@ -443,6 +572,7 @@ class RunManager:
         self._task = asyncio.create_task(
             self._run_goal(task_id, resume), name=f"goal-{goal.stage}"
         )
+        self._task.add_done_callback(self._on_run_ended)
         return self.status()
 
     async def _run_goal(self, task_id: int, resume: bool) -> None:
@@ -476,6 +606,8 @@ class RunManager:
                 return
             if goal_state is not None:
                 goal_state["status"] = "failed"
+                if monitor := goal_state.get("autonomy"):
+                    monitor.update(phase="FAILED", reason="goal_supervisor_failed")
                 goal_state["block_reason"] = f"goal_supervisor_failed:{error}"
                 goal_state.setdefault("recovery", {}).update(
                     {"needs_reconcile": False, "reason": "supervisor_failure"}
@@ -510,7 +642,7 @@ class RunManager:
         self._observation_event.set()
         task_id = self._task_id if self._task_id is not None else None
         if task_id is None:
-            task = self._store.latest_resumable()
+            task = self._store.latest_task(dispatched_only=True)
             task_id = task.id if task else None
         if task_id is None:
             return
@@ -537,14 +669,24 @@ class RunManager:
         if self.running:
             if self._goal_supervisor is not None:
                 self._goal_supervisor.observe_decision_safety(state)
+                self._goal_supervisor.observe_fortress_footing(state)
             self._observation_event.set()
             return False
-        task = self._store.get_task(self._task_id) if self._task_id is not None else self._store.latest_resumable()
+        if self._schedule_queued(state):
+            return True
+        task = self._store.get_task(self._task_id) if self._task_id is not None else self._store.latest_task(dispatched_only=True)
         if task is None:
             return False
+        if (task.stage in AUX_PLANS and task.status in {"active", "disconnected"}
+                and self._store.running_queue_owner() == task.id and self._queue_world_ready(state) and not self._closed):
+            self._stage, self._task_id, self._goal_starting = task.stage, task.id, True
+            self._goal_launch_task = asyncio.create_task(self._launch_queued(task, resume=True), name=f"recover-queued-{task.id}")
+            return True
         goal = goal_for_stage(task.stage)
         goal_state = self._store.load_goal_state(task.id)
         if goal is None or goal_state is None or goal_state_blocks_automatic_transition(goal_state.get("status")):
+            return False
+        if task.status == "paused" or goal_state_blocks_automatic_transition(task.status):
             return False
         recoverable_goal_states = {"active", "dead", "disconnected", "unknown", "recovering", "preempted", "waiting"}
         if goal_state.get("status") not in recoverable_goal_states:
@@ -556,6 +698,7 @@ class RunManager:
             state.get("ready") is not True
             or state.get("alive") is not True
             or executor.get("safety_active") is not False
+            or safety_holds_executor(state)
             or "active_action_id" not in executor
             or executor.get("active_action_id")
         ):
@@ -654,6 +797,13 @@ class RunManager:
 
     def request_stop(self) -> dict[str, Any]:
         """同步持久化显式停止意图，供 WebSocket 读循环立即继续消费回执。"""
+        self._store.pause_run_queue(True)
+        if self._goal_starting and self._goal_launch_task is not None:
+            self._goal_launch_task.cancel()
+            self._goal_launch_task = None
+            self._goal_starting = False
+            if self._task_id and self._store.load_goal_state(self._task_id) is None:
+                self._store.set_status(self._task_id, "cancelled")
         if self._goal_supervisor is not None and self._task is not None and not self._task.done():
             self._goal_supervisor.stop("user_stop")
         if self._task_id is not None:
@@ -673,6 +823,7 @@ class RunManager:
         return self.status()
 
     async def close(self) -> None:
+        self._closed = True
         if self._goal_launch_task is not None and not self._goal_launch_task.done():
             self._goal_launch_task.cancel()
             try:
@@ -694,6 +845,8 @@ class RunManager:
                 await self._task
             except asyncio.CancelledError:
                 pass
+            if self._task_id == self._store.running_queue_owner() and self._store.get_task(self._task_id).status == "cancelled":
+                self._store.set_status(self._task_id, "disconnected")
         if self._death_task is not None and not self._death_task.done():
             self._death_task.cancel()
             try:

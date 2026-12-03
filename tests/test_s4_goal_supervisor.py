@@ -10,10 +10,12 @@ from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult, ActionStatusResult
 
 
-def test_s4_relocates_from_unsupported_surface_before_digging_again():
+@pytest.mark.parametrize("backtrack_support", ["unsupported", "up_stair_support"])
+def test_s4_relocates_from_unsupported_surface_before_digging_again(backtrack_support):
     stop = {"x": -73, "y": 74, "z": 217}
     state = s4_state(position=dict(stop), surface_access={"sky_light": 15})
     evidence = {"position": stop, "candidates": [{"loaded": True, "reason": "unsupported"} for _ in range(4)]}
+    evidence["candidates"][-1]["reason"] = backtrack_support
     ledger = {"s4_safe_route_fallback_pending": True, "s4_last_descent_failure": {"data": evidence}}
     step = choose_s4_resource_action(state, ledger)
     assert step.tool == "explore_mining_site" and step.arguments["avoid_positions"] == [stop]
@@ -25,6 +27,72 @@ def test_s4_relocates_from_unsupported_surface_before_digging_again():
     assert after_resupply["s4_last_descent_failure"]["data"]["position"] == stop
     evidence["candidates"][0]["reason"] = "hazard"
     assert choose_s4_resource_action(state, ledger).tool == "strip_mine"
+
+
+def test_s4_relocates_when_every_stair_stop_is_water():
+    state = s4_state(y=58)
+    evidence = {
+        "position": state["position"],
+        "candidates": [{"loaded": True, "name": "water", "reason": "hazard"} for _ in range(4)],
+    }
+    ledger = {"s4_safe_route_fallback_pending": True, "s4_safe_route_fallback_used": True,
+              "s4_last_descent_failure": {"data": evidence}}
+    step = choose_s4_resource_action(state, ledger)
+    assert step.tool == "explore_mining_site"
+    assert step.arguments["avoid_positions"] == [state["position"]]
+    assert step.verify["type"] == "s4_surface_relocation"
+
+
+@pytest.mark.parametrize("last_reason", ["up_stair_support", "unstable_opening"])
+def test_s4_replans_from_a_new_site_when_directions_support_return_stairs(tmp_path, last_reason):
+    position = {"x": 118, "y": 62, "z": 11}
+    state = s4_state(position=position, revision=377, surface_access={"sky_light": 15, "connected_land": True})
+    store, task = make_store_task(tmp_path)
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: state)
+    supervisor.task_id = task.id
+    supervisor.state = {"s4_safe_stair_stops": 1}
+    pending = {"action_id": "shore-stair", "method_key": "s4:descend:0:51", "tool": "strip_mine",
+               "expected_condition": {"type": "s4_depth_reached", "target_y": 51}, "effect_class": "non_replayable",
+               "receipt_confirmed": True, "revision": 373, "session_id": state["session_id"]}
+    data = {"phase": "safe_stop", "reason": "no_safe_stair", "position": position, "observation": state,
+            "candidates": [{"loaded": True, "reason": "up_stair_support"} for _ in range(4)]}
+    data["candidates"][-1]["reason"] = last_reason
+
+    assert supervisor._resolve_interrupted_action(pending, "blocked", state, data)
+    step = choose_s4_resource_action(state, supervisor.state)
+    assert step.tool == "explore_mining_site"
+    assert step.verify["type"] == "s4_surface_relocation" and step.arguments["avoid_positions"] == [position]
+    assert step.arguments["connected_route"] and step.arguments["prefer_higher_ground"]
+    assert s4_method_key(step, state, supervisor.state) == "s4:relocate_uphill:7:15:0"
+    assert supervisor.state["s4_safe_stair_stops"] == 1
+    assert supervisor._method_failure_count(pending["method_key"]) == 1
+    assert not supervisor.state.get("unresolved_action")
+    store.close()
+
+
+def test_s4_confirmed_horizontal_interrupt_replans_from_safe_observation(tmp_path):
+    state = s4_state(y=58, revision=23)
+    receipt = dict(state, revision=22, ready=False)
+    store = TaskStore(tmp_path / "tasks.db")
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: state)
+    action = {
+        "action_id": "old-tunnel", "tool": "strip_mine", "method_key": "s4:ore_horizontal_fallback",
+        "status": "preempted", "receipt_confirmed": True, "expected_condition": {"type": "always"},
+        "revision": 20, "session_id": state["session_id"],
+        "result_data": {
+            "observation": receipt, "preempt_cause": "safety_priority",
+            "safety_interruption": {"event": "hostile_nearby", "safety_action_id": "real-reflex",
+                                    "position": receipt["position"]},
+        },
+    }
+    supervisor.state = {"action_history": [action]}
+    assert supervisor._recover_s4_interrupted_mining(action, state)
+    step = choose_s4_resource_action(state, supervisor.state)
+    assert step.tool == "explore_mining_site" and step.verify["type"] == "s4_threat_relocation"
+    assert action["status"] == "preempted"
+    action["result_data"]["observation"] = dict(receipt, session_id="foreign-session")
+    assert not supervisor._recover_s4_interrupted_mining(action, state)
+    store.close()
 
 
 def test_old_failed_surface_tunnel_only_resumes_after_confirmed_terminal_observation(tmp_path):
@@ -39,6 +107,108 @@ def test_old_failed_surface_tunnel_only_resumes_after_confirmed_terminal_observa
     assert supervisor._recover_s4_surface_fallback(entry, state)
     history["revision"] = state["revision"]
     assert not supervisor._recover_s4_surface_fallback(entry, state)
+
+
+def test_s4_confirmed_horizontal_hazard_changes_mining_site(tmp_path):
+    state = s4_state(y=55, revision=23, surface_access={"sky_light": 0})
+    store, task = make_store_task(tmp_path)
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: state)
+    supervisor.task_id = task.id
+    supervisor.state = {"s4_safe_route_fallback_pending": True}
+    pending = {"action_id": "wet-tunnel", "method_key": "s4:ore_horizontal_fallback", "tool": "strip_mine",
+               "expected_condition": {"type": "always"}, "effect_class": "non_replayable",
+               "receipt_confirmed": True, "revision": 21, "session_id": state["session_id"]}
+    data = {"reason": "hazard", "phase": "safe_stop", "observation": state}
+    assert supervisor._resolve_interrupted_action(pending, "failed", state, data)
+    next_step = choose_s4_resource_action(state, supervisor.state)
+    assert next_step.tool == "explore_mining_site" and next_step.verify["type"] == "s4_surface_relocation"
+    assert next_step.arguments["avoid_positions"] == [state["position"]]
+    assert not supervisor.state.get("unresolved_action")
+    assert supervisor._method_failure_count(pending["method_key"]) == 1
+    assert supervisor._resolve_interrupted_action(pending, "failed", state, data)
+    assert supervisor._method_failure_count(pending["method_key"]) == 1
+    store.close()
+
+
+def test_s4_horizontal_success_returns_to_descent_once(tmp_path):
+    state = s4_state(y=71, revision=21)
+    store = TaskStore(tmp_path / "tasks.db")
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: state)
+    supervisor.state = {"s4_safe_route_fallback_pending": True}
+    pending = {"action_id": "surface-tunnel", "method_key": "s4:ore_horizontal_fallback",
+               "tool": "strip_mine", "session_id": state["session_id"], "revision": 20,
+               "receipt_confirmed": True}
+    for _ in range(2):
+        supervisor._record_s4_action_outcomes(pending, "succeeded", state, {"observation": state})
+    assert supervisor.state["s4_safe_route_fallback_used"]
+    assert not supervisor.state["s4_safe_route_fallback_pending"]
+    assert supervisor.state["s4_terminal_action_events"]["surface-tunnel"].count("horizontal_fallback") == 1
+    assert choose_s4_resource_action(state, supervisor.state).verify["type"] == "s4_depth_reached"
+    store.close()
+
+
+@pytest.mark.parametrize("diamonds,health,retreat", [(2, 20, True), (3, 16, True), (3, 20, False)])
+def test_s4_preempted_diamond_collection_relocates_after_stall_or_injury(tmp_path, diamonds, health, retreat):
+    state = s4_state(revision=21, inventory={"diamond": diamonds}, health=health)
+    store, task = make_store_task(tmp_path)
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: state)
+    supervisor.task_id = task.id
+    supervisor.state = saved_s4_state(supervisor)
+    row = {"action_id": "interrupted-diamonds", "tool": "mine_collect", "arguments": {"block": "diamond_ore"},
+           "status": "preempted", "receipt_confirmed": True, "session_id": state["session_id"], "revision": 20,
+           "baseline_health": 20, "baseline_diamond_count": 2,
+           "result_data": {"observation": state, "preempt_cause": "safety_priority",
+                           "safety_interruption": {"event": "hostile_nearby", "safety_action_id": "reflex"}}}
+
+    assert supervisor._recover_s4_mining_threat(row) is retreat
+    if retreat:
+        assert supervisor.state["s4_threat_position"] == state["position"]
+    if retreat and diamonds < 3:
+        assert choose_s4_resource_action(state, supervisor.state).tool == "explore_mining_site"
+    store.close()
+
+
+@pytest.mark.parametrize("distance,expected", [(3, False), (12, True)])
+def test_s4_cancelled_tunnel_replans_only_after_verified_displacement(tmp_path, distance, expected):
+    state = s4_state(y=71, revision=21)
+    current = dict(state, session_id="after-restart")
+    store, task = make_store_task(tmp_path)
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: current)
+    supervisor.task_id = task.id
+    origin = dict(state["position"], z=state["position"]["z"] - distance)
+    pending = {"action_id": "interrupted", "tool": "strip_mine", "method_key": "s4:ore_horizontal_fallback",
+               "session_id": state["session_id"], "revision": 20, "receipt_confirmed": True, "status": "cancelled",
+               "effect_class": "non_replayable", "result_data": {"observation": state}}
+    supervisor.state = supervisor._new_state()
+    supervisor.state.update({"s4_safe_route_fallback_pending": True, "s4_last_descent_failure": {"data": {"position": origin}},
+                             "pending_action": pending})
+    assert supervisor._reconcile_unknown_pending(pending, current, supervisor.state["recovery"]) is expected
+    if expected:
+        assert supervisor.state["action_history"][-1]["status"] == "cancelled"
+        assert not supervisor.state["s4_safe_route_fallback_pending"]
+    store.close()
+
+
+@pytest.mark.parametrize("saved_y,expected", [(36, True), (40, False)])
+def test_cancelled_s4_descent_replans_from_matching_saved_position(tmp_path, saved_y, expected):
+    terminal = s4_state(y=36.77, revision=21)
+    current = s4_state(y=saved_y, revision=8, session_id="after-restart")
+    store, task = make_store_task(tmp_path)
+    supervisor = GoalSupervisor(GOALS["S4"], store, None, lambda: current)
+    supervisor.task_id = task.id
+    pending = {"action_id": "cancelled-shaft", "method_key": "s4:descend:8:28",
+               "tool": "strip_mine", "session_id": terminal["session_id"], "revision": 20,
+               "receipt_confirmed": True, "status": "cancelled", "effect_class": "non_replayable",
+               "expected_condition": {"type": "s4_depth_reached", "target_y": 28},
+               "result_data": {"observation": terminal}}
+    supervisor.state = saved_s4_state(supervisor, pending_action=pending, s4_descent_segments=8)
+
+    assert supervisor._reconcile_unknown_pending(pending, current, supervisor.state["recovery"]) is expected
+    assert supervisor.state["s4_descent_segments"] == 8
+    if expected:
+        assert supervisor.state["pending_action"] is None
+        assert supervisor.state["action_history"][-1]["status"] == "cancelled"
+    store.close()
 
 
 def s4_state(*, y: float = 59.9, revision: int = 20, **updates) -> dict:
@@ -95,6 +265,17 @@ def test_s4_collects_handles_near_home_before_first_descent():
         assert choose_s4_preflight_action(state, {**ledger, **changes}) == (True, None)
     state["position"]["y"] = -12
     assert choose_s4_preflight_action(state, ledger) == (True, None)
+
+
+def test_s4_reserves_handles_at_the_shallow_mine_exit_before_first_descent():
+    state = s4_state(position={"x": 63.5, "y": 55, "z": 75.5}, is_day=True,
+                     shelter={"inside": False, "size": 4, "position": {"x": 50, "y": 66, "z": 41}},
+                     inventory={"crafting_table": 1, "iron_pickaxe": 1, "mutton": 6},
+                     surface_access={"sky_light": 0, "exit": {"x": 63, "y": 65, "z": 75}})
+    ledger = {"s4_food_reserve_ready": True}
+    ready, step = choose_s4_preflight_action(state, ledger)
+    assert not ready and step.tool == "goto" and step.arguments == {"x": 63, "y": 65, "z": 75}
+    assert choose_s4_preflight_action(state, {**ledger, "s4_descent_segments": 1}) == (True, None)
 
 
 def test_s4_uses_the_observed_exit_before_a_distant_shelter():
@@ -555,6 +736,35 @@ async def test_supervisor_routes_confirmed_safe_stop_once_and_counts_physical_fa
     assert saved["counters"]["method_failures"]["s4:descend:0:47"] == 1
     assert saved["action_history"][0]["action_id"] == calls[0][2]
     assert saved["action_history"][0]["result_data"]["reason"] == "no_safe_stair"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_tunnels_sideways_after_returning_to_the_same_unsupported_ledge(tmp_path):
+    store, task = make_store_task(tmp_path)
+    ledge = {"x": -73, "y": 26, "z": 335}
+    state = s4_state(position=dict(ledge), surface_access={"sky_light": 0})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, arguments))
+        state["revision"] += 1
+        state["position"]["x"] += 8
+        state["inventory"]["diamond_pickaxe"] = 1
+        return ActionResult(action_id, True, status="succeeded", data={"observation": observation(state)})
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: state)
+    evidence = {"position": ledge, "candidates": [{"loaded": True, "reason": "unsupported"} for _ in range(4)]}
+    store.save_goal_state(task.id, saved_s4_state(
+        supervisor, s4_safe_route_fallback_pending=True,
+        s4_last_descent_failure={"data": evidence}, s4_surface_stops=[ledge],
+    ))
+    store.set_status(task.id, "active")
+
+    result = await supervisor.run(task.id, resume=True)
+
+    assert result["status"] == "done"
+    assert calls == [("strip_mine", {"direction": "east", "length": 8, "branches": 0, "torchInterval": 0})]
     store.close()
 
 

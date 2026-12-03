@@ -5,10 +5,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "bridge" / "skills" / "manifest.json"
-)
-LABELS_PATH = MANIFEST_PATH.parent / "labels.json"
+_PACKAGE = Path(__file__).resolve().parents[1]
+_DATA = _PACKAGE / "_bridge_data"
+if not _DATA.is_dir():
+    _DATA = _PACKAGE.parents[1] / "bridge" / "skills"
+MANIFEST_PATH = _DATA / "manifest.json"
+LABELS_PATH = _DATA / "labels.json"
 
 REQUIRED_FIELDS = (
     "skill_id",

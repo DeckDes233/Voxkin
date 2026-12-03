@@ -16,8 +16,9 @@ from voxkin.audio.capture import Microphone
 from voxkin.audio.wav import arrays_to_wav_bytes
 from voxkin.audio.websocket import WebSocketAudioSink
 from voxkin.agent.actions import ActionError
+from voxkin.behavior import registry_snapshot
 from voxkin.bridge.protocol import ActionProgress, ActionResult, ActionStatusResult, parse_chat
-from voxkin.config import load_config, save_config
+from voxkin.config import update_config_file
 from voxkin.intent import is_stop
 from voxkin.logging_setup import tail_log
 from voxkin.runtime import Runtime
@@ -111,6 +112,7 @@ class StudioServer:
         app.router.add_post("/api/tts", self.tts)
         app.router.add_post("/api/stt", self.stt)
         app.router.add_get("/api/metrics", self.metrics)
+        app.router.add_get("/api/persona/registry", self.persona_registry)
         app.router.add_get("/api/logs", self.logs)
         app.router.add_get("/api/audio/devices", self.audio_devices)
         app.router.add_get("/api/services", self.services)
@@ -122,6 +124,10 @@ class StudioServer:
         app.router.add_post("/api/run/start", self.run_start)
         app.router.add_post("/api/run/resume", self.run_resume)
         app.router.add_post("/api/run/stop", self.run_stop)
+        app.router.add_get("/api/run/queue", self.run_queue_status)
+        app.router.add_post("/api/run/queue", self.run_enqueue)
+        app.router.add_post("/api/run/queue/resume", self.run_queue_resume)
+        app.router.add_delete("/api/run/queue/{task_id}", self.run_queue_cancel)
         app.router.add_post("/api/config", self.update_config)
         app.router.add_post("/api/llm/test", self.llm_test)
         app.router.add_get("/ws", self.websocket)
@@ -131,6 +137,15 @@ class StudioServer:
 
     async def index(self, request: web.Request) -> web.StreamResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
+
+    async def persona_registry(self, request: web.Request) -> web.Response:
+        return web.json_response({
+            "enabled": self.runtime.config.interaction.vkil_enabled,
+            "local_ack_behavior_id": "B01" if self.runtime.config.interaction.studio_local_ack else None,
+            "registry": registry_snapshot(),
+            "capabilities": {"studio": "2d_semantic_avatar", "fabric": "pcm_audio_only",
+                             "render_receipt": "visible_double_request_animation_frame"},
+        })
 
     async def static_file(self, request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
@@ -324,6 +339,43 @@ class StudioServer:
             raise web.HTTPServiceUnavailable(text="没有可用的任务执行器")
         return web.json_response(await manager.stop())
 
+    def _queue_manager(self):
+        manager = self.runtime.run_manager
+        if manager is None:
+            raise web.HTTPServiceUnavailable(text="没有可用的任务执行器")
+        return manager
+
+    async def run_queue_status(self, request: web.Request) -> web.Response:
+        return web.json_response(self._queue_manager().queue_status())
+
+    async def run_enqueue(self, request: web.Request) -> web.Response:
+        manager = self._queue_manager()
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or not isinstance(body.get("stage"), str):
+                raise ValueError("入队需要明确指定 stage")
+            result = manager.enqueue(body["stage"], budget_mode=body.get("budget_mode", "acceptance"),
+                                     request_id=body.get("request_id"))
+        except (TypeError, ValueError) as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
+        return web.json_response(result)
+
+    async def run_queue_resume(self, request: web.Request) -> web.Response:
+        return web.json_response(self._queue_manager().resume_queue())
+
+    async def run_queue_cancel(self, request: web.Request) -> web.Response:
+        manager = self._queue_manager()
+        try:
+            task_id = int(request.match_info["task_id"])
+        except ValueError as error:
+            raise web.HTTPBadRequest(text="task_id 必须是整数") from error
+        try:
+            return web.json_response(manager.cancel_queued(task_id))
+        except KeyError as error:
+            raise web.HTTPNotFound(text="任务不存在") from error
+        except ValueError as error:
+            raise web.HTTPConflict(text=str(error)) from error
+
     async def services(self, request: web.Request) -> web.Response:
         return web.json_response(await self.runtime.services_status())
 
@@ -362,20 +414,10 @@ class StudioServer:
 
     async def update_config(self, request: web.Request) -> web.Response:
         body = await request.json()
-        current = load_config(self.config_path)
-        changed: list[str] = []
-        for section, values in body.items():
-            if not hasattr(current, section):
-                raise web.HTTPBadRequest(text=f"未知配置段落: {section}")
-            target = getattr(current, section)
-            for key, value in values.items():
-                if not hasattr(target, key):
-                    raise web.HTTPBadRequest(text=f"未知配置键: {section}.{key}")
-                if getattr(target, key) != value:
-                    setattr(target, key, value)
-                    changed.append(f"{section}.{key}")
-        current.validate()
-        save_config(current, self.config_path)
+        try:
+            changed = update_config_file(self.config_path, body)
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
         return web.json_response({"saved": True, "changed": changed, "restart_required": changed})
 
     async def audio_socket(self, request: web.Request) -> web.StreamResponse:
@@ -471,6 +513,14 @@ class StudioServer:
                     continue
                 data = json.loads(message.data)
                 kind = data.get("type")
+                if kind in {"death", "respawn"}:
+                    manager = getattr(self.runtime, "run_manager", None)
+                    accepts = getattr(manager, "accepts_lifecycle", None)
+                    lifecycle_id = str(data.get("lifecycle_id") or (data.get("data") or {}).get("lifecycle_id") or "")
+                    if lifecycle_id and accepts is not None and not accepts(kind, lifecycle_id):
+                        # 重传仍需应答，不能让旧死亡包打断重生后已准入的新动作。
+                        await send({"type": "lifecycle_ack", "event_type": kind, "lifecycle_id": lifecycle_id})
+                        continue
                 if kind == "chat":
                     chat = parse_chat(data)
                     if (
@@ -480,6 +530,10 @@ class StudioServer:
                     ):
                         self.runtime.run_manager.request_stop()
                     self._start_turn(chat["text"])
+                elif kind == "player_greeting":
+                    if not self.runtime.pipeline.is_speaking:
+                        greeting = asyncio.create_task(self.runtime.pipeline.announce("你好，我是沃心。我先在附近看看。"))
+                        greeting.add_done_callback(self._log_turn_error)
                 elif kind == "action_result":
                     self.runtime.dispatcher.resolve(ActionResult.from_message(data))
                     manager = getattr(self.runtime, "run_manager", None)
@@ -580,6 +634,7 @@ class StudioServer:
                         "damage",
                         "low_health",
                         "low_oxygen",
+                        "end_knockback",
                         "critical_hunger",
                         "hostile_nearby",
                     }:
@@ -756,21 +811,71 @@ class StudioServer:
         ws = web.WebSocketResponse(heartbeat=30)
         await ws.prepare(request)
         queue = self.runtime.hub.subscribe()
+        render_offers: dict[tuple[str, str, int, str], tuple[float, float | None]] = {}
+
+        def render_key(payload: dict) -> tuple[str, str, int] | None:
+            turn_id, request_id, seq = payload.get("turn_id"), payload.get("request_id"), payload.get("seq")
+            if (isinstance(turn_id, (str, int)) and not isinstance(turn_id, bool) and isinstance(request_id, str)
+                    and 0 < len(request_id) <= 128 and len(str(turn_id)) <= 128 and type(seq) is int and seq >= 0):
+                return str(turn_id), request_id, seq
+            return None
 
         async def forward_events() -> None:
             while not ws.closed:
                 payload = await queue.get()
+                event = payload.get("type")
+                key = render_key(payload)
+                local_ack = event == "turn_started" and self.runtime.config.interaction.studio_local_ack
+                if (event == "persona_behavior" or local_ack) and key is not None:
+                    stamp = time.perf_counter()
+                    origin = payload.get("turn_started_monotonic")
+                    kind = "persona_local_ack_rendered" if local_ack else "persona_rendered"
+                    render_offers[(*key, kind)] = stamp, origin if type(origin) in (int, float) and 0 < origin <= stamp else None
+                    if len(render_offers) > 64:
+                        del render_offers[next(iter(render_offers))]
+                elif event == "persona_cancel" and key is not None:
+                    for offer in [offer for offer in render_offers if offer[:2] == key[:2]]:
+                        del render_offers[offer]
                 await ws.send_str(json.dumps(payload, ensure_ascii=False))
 
         async def read_commands() -> None:
             async for message in ws:
                 if message.type != WSMsgType.TEXT:
                     continue
-                command = json.loads(message.data)
+                try:
+                    command = json.loads(message.data)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(command, dict):
+                    continue
                 if command.get("type") == "say":
                     self._start_turn(command["text"])
                 elif command.get("type") == "interrupt":
                     await self.runtime.pipeline.interrupt("ws_command")
+                elif command.get("type") in {"persona_rendered", "persona_local_ack_rendered"}:
+                    kind = command["type"]
+                    key = render_key(command)
+                    render_ms = command.get("render_ms")
+                    if (key is None or command.get("visibility") != "visible" or type(render_ms) not in (float, int)
+                            or not 0 <= render_ms <= 10000):
+                        continue
+                    offer = render_offers.pop((*key, kind), None)
+                    stamp = time.perf_counter()
+                    if offer is None or stamp - offer[0] > 10:
+                        continue
+                    offered_at, origin = offer
+                    local_ack = kind == "persona_local_ack_rendered"
+                    flags = {"local_ack": True} if local_ack else {}
+                    marked_active_turn = self.runtime.pipeline.record_persona_rendered(command["turn_id"], key[1], stamp, **flags)
+                    metric = "studio_local_ack_ms" if local_ack else "ttfm_ack_ms"
+                    await self.runtime.hub.publish({
+                        "type": kind, "turn_id": command["turn_id"], "request_id": key[1], "seq": key[2],
+                        "render_ms": round(render_ms, 1), "server_monotonic": stamp,
+                        "render_ack_ms": round((stamp - offered_at) * 1000, 1),
+                        metric: round((stamp - origin) * 1000, 1) if origin is not None else None,
+                        "marked_active_turn": bool(marked_active_turn),
+                        "basis": "studio_visible_double_raf_ack",
+                    })
 
         forward = asyncio.create_task(forward_events())
         reading = asyncio.create_task(read_commands())

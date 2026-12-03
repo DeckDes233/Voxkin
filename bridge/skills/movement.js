@@ -497,11 +497,12 @@ async function placeBlockAt(ctx, x, y, z) {
 async function waitForDescent(ctx, targetY, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const position = botOf(ctx).entity.position;
-    if (Math.floor(position.y) <= targetY) return true;
-    await sleepMs(ctx, 100);
+    if (ctx.interrupted) return false;
+    const { position, onGround } = botOf(ctx).entity;
+    if (onGround && position.y <= targetY + 0.001) return true;
+    await sleepMs(ctx, 50);
   }
-  return Math.floor(botOf(ctx).entity.position.y) <= targetY;
+  return false;
 }
 
 // 走廊扫描：找危险方块和深坑。
@@ -602,6 +603,13 @@ export const skills = {
         default: true,
         description: '水填不了时是否绕到旁边没有水的竖井。',
       },
+      {
+        name: 'require_exit_bank',
+        type: 'boolean',
+        required: false,
+        default: false,
+        description: '先确认目标高度有相邻的干燥落脚点，再从当前竖井下降。',
+      },
     ],
     handler: async (args, ctx) => {
       const bot = botOf(ctx);
@@ -616,6 +624,19 @@ export const skills = {
       const levels = planDescent(startY, targetY, { step: 1 });
       if (levels.length === 0) {
         return { detail: `已经在 y=${startY}，不需要下降`, status: 'succeeded' };
+      }
+      if (args.require_exit_bank === true) {
+        const x = Math.floor(bot.entity.position.x), z = Math.floor(bot.entity.position.z);
+        const dryBank = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => {
+          const floor = blockAt(ctx, x + dx, targetY - 1, z + dz);
+          return classifyFooting(floor) === 'solid' && !isHazardBlock(floor.name) &&
+            [targetY, targetY + 1].every(y => {
+              const space = blockAt(ctx, x + dx, y, z + dz);
+              return space?.boundingBox === 'empty' && !waterLike(ctx, space) && !isHazardBlock(space.name);
+            });
+        });
+        if (!dryBank) throw Object.assign(new Error('下层未见能走出竖井的干地，保留脚下方块'),
+          {data: {reason: 'no_exit_bank'}});
       }
 
       const settings = applyMovementSettings(ctx, {

@@ -1,10 +1,16 @@
+import {createPersonaView} from './persona.js';
+
 const state = {
   socket: null,
   status: null,
   turns: [],
+  personaReceipts: new Map(),
 };
 
 const $ = (id) => document.getElementById(id);
+const persona = createPersonaView($('personaStage'), (message) => {
+  if (state.socket?.readyState === WebSocket.OPEN) state.socket.send(JSON.stringify(message));
+});
 
 function renderPills(status) {
   const llmOk = status.llm.api_key_configured;
@@ -116,6 +122,8 @@ function renderTurns() {
       fmt(turn.first_sentence_ms),
       fmt(turn.tts_first_audio_ms),
       fmt(turn.first_audible_ms),
+      fmt(turn.ttfm_ack_ms ?? state.personaReceipts.get(turn.meta?.turn_id)),
+      fmt(turn.studio_local_ack_ms),
     ];
     values.forEach((value) => {
       const cell = document.createElement("td");
@@ -139,10 +147,13 @@ function connect() {
   const socket = new WebSocket(`${scheme}://${location.host}/ws`);
   state.socket = socket;
   socket.onmessage = (message) => {
+    const received = performance.now();
     const payload = JSON.parse(message.data);
+    persona.event(payload, received);
     handleEvent(payload);
   };
   socket.onclose = () => {
+    persona.disconnect();
     pushEvent("断线", "WebSocket 连接关闭，3 秒后重试", "error");
     setTimeout(connect, 3000);
   };
@@ -150,6 +161,18 @@ function connect() {
 
 function handleEvent(payload) {
   switch (payload.type) {
+    case "persona_behavior":
+    case "persona_audio_started":
+    case "persona_cancel":
+    case "persona_local_ack_rendered":
+      break;
+    case "persona_rendered":
+      if (Number.isFinite(payload.ttfm_ack_ms) && !state.personaReceipts.has(payload.turn_id)) {
+        state.personaReceipts.set(payload.turn_id, payload.ttfm_ack_ms);
+        if (state.personaReceipts.size > 64) state.personaReceipts.delete(state.personaReceipts.keys().next().value);
+        renderTurns();
+      }
+      break;
     case "turn_started":
       pushEvent("开始", payload.text);
       break;
@@ -330,6 +353,8 @@ const RECOVERY_REASON_LABELS = {
 const BLOCK_REASON_LABELS = {
   budget_actions: "目标动作次数已达到上限",
   budget_no_progress: "已用尽无进展预算",
+  budget_hard_limit: "已到达任务硬上限",
+  budget_recovery_exhausted: "可行的恢复方案或恢复次数已用完",
   budget_elapsed: "目标执行时间已达到上限",
   budget_method_attempts: "一种执行方式已达到尝试上限",
   method_exhausted: "当前执行方式已用完，目标条件仍未满足",
@@ -430,6 +455,14 @@ function formatGoalStatus(data) {
   const limit = actionBudget.limit ?? budget.max_actions;
   const adaptive = (actionBudget.mode ?? budget.mode) === "adaptive";
   const budgetParts = [];
+  if (data.autonomy) {
+    const monitor = data.autonomy;
+    const phases = {PROGRESSING: "推进目标", STAGNATING: "暂未取得进展", RECOVERING: "正在局部恢复",
+      ESCALATING: "正在重新规划", SUSPENDED: "已挂起", FAILED: "执行失败", COMPLETED: "已完成"};
+    budgetParts.push(phases[monitor.phase] || monitor.phase);
+    budgetParts.push(`局部恢复 ${monitor.verified_local_recoveries}/${monitor.local_recoveries} 次成功，重复路线 ${monitor.repeated_routes} 次`);
+    budgetParts.push(`已派发 ${monitor.dispatches}/${monitor.hard_actions} 次`);
+  }
   if (limit !== null && limit !== undefined && Number(limit) > 0) {
     budgetParts.push(adaptive ? `已用 ${used} 次，当前上限 ${limit} 次` : `${used} / ${limit} 次动作`);
   }
@@ -599,6 +632,7 @@ $("runResume").addEventListener("click", () => runAction("resume"));
 $("runStop").addEventListener("click", () => runAction("stop"));
 
 connect();
+persona.load().catch(error => pushEvent('角色表现', error.message, 'error'));
 loadStatus();
 loadMetrics();
 loadLogs();

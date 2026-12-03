@@ -204,7 +204,7 @@ def _shelter_structurally_ready(state: dict[str, Any]) -> bool:
 
 def _shelter_missing_blocks(state: dict[str, Any], inventory: dict[str, Any]) -> int:
     shelter = state.get("shelter") or {}
-    value = shelter.get("missing_blocks")
+    value = shelter.get("missing_blocks") if shelter.get("size") != 3 else None
     present = sum(inventory_count(inventory, item) for item in S2_SHELTER_BLOCKS)
     try:
         missing = int(value)
@@ -368,6 +368,13 @@ def choose_s2_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepS
             return action("进食以恢复生命", "eat_if_hungry", {"threshold": 18, "count": 0},
                           {"type": "food", "min": min(18, math.floor(food) + 1)}, 60)
 
+    if inside and shelter.get("size") == 3 and shelter.get("sealed") is True:
+        if day is True and not _danger_now(state):
+            return action("天亮后离开就地营地，继续准备可放床的庇护所", "leave_shelter", {"range": 3},
+                          {"type": "outside_shelter"}, 120.0)
+        goal_state["s2_wait_reason"] = "在已封闭的就地营地等待天亮和出口安全"
+        return None
+
     # 危险或已入夜时先补足封闭体；材料不足时先采集可用方块。
     if urgent and not shelter_ready:
         missing_blocks = _shelter_missing_blocks(state, inventory)
@@ -428,7 +435,8 @@ def choose_s2_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepS
         surface = state.get("surface_access") or {}
         exit_pos = surface.get("exit")
         sky_light = surface.get("sky_light")
-        if (day is True and not shelter.get("position") and isinstance(sky_light, (int, float)) and sky_light < 8
+        if (day is True and (not shelter.get("position") or shelter.get("size") == 3)
+                and isinstance(sky_light, (int, float)) and sky_light < 8
                 and isinstance(exit_pos, dict) and all(isinstance(exit_pos.get(axis), (int, float))
                                                         and math.isfinite(exit_pos[axis]) for axis in "xyz")):
             return action("从取土坑回到已观察到的露天地面再选址", "goto", dict(exit_pos),
@@ -679,6 +687,9 @@ def choose_s3_preflight_action(
     inventory = state.get("inventory") or {}
     shelter = state.get("shelter") or {}
     inside = shelter.get("inside") is True
+    daytime = _is_day(state)
+    exit_point = _local_surface_exit(state) if daytime is False else None
+    waiting_at_exit = bool(exit_point and exit_point["y"] - state["position"]["y"] <= 8)
     food_stock = _s3_food_count(inventory)
     try:
         food = float(state.get("food", 0) or 0)
@@ -716,7 +727,11 @@ def choose_s3_preflight_action(
     if inside:
         if food < S3_SAFE_FOOD and food_stock > 0:
             return eat()
-        if _is_day(state) is not True or _danger_now(state) or health <= 10:
+        if daytime is False:
+            work = _s3_stationary_work(state, goal_state)
+            if work:
+                return False, work
+        if daytime is not True or _danger_now(state) or health <= 10:
             return wait("留在庇护所，等到白天且附近安全、血量恢复后再外出")
         goal_state.pop("s3_preflight_wait_reason", None)
         return False, _s3_action(
@@ -732,6 +747,10 @@ def choose_s3_preflight_action(
 
     if food < S3_SAFE_FOOD and food_stock > 0:
         return eat()
+    if waiting_at_exit:
+        work = _s3_stationary_work(state, goal_state)
+        if work:
+            return False, work
     has_table = inventory_count(inventory, "crafting_table") > 0 or _nearby_crafting_table(state)
     ingots = inventory_count(inventory, "iron_ingot")
     iron_gap = max(0, _s3_iron_ingot_requirement(inventory) - ingots)
@@ -764,12 +783,16 @@ def choose_s3_preflight_action(
                 continue
             if item == "shield" and early_planks(inventory, 6, "盾牌") is not None:
                 continue
+            if waiting_at_exit:
+                return wait("在出口下方等到白天且附近安全后再外出")
             return False, _s3_gear_step(item)
 
     has_any_pickaxe = any(inventory_count(inventory, item) > 0 for item in S3_ANY_PICKAXES)
     if (iron_gap and raw >= iron_gap and inventory_count(inventory, "furnace") and has_any_pickaxe
             and (has_table or not ingots or early_planks(inventory, 4, "工作台") is not None)):
         # 现有熔炉无需工作台。先做可执行的生产步骤，缺木只推迟用木的配方。
+        if waiting_at_exit:
+            return wait("在出口下方等到白天且附近安全后再外出")
         return True, None
 
     if not has_table:
@@ -880,6 +903,82 @@ def _s3_iron_ingot_requirement(inventory: dict[str, Any]) -> int:
 def _s3_gear_step(item: str) -> StepSpec:
     return _s3_action(f"合成{item}以满足 S3 目标", "craft", {"item": item, "count": 1},
                       {"type": "inventory", "items": {item: 1}}, 60.0)
+
+
+def _s3_stationary_work(state: dict, ledger: dict) -> StepSpec | None:
+    surface = state.get("surface_access") or {}
+    sites = surface.get("stationary_work") or []
+    executor = state.get("executor") or {}
+    position = state.get("position") or {}
+    if (not isinstance(sites, list) or not sites or state.get("ready") is not True
+            or state.get("alive") is not True or state.get("on_fire") is not False
+            or str(state.get("dimension")).removeprefix("minecraft:") != "overworld"
+            or surface.get("in_water") or _danger_now(state) or state.get("overworld_mining_hostiles") != []
+            or executor.get("safety_active") is not False or executor.get("safety_handoff_pending") is not False
+            or executor.get("active_action_id")
+            or not all(type(state.get(k)) in (int, float) and math.isfinite(state[k]) and state[k] >= 16
+                       for k in ("health", "food"))
+            or not all(type(position.get(k)) in (int, float) and math.isfinite(position[k]) for k in "xyz")):
+        return None
+
+    inv = state.get("inventory") or {}
+
+    def usable(station: str) -> bool:
+        return station in sites or ("placement" in sites and inventory_count(inv, station) > 0)
+
+    if not usable("crafting_table"):
+        return None
+    ingots = inventory_count(inv, "iron_ingot")
+    raw = inventory_count(inv, "raw_iron")
+    sticks = inventory_count(inv, "stick")
+    missing = _s3_iron_ingot_requirement(inv) - ingots
+    foot = ",".join(str(math.floor(position[a])) for a in "xyz")
+    attempts = (ledger.get("counters") or {}).get("attempts") or {}
+    for item, cost in S3_IRON_COSTS.items():
+        if (inventory_count(inv, item) or raw + ingots < cost
+                or sticks < {"iron_pickaxe": 2, "iron_sword": 1}.get(item, 0)
+                or (item == "shield" and early_planks(inv, 6, "盾牌") is not None)):
+            continue
+        if ingots >= cost:
+            step = _s3_gear_step(item)
+        else:
+            if not usable("furnace") or not any(inventory_count(inv, p) for p in S3_ANY_PICKAXES):
+                return None
+            count = min(raw, missing, 8)
+            # 一块煤即使只炼三块也会烧尽。先扣本批，再核对剩余装备的净铁缺口。
+            reserved_wood = (0 if inventory_count(inv, "shield") else 6) + (2 if sticks < 3 else 0)
+            stock = {name: max(0, inventory_count(inv, name) - (reserved_wood if name.endswith("_planks") else 0))
+                     for name in S3_FUEL_BURN}
+            for fuel, burn in S3_FUEL_BURN.items():
+                used = math.ceil(count / burn)
+                if stock[fuel] < used:
+                    continue
+                capacity = sum(math.floor((n - (used if name == fuel else 0)) * S3_FUEL_BURN[name])
+                               for name, n in stock.items())
+                if capacity >= missing - count:
+                    break
+            else:
+                return None
+            step = _s3_action("留在干燥掩体内原地熔炼铁矿", "smelt_batch",
+                              {"item": "raw_iron", "count": count, "output": "iron_ingot", "fuel": fuel},
+                              {"type": "inventory", "items": {"iron_ingot": ingots + count}}, 180.0)
+        # 只在脚位或本配方的材料真正改变后重试；观察序号、时刻和重连均不影响键。
+        resource_ids = {"crafting_table", "iron_ingot", "stick", *S3_WOOD_PLANKS}
+        if step.tool == "smelt_batch":
+            resource_ids.update({*S3_FUEL_BURN, "raw_iron", "furnace"})
+        material = ",".join(f"{name}={inventory_count(inv, name)}" for name in sorted(resource_ids)
+                            if inventory_count(inv, name))
+        key = f"s3:stationary:{step.tool}:{item}:{foot}:{material}"
+        if attempts.get(key) or any(isinstance(row, dict) and row.get("method_key") == key
+                                    and row.get("receipt_confirmed") is True and row.get("status") != "rejected_before_start"
+                                    for row in ledger.get("action_history") or []):
+            # 同样的炉料留给下一次有效观察，其他确实可做的装备仍可合成。
+            if step.tool == "smelt_batch":
+                return None
+            continue
+        return replace(step, arguments={**step.arguments, "stationary": True},
+                       verify={**step.verify, "stationary_method": key}, retries=0)
+    return None
 
 
 def _s3_smelt_fuel_need(count: int, fuel_item: str) -> int:
@@ -1335,7 +1434,12 @@ def choose_s4_preflight_action(
                         and isinstance(shelter.get("size"), int) and shelter["size"] >= 4
                         and 0 < anchor["y"] - feet["y"] <= 24
                         and math.hypot(anchor["x"] - feet["x"], anchor["z"] - feet["z"]) <= 24)
-        early_resupply = (near_shelter and _is_day(state) and not _danger_now(state)
+        exit_point = surface_access.get("exit") or {}
+        near_exit = (all(isinstance(p.get(a), (int, float)) and math.isfinite(p[a])
+                         for p in (feet, exit_point) for a in "xyz")
+                     and 0 < exit_point["y"] - feet["y"] <= 24
+                     and math.hypot(exit_point["x"] - feet["x"], exit_point["z"] - feet["z"]) <= 16)
+        early_resupply = ((near_shelter or near_exit) and _is_day(state) and not _danger_now(state)
                           and health > S4_MIN_HEALTH and food >= S3_SAFE_FOOD
                           and not goal_state.get("s4_descent_segments")
                           and (goal_state.get("counters") or {}).get("actions", 0) < 6)
@@ -1419,7 +1523,12 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
                           {"min_distance": 12, "avoid_positions": [threat]},
                           {"type": "s4_threat_relocation", "min_distance": 12}, 150)
     failure = (goal_state.get("s4_last_descent_failure") or {}).get("data") or {}
-    if goal_state.get("s4_safe_route_fallback_pending") and _s4_lacks_stair_support(failure):
+    relocation_reason = _s4_stair_relocation_reason(failure) if goal_state.get("s4_safe_route_fallback_pending") else None
+    horizontal_stop = goal_state.get("s4_horizontal_stop")
+    if horizontal_stop and goal_state.get("s4_safe_route_fallback_pending"):
+        failure = {"position": horizontal_stop}
+        relocation_reason = "离开已确认开挖有危险的横巷，再从干地开矿"
+    if relocation_reason:
         feet = state.get("position") or {}
         stop = failure["position"]
         if (state.get("ready") and state.get("alive")
@@ -1427,11 +1536,16 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
                 and math.hypot(feet["x"] - stop["x"], feet["z"] - stop["z"]) >= 32):
             # 补给或重生已经离开原矿区；新矿点须按脚下地形重新下探。
             goal_state["s4_safe_route_fallback_pending"] = False
+            goal_state.pop("s4_horizontal_stop", None)
     if goal_state.get("s4_safe_route_fallback_pending") is True:
-        if _s4_lacks_stair_support(failure):
+        if relocation_reason:
             avoid = [*(goal_state.get("s4_surface_stops") or []), failure["position"]]
-            return _s3_action("离开缺少阶梯支撑的矿点，再从干地开矿", "explore_mining_site",
-                              {"min_distance": 12, "avoid_positions": avoid[-12:]},
+            arguments = {"min_distance": 12, "avoid_positions": avoid[-12:]}
+            if ((state.get("surface_access") or {}).get("connected_land") is True
+                    and any(c.get("reason") in {"up_stair_support", "unstable_opening"} for c in failure.get("candidates", []))):
+                arguments.update(connected_route=True, prefer_higher_ground=True)
+            return _s3_action(relocation_reason, "explore_mining_site",
+                              arguments,
                               {"type": "s4_surface_relocation", "min_distance": 12}, 150)
         if goal_state.get("s4_safe_route_fallback_used") is True:
             goal_state["s4_resource_block_reason"] = "S4 唯一一次安全水平替代路线已使用，需人工检查新鲜观察"
@@ -1545,12 +1659,21 @@ def record_s4_descent_success(
     return True
 
 
-def _s4_lacks_stair_support(data: dict) -> bool:
+def _s4_stair_relocation_reason(data: dict) -> str | None:
     position = data.get("position")
     candidates = data.get("candidates") or []
-    return (isinstance(position, dict) and all(isinstance(position.get(axis), (int, float)) for axis in "xyz")
-            and len(candidates) == 4
-            and all(c.get("loaded") and c.get("reason") == "unsupported" for c in candidates))
+    if (not isinstance(position, dict)
+            or not all(type(position.get(axis)) in (int, float) and math.isfinite(position[axis]) for axis in "xyz")
+            or len(candidates) != 4 or not all(c.get("loaded") for c in candidates)):
+        return None
+    if all(c.get("reason") == "hazard" and c.get("name") == "water" for c in candidates):
+        return "离开四面有水的下探点，再从干地开矿"
+    if (any(c.get("reason") == "unsupported" for c in candidates)
+            and all(c.get("reason") in {"unsupported", "up_stair_support"} for c in candidates)):
+        return "离开缺少阶梯支撑的矿点，再从干地开矿"
+    if all(c.get("reason") in {"up_stair_support", "unstable_opening", "unsupported"} for c in candidates):
+        return "保留返程阶梯和不稳定地层，到新的干地再下探"
+    return None
 
 
 def mark_s4_known_no_safe_stair(
@@ -1571,7 +1694,7 @@ def mark_s4_known_no_safe_stair(
     admission = data.get("admission") or pending.get("admission")
     if isinstance(admission, dict) and admission.get("started") is False:
         return False
-    if not _s4_lacks_stair_support(data):
+    if not _s4_stair_relocation_reason(data):
         if int(goal_state.get("s4_safe_stair_stops", 0)) >= S4_MAX_SAFE_ROUTE_FALLBACKS:
             return False
         goal_state["s4_safe_stair_stops"] = int(goal_state.get("s4_safe_stair_stops", 0)) + 1
@@ -1587,7 +1710,7 @@ def mark_s4_known_no_safe_stair(
 
 
 def record_s4_horizontal_fallback_success(
-    goal_state: dict[str, Any], pending: dict[str, Any], status: str, state: dict[str, Any]
+    goal_state: dict[str, Any], pending: dict[str, Any], state: dict[str, Any], status: str
 ) -> bool:
     if (
         pending.get("tool") == "strip_mine"
@@ -1783,6 +1906,9 @@ def s4_method_key(step: StepSpec, state: dict[str, Any], goal_state: dict[str, A
     if step.verify.get("type") == "s4_threat_relocation":
         pos = step.arguments["avoid_positions"][0]
         return f"s4:retreat:{math.floor(pos['x'] / 16)}:{math.floor(pos['y'] / 8)}:{math.floor(pos['z'] / 16)}"
+    if step.verify.get("type") == "s4_surface_relocation" and step.arguments.get("prefer_higher_ground"):
+        stop = step.arguments["avoid_positions"][-1]
+        return f"s4:relocate_uphill:{math.floor(stop['x'] / 16)}:{math.floor(stop['y'] / 4)}:{math.floor(stop['z'] / 16)}"
     if step.tool == "goto":
         if step.verify.get("site") == "mining_stair":
             return _s4_stair_key(step.verify["target"])

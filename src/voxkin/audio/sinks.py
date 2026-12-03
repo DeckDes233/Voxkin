@@ -67,6 +67,11 @@ class SpeakerSink(AudioSink):
         self._error: BaseException | None = None
         self._pending = 0
         self._pending_lock = threading.Lock()
+        self._write_counts = {"first_writes": 0, "first_underflows": 0, "continuing_writes": 0, "continuing_underflows": 0}
+
+    def write_counts(self) -> dict[str, int]:
+        with self._pending_lock:
+            return self._write_counts.copy()
 
     def describe(self) -> dict:
         return {"output": "speaker", "sample_rate": self.sample_rate, "device": self.device or "default"}
@@ -102,15 +107,21 @@ class SpeakerSink(AudioSink):
                 if item is None:
                     break
                 turn_id, pcm = item
-                if turn_id not in self._started_turns:
+                first_write = turn_id not in self._started_turns
+                if first_write:
                     self._started_turns.add(turn_id)
                     self._notify_playback_start(turn_id)
                 if self.volume != 1.0:
                     pcm = (pcm.astype(np.float32) * self.volume).clip(-32768, 32767).astype(np.int16)
+                underflow = None
                 try:
-                    stream.write(pcm)
+                    underflow = stream.write(pcm)
                 finally:
                     with self._pending_lock:
+                        if underflow is not None:
+                            prefix = "first" if first_write else "continuing"
+                            self._write_counts[prefix + "_writes"] += 1
+                            self._write_counts[prefix + "_underflows"] += int(underflow)
                         self._pending = max(0, self._pending - 1)
         finally:
             stream.stop()

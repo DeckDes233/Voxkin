@@ -3,7 +3,30 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from voxkin.agent.tasks import TaskStore
+
+
+def test_action_outcome_is_atomic_with_goal_snapshot_and_unique_by_action(tmp_path):
+    store = TaskStore(tmp_path / "outcome.db")
+    store.initialize()
+    try:
+        task = store.create_task("采石", "S1").id
+        store.save_goal_state(task, {"pending_action": "mine"})
+        event = ("goal_action_finished", {"action_id": "mine", "reconciled": True})
+        with sqlite3.connect(store.path) as db:
+            db.execute("create trigger reject_event before insert on events begin select raise(abort, 'test'); end")
+        with pytest.raises(sqlite3.IntegrityError):
+            store.save_goal_state(task, {"pending_action": None}, action_outcome=event)
+        assert store.load_goal_state(task)["pending_action"] == "mine" and not store.has_action_outcome(task, "mine")
+        with sqlite3.connect(store.path) as db:
+            db.execute("drop trigger reject_event")
+        store.save_goal_state(task, {"pending_action": None}, action_outcome=event)
+        store.save_goal_state(task, {"pending_action": None}, action_outcome=("goal_action_recovered", event[1]))
+        assert [entry["kind"] for entry in store.events(task)] == ["goal_action_finished"]
+    finally:
+        store.close()
 
 
 def test_task_lifecycle(tmp_path: Path) -> None:
@@ -27,6 +50,22 @@ def test_latest_task_returns_none_for_empty_store(tmp_path: Path) -> None:
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()
     assert store.latest_task() is None
+    store.close()
+
+
+def test_respawn_dispatch_rolls_back_both_statuses_on_write_failure(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("复活后重做铁镐", stage="S3")
+    before = {"status": "dead", "pending_respawn": {"revision": 2}}
+    store.save_goal_state(task.id, before, task_status="dead")
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("create trigger fail_resume before update on tasks when new.status='active' "
+                           "begin select raise(abort, 'test-write-error'); end")
+    with pytest.raises(sqlite3.IntegrityError, match="test-write-error"):
+        store.save_goal_state(task.id, {"status": "active", "pending_action": {"revision": 9}}, task_status="active")
+    assert store.load_goal_state(task.id) == before
+    assert store.get_task(task.id).status == "dead"
     store.close()
 
 
@@ -122,4 +161,21 @@ def test_latest_shelter_hint_can_come_from_completed_s2_and_skips_invalid_newer_
         "size": 4,
         "dimension": "overworld",
     }
+    store.close()
+
+
+def test_shelter_restore_reads_the_new_site_from_a_confirmed_build_receipt(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("准备过夜", stage="S2")
+    old = {"position": {"x": -40, "y": 74, "z": 144}, "size": 4}
+    new = {"position": {"x": -59, "y": 69, "z": 157}, "size": 4}
+    world = {"dimension": "overworld", "session_id": "paper", "revision": 64, "shelter": old}
+    end = {**world, "revision": 70, "shelter": new}
+    action = {"tool": "make_shelter", "session_id": "paper", "revision": 65,
+              "result_data": {"observation": end}, "receipt_confirmed": True}
+    for confirmed, session, expected in [(True, "paper", new), (False, "paper", old), (True, "other", old)]:
+        row = {**action, "receipt_confirmed": confirmed, "session_id": session}
+        store.save_goal_state(task.id, {"last_observation": world, "action_history": [row]})
+        assert store.latest_shelter_hint() == {**expected, "dimension": "overworld"}
     store.close()

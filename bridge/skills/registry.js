@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKIP_FILES = new Set(['registry.js', 'manifest.js', 'labels.js']);
 
-export async function loadSkills() {
+export async function loadSkills({strict = false} = {}) {
   const merged = {};
   const failures = [];
   const files = fs
@@ -35,7 +35,9 @@ export async function loadSkills() {
     }
   }
   if (failures.length) {
-    console.error('[skills] 以下模块加载失败：\n' + failures.join('\n'));
+    const detail = '[skills] 以下模块加载失败：\n' + failures.join('\n');
+    if (strict) throw new Error(detail);
+    console.error(detail);
   }
   return merged;
 }

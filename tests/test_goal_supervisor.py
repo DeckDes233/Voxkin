@@ -40,6 +40,72 @@ def modern_state(**updates: object) -> dict:
     return state
 
 
+@pytest.mark.parametrize("stage", ["S1", "S5"])
+def test_interrupted_action_saves_one_verified_or_recovered_outcome_across_restart(tmp_path, stage):
+    path = tmp_path / "interrupt.db"
+    store = TaskStore(path)
+    store.initialize()
+    task = store.create_task(stage, stage)
+    world = modern_state(revision=63, inventory={"cobblestone": 11})
+    if stage == "S1":
+        pending = {"action_id": "292100079fa0", "tool": "mine_collect", "session_id": "world-1", "revision": 49,
+                   "receipt_confirmed": True, "expected_condition": {"type": "inventory", "items": {"cobblestone": 3}}}
+    else:
+        world["dimension"] = "the_nether"
+        pending = {"action_id": "interrupted-return", "tool": "nether_travel", "session_id": "world-1", "revision": 49,
+                   "receipt_confirmed": True, "arguments": {"mode": "exit"},
+                   "expected_condition": {"type": "dimension", "value": "minecraft:overworld"}}
+    data = {"preempt_cause": "safety_priority", "safety_interruption": {"safety_action_id": "shield"},
+            "observation": {**world, "revision": 62}}
+    try:
+        sup = GoalSupervisor(GOALS[stage], store, None, lambda: world)
+        sup.task_id, sup.state = task.id, sup._new_state()
+        sup.state.update(pending_action=pending)
+        sup.state["counters"]["actions"] = 2
+        assert sup._resolve_interrupted_action(pending, "preempted", world, data)
+        store.close()
+        store = TaskStore(path)
+        sup = GoalSupervisor(GOALS[stage], store, None, lambda: world)
+        sup.task_id, sup.state = task.id, store.load_goal_state(task.id)
+        assert sup.state["pending_action"] is None
+        assert sup._resolve_interrupted_action(pending, "preempted", world, data)
+        events = [e for e in store.events(task.id) if e["kind"] in {"goal_action_finished", "goal_action_recovered"}]
+        assert len(events) == 1 and len(sup.state["action_history"]) == 1 and sup.state["counters"]["actions"] == 1
+        event = events[0]
+        evidence = event["payload"]
+        assert evidence["status"] == "preempted" and evidence["reconciled"] and evidence["receipt_confirmed"]
+        assert evidence["observation_revision"] == 63 and evidence["terminal_revision"] == 62
+        assert evidence["action_id"] == pending["action_id"] and evidence["expected_condition"] == pending["expected_condition"]
+        if stage == "S1":
+            assert event["kind"] == "goal_action_finished" and evidence["verified"] is True
+            assert evidence["observed_items"] == {"cobblestone": 11}
+        else:
+            assert event["kind"] == "goal_action_recovered" and evidence["verified"] is False
+            assert evidence["recovery_reason"] == "resume_nether_portal_approach"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_collect_receipt_with_items_keeps_its_reported_failure(tmp_path):
+    store = TaskStore(tmp_path / "failed-collect.db")
+    store.initialize()
+    world = modern_state()
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        world.update(revision=2, inventory={"cobblestone": 11})
+        return ActionResult(action_id, False, status="failed", data={"observation": dict(world)})
+    try:
+        sup = GoalSupervisor(GOALS["S1"], store, dispatch, lambda: world)
+        sup.task_id, sup.state = store.create_task("采石", "S1").id, sup._new_state()
+        step = StepSpec("采石", "mine_collect", {"block": "stone"}, {"type": "inventory", "items": {"cobblestone": 3}})
+        assert await sup._execute_step(step, "stone", 0) == "retry"
+        kinds = [event["kind"] for event in store.events(sup.task_id)]
+        assert kinds.count("goal_action_failed") == 1
+        assert "goal_action_finished" not in kinds and "goal_action_recovered" not in kinds
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 async def test_observation_wakes_goal_and_requires_revision_progress(tmp_path):
     store = TaskStore(tmp_path / "observation.db")
@@ -133,6 +199,225 @@ def test_s1_uses_observed_owned_table_instead_of_crafting_another():
     state["nearby_owned_crafting_table"] = False
     fallback = choose_early_action("S1", state)
     assert fallback.tool != "craft" or fallback.arguments.get("item") != "stone_sword"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["live-death", "old-active-checkpoint"])
+async def test_first_live_dispatch_repairs_only_its_dead_task(tmp_path, legacy):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    observed = asyncio.Event()
+    dispatched = asyncio.Event()
+    release = asyncio.Event()
+    world = modern_state(ready=False, revision=7)
+    death = {"lifecycle_id": "one-death", "session_id": "world-1", "revision": 8}
+
+    def observe():
+        observed.set()
+        return world
+
+    async def dispatch(tool, args, timeout, **metadata):
+        saved = store.load_goal_state(task.id)
+        assert store.get_task(task.id).status == saved["status"] == "active"
+        assert saved["pending_action"]["action_id"] == metadata["action_id"]
+        assert saved["pending_action"]["revision"] == 9
+        assert saved["last_respawn_lifecycle_id"] == death["lifecycle_id"]
+        assert saved["counters"]["actions"] == (26 if legacy else 5)
+        dispatched.set()
+        await release.wait()
+        return ActionResult(metadata["action_id"], False, "迟到的死亡回执", "dead")
+
+    task = store.create_task("复活测试", "S0")
+    other = store.create_task("另一目标", "S1")
+    store.set_status(other.id, "dead")
+    manager = RunManager(dispatch, observe, lambda text: asyncio.sleep(0), store, runs_dir=tmp_path / "runs")
+    saved = GoalSupervisor(GOALS["S0"], store, dispatch, observe)._new_state()
+    saved["counters"]["actions"] = 25 if legacy else 4
+    store.save_goal_state(task.id, saved)
+    if legacy:
+        store.log_event(task.id, "player_death", death)
+        store.set_status(task.id, "dead")
+    try:
+        await manager.resume(task.id)
+        await asyncio.wait_for(observed.wait(), 1)
+        if not legacy:
+            manager.on_death({**death, "alive": False})
+            assert store.load_goal_state(task.id)["status"] == store.get_task(task.id).status == "dead"
+            manager.on_respawn({**death, "alive": True, "ready": False})
+        world.update(ready=True, revision=8)
+        observed.clear()
+        manager.on_state_update(world)
+        await asyncio.wait_for(observed.wait(), 1)
+        assert not dispatched.is_set()
+        assert store.get_task(task.id).status == "dead"
+        world["revision"] = 9
+        manager.on_state_update(world)
+        await asyncio.wait_for(dispatched.wait(), 1)
+        updated = store.get_task(task.id).updated_at
+        for _ in range(5):
+            manager.on_state_update(world)
+        manager.on_death(death)
+        assert store.get_task(task.id).updated_at == updated
+        assert store.get_task(other.id).status == "dead"
+        manager.request_stop()
+        release.set()
+        await asyncio.wait_for(manager.wait(), 1)
+        manager.on_respawn(death)
+        manager.on_death({**death, "lifecycle_id": "late-while-paused"})
+        assert not manager.on_state_update(world)
+        assert store.get_task(task.id).status == "cancelled"
+        assert store.load_goal_state(task.id)["status"] == "paused_by_user"
+    finally:
+        release.set()
+        await manager.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["stale_observation", "safety_active"])
+async def test_creeper_reflex_receipts_do_not_exhaust_ascent_and_resume_once_clear(tmp_path, reason):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S5", "S5")
+    world = modern_state()
+    calls = []
+    method = "s5:water_surface:0:ascent:-31"
+    step = StepSpec("沿原楼梯返回", "strip_mine", {"rise": 6}, {"type": "always"})
+    frames = iter([(591, 593, 594, 343), (595, 597, 598, 346), (600, 602, 603, 349)])
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        calls.append((tool, world["revision"]))
+        if world["revision"] == 604:
+            return ActionResult(action_id, True, status="succeeded")
+        requested, expected, receipt, epoch = next(frames)
+        assert requested == world["revision"]
+        world.update(revision=receipt, ready=False, executor={"epoch": epoch, "safety_active": True,
+                     "active_action_id": "creeper-reflex"})
+        return ActionResult(action_id, False, status="blocked", data={
+            "expected_revision": expected, "requested_revision": requested, "observation": dict(world),
+            "admission": {"reason": reason, "started": False, "retryable": True}})
+
+    supervisor = GoalSupervisor(GOALS["S5"], store, dispatch, lambda: world)
+    supervisor.task_id = task.id
+    supervisor.state = supervisor._new_state()
+    for revision in (591, 595, 600):
+        world.update(modern_state(revision=revision))
+        assert await supervisor._execute_step(step, method, None) == "waiting"
+        assert supervisor.state["recovery"]["baseline_revision"] == world["revision"]
+        assert supervisor.state["counters"]["actions"] == 0
+        assert supervisor.state["counters"]["admission_retries"].get(method, 0) == 0
+        assert not supervisor.state["counters"]["method_failures"]
+        assert supervisor.state["pending_action"] is None
+    assert supervisor.state["counters"]["admission_rejections_total"][method] == 3
+    world.update(modern_state(revision=604))
+    world["executor"]["safety_handoff_pending"] = True
+    assert not supervisor._state_usable(world)[0]
+    world["executor"]["safety_handoff_pending"] = False
+    assert supervisor._state_usable(world)[0]
+    assert await supervisor._execute_step(step, method, None) == "done"
+    assert calls == [("strip_mine", rev) for rev in (591, 595, 600, 604)]
+    assert supervisor.state["counters"]["actions"] == 1
+    store.close()
+
+
+def test_old_admission_streak_only_refunds_confirmed_safety_once(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    supervisor = GoalSupervisor(GOALS["S5"], store, None, lambda: {})
+    supervisor.state = supervisor._new_state()
+    supervisor.state["counters"]["admission_retries"] = {"ascent": 3}
+    history = []
+    for session, revision in [("other", 99), ("one", 6), ("one", 9)]:
+        history.append({"method_key": "ascent", "revision": 7, "session_id": "one", "status": "rejected_before_start",
+                        "result_data": {"admission": {"reason": "stale_observation", "started": False, "retryable": True},
+                                        "observation": {"session_id": session, "revision": revision, "executor": {"safety_active": True}}}})
+    supervisor.state["action_history"] = history
+    supervisor._restore_admission_streaks()
+    supervisor._restore_admission_streaks()
+    assert supervisor.state["counters"]["admission_retries"] == {"ascent": 2}
+    assert [item.get("admission_deferral") for item in history] == [None, None, "safety_handoff"]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_one_walking_escape_for_s5_mining_threat_despite_changing_method_and_revision(tmp_path):
+    store = TaskStore(tmp_path / "mining-hold.db")
+    store.initialize()
+    task = store.create_task("原矿道返程", "S5")
+    state = modern_state(revision=35, position={"x": 102.53, "y": -22, "z": 107.5},
+                         overworld_mining_hostiles=[{"name": "苦力怕", "distance": 7.059}])
+    calls = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        calls.append((tool, args, timeout))
+        if tool == "explore_mining_site":
+            return ActionResult(action_id, False, status="failed", data={"reason": "no_dry_retreat",
+                                "observation": dict(state, revision=36)})
+        return ActionResult(action_id, True, status="succeeded")
+
+    supervisor = GoalSupervisor(GOALS["S5"], store, dispatch, lambda: state)
+    supervisor.task_id = task.id
+    supervisor.state = supervisor._new_state()
+    original = StepSpec("上行", "strip_mine", {"rise": 6}, {"type": "always"})
+    attempt = supervisor._mining_threat_handoff(original, "ascent", None, state)
+    assert await supervisor._execute_step(*attempt) == "retry"
+    assert calls == [("explore_mining_site", {"min_distance": 8, "avoid_positions": [state["position"]],
+                      "covered_escape": True, "connected_route": True}, 45)]
+    supervisor.state = store.load_goal_state(task.id)
+    for direction, revision, distance in zip(["up", "north", "east", "south", "west"],
+                                             [39, 43, 47, 51, 55], [7.017, 7.017, 7.074, 7.097, 7.097]):
+        state.update(revision=revision, overworld_mining_hostiles=[{"name": "苦力怕", "distance": distance}])
+        assert supervisor._mining_threat_handoff(original, direction, None, state) is None
+    assert len(calls) == 1 and supervisor.state["counters"]["actions"] == 1
+    restored = GoalSupervisor(GOALS["S5"], store, dispatch, lambda: state)
+    restored.task_id, restored.state = task.id, store.load_goal_state(task.id)
+    fresh_connection = dict(state, session_id="reconnected", revision=1)
+    assert restored._mining_threat_handoff(original, "after-reconnect", None, fresh_connection) is None
+    state.update(overworld_mining_hostiles=[])
+    assert supervisor._mining_threat_handoff(original, "ascent", None, state) is None
+    state["revision"] = 56
+    resumed = supervisor._mining_threat_handoff(original, "ascent", None, state)
+    assert resumed == (original, "ascent", None)
+    assert await supervisor._execute_step(*resumed) == "done"
+    assert [call[0] for call in calls] == ["explore_mining_site", "strip_mine"]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_new_mining_hostile_detected_at_bridge_admission_replans_without_charging_a_physical_failure(tmp_path):
+    store = TaskStore(tmp_path / "mining-preflight.db")
+    store.initialize()
+    task = store.create_task("S5", "S5")
+    state = modern_state(revision=29, overworld_mining_hostiles=[])
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        state.update(revision=35, overworld_mining_hostiles=[{"name": "苦力怕", "distance": 7.059}])
+        return ActionResult(action_id, False, status="blocked", data={"admission": {
+            "started": False, "retryable": True, "reason": "mining_hostiles"}, "observation": dict(state)})
+
+    supervisor = GoalSupervisor(GOALS["S5"], store, dispatch, lambda: state)
+    supervisor.task_id, supervisor.state = task.id, supervisor._new_state()
+    step = StepSpec("上行", "strip_mine", {"rise": 6}, {"type": "always"})
+    assert await supervisor._execute_step(step, "ascent", None) == "retry"
+    assert supervisor.state["counters"]["actions"] == 0
+    assert supervisor.state["recovery"]["reason"] == "mining_hostiles"
+    assert not supervisor.state["counters"]["admission_retries"] and not supervisor.state["counters"]["method_failures"]
+    assert supervisor._mining_threat_handoff(step, "ascent", None, state)[0].tool == "explore_mining_site"
+    store.close()
+
+
+@pytest.mark.parametrize("task_status", ["paused", "cancelled"])
+def test_ready_after_respawn_respects_explicitly_stopped_task_even_with_old_waiting_goal(tmp_path, task_status):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S0")
+    saved = {"status": "waiting", "goal_id": GOALS["S0"].goal_id, "pending_respawn": {"revision": 2}}
+    store.save_goal_state(task.id, saved, task_status=task_status)
+    manager = RunManager(None, lambda: {}, None, store, runs_dir=tmp_path / "runs")
+    assert not manager.on_state_update(modern_state(revision=3))
+    assert store.get_task(task.id).status == task_status
+    assert store.load_goal_state(task.id) == saved
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -899,6 +1184,7 @@ async def test_s2_resumes_dirt_only_after_confirmed_low_health_failures(tmp_path
     goal = replace(GOALS["S2"], budget=replace(GOALS["S2"].budget, max_actions=4))
     supervisor = GoalSupervisor(goal, store, dispatch, lambda: state)
     saved = supervisor._new_state()
+    saved["budget"]["max_attempts_per_method"] = 3
     key = "s2:mine_collect:dirt"
     saved["counters"]["actions"] = 3
     saved["counters"]["method_failures"][key] = 3
@@ -985,6 +1271,19 @@ def test_s2_night_can_use_verified_safe_guard_without_bed():
     )
     step = choose_s2_action(state, {})
     assert step is not None and step.tool == "wait_for_day"
+
+
+def test_s2_temporary_camp_waits_then_leaves_and_requires_full_shelter_materials():
+    state = modern_state(is_day=False, inventory={"dirt": 1, "white_bed": 1},
+                         shelter={"size": 3, "inside": True, "sealed": True, "missing_blocks": 0})
+    ledger = {}
+    assert choose_s2_action(state, ledger) is None
+    assert ledger.get("night_required") and not ledger.get("guarded_night_confirmed")
+    state["is_day"] = True
+    assert choose_s2_action(state, ledger).tool == "leave_shelter"
+    state["shelter"].update(inside=False, sealed=False, missing_blocks=2)
+    step = choose_s2_action(state, ledger)
+    assert step.tool == "mine_collect" and step.arguments["count"] == 40
 
 
 def test_s3_preflight_eats_existing_food_inside_then_exits_before_hunting():
@@ -1974,7 +2273,8 @@ async def test_method_attempt_budget_persists_blocked_goal_task_and_api_state(tm
     goal_state = store.load_goal_state(task_id)
     task = store.get_task(task_id)
     api_status = manager.status()
-    assert calls == ["mine_collect"] * GOALS["S0"].budget.max_attempts_per_method
+    assert goal_state["budget"]["max_attempts_per_method"] == 9
+    assert calls == ["mine_collect"] * 9
     assert status["result"]["status"] == "blocked"
     assert goal_state["status"] == "blocked"
     assert goal_state["block_reason"] == "budget_method_attempts"
@@ -2740,6 +3040,108 @@ def _s6_search_context(*, phase="descend", layers=0, y=64):
             "frames": [],
         },
     }
+
+
+def _s6_corridor_test_context(previous, trail):
+    origin = {"x": 10, "y": 62.5, "z": 20}
+    cells = [origin, {"x": 11, "y": 62, "z": 20}, {"x": 12, "y": 62, "z": 20}]
+    steps = len(trail) - 1
+    return {**previous, "position": cells[steps], "descent": {**previous["descent"], "layers_completed": 2},
+            "corridor": {"origin": origin, "path": cells[:steps+1], "visited": cells[:steps+1], "steps": steps,
+                         "parents": [None, 0, 1][:steps+1], "radius": 24, "deferred": [], "destination": None},
+            "corridor_trail": [cells[index] for index in trail]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("false_footing", ["jump", "sighting", "changed_eye", None])
+async def test_s6_corridor_partial_requires_continuous_bridge_footing(tmp_path, false_footing):
+    store = TaskStore(tmp_path / "corridor.db")
+    store.initialize()
+    task = store.create_task("S6", "S6")
+    search = {**_s6_search_context(), "search_id": "verified-eye"}
+    result_search = _s6_corridor_test_context(search, [0, 1, 2])
+    if false_footing == "jump":
+        result_search["corridor_trail"][1] = {"x": 100, "y": 62, "z": 20}
+    elif false_footing == "changed_eye":
+        result_search["eye_accounting"] = {**search["eye_accounting"], "inventory_after": 10}
+    elif false_footing == "sighting":
+        result_search["portal_sightings"] = [{"frame": {"x": 13, "y": 62, "z": 21},
+                                             "stand": {"x": 12, "y": 62, "z": 18}}]
+    state = modern_state(position=search["position"])
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, **kwargs):
+        calls.append((tool, arguments["resume_search"]))
+        state.update(position=result_search["position"], revision=state["revision"]+1)
+        returned = result_search if len(calls) == 1 else {**result_search, "phase": "blocked",
+                    "stop_reason": "corridor_exhausted", "corridor_trail": [result_search["position"]]}
+        return ActionResult(kwargs["action_id"], False, status="partial", detail="corridor", data={
+            "stronghold_search": returned, "observation": dict(state),
+        })
+
+    supervisor = GoalSupervisor(GOALS["S6"], store, dispatch, lambda: state)
+    saved = supervisor._new_state()
+    saved.update(status="active", method_index=7, stronghold_search=search)
+    store.save_goal_state(task.id, saved)
+    result = await supervisor.run(task.id, resume=True)
+    assert result["status"] == "blocked"
+    assert [tool for tool, _ in calls] == ["throw_eye"] * (2 if false_footing is None else 1)
+    persisted = store.load_goal_state(task.id)["stronghold_search"]
+    assert persisted["eye_accounting"] == search["eye_accounting"]
+    if false_footing is None:
+        assert calls[1][1]["corridor"]["steps"] == 2
+        assert persisted["stop_reason"] == "corridor_exhausted"
+    else:
+        assert "invalid_or_mismatched" in persisted["stop_reason"]
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_saved_footing", [True, False])
+async def test_s6_corridor_reconciles_an_interrupted_segment_after_reconnect(tmp_path, at_saved_footing):
+    store = TaskStore(tmp_path / "corridor-crash.db")
+    store.initialize()
+    task = store.create_task("S6", "S6")
+    previous = {**_s6_search_context(), "search_id": "verified-eye"}
+    checkpoint = _s6_corridor_test_context(previous, [0, 1, 2])
+    state = modern_state(session_id="world-2", revision=2, position=checkpoint["position"] if at_saved_footing else previous["position"],
+                         inventory={"ender_eye": 3})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, **kwargs):
+        calls.append(arguments)
+        assert tool == "throw_eye"
+        assert arguments["resume_search"]["corridor"]["steps"] == 2
+        state["revision"] += 1
+        return ActionResult(kwargs["action_id"], False, status="partial", detail="finished corridor", data={
+            "stronghold_search": {**checkpoint, "phase": "blocked", "stop_reason": "corridor_exhausted",
+                                  "corridor_trail": [checkpoint["position"]]},
+            "observation": dict(state),
+        })
+
+    async def query(action_id):
+        return ActionStatusResult(action_id, "unknown")
+
+    supervisor = GoalSupervisor(GOALS["S6"], store, dispatch, lambda: state, action_status=query)
+    saved = supervisor._new_state()
+    saved.update(status="recovering", method_index=7, stronghold_search=previous, pending_action={
+        "action_id": "old-corridor", "goal_id": "stage:s6", "method_id": "plan:s6", "method_key": "corridor-first",
+        "tool": "throw_eye", "arguments": {"resume_search": previous}, "expected_condition": {"type": "always"},
+        "effect_class": "non_replayable", "status": "unknown", "session_id": "world-1", "revision": 1,
+        "progress": [{"phase": "corridor_observed", "session_id": "world-1", "state_revision": 2,
+                      "data": {"stronghold_search": checkpoint}}],
+    })
+    store.save_goal_state(task.id, saved)
+    result = await supervisor.run(task.id, resume=True)
+    assert result["status"] == "blocked"
+    assert bool(calls) is at_saved_footing
+    persisted = store.load_goal_state(task.id)
+    if at_saved_footing:
+        assert persisted["stronghold_search"]["corridor"]["steps"] == 2
+        assert persisted["action_history"][0]["reconciled_checkpoint"] == "s6_corridor_footing_reobserved"
+    else:
+        assert persisted["unresolved_action"]["action_id"] == "old-corridor"
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -3670,6 +4072,27 @@ async def test_s2_exhausted_sheep_search_relocates_before_new_region_retry(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_s2_reaches_observed_surface_before_searching_for_sheep(tmp_path):
+    store = TaskStore(tmp_path / "s2-surface.db")
+    store.initialize()
+    task = store.create_task("S2", "S2")
+    exit_point = {"x": 12, "y": 71, "z": -5}
+    state = modern_state(food=20, is_day=True, position={**exit_point, "y": 64},
+                         inventory={"stone_pickaxe": 1},
+                         surface_access={"sky_light": 0, "exit": exit_point})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, **kwargs):
+        calls.append((tool, arguments))
+        raise ActionError("测试停止", status="failed", action_id=kwargs["action_id"])
+
+    goal = replace(GOALS["S2"], budget=GoalBudget(max_actions=1, max_elapsed_s=60, max_attempts_per_method=1))
+    await GoalSupervisor(goal, store, dispatch, lambda: state).run(task.id)
+    assert calls == [("goto", exit_point)]
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_s2_relocates_for_bed_wood_after_surface_search(tmp_path):
     store = TaskStore(tmp_path / "bed-wood.db")
     store.initialize()
@@ -3832,7 +4255,9 @@ def test_wood_search_climbs_out_of_a_dark_failed_relocation(tmp_path):
     step, method = supervisor._expand_wood_search(request, state, key)
     assert (step.tool, step.verify, method) == ("strip_mine", {"type": "min_height", "y": 61}, key + ":ascent:55")
     state["surface_access"]["sky_light"] = 15
-    assert supervisor._expand_wood_search(request, state, key)[0].tool == "explore_mining_site"
+    step, method = supervisor._expand_wood_search(request, state, key)
+    assert step.tool == "explore_mining_site" and step.arguments["connected_route"]
+    assert step.arguments["min_distance"] == 16 and method == key + ":relocate:connected"
     state["surface_access"].update(connected_land=False, exit={"x": 82, "y": 62, "z": 18})
     state["inventory"] = {}
     step, method = supervisor._expand_wood_search(request, state, key)
@@ -3840,6 +4265,56 @@ def test_wood_search_climbs_out_of_a_dark_failed_relocation(tmp_path):
     assert step.verify == {"type": "min_height", "y": 57}
     state["surface_access"]["connected_land"] = True
     assert supervisor._expand_wood_search(request, state, key)[0].tool == "explore_mining_site"
+
+
+def test_wood_relocation_uses_only_a_fresh_observed_outer_trunk(tmp_path):
+    position = {"x": 24.68, "y": 68, "z": 124.5}
+    state = modern_state(position=position, inventory={}, day=1, revision=12,
+                         surface_access={"sky_light": 15, "connected_land": True})
+    trunk = {"x": 108, "y": 72, "z": 24}
+    key = "s3:wood_search:wood_log"
+    receipt = {
+        "tool": "mine_collect", "status": "blocked", "receipt_confirmed": True,
+        "revision": 11, "session_id": state["session_id"],
+        "arguments": {"block": "wood_log", "range": 128, "surface_wood": True},
+        "result_data": {
+            "observation": dict(state), "reason": "resource_not_found",
+            "resource_search": {
+                "resource": "wood_log", "origin": position, "range": 128,
+                "attempted": 0, "inventory_count": 0, "frontier_trunk": trunk,
+            },
+        },
+    }
+    supervisor = GoalSupervisor(GOALS["S3"], TaskStore(tmp_path / "tasks.db"), None, lambda: state)
+    supervisor.state = {"counters": {}, "action_history": [receipt]}
+    request = StepSpec("采木", "mine_collect", {"block": "wood_log", "range": 64}, {})
+    step, _ = supervisor._plan_surface_wood_search(request, state, key)
+    assert step.tool == "explore_mining_site" and step.arguments["connected_route"]
+    assert step.arguments["toward"] == trunk
+    assert step.arguments["surface_route"] is True
+    state["session_id"] = "new-world"
+    step, _ = supervisor._plan_surface_wood_search(request, state, key)
+    assert step.tool == "mine_collect" and "toward" not in step.arguments
+
+
+def test_surface_ascent_changes_route_after_confirmed_stall(tmp_path):
+    position = {"x": -32, "y": 46, "z": 137}
+    state = modern_state(position=position, inventory={"cobblestone": 20}, revision=12)
+    supervisor = GoalSupervisor(GOALS["S4"], TaskStore(tmp_path / "tasks.db"), None, lambda: state)
+    route_key = "s4:surface_route:shelter_anchor"
+    _, initial_key = supervisor._surface_ascent(state, route_key)
+    receipt = {"method_key": f"{route_key}:ascent:45:hand", "tool": "strip_mine", "status": "failed", "receipt_confirmed": True,
+               "session_id": state["session_id"], "revision": 11,
+               "result_data": {"reason": "no_safe_ascent", "observation": state}}
+    supervisor.state = {"action_history": [receipt]}
+    gap, gap_key = supervisor._surface_ascent(state, route_key)
+    assert gap.tool == "strip_mine" and gap.arguments["fill_gaps"] and gap.arguments["clear_by_hand"]
+    assert gap_key != initial_key
+    supervisor._mark_attempt(gap_key)
+    retreat, retreat_key = supervisor._surface_ascent(state, route_key)
+    assert retreat.tool == "explore_mining_site" and retreat_key not in {initial_key, gap_key}
+    assert retreat.arguments == {"min_distance": 8, "avoid_positions": [position], "connected_route": True}
+    assert supervisor._surface_ascent({**state, "session_id": "new"}, route_key)[1] == initial_key
 
 
 def test_wood_relocation_at_attempt_limit_replans_toward_observed_tree(tmp_path):
@@ -3917,7 +4392,8 @@ def test_s5_repeated_lower_gallery_checks_an_unsurveyed_height(tmp_path):
     assert supervisor._fortress_portal_exit(scout, state, key)[1] == method + ":threat_cleared"
     history.append(receipt(64, -138))
     step, method = supervisor._fortress_portal_exit(scout, state, key)
-    assert "rise" not in step.arguments
+    assert method.endswith(":descend") and step.arguments["shaft"] == 6
+    assert step.verify["y"] == 52
 
 
 def test_s5_exhausted_survey_backtracks_only_to_confirmed_nether_waypoints(tmp_path):
@@ -3929,12 +4405,86 @@ def test_s5_exhausted_survey_backtracks_only_to_confirmed_nether_waypoints(tmp_p
     route = {"origin": origin, "dimension": "minecraft:the_nether", "visited": [target]}
     entry = {"tool": "raid_fortress", "method_key": gallery, "receipt_confirmed": True, "status": "blocked",
              "result_data": {"fortress_evidence": {"route": route}}}
-    supervisor.state = {"counters": {"method_failures": {gallery: 3}}, "action_history": [entry]}
+    limit = supervisor.goal.budget.max_attempts_per_method
+    supervisor.state = {"counters": {"method_failures": {gallery: limit}}, "action_history": [entry]}
     state = modern_state(position=origin, dimension="the_nether", inventory={})
     scout = StepSpec("侦察", "raid_fortress", {"surveyed": [{"x": -4, "z": -11}]}, {})
     step, method = supervisor._fortress_portal_exit(scout, state, key)
     assert step.tool == "goto" and step.arguments == {**target, "nether_safe": True}
     supervisor.state["action_history"].append({"tool": "goto", "method_key": method, "status": "failed"})
+    assert supervisor._fortress_portal_exit(scout, state, key)[0] == scout
+
+
+def test_s5_scout_changes_branch_before_another_excavation(tmp_path):
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: {})
+    origin = {"x": -30, "y": 77, "z": 19}
+    key = "s5:raid_fortress:default:chunk:-2:1"
+    state = modern_state(position=origin, dimension="the_nether", health=20, food=20, inventory={"diamond_pickaxe": 1})
+    scout = StepSpec("侦察", "raid_fortress", {
+        "surveyed": [{"x": -24, "z": 50}], "allow_branch_change": True,
+    }, {})
+    stalled = {"tool": "raid_fortress", "method_key": key, "status": "blocked", "receipt_confirmed": True,
+               "result_data": {"fortress_evidence": {"route": {"origin": origin, "attempted_waypoints": 0}}}}
+    supervisor.state = {"action_history": [dict(stalled) for _ in range(4)]}
+    step, method = supervisor._fortress_portal_exit(scout, state, key)
+    assert step == scout and method.endswith(":branch")
+    supervisor.state["action_history"].append({**stalled, "method_key": method})
+    step, method = supervisor._fortress_portal_exit(scout, state, key)
+    assert step.arguments == {"rise": 6} and method.endswith(":ascend")
+
+
+def test_s5_repairs_footing_after_partial_descent(tmp_path):
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: {})
+    pos = {"x": -22.7, "y": 80, "z": -67.5}
+    state = modern_state(position=pos, dimension="the_nether", health=20, food=20,
+                         inventory={"diamond_pickaxe": 1, "cobblestone": 12})
+    supervisor.state = {"action_history": [{
+        "tool": "strip_mine", "receipt_confirmed": True, "status": "blocked",
+        "baseline_position": {**pos, "y": 83}, "terminal_observation": state,
+        "result_data": {"reason": "no_safe_stair"},
+    }]}
+    scout = StepSpec("侦察", "raid_fortress", {"surveyed": [{"x": -24, "z": 50}]}, {})
+    step, method = supervisor._fortress_portal_exit(scout, state, "s5:raid_fortress:default:chunk:-2:-5")
+    assert ":restore_stairs:" in method and step.arguments == {"rise": 3, "fill_gaps": True}
+    assert step.verify["y"] == 83
+    old_descent = supervisor.state["action_history"][0]
+    old_descent.pop("baseline_position")
+    old_descent.update(method_key="old:descend", arguments={"shaft": 6},
+                       expected_condition={"type": "max_height", "y": 77, "dimension": "the_nether"})
+    assert supervisor._fortress_portal_exit(scout, state, "s5:raid_fortress:default:chunk:-2:-5") == (step, method)
+
+
+def test_s5_keeps_confirmed_upper_shelf_even_when_success_is_not_in_failure_history(tmp_path):
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: {})
+    supervisor.state = supervisor._new_state()
+    pos = {"x": 9, "y": 89, "z": -61}
+    state = modern_state(position=pos, dimension="the_nether", revision=11)
+    action = {"tool": "strip_mine", "method_key": "s5:raid_fortress:default:chunk:0:-4:gallery:1:20:-8:ascend",
+              "session_id": state["session_id"], "revision": 10,
+              "expected_condition": {"type": "min_height", "y": 89, "dimension": "the_nether"}}
+    supervisor._advance_after_success(action, {"observation": state})
+    assert supervisor.state["s5_upper_shelf"] == pos
+
+
+def test_s5_records_covered_gallery_in_both_directions(tmp_path):
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: {})
+    key = "s5:raid_fortress:default:chunk:0:0"
+    feet = {"x": 0.5, "y": 83, "z": 12.5}
+    state = modern_state(position=feet, dimension="the_nether", revision=11, health=20, food=20,
+                         inventory={"diamond_pickaxe": 1})
+    supervisor.state = supervisor._new_state()
+    action = {"tool": "strip_mine", "method_key": key + ":passage:0:83:0:south",
+              "baseline_position": {**feet, "z": 0.5}, "session_id": state["session_id"], "revision": 10}
+    supervisor._advance_after_success(action, {"observation": state})
+    assert supervisor.state["s5_passage_traversals"] == [[[0, 83, 0], [0, 83, 12]]]
+    assert supervisor.state.pop("s5_scout_after_excavation") == feet
+    stopped = {"tool": "raid_fortress", "status": "blocked", "method_key": key + ":follow_cells",
+               "receipt_confirmed": True, "result_data": {"fortress_evidence": {"route": {"origin": feet}}}}
+    next_passage = {"tool": "strip_mine", "status": "failed", "receipt_confirmed": True,
+                    "terminal_observation": state,
+                    "result_data": {"nether_passages": {"origin": {"x": 0, "y": 83, "z": 12}, "lengths": {"north": 4}}}}
+    supervisor.state["action_history"] = [stopped, next_passage]
+    scout = StepSpec("侦察", "raid_fortress", {"surveyed": [{"x": 0, "z": 18}]}, {})
     assert supervisor._fortress_portal_exit(scout, state, key)[0] == scout
 
 
@@ -3970,6 +4520,28 @@ def test_s5_exhausted_connected_survey_opens_a_gallery_then_scouts_from_new_grou
     assert not supervisor.verifier.check(step.verify, state)[0]
 
 
+def test_s5_empty_passage_scan_survives_stationary_failed_walk(tmp_path):
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: {})
+    key = "s5:raid_fortress:default:chunk:17:6"
+    origin = {"x": 286, "y": 89, "z": 109}
+    state = modern_state(position=origin, dimension="the_nether", health=20, food=20, inventory={"diamond_pickaxe": 1})
+    scout = StepSpec("侦察", "raid_fortress", {"scout_only": True, "surveyed": [{"x": 271, "z": 102}]}, {})
+    measured = {"tool": "strip_mine", "receipt_confirmed": True, "status": "failed", "terminal_observation": state,
+                "result_data": {"nether_passages": {"origin": origin, "lengths": {}}}}
+    supervisor.state = {"action_history": [
+        {"tool": "raid_fortress", "method_key": key + ":follow_cells", "receipt_confirmed": True, "status": "blocked",
+         "result_data": {"fortress_evidence": {"route": {"origin": origin, "attempted_waypoints": 0}}}},
+        measured,
+        {"tool": "goto", "receipt_confirmed": True, "status": "failed", "terminal_observation": state},
+    ]}
+    step, method = supervisor._fortress_portal_exit(scout, state, key)
+    assert step.tool == "raid_fortress" and step.arguments["allow_branch_change"] and ":resurvey:" in method
+    supervisor.state["action_history"].append({"tool": "raid_fortress", "method_key": method, "status": "failed", "receipt_confirmed": True})
+    assert supervisor._fortress_portal_exit(scout, state, key)[0] == scout
+    supervisor.state["action_history"].pop()
+    assert supervisor._fortress_portal_exit(scout, {**state, "session_id": "reconnected"}, key)[0].tool == "strip_mine"
+
+
 def test_s4_flooded_descent_requires_a_confirmed_same_session_safety_receipt(tmp_path):
     supervisor = GoalSupervisor(GOALS["S4"], TaskStore(tmp_path / "tasks.db"), None, lambda: {})
     pos = {"x": 101, "y": 17, "z": 9}
@@ -3980,11 +4552,11 @@ def test_s4_flooded_descent_requires_a_confirmed_same_session_safety_receipt(tmp
                              "safety_interruption": {"event": "low_oxygen", "safety_action_id": "air", "position": pos}}}
     supervisor.state = {"action_history": [entry], "s4_descent_segments": 3}
     current = modern_state(session_id="after-restart", revision=4)
-    assert supervisor._recover_s4_interrupted_shaft(entry, current)
+    assert supervisor._recover_s4_interrupted_mining(entry, current)
     assert supervisor.state["s4_flooded_shaft"]["position"] == pos
     assert supervisor.state["s4_descent_segments"] == 3
     entry["result_data"]["observation"] = {**receipt, "session_id": "wrong"}
-    assert not supervisor._recover_s4_interrupted_shaft(entry, current)
+    assert not supervisor._recover_s4_interrupted_mining(entry, current)
 
 
 def test_s4_flood_bypass_requires_a_dry_destination_away_from_the_water(tmp_path):

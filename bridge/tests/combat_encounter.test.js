@@ -5,6 +5,7 @@ import { Vec3 } from 'vec3';
 import {
   assessCombatEncounter,
   bestMeleeWeapon,
+  blazeRangedAim,
   chooseRetreatDestination,
   combatEquipment,
   creeperBehindRock,
@@ -14,6 +15,7 @@ import {
   zombieBehindFloor,
   magmaCubeAboveCeiling,
   magmaCubeBehindCover,
+  witherSkeletonBehindRock,
 } from '../combat_encounter.js';
 
 function makeEntity(id, name, x, options = {}) {
@@ -29,6 +31,53 @@ function makeEntity(id, name, x, options = {}) {
 }
 
 const origin = { x: 0, y: 64, z: 0 };
+
+test('满弓仅对实际射程内且预计箭道畅通的烈焰人选角', () => {
+  const position = new Vec3(0.5, 64, 0.5);
+  const blaze = {id: 4, name: 'blaze', position: new Vec3(14.5, 64, 0.5), isValid: true};
+  const ranged = {bow: {name: 'bow'}, arrows: {name: 'arrow', count: 3}};
+  const radii = [];
+  const bot = {entity: {position}, world: {raycast(_origin, _direction, distance) { radii.push(distance); return null; }}};
+  assert.ok(blazeRangedAim(bot, blaze, ranged));
+  assert.ok(radii.some(distance => distance < 3.1) && radii.some(distance => distance > 12));
+  bot.world.raycast = (start, _direction, length) => length < 3.1 && start.x > 2 ? {name: 'nether_bricks'} : null;
+  assert.equal(blazeRangedAim(bot, blaze, ranged), null);
+  bot.world.raycast = () => null;
+  assert.equal(blazeRangedAim(bot, blaze, {...ranged, arrows: {name: 'arrow', count: 0}}), null);
+  blaze.position = new Vec3(18.5, 64, 0.5);
+  assert.equal(blazeRangedAim(bot, blaze, ranged), null);
+});
+
+test('凋灵骷髅在受击前就进入近战威胁评估', () => {
+  const witherSkeleton = makeEntity(1, 'wither_skeleton', 6);
+  const encounter = assessCombatEncounter({entities: [witherSkeleton], origin, health: 14,
+    equipment: {weapon_tier: 3, armor_protective_pieces: 0, combat_ready: false}, radius: 8});
+  assert.equal(encounter.primary?.entity, witherSkeleton);
+  assert.equal(encounter.should_retreat, true);
+});
+
+test('隔着两层完整堡垒砖底板的凋灵骷髅不抢占脚下采集', () => {
+  const feet = new Vec3(214.53, 53, 318.5);
+  const mob = {name: 'wither_skeleton', position: new Vec3(218.52, 57, 327.05)};
+  const shapes = [[0, 0, 0, 1, 1, 1]];
+  const bot = {entity: {position: feet}, blockAt: p => ({shapes: [55, 56].includes(p.y) ? shapes : []})};
+  assert.equal(witherSkeletonBehindRock(bot, mob), true);
+  bot.blockAt = p => ({shapes: p.y === 56 ? shapes : []});
+  assert.equal(witherSkeletonBehindRock(bot, mob), false);
+  bot.blockAt = () => null;
+  assert.equal(witherSkeletonBehindRock(bot, mob), false);
+});
+
+test('错开三层时检查沿水平方向的堡垒砖，贴近或朝角色移动时恢复警戒', () => {
+  const feet = new Vec3(216.5, 54, 320.5);
+  const mob = {name: 'wither_skeleton', position: new Vec3(217.78, 57, 328.14)};
+  const full = [[0, 0, 0, 1, 1, 1]];
+  const bot = {entity: {position: feet}, blockAt: p => ({shapes: p.z >= 323 && p.z <= 324 &&
+    p.y >= 55 && p.y <= 56 && p.x >= 216 && p.x <= 218 ? full : []})};
+  assert.equal(witherSkeletonBehindRock(bot, mob), true);
+  assert.equal(witherSkeletonBehindRock(bot, {...mob, velocity: new Vec3(0, 0, -0.3)}), false);
+  assert.equal(witherSkeletonBehindRock(bot, {...mob, position: new Vec3(216.5, 56, 323.5)}), false);
+});
 
 test('两层完整岩石隔开的苦力怕在洞顶或脚下时可继续采矿', () => {
   const low = new Vec3(-0.44, 68, 198.5), high = new Vec3(1.51, 75, 196.21);
@@ -68,6 +117,20 @@ test('地下斜对面的岩浆怪由实测厚墙隔开，薄墙、缺口和贴�
   bot.blockAt = p => p.x === -2 && p.z === -132 && p.y === 58 ? null : wall(p) ? solid : air;
   assert.equal(magmaCubeBehindCover(bot, mob), false);
   assert.equal(magmaCubeBehindCover(bot, {...mob, position: feet.offset(1, 0, 0)}), false);
+});
+
+test('有连续岩顶的低巷可以从五格上方的岩浆怪脚下经过', () => {
+  const feet = new Vec3(-28.5, 77, 11.5);
+  const mob = {name: 'magma_cube', position: new Vec3(-22.26, 82, 10.24)};
+  const full = {shapes: [[0, 0, 0, 1, 1, 1]]}, air = {shapes: []};
+  const bot = {entity: {position: feet}, blockAt: p => [80, 81].includes(p.y) ? full : air};
+  assert.equal(magmaCubeAboveCeiling(bot, mob), true);
+  bot.blockAt = p => [80, 81].includes(p.y) && !(p.y === 80 && p.x === -29 && p.z === 11) ? full : air;
+  assert.equal(magmaCubeAboveCeiling(bot, mob), false);
+  const side = {...mob, position: new Vec3(-25.28, 82, 11.44)};
+  const underRoof = new Vec3(-30.41, 77, 13.5);
+  bot.blockAt = p => [80, 81].includes(p.y) && p.x >= -32 && p.x <= -30 && p.z >= 12 && p.z <= 14 ? full : air;
+  assert.equal(magmaCubeAboveCeiling(bot, side, underRoof), true);
 });
 
 test('emergency foraging discounts a zombie only across two confirmed solid layers', () => {

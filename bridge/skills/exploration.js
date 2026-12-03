@@ -85,32 +85,42 @@ async function exploreMiningSite(args, ctx) {
     let candidates, parents;
     if (args.connected_route === true) {
       const ground = await reachableDryGround(ctx, 4000, Math.min(72, minimum + 32),
-        String(bot.game?.dimension).endsWith('the_nether'));
+        String(bot.game?.dimension).endsWith('the_nether'), args.surface_route === true);
       parents = ground.parents;
       extent = ground.points.reduce((d, p) => Math.max(d, horizontal(origin, p.offset(0.5, 0, 0.5))), 0);
       candidates = ground.points.filter(p => horizontal(origin, p.offset(0.5, 0, 0.5)) >= minimum + 1
         && avoid.every(previous => horizontal(previous, p.offset(0.5, 0, 0.5)) >= 9));
-      if (toward) {
-        candidates.sort((a, b) => horizontal(a, toward) - horizontal(b, toward));
-        if (!candidates.length || horizontal(origin, toward) - horizontal(candidates[0], toward) < minimum) {
-          const route = await findSurfaceCrossing(ctx, ground, toward, minimum, avoid);
-          if (route) {
-            attempted.push(point(route.bank));
-            ctx.reportProgress?.('relocating', '已确认开阔水面和对岸落脚点，前往资源所在的河岸', 0,
-              {relocation: relocation(), crossing: {departure: point(route.shore), bank: point(route.bank)}});
-            const landed = await crossSurfaceWater(ctx, ground, route, check);
-            const actual = bot.entity.position;
-            if (landed && horizontal(origin, actual) >= minimum && avoid.every(p => horizontal(p, actual) >= 8)) {
-              return {status: 'succeeded', detail: '已从水面渡到资源方向的干岸',
-                data: {relocation: {...relocation(), destination: point(actual)}, crossing: {departure: point(route.shore), bank: point(route.bank)}}};
-            }
-            if (!ctx.interrupted && !dryMiningFooting(bot, actual)) await ctx.swimToShore?.('渡水中止，恢复呼吸并靠岸', 25000, 8);
-            fail('未确认抵达对岸，从实际位置重新规划');
+      if (args.surface_route === true) {
+        const grassy = candidates.filter(p => bot.blockAt(p.offset(0, -1, 0), false)?.name === 'grass_block');
+        if (grassy.length) candidates = grassy;
+        candidates = candidates.map(position => ({
+          position, distance: avoid.reduce((nearest, site) => Math.min(nearest, horizontal(position, site)), Infinity),
+        })).sort((left, right) => right.distance - left.distance || left.position.y - right.position.y)
+          .map(candidate => candidate.position);
+      }
+      if (toward) candidates.sort((a, b) => horizontal(a, toward) - horizontal(b, toward));
+      const needsCrossing = toward && (!candidates.length || horizontal(origin, toward) - horizontal(candidates[0], toward) < minimum);
+      if (needsCrossing || args.search_surface_bank === true) {
+        const route = await findSurfaceCrossing(ctx, ground, toward, minimum, avoid);
+        if (route) {
+          attempted.push(point(route.bank));
+          ctx.reportProgress?.('relocating', '已确认开阔水面和对岸落脚点，前往可搜索的干岸', 0,
+            {relocation: relocation(), crossing: {departure: point(route.shore), bank: point(route.bank)}});
+          const landed = await crossSurfaceWater(ctx, ground, route, check);
+          const actual = bot.entity.position;
+          if (landed && horizontal(origin, actual) >= minimum && avoid.every(p => horizontal(p, actual) >= 8)) {
+            return {status: 'succeeded', detail: '已从水面渡到可搜索的干岸',
+              data: {relocation: {...relocation(), destination: point(actual)}, crossing: {departure: point(route.shore), bank: point(route.bank)}}};
           }
+          if (!ctx.interrupted && !dryMiningFooting(bot, actual)) await ctx.swimToShore?.('渡水中止，恢复呼吸并靠岸', 25000, 8);
+          fail('未确认抵达对岸，从实际位置重新规划');
         }
       }
     } else {
       candidates = miningSiteCandidates(bot, origin, minimum, avoid);
+    }
+    if (args.prefer_higher_ground === true && !toward) {
+      candidates.sort((left, right) => right.y - left.y);
     }
     // 一次最多试十二条路线，上层保留失败点并负责恢复及总预算。
     for (const target of candidates.slice(0, 12)) {
@@ -156,6 +166,9 @@ export const skills = {
     parameters: [
       {name: 'covered_escape', type: 'boolean', required: false, default: false, description: '步行撤退失败后允许背离敌怪开挖干燥通道。'},
       {name: 'connected_route', type: 'boolean', required: false, default: false, description: '从脚下搜索连通干地，沿观察到的路点分段行走。'},
+      {name: 'surface_route', type: 'boolean', required: false, default: false, description: '沿连通的露天干地换区，优先寻找远离旧点的草地。'},
+      {name: 'search_surface_bank', type: 'boolean', required: false, default: false, description: '多处材料搜索失败后，可沿完整可见的水面前往未搜索的干岸。'},
+      {name: 'prefer_higher_ground', type: 'boolean', required: false, default: false, description: '未指定资源方向时，优先选择地势较高的干燥落脚点。'},
       {name: 'toward', type: 'object', required: false, default: null, description: '已观测资源的 x/y/z 坐标，连通干地优先选靠近目标的落脚点。'},
       { name: 'min_distance', type: 'number', required: false, default: 16, description: '相对动作起点的最小水平位移，8–48 格。' },
       { name: 'avoid_positions', type: 'array', required: false, default: [], description: '已失败矿点和落点的 x/y/z 坐标列表，候选需远离其八格范围。',

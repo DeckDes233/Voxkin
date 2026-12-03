@@ -8,6 +8,7 @@
 | `bridge_watch.py` | 快捷启动器使用的 Bridge 监护与恢复辅助，不是通用服务管理器 |
 | `eval_stack.ps1` | 独立模式评测进程组的 start/stop/status/restart；默认 Minecraft 25566、Core 8765；不会启动或创建 Minecraft 世界 |
 | `run_stage.py` | 阶段评测、隔离复制和任务续跑；涉及服务器与世界操作，先读参数和评测计划 |
+| `report_runtime_trials.py` | 只读汇总实机日志和同轮 SQLite 账本，输出阶段完成率、已确认动作、恢复与模型用量。[样本分组与复算命令](../docs/evidence/COGNITIVE_RUNTIME_TESTS.md#复算) |
 | `mc_reset.ps1` | 从模板重置专用评测世界，会改动目标目录；不要对用户存档运行 |
 | `setup_gpt_sovits.py` | 本地 GPT-SoVITS 准备工具，运行包与模型留在本地 |
 | `build_voice_cache.py` | 构建本地预生成语音缓存，需要对应引擎 |
@@ -32,3 +33,33 @@
 ```
 
 `eval_stack.ps1` 依赖本机约定的 GPT-SoVITS 目录；缺少运行包时不会自动安装。其 `stop` 不停止 Paper。`run_stage.py` 的普通评测与隔离/续跑模式对世界和数据库的处理不同，不能把重置测试世界当作恢复旧任务。具体验收见[评测计划](../docs/plans/EVALUATION.md)，产物规范见 [runs](../runs/README.md)。
+
+### 从空背包开始自然生存
+
+标准入口支持从一份现有 Paper 安装生成全新隔离副本。先按 [AGENTS.md](../AGENTS.md) 检查 `work/refactor_validation_20261027/active_progress.json`。现有实机仍活动或 `cleanup_pending` 时，等它停止且确认清理完成。`runtime_blocked` 时保留现场，先根据新证据确认环境恢复，并更新 marker 后再做有界复测。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_stage.py --natural-start --isolate-from work/mc/eval_server --isolate-target work/mc/natural_s0_s6 --chain-s0-s6
+```
+
+目标目录必须不存在。已有世界时，从源世界 `level.dat` 只读取得实际种子，这一步使用 Bridge 的 Node/npm 依赖。源仅有安装时，使用已配置的 `level-seed`。副本复制 Paper 启动所需文件，重新生成三个维度，玩家从空背包出生，Studio 使用新任务数据库和静音适配器。服务器绑定回环，按普通难度、生存模式启动，禁用命令方块。`--natural-start` 不兼容 `--continue-task`、强制三夜脚本或改难度的调用。自然模式不执行评测脚本的时间、天气或物品注入。
+
+自然运行与玩家快捷启动共用 `work/quickstart_player/launch.lock`。运行器在启动前向活动标记加入独立的 `natural_stage_run`，记录所有者、目标目录和三个端口。它在确认自有 Paper、Bridge、Studio 都已退出且端口不再监听后才清除该项，其余活动、暂停和历史字段照常保留。进程异常消失或清理无法核实时，认领仍会阻止新的启动。先核对记录中的目标和端口以及相关后台进程，确认保存和清理完成后，只移除遗留的认领项。
+
+省略 `--stage-timeout` 时，自然模式使用当前阶段的正式墙钟预算，或 `--budget-mode adaptive` 对应的自主硬上限，并留 30 秒读取最终回执。该宽限只用于等回执。需要有界诊断时可显式传 `--stage-timeout 120`，实际外层时限会写入各阶段汇总。
+
+如需启用已配置的 API，可在上一条命令追加 `--brain-config $privateYaml`。该文件由隔离 Studio 子进程读取。只采用 `llm` 和可选的 `brain` 段，凭据不写入副本配置、进程命令行或运行日志。省略参数时，隔离 Studio 不使用上游模型凭据。
+
+原始任务账本在副本的 `.voxkin-studio/data/tasks.db`。Paper 控制台在 `logs/run_stage_console.log`，Bridge 和 Studio 日志在 `.voxkin-studio/logs/`，汇总默认在 `.voxkin-studio/runs/registry/`，也可通过 `--output` 指定路径。
+
+### 从正常关服的自然世界续跑到 S6
+
+下面以源世界最后一个任务为 4 举例。等 Paper 正常存盘退出、Studio 停止并完成数据库检查点后，再使用同一个启动锁和活动标记启动新副本。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_stage.py --natural-resume 4 --isolate-from work/mc/natural_s0_s6 --isolate-target work/mc/natural_s0_s6_resume --output work/natural_s0_s6_resume/stage_summary.json
+```
+
+来源必须有三界、玩家存档、Paper 正常停止和存盘记录，以及同目录的 `.voxkin-studio/data/tasks.db`。任务 ID 必须对应该世界最后一个可恢复的阶段任务。仍有绝对时间和动作额度的挂起任务可重新核验现场。调度器异常退出前已经保存可重规划动作时，也可继续对账。已完成、硬限用完和账本外置的来源保留作原始证据。旧 `--continue-task` 限 S3 到 S4。
+
+运行器复制保存的世界和账本，沿用原任务的进度、待确认动作和剩余预算。已暂停任务仍按 Studio 原来的规则计算暂停时间。当前阶段完成后，才开始下一阶段，直到 S6。每阶段汇总保留实际任务 ID、起止时间、外层时限和结果，`continuation` 记录来源、副本及复制前的存档指纹与任务状态。可加 `--stage-timeout 120` 缩短诊断等待，或加 `--brain-config $privateYaml` 使用原本的私有模型配置。副本使用上段相同的账本和日志路径。

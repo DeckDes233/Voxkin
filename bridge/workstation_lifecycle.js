@@ -8,8 +8,9 @@ export function retainTemporaryTable(goalId) {
   return String(goalId || '').toLowerCase() !== 'stage:s0';
 }
 
-export function shouldRecoverTemporaryTable(tool) {
-  return !KEEP_FOR_ACTIONS.has(tool);
+export function shouldRecoverTemporaryTable(tool, args = {}) {
+  // 原地生产不能在打开炉子前为收工作台启动通用拾取寻路。
+  return !(tool === 'smelt_batch' && args.stationary === true) && !KEEP_FOR_ACTIONS.has(tool);
 }
 
 export function ownedTableNearby(bot, record, maxDistance = 4) {

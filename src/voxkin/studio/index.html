@@ -18,6 +18,13 @@
 <main>
   <section class="panel wide">
     <h2>实时对话</h2>
+    <div id="personaStage" class="persona-stage" hidden>
+      <div class="persona-avatar" aria-hidden="true">•ᴗ•</div>
+      <div>
+        <div class="persona-title">角色表现 <span class="persona-audio" id="personaAudio"></span></div>
+        <div id="personaStatus" class="persona-status" aria-live="polite">等待对话</div>
+      </div>
+    </div>
     <div class="row">
       <input id="sayText" type="text" placeholder="输入一句话，触发完整的语音链路" autocomplete="off">
       <button id="sayBtn" class="primary">发送</button>
@@ -57,7 +64,7 @@
   <section class="panel">
     <h2>延迟分解</h2>
     <table id="latencyTable">
-      <thead><tr><th>轮次</th><th>识别</th><th>首字</th><th>首句</th><th>首音频</th><th>首次可听</th></tr></thead>
+      <thead><tr><th>轮次</th><th>识别</th><th>首字</th><th>首句</th><th>首音频</th><th>首次可听</th><th title="模型表情双帧回执，含回传时间">模型表情</th><th title="本地确认双帧回执，含回传时间">本地确认</th></tr></thead>
       <tbody></tbody>
     </table>
     <div class="legend">汇总（毫秒）</div>
@@ -120,6 +127,6 @@
   </section>
 </main>
 
-<script src="/static/app.js"></script>
+<script type="module" src="/static/app.js"></script>
 </body>
 </html>

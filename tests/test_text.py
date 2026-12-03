@@ -1,6 +1,6 @@
 import pytest
 
-from voxkin.text import SentenceSplitter, SpokenTextFilter
+from voxkin.text import SentenceSplitter, SpokenTextFilter, concise_world_reply
 
 
 def split_all(text: str, chunk: int = 1, max_chars: int = 36) -> list[str]:
@@ -18,6 +18,20 @@ def test_split_chinese_sentences():
         "今天天气不错！",
         "要一起去挖矿吗？",
     ]
+
+
+def test_world_speech_keeps_next_step_and_hides_unsolicited_status():
+    reply = ("[B02]我在主世界，坐标 1, 99,-4，就在你旁边两格。"
+             "背包是空的，连镐都没有，我先做一把镐再下矿。")
+    assert concise_world_reply(reply, "你去挖矿吧") == "[B02]我先做一把镐再下矿。"
+    assert concise_world_reply("我是沃心。背包里有四块木板。", "你是谁") == "我是沃心。"
+
+
+def test_world_speech_shares_exact_coordinates_on_explicit_request_only():
+    reply = "工作台放好了，坐标（-12, 64, 7）。"
+    assert "-12" in concise_world_reply(reply, "发一下工作台坐标")
+    assert "-12" not in concise_world_reply(reply, "放好就行，别报坐标")
+    assert concise_world_reply("背包里有四块木板。", "你有几块木板？") == "背包里有四块木板。"
 
 
 def test_streaming_and_bulk_are_equal():

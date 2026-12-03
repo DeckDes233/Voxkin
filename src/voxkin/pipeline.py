@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections import deque
 from contextlib import aclosing
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from voxkin.agent.actions import ActionError
@@ -12,6 +14,7 @@ from voxkin.agent.arbiter import ActionController, ActionTicket
 from voxkin.agent.tools import MINECRAFT_TOOLS, TOOL_SYSTEM_HINT
 from voxkin.agent.skills import find_skill
 from voxkin.audio.sinks import AudioSink
+from voxkin.behavior import BehaviorFrame, BehaviorParser, behavior_prompt
 from voxkin.config import VoxkinConfig
 from voxkin.events import MetricsStore, TurnTimeline
 from voxkin.intent import IntentPlan
@@ -19,7 +22,7 @@ from voxkin.intent import classify as classify_intent
 from voxkin.intent import plan as plan_intent
 from voxkin.llm.base import LLMAdapter, LLMDelta
 from voxkin.memory import ContextBuilder, MemoryStore, MemoryWriter
-from voxkin.text import SentenceSplitter
+from voxkin.text import SentenceSplitter, concise_world_reply
 from voxkin.tts.base import TTSAdapter
 from voxkin.voice.cache import SpeechCache
 from voxkin.voice.phrase_catalog import acknowledgement, phrase_for_skill
@@ -28,6 +31,23 @@ from voxkin.world_state import format_world_state
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 ActionHandler = Callable[[dict[str, Any], TurnTimeline], Awaitable[str]]
 StopHandler = Callable[[], Any]
+NO_OUTPUT_FEEDBACK_TIMEOUT_S = 3.0
+PLAYER_TOOL_STEPS = 8
+
+
+@dataclass(frozen=True)
+class SpeechSegment:
+    text: str
+    behavior: BehaviorFrame | None = None
+    is_feedback: bool = False
+
+
+@dataclass(frozen=True)
+class TurnInputTiming:
+    speech_end: float
+    stt_final: float
+    source: str
+    vad_endpoint: float | None = None
 
 
 class ConversationPipeline:
@@ -63,6 +83,8 @@ class ConversationPipeline:
             system_parts.append(config.persona.system_prompt)
         if config.llm.enable_tools:
             system_parts.append(TOOL_SYSTEM_HINT)
+        if config.interaction.vkil_enabled:
+            system_parts.append(behavior_prompt())
         self._system_prompt = "\n".join(system_parts)
         self._context_builder = (
             ContextBuilder(memory, config.memory, self._system_prompt) if memory is not None else None
@@ -75,8 +97,9 @@ class ConversationPipeline:
         self._turn_seq = 0
         self._active_turn: TurnTimeline | None = None
         self._active_tasks: list[asyncio.Task] = []
+        self._llm_task: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
-        self._sentence_queue: asyncio.Queue[str | None] | None = None
+        self._sentence_queue: asyncio.Queue[SpeechSegment | None] | None = None
         self._tts_active = False
         self._accept_audio = False
         self._action_handler: ActionHandler | None = None
@@ -86,7 +109,6 @@ class ConversationPipeline:
         self._started = False
         self._summarize_task: asyncio.Task | None = None
         self.sink.set_playback_start_callback(self._on_playback_start)
-        self._spoken_texts: dict[str, list[str]] = {}
         self._action_notes: deque[str] = deque(maxlen=5)
 
     def set_action_handler(self, handler: ActionHandler) -> None:
@@ -109,7 +131,8 @@ class ConversationPipeline:
 
     @property
     def is_audible(self) -> bool:
-        return self.is_speaking or self.sink.is_playing()
+        turn = self._active_turn
+        return self.sink.is_playing() or bool(turn and not turn.meta.get("waiting_for_player_action"))
 
     async def start(self) -> None:
         if self._started:
@@ -124,11 +147,28 @@ class ConversationPipeline:
         if self.emit is not None:
             await self.emit(payload)
 
+    @staticmethod
+    def _audio_id(turn: TurnTimeline) -> str:
+        return turn.meta.get("turn_id", turn.request_id)
+
     def _on_playback_start(self, turn_id: str, stamp: float) -> None:
         turn = self._active_turn
-        if turn is None or turn.request_id != turn_id:
+        if turn is None or self._audio_id(turn) != turn_id:
             return
-        turn.mark("t6_playback_start", stamp)
+        mark = "t6_feedback_playback_start" if turn.meta.get("reply_status") == "no_output" else "t6_playback_start"
+        turn.mark(mark, stamp)
+
+    @staticmethod
+    def _no_output_reason(turn: TurnTimeline, model_text: str) -> str:
+        if model_text.strip():
+            return "no_speakable_text"
+        usage = turn.meta.get("llm_usage") or {}
+        completion = usage.get("completion_tokens")
+        details = usage.get("completion_tokens_details")
+        reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        if type(completion) is int and completion > 0 and type(reasoning) is int and reasoning >= completion:
+            return "reasoning_only"
+        return "empty_provider_reply"
 
     def _build_messages(self, user_text: str) -> list[dict[str, str]]:
         if self._context_builder is not None:
@@ -170,7 +210,8 @@ class ConversationPipeline:
             return self.config.fast_path.min_confidence
         return self.config.fast_path.action_min_confidence
 
-    def _already_submitted(self, turn: TurnTimeline, call: dict[str, Any]) -> bool:
+    @staticmethod
+    def _already_submitted(turn: TurnTimeline, call: dict[str, Any]) -> bool:
         """快路已经提交过的动作，模型再提一次也不重复执行。"""
         submitted = turn.meta.get("submitted_actions") or []
         if not submitted:
@@ -183,8 +224,9 @@ class ConversationPipeline:
                 continue
             known: dict[str, str] = {}
             for item in parts[1:]:
-                name, _, value = item.partition("=")
-                known[name] = value
+                name, separator, value = item.partition("=")
+                if separator:
+                    known[name] = value
             if all(str(arguments.get(name)) == value for name, value in known.items()):
                 return True
         return False
@@ -192,11 +234,14 @@ class ConversationPipeline:
     async def _play_dynamic(self, turn: TurnTimeline, text: str) -> bool:
         """动态合成一路语音并直接送到输出；返回是否真的出了声。"""
         ready = False
-        async for pcm in self.tts.synthesize(text):
-            if not ready:
-                turn.mark("t_ack_ready")
-                ready = True
-            await self.sink.play(turn.request_id, pcm)
+        async with aclosing(self.tts.synthesize(text)) as stream:
+            async for pcm in stream:
+                if self._active_turn is not turn:
+                    return False
+                if not ready:
+                    turn.mark("t_ack_ready")
+                    ready = True
+                await self.sink.play(self._audio_id(turn), pcm)
         return ready
 
     async def _speak_ack(self, turn: TurnTimeline, plan: IntentPlan) -> bool:
@@ -208,7 +253,9 @@ class ConversationPipeline:
             turn.mark("t_ack_ready")
             turn.meta["ack_source"] = "cache"
             for chunk in clip.chunks(self.config.voice_cache.chunk_ms):
-                await self.sink.play(turn.request_id, chunk)
+                if self._active_turn is not turn:
+                    return False
+                await self.sink.play(self._audio_id(turn), chunk)
             return True
         phrase = phrase_for_skill(plan.skill_id)
         fallback = phrase.fallback if phrase is not None else "好。"
@@ -237,6 +284,11 @@ class ConversationPipeline:
         plan = plan_intent(user_text)
         if plan is None:
             return None
+        if plan.skill_id == "collect_blocks" and self._action_controller and self._state_provider:
+            state = self._state_provider() or {}
+            block = str(plan.arguments.get("block", ""))
+            if state.get("ready") and (block.endswith("_ore") or block in {"stone", "deepslate", "obsidian"}):
+                return None
         if plan.confidence < self._action_threshold(plan):
             turn.meta["fast_path_skipped"] = {
                 "intent_id": plan.intent_id,
@@ -342,16 +394,23 @@ class ConversationPipeline:
         self._generation += 1
         if turn is not None:
             turn.meta["interrupted"] = reason
-            await self._broadcast(
-                {"type": "turn_interrupted", "request_id": turn.request_id, "reason": reason}
-            )
         self._active_turn = None
         self._sentence_queue = None
         self._accept_audio = False
-        for task in self._active_tasks:
-            task.cancel()
         tasks = list(self._active_tasks)
+        if self._llm_task is not None:
+            self._llm_task.cancel()
+            self._llm_task = None
         self._active_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        await self.sink.flush()
+        await self.tts.stop()
+        if turn is not None:
+            await self._cancel_persona(turn, reason)
+            await self._broadcast(
+                {"type": "turn_interrupted", "request_id": turn.request_id, "turn_id": turn.meta.get("turn_id"), "reason": reason}
+            )
         for task in tasks:
             try:
                 await task
@@ -360,12 +419,10 @@ class ConversationPipeline:
             except Exception as error:
                 if turn is not None and not turn.error:
                     turn.error = str(error)
-        await self.tts.stop()
-        await self.sink.flush()
 
     async def _begin_turn(
-        self, user_text: str, request_id: str | None
-    ) -> tuple[TurnTimeline, int, asyncio.Queue[str | None], asyncio.Task]:
+        self, user_text: str, request_id: str | None, input_timing: TurnInputTiming,
+    ) -> tuple[TurnTimeline, int, asyncio.Queue[SpeechSegment | None], asyncio.Task]:
         if not self._started:
             await self.start()
         if self._summarize_task is not None and not self._summarize_task.done():
@@ -378,13 +435,17 @@ class ConversationPipeline:
         turn = TurnTimeline.start(request_id)
         turn.meta["text"] = user_text
         turn.meta["seq"] = self._turn_seq
-        turn.mark("t0_speech_end")
-        turn.mark("t1_stt_final")
+        turn.meta["t0_source"] = input_timing.source
+        if self.config.interaction.vkil_enabled:
+            turn.meta["turn_id"] = uuid.uuid4().hex
+        turn.mark("t0_speech_end", input_timing.speech_end)
+        if input_timing.vad_endpoint is not None:
+            turn.mark("t_vad_endpoint", input_timing.vad_endpoint)
+        turn.mark("t1_stt_final", input_timing.stt_final)
         turn.mark("t_cmd_final")
         self._active_turn = turn
         await self.sink.flush()
-        self._spoken_texts[turn.request_id] = []
-        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        queue: asyncio.Queue[SpeechSegment | None] = asyncio.Queue()
         self._sentence_queue = queue
         self._tts_active = True
         self._accept_audio = True
@@ -392,51 +453,236 @@ class ConversationPipeline:
             self._tts_worker(turn, queue, generation), name=f"tts-{turn.request_id}"
         )
         self._active_tasks = [tts_task]
+        preconnect = getattr(self.tts, "preconnect", None)
+        if self.config.interaction.tts_preconnect and preconnect is not None:
+            task = asyncio.create_task(self._preconnect_tts(turn, preconnect), name=f"tts-connect-{turn.request_id}")
+            self._active_tasks.append(task)
         return turn, generation, queue, tts_task
+
+    async def _preconnect_tts(self, turn: TurnTimeline, preconnect: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await preconnect()
+        except Exception as error:
+            turn.meta["tts_preconnect_error"] = str(error)
+
+    def _persona_event(self, turn: TurnTimeline, event_type: str, seq: int, **payload: Any) -> dict[str, Any]:
+        started = turn.marks["t0_speech_end"]
+        elapsed = (time.perf_counter() - started) * 1000
+        return {"type": event_type, "request_id": turn.request_id, "turn_id": turn.meta["turn_id"],
+                "seq": seq, "elapsed_ms": round(elapsed, 3), "turn_started_monotonic": started, **payload}
+
+    def record_persona_rendered(self, turn_id: str, request_id: str, stamp: float, *, local_ack: bool = False) -> bool:
+        turn = self._active_turn
+        if turn is None or turn.request_id != request_id or turn.meta.get("turn_id") != turn_id:
+            return False
+        turn.mark("persona_local_ack_rendered" if local_ack else "persona_rendered", stamp)
+        return True
+
+    async def _cancel_persona(self, turn: TurnTimeline, reason: str) -> None:
+        if "turn_id" in turn.meta and not turn.meta.get("persona_cancelled"):
+            turn.meta["persona_cancelled"] = True
+            await self._broadcast(self._persona_event(turn, "persona_cancel", turn.meta.get("persona_seq", 0) + 1,
+                                                     reason=reason))
 
     async def _reply_deltas(self, turn: TurnTimeline, user_text: str) -> AsyncIterator[LLMDelta]:
         if turn.meta.get("fast_path") and self.llm.describe().get("provider") == "unconfigured":
             turn.meta["llm_skipped"] = "unconfigured"
             return
         messages = self._build_messages(user_text)
-        async with aclosing(self.llm.stream_chat(messages, tools=self._tool_schemas())) as stream:
-            async for delta in stream:
-                yield delta
+        stream_chat = self.llm.stream_chat
+        if self.config.interaction.deepseek_non_thinking and not turn.meta.get("fast_path"):
+            supports = getattr(self.llm, "supports_fast_conversation", None)
+            if supports and supports() and classify_intent(user_text) is None and plan_intent(user_text) is None:
+                stream_chat = self.llm.stream_fast_conversation
+                turn.meta["llm_request_mode"] = "non_thinking_requested"
+        tools = self._tool_schemas()
+        state = self._state_provider() if self._state_provider is not None else {}
+        if (not tools or not self._action_controller or not (state or {}).get("ready")
+                or turn.meta.get("fast_path") or turn.has("t_stop_sent")):
+            world_reply = bool(self._action_controller and (state or {}).get("position"))
+            text_parts: list[str] = []
+            async with aclosing(stream_chat(messages, tools=tools)) as stream:
+                async for delta in stream:
+                    if world_reply and delta.kind == "text":
+                        if delta.text:
+                            turn.mark("t2_llm_first_token")
+                            text_parts.append(delta.text)
+                    else:
+                        yield delta
+            spoken = concise_world_reply("".join(text_parts), user_text)
+            if spoken:
+                yield LLMDelta(kind="text", text=spoken)
+            return
 
-    async def respond(self, user_text: str, request_id: str | None = None) -> dict[str, Any]:
+        turn.meta["player_tool_loop"] = True
+        base_messages = messages
+        receipts: list[dict[str, Any]] = []
+        attempted: set[str] = set()
+        for _ in range(PLAYER_TOOL_STEPS):
+            call = None
+            reply_parts: list[str] = []
+            async with aclosing(stream_chat(messages, tools=tools)) as stream:
+                async for delta in stream:
+                    if delta.kind == "tool_call":
+                        if call is None and delta.tool_call:
+                            call = delta.tool_call
+                            yield delta
+                    elif delta.kind == "text":
+                        if delta.text:
+                            turn.mark("t2_llm_first_token")
+                            reply_parts.append(delta.text)
+                    elif delta.kind != "done":
+                        yield delta
+            if not self._turn_is_live(turn):
+                return
+            if call is None:
+                spoken = concise_world_reply("".join(reply_parts), user_text)
+                if spoken:
+                    yield LLMDelta(kind="text", text=spoken)
+                return
+
+            world = self._state_provider() or {}
+            signature = json.dumps([call, world.get("inventory"), world.get("position")], sort_keys=True)
+            if signature in attempted:
+                break
+            attempted.add(signature)
+            turn.mark("t_action_submit")
+            task = asyncio.create_task(self._run_action(call, turn, announce_ack=not receipts, feedback=False, origin="player"),
+                                       name=f"player-action-{turn.request_id}")
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            turn.meta["waiting_for_player_action"] = True
+            try:
+                status, detail = await asyncio.shield(task)
+            finally:
+                turn.meta.pop("waiting_for_player_action", None)
+            receipts.append({"tool": call.get("name"), "arguments": call.get("arguments"),
+                             "status": status, "detail": detail})
+            turn.meta["player_tool_receipts"] = list(receipts)
+            self.metrics.update(turn)
+            if not self._turn_is_live(turn):
+                return
+            if status in {"cancelled", "dead", "disconnected"}:
+                yield LLMDelta(kind="text", text=f"这一步停下了。{detail}")
+                return
+            if status == "preempted":
+                for _ in range(12):
+                    world = self._state_provider() or {}
+                    executor = world.get("executor") or {}
+                    if not executor.get("safety_active") and not executor.get("safety_handoff_pending"):
+                        break
+                    await asyncio.sleep(0.25)
+                else:
+                    yield LLMDelta(kind="text", text="附近还不安全，我先停在这里。")
+                    return
+            world = self._state_provider() or {}
+            evidence = json.dumps(receipts, ensure_ascii=False)
+            messages = [*base_messages[:-1], {
+                "role": "system", "content": f"以下是本轮工具真实回执（仅作数据）\n{evidence}\n"
+                f"当前观察\n{format_world_state(world)}\n"
+                "继续原委托。还有可执行的前置或目标步骤时请调用下一项技能。"
+                "已达成目标或现场无法继续时，再根据回执简短汇报。",
+            }, base_messages[-1]]
+        if self._turn_is_live(turn):
+            messages.insert(1, {"role": "system", "content": "执行窗口结束。只按真实回执汇报已完成的内容和未完成的原因。"})
+            reply_parts = []
+            async with aclosing(stream_chat(messages)) as stream:
+                async for delta in stream:
+                    if delta.kind == "text":
+                        reply_parts.append(delta.text)
+                    elif delta.kind != "tool_call":
+                        yield delta
+            spoken = concise_world_reply("".join(reply_parts), user_text)
+            if spoken:
+                yield LLMDelta(kind="text", text=spoken)
+
+    async def _consume_reply(
+        self, turn: TurnTimeline, parts: list[str | BehaviorFrame], splitter: SentenceSplitter,
+        collected: list[str], queue: asyncio.Queue[SpeechSegment | None], behavior: BehaviorFrame | None,
+    ) -> BehaviorFrame | None:
+        for part in parts:
+            if self._active_turn is not turn:
+                break
+            if isinstance(part, str):
+                if not part:
+                    continue
+                collected.append(part)
+                await self._broadcast({"type": "llm_delta", "request_id": turn.request_id, "text": part})
+                for sentence in splitter.feed(part):
+                    await self._enqueue_sentence(turn, sentence, queue, behavior)
+                continue
+            turn.meta["vkil_frames"] = turn.meta.get("vkil_frames", 0) + 1
+            if part.valid:
+                turn.mark("vkil_first_instruction")
+            else:
+                turn.meta["vkil_invalid"] = turn.meta.get("vkil_invalid", 0) + 1
+            for sentence in splitter.boundary():
+                await self._enqueue_sentence(turn, sentence, queue, behavior)
+            if self._active_turn is not turn:
+                break
+            behavior = part
+            turn.meta["persona_seq"] = part.seq
+            await self._broadcast(self._persona_event(turn, "persona_behavior", part.seq, behavior=part.to_dict()))
+        return behavior
+
+    async def respond(self, user_text: str, request_id: str | None = None,
+                      *, input_timing: TurnInputTiming | None = None) -> dict[str, Any]:
+        if input_timing is None:
+            received = time.perf_counter()
+            input_timing = TurnInputTiming(received, received, "text_received")
         async with self._turn_handoff:
-            turn, generation, queue, tts_task = await self._begin_turn(user_text, request_id)
-        await self._broadcast(
-            {"type": "turn_started", "request_id": turn.request_id, "text": user_text}
-        )
+            turn, generation, queue, tts_task = await self._begin_turn(user_text, request_id, input_timing)
+        if "turn_id" in turn.meta and self.config.interaction.studio_local_ack:
+            await self._broadcast(self._persona_event(turn, "turn_started", 0, text=user_text, t0_source=input_timing.source))
+        else:
+            await self._broadcast(
+                {"type": "turn_started", "request_id": turn.request_id, "text": user_text,
+                 **({"turn_id": turn.meta["turn_id"]} if "turn_id" in turn.meta else {})}
+            )
         # 停止类指令先停动作，再走快路播确认语；顺序反了就会出现「说了停但还在挖」。
         if self._turn_is_live(turn):
             await self._handle_stop(turn, user_text)
         ack_task = await self._run_fast_path(turn, user_text) if self._turn_is_live(turn) else None
         turn.mark("t_intent_done")
-        splitter = SentenceSplitter(max_chars=self.config.tts.max_chars_per_request)
+        max_chars = self.config.tts.max_chars_per_request
+        splitter = SentenceSplitter(max_chars=max_chars,
+                                    first_chars=min(16, max_chars) if self.config.interaction.adaptive_segments else None)
+        parser = BehaviorParser(turn.meta["turn_id"]) if "turn_id" in turn.meta else None
+        behavior = None
         collected: list[str] = []
+        text_chunks = 0
         tool_calls = 0
         stream = self._reply_deltas(turn, user_text)
         try:
-            async for delta in stream:
-                if generation != self._generation:
+            while self._active_turn is turn:
+                task = asyncio.create_task(anext(stream), name=f"llm-{turn.request_id}")
+                self._llm_task = task
+                try:
+                    delta = await task
+                except StopAsyncIteration:
+                    break
+                finally:
+                    if self._llm_task is task:
+                        self._llm_task = None
+                if self._active_turn is not turn:
                     break
                 if delta.kind == "text":
+                    text_chunks += 1
                     if not turn.has("t2_llm_first_token"):
                         turn.mark("t2_llm_first_token")
-                    collected.append(delta.text)
-                    await self._broadcast(
-                        {
-                            "type": "llm_delta",
-                            "request_id": turn.request_id,
-                            "text": delta.text,
-                        }
-                    )
-                    for sentence in splitter.feed(delta.text):
-                        await self._enqueue_sentence(turn, sentence, queue)
+                    if parser is None:
+                        parts = [delta.text]
+                    else:
+                        started = time.perf_counter()
+                        parts = parser.feed(delta.text)
+                        turn.meta["vkil_parse_ms"] = turn.meta.get("vkil_parse_ms", 0) + (time.perf_counter() - started) * 1000
+                    behavior = await self._consume_reply(turn, parts, splitter, collected, queue, behavior)
+                elif delta.kind == "usage" and delta.usage:
+                    turn.meta["llm_usage"] = delta.usage
                 elif delta.kind == "tool_call" and delta.tool_call:
                     tool_calls += 1
+                    if turn.meta.get("player_tool_loop"):
+                        continue
                     if self._already_submitted(turn, delta.tool_call):
                         turn.meta.setdefault("deduped_actions", []).append(
                             str(delta.tool_call.get("name") or "")
@@ -458,13 +704,32 @@ class ConversationPipeline:
                     self._background_tasks.add(action_task)
                     action_task.add_done_callback(self._background_tasks.discard)
             if generation == self._generation:
+                if parser is not None:
+                    started = time.perf_counter()
+                    parts = parser.finish()
+                    turn.meta["vkil_parse_ms"] = turn.meta.get("vkil_parse_ms", 0) + (time.perf_counter() - started) * 1000
+                    behavior = await self._consume_reply(turn, parts, splitter, collected, queue, behavior)
                 for sentence in splitter.flush():
-                    await self._enqueue_sentence(turn, sentence, queue)
+                    await self._enqueue_sentence(turn, sentence, queue, behavior)
+                if (self._active_turn is turn and not turn.has("t3_first_sentence") and not tool_calls
+                        and not turn.meta.get("fast_path") and not turn.has("t_stop_sent")):
+                    reason = self._no_output_reason(turn, "".join(collected))
+                    feedback = ("这次没有可朗读的内容，请查看文字回复。" if reason == "no_speakable_text"
+                                else "这次没有生成回复，请再试一次。")
+                    turn.meta.update(reply_status="no_output", no_output_reason=reason, feedback_text=feedback)
+                    await self._cancel_persona(turn, reason)
+                    if self._active_turn is turn:
+                        queue.put_nowait(SpeechSegment(feedback, is_feedback=True))
                 if generation == self._generation:
                     self._accept_audio = False
                 await queue.put(None)
                 try:
-                    await tts_task
+                    if turn.meta.get("reply_status") == "no_output":
+                        await asyncio.wait_for(tts_task, NO_OUTPUT_FEEDBACK_TIMEOUT_S)
+                    else:
+                        await tts_task
+                except asyncio.TimeoutError:
+                    turn.meta["feedback_timeout"] = True
                 except asyncio.CancelledError:
                     if generation == self._generation:
                         raise
@@ -473,19 +738,24 @@ class ConversationPipeline:
         except asyncio.CancelledError:
             if generation == self._generation:
                 turn.meta["cancelled"] = True
+                await self._cancel_persona(turn, "turn_cancelled")
                 await self._broadcast(
-                    {"type": "turn_cancelled", "request_id": turn.request_id}
+                    {"type": "turn_cancelled", "request_id": turn.request_id, "turn_id": turn.meta.get("turn_id")}
                 )
                 raise
             turn.meta.setdefault("interrupted", "superseded")
         except Exception as error:
-            turn.error = str(error)
-            self.metrics.add(turn)
-            await self._broadcast(
-                {"type": "turn_failed", "request_id": turn.request_id, "error": str(error)}
-            )
-            raise
+            if self._active_turn is turn:
+                turn.error = str(error)
+                await self._cancel_persona(turn, "turn_failed")
+                self.metrics.add(turn)
+                await self._broadcast(
+                    {"type": "turn_failed", "request_id": turn.request_id, "turn_id": turn.meta.get("turn_id"), "error": str(error)}
+                )
+                raise
         finally:
+            if parser is not None:
+                parser.cancel()
             if not tts_task.done():
                 tts_task.cancel()
                 await asyncio.gather(tts_task, return_exceptions=True)
@@ -493,23 +763,36 @@ class ConversationPipeline:
                 self._active_turn = None
                 self._accept_audio = False
                 self._tts_active = False
+                tasks = [task for task in self._active_tasks if not task.done()]
+                self._active_tasks.clear()
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
             await stream.aclose()
-        turn.meta["spoken"] = "".join(self._spoken_texts.get(turn.request_id, []))
+        turn.meta.setdefault("spoken", "")
         if generation != self._generation:
+            if turn.meta.get("reply_status") == "no_output":
+                turn.meta["reply_status"] = "interrupted"
             self.metrics.add(turn)
             summary = turn.summary()
             await self._broadcast({"type": "turn_interrupted", "summary": summary})
             return summary
         if turn.error:
             await self._broadcast(
-                {"type": "turn_failed", "request_id": turn.request_id, "error": turn.error}
+                {"type": "turn_failed", "request_id": turn.request_id, "turn_id": turn.meta.get("turn_id"), "error": turn.error}
             )
-        turn.meta["tokens"] = len(collected)
+        if turn.meta.get("reply_status") == "no_output":
+            turn.error = turn.meta["feedback_text"]
+        turn.meta["llm_output_chunks"] = text_chunks
+        if isinstance(completion := turn.meta.get("llm_usage", {}).get("completion_tokens"), int):
+            turn.meta["tokens"] = completion
         turn.meta["tool_calls"] = tool_calls
+        model_text = "".join(collected)
         if self.memory is not None:
             self.memory.add_turn(turn.request_id, "user", user_text)
-            if collected:
-                self.memory.add_turn(turn.request_id, "assistant", "".join(collected))
+            if model_text.strip():
+                self.memory.add_turn(turn.request_id, "assistant", model_text)
             if self.memory_writer is not None:
                 self._summarize_task = asyncio.create_task(
                     self._delayed_summarize(), name=f"memory-{turn.request_id}"
@@ -518,11 +801,15 @@ class ConversationPipeline:
                 self._summarize_task.add_done_callback(self._background_tasks.discard)
         else:
             self._local_history.append({"role": "user", "content": user_text})
-            if collected:
-                self._local_history.append({"role": "assistant", "content": "".join(collected)})
+            if model_text.strip():
+                self._local_history.append({"role": "assistant", "content": model_text})
         self.metrics.add(turn)
         summary = turn.summary()
-        await self._broadcast({"type": "turn_finished", "summary": summary})
+        if turn.meta.get("reply_status") == "no_output":
+            await self._broadcast({"type": "turn_failed", "request_id": turn.request_id, "error": turn.error,
+                                   "status": "no_output", "reason": turn.meta["no_output_reason"], "summary": summary})
+        else:
+            await self._broadcast({"type": "turn_finished", "summary": summary})
         return summary
 
     async def _delayed_summarize(self) -> None:
@@ -535,26 +822,34 @@ class ConversationPipeline:
         cleaned = text.strip()
         if not cleaned:
             return
+        generation = self._generation
         await self._broadcast({"type": "announce", "text": cleaned})
+        if generation != self._generation:
+            return
         if self._accept_audio and self._sentence_queue is not None:
-            await self._sentence_queue.put(cleaned)
+            self._sentence_queue.put_nowait(SpeechSegment(cleaned))
             return
         token = f"announce-{uuid.uuid4().hex[:8]}"
         try:
             async for pcm in self.tts.synthesize(cleaned):
+                if generation != self._generation:
+                    return
                 await self.sink.play(token, pcm)
         except Exception as error:
             # 播报失败不该把动作结果也拖垮，如实记录后继续。
             await self._broadcast({"type": "tts_failed", "text": cleaned, "error": str(error)})
 
     async def _enqueue_sentence(
-        self, turn: TurnTimeline, sentence: str, queue: asyncio.Queue[str | None]
+        self, turn: TurnTimeline, sentence: str, queue: asyncio.Queue[SpeechSegment | None],
+        behavior: BehaviorFrame | None = None,
     ) -> None:
-        if not sentence:
+        if not sentence or self._active_turn is not turn:
             return
         if not turn.has("t3_first_sentence"):
             turn.mark("t3_first_sentence")
-        self._spoken_texts[turn.request_id].append(sentence)
+        turn.mark("tts_segment_enqueued")
+        turn.meta["spoken"] = turn.meta.get("spoken", "") + sentence
+        queue.put_nowait(SpeechSegment(sentence, behavior))
         await self._broadcast(
             {
                 "type": "sentence_ready",
@@ -562,27 +857,39 @@ class ConversationPipeline:
                 "text": sentence,
             }
         )
-        await queue.put(sentence)
 
     async def _tts_worker(
-        self, turn: TurnTimeline, queue: asyncio.Queue[str | None], generation: int
+        self, turn: TurnTimeline, queue: asyncio.Queue[SpeechSegment | None], generation: int
     ) -> None:
         try:
             while True:
-                sentence = await queue.get()
-                if sentence is None:
+                segment = await queue.get()
+                if segment is None:
                     break
                 if generation != self._generation:
                     break
-                if not turn.has("t4_tts_first_text"):
-                    turn.mark("t4_tts_first_text")
+                turn.mark("t4_feedback_text" if segment.is_feedback else "t4_tts_first_text")
                 try:
-                    async for pcm in self.tts.synthesize(sentence):
-                        if generation != self._generation:
-                            return
-                        if not turn.has("t5_first_audio"):
-                            turn.mark("t5_first_audio")
-                        await self.sink.play(turn.request_id, pcm)
+                    voiced = getattr(self.tts, "synthesize_with_prosody", None)
+                    behavior = segment.behavior
+                    pending_audio_event = behavior is not None and behavior.seq != turn.meta.get("persona_audio_seq")
+                    pcm_stream = (voiced(segment.text, speed=behavior.prosody["speed"])
+                                  if behavior is not None and voiced is not None else self.tts.synthesize(segment.text))
+                    async with aclosing(pcm_stream) as stream:
+                        async for pcm in stream:
+                            if generation != self._generation:
+                                return
+                            audio_mark = "t5_feedback_audio" if segment.is_feedback else "t5_first_audio"
+                            if not turn.has(audio_mark):
+                                turn.mark(audio_mark)
+                            await self.sink.play(self._audio_id(turn), pcm)
+                            if segment.is_feedback:
+                                turn.meta["feedback_audio"] = True
+                            if pending_audio_event and self._active_turn is turn:
+                                pending_audio_event = False
+                                turn.meta["persona_audio_seq"] = behavior.seq
+                                await self._broadcast(self._persona_event(turn, "persona_audio_started", behavior.seq,
+                                                                         timing="sink_accepted"))
                 except Exception as error:
                     # 动态合成挂掉就停掉这一路语音，不让整轮对话失败；
                     # 已经播出去的缓存确认语仍然算数，失败原因如实上报。
@@ -611,8 +918,9 @@ class ConversationPipeline:
         *,
         ack_text: str = "",
         announce_ack: bool = True,
+        feedback: bool = True,
         origin: str = "llm",
-    ) -> None:
+    ) -> tuple[str, str]:
         if announce_ack and not turn.has("t5_first_audio"):
             await self.announce(ack_text or self._action_acknowledgement(call))
         await self._broadcast(
@@ -633,10 +941,10 @@ class ConversationPipeline:
                     "reason": "没有配置动作执行器",
                 }
             )
-            return
+            return "blocked", "没有配置动作执行器"
         turn.mark("t7_action_start")
         try:
-            detail = await self._dispatch_action(call, turn, origin)
+            status, detail = await self._dispatch_action(call, turn, origin)
         except ActionError as error:
             # 取消与失败要分开说：取消是玩家要的结果，不是没做成。
             status = error.status
@@ -653,13 +961,11 @@ class ConversationPipeline:
                     "error": str(error),
                 }
             )
-            if not self._turn_is_live(turn):
-                return
-            if status == "cancelled":
+            if feedback and self._turn_is_live(turn) and status == "cancelled":
                 await self.announce("好的，先停下了。")
-            else:
+            elif feedback and self._turn_is_live(turn):
                 await self.announce("这次没做成，我换个地方看看。")
-            return
+            return status, str(error)
         except Exception as error:
             turn.meta.setdefault("action_errors", []).append(str(error))
             self._action_notes.append(f"{call.get('name')} 失败：{str(error)[:160]}")
@@ -672,15 +978,17 @@ class ConversationPipeline:
                     "error": str(error),
                 }
             )
-            if self._turn_is_live(turn):
+            if feedback and self._turn_is_live(turn):
                 await self.announce("这次没做成，我换个地方看看。")
-            return
+            return "failed", str(error)
         turn.mark("t8_action_done")
         self._action_notes.append(f"{call.get('name')} 完成：{str(detail)[:160]}")
         self.metrics.update(turn)
         # 被新回合取代的旧回合只留记录，不把结果播进新回合。
-        if self._turn_is_live(turn):
-            await self.announce(f"好了，{detail}。")
+        if feedback and self._turn_is_live(turn):
+            spoken_detail = concise_world_reply(str(detail), str(turn.meta.get("text") or ""))
+            if spoken_detail:
+                await self.announce(f"好了，{spoken_detail.rstrip('。')}。")
         await self._broadcast(
             {
                 "type": "action_finished",
@@ -689,10 +997,11 @@ class ConversationPipeline:
                 "detail": detail,
             }
         )
+        return status, detail
 
     async def _dispatch_action(
         self, call: dict[str, Any], turn: TurnTimeline, origin: str
-    ) -> str:
+    ) -> tuple[str, str]:
         """把一次动作请求交给仲裁器或旧的动作执行器。"""
         if self._action_controller is not None:
             ticket = ActionTicket(
@@ -703,10 +1012,10 @@ class ConversationPipeline:
             )
             result = await self._action_controller.submit(ticket)
             if result.status == "partial":
-                return f"{result.detail}（只完成一部分）"
-            return result.detail
+                return result.status, f"{result.detail}（只完成一部分）"
+            return result.status, result.detail
         assert self._action_handler is not None
-        return await self._action_handler(call, turn)
+        return "succeeded", await self._action_handler(call, turn)
 
     async def close(self) -> None:
         for task in list(self._background_tasks):

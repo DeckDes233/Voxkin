@@ -7,7 +7,7 @@ from typing import Any
 from voxkin.agent.skills import block_aliases
 from voxkin.voice.phrase_catalog import phrase_for_intent, phrase_for_skill
 
-STOP = re.compile(r"(别跟|不要跟|不用跟|别再跟|停下|站住|停住|别动|取消当前|停止当前)")
+STOP = re.compile(r"(别跟|不要跟|不用跟|别再跟|停止跟随|停下|站住|停住|别动|取消当前|停止当前)")
 # 「别挖了」这类否定式采集也是停止；不加进来会被采集规则误判成动作。
 STOP_COLLECT = re.compile(r"(别|不要|不用|停止|取消)(再)?(挖|采|收集|摘|砍)")
 FOLLOW = re.compile(r"(跟着我|跟上|跟我来|别掉队|离我近点|随我来)")

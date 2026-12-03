@@ -21,9 +21,15 @@ def goal_state_blocks_automatic_transition(status: Any) -> bool:
 class GoalBudget:
     max_actions: int = 120
     max_elapsed_s: float = 7200.0
-    max_attempts_per_method: int = 3
+    max_attempts_per_method: int = 9
     max_transport_recoveries: int = 8
     mode: str = "acceptance"
+    policy_version: int = 1
+    batch_actions: int = 8
+    hard_actions: int = 384
+    hard_elapsed_s: float = 21600.0
+    max_local_recoveries: int = 4
+    max_escalations: int = 2
 
 
 @dataclass(frozen=True)
@@ -91,7 +97,6 @@ GOALS: dict[str, GoalSpec] = {
         budget=GoalBudget(
             max_actions=48 if stage == "S2" else 120,
             max_elapsed_s=1800.0 if stage == "S2" else 14400.0,
-            max_attempts_per_method=3,
         ),
     )
     for stage, rule in _STAGE_ACCEPTANCE.items()
@@ -105,7 +110,8 @@ def goal_for_stage(stage: str, *, budget_mode: str = "acceptance") -> GoalSpec |
     if goal is None or budget_mode == "acceptance":
         return goal
     # 日常运行按连续无进展的动作数和时间计量；正式阶段仍使用原来的总量。
-    return replace(goal, budget=replace(goal.budget, mode=budget_mode, max_actions=24, max_elapsed_s=1800.0))
+    return replace(goal, budget=replace(goal.budget, mode=budget_mode, policy_version=2,
+                                        max_actions=24, max_elapsed_s=1800.0))
 
 
 def method_for_goal(goal: GoalSpec) -> MethodSpec:

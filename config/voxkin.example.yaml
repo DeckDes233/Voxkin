@@ -7,11 +7,19 @@ llm:
   max_tokens: 800
   timeout_s: 60
   stream: true
+  reuse_connections: false
 
 brain:
   enabled: true
   timeout_s: 4
   result_ttl_s: 60
+  interrupts_enabled: true
+  fast_json: true
+  max_calls_per_task: 24
+  interrupt_cooldown_s: 30
+  max_calls_per_fault: 2
+  max_reported_tokens: null
+  max_reported_cost_usd: null
 
 tts:
   engine: "gpt_sovits"
@@ -93,3 +101,10 @@ fast_path:
   enabled: true
   min_confidence: 0.75
   action_min_confidence: 0.9
+
+interaction:
+  vkil_enabled: false
+  studio_local_ack: false
+  adaptive_segments: false
+  tts_preconnect: false
+  deepseek_non_thinking: false

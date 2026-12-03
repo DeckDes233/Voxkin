@@ -4,6 +4,8 @@
 
 ## 注册与事实来源
 
+在仓库根运行 `node bridge/minecraft_bridge.js --check-modules` 可以加载正式入口及全部动态技能。静态导入不匹配、模块加载失败或技能重名都会使检查返回非零状态。检查期间无需开启 Minecraft 或 Studio。
+
 - [`registry.js`](registry.js) 在启动时扫描本目录的 `.js` 文件，跳过 `registry.js`、`manifest.js`、`labels.js`，合并导出的 `skills` 映射；它不提供运行时热重载。
 - [`manifest.js`](manifest.js) 保存技能 ID、参数、分类、超时、取消能力和验收描述；[`manifest.json`](manifest.json) 是供 Core 读取的导出文件。
 - [`minecraft_bridge.js`](../minecraft_bridge.js) 的 `buildSkillContext` 提供实际执行上下文，内建动作由其分支处理，模块动作走注册表。

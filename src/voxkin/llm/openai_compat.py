@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
 from typing import Any, AsyncIterator, Sequence
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -27,7 +29,7 @@ class OpenAICompatLLM:
         if self._session is None or self._session.closed:
             timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=self.config.timeout_s)
             self._session = aiohttp.ClientSession(
-                timeout=timeout, connector=aiohttp.TCPConnector(force_close=True)
+                timeout=timeout, connector=aiohttp.TCPConnector(force_close=not self.config.reuse_connections)
             )
         return self._session
 
@@ -40,14 +42,45 @@ class OpenAICompatLLM:
             "api_key_configured": bool(self._api_key),
         }
 
+    def _usage_delta(self, usage: dict[str, Any]) -> LLMDelta:
+        endpoint = urlsplit(self.config.base_url)
+        billing = usage.get("opencode")
+        cost = usage.get("cost")
+        # OpenCode 的 cost 单位为美元，套餐内实扣为零。保留估价与额度的原始字段。
+        if ("cost_usd" not in usage and endpoint.scheme == "https" and endpoint.hostname == "opencode.ai"
+                and endpoint.path.rstrip("/") in {"/inference/openai/v1", "/inference/go/openai/v1"}
+                and isinstance(billing, dict) and billing.get("estimated") is not True
+                and type(cost) in (int, float) and 0 <= cost <= sys.float_info.max):
+            usage = {**usage, "cost_usd": cost}
+        return LLMDelta(kind="usage", usage=usage)
+
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
             await self._session.close()
+
+    def stream_decision(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[LLMDelta]:
+        return self.stream_chat(messages, decision=True)
+
+    def supports_fast_conversation(self) -> bool:
+        endpoint = urlsplit(self.config.base_url)
+        model = self.config.model.lower()
+        if endpoint.scheme != "https":
+            return False
+        if endpoint.hostname == "api.deepseek.com":
+            return model in {"deepseek-flash", "deepseek-v4-flash"}
+        return (endpoint.hostname == "opencode.ai" and endpoint.path.rstrip("/") == "/inference/go/openai/v1"
+                and model == "deepseek-v4.1-flash")
+
+    def stream_fast_conversation(
+        self, messages: Sequence[dict[str, str]], tools: Sequence[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[LLMDelta]:
+        return self.stream_chat(messages, tools, fast_conversation=True)
 
     async def stream_chat(
         self,
         messages: Sequence[dict[str, str]],
         tools: Sequence[dict[str, Any]] | None = None,
+        *, decision: bool = False, fast_conversation: bool = False,
     ) -> AsyncIterator[LLMDelta]:
         payload = {
             "model": self.config.model,
@@ -59,6 +92,16 @@ class OpenAICompatLLM:
         if tools:
             payload["tools"] = list(tools)
             payload["tool_choice"] = "auto"
+        fast_choice = decision and (self.config.model.lower().startswith("deepseek-v4")
+                                    or self.config.model.lower() == "deepseek-flash")
+        fast_dialogue = not decision and fast_conversation and self.supports_fast_conversation()
+        if fast_choice or fast_dialogue:
+            payload["thinking"] = {"type": "disabled"}
+        if fast_choice:
+            # 这类模型默认先消耗长推理 token；候选 ID 用厂商支持的非思考 JSON 模式。
+            payload.update(response_format={"type": "json_object"}, max_tokens=min(96, self.config.max_tokens))
+        if self.config.stream and (self.config.include_stream_usage or fast_choice or fast_dialogue):
+            payload["stream_options"] = {"include_usage": True}
         url = self.config.base_url.rstrip("/") + "/chat/completions"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -72,6 +115,8 @@ class OpenAICompatLLM:
                 raise LLMError(f"LLM 请求失败 status={response.status} body={body[:500]}")
             if not self.config.stream:
                 data = await response.json()
+                if isinstance(data.get("usage"), dict):
+                    yield self._usage_delta(data["usage"])
                 text = data["choices"][0]["message"].get("content") or ""
                 if text:
                     yield LLMDelta(kind="text", text=text)
@@ -90,6 +135,8 @@ class OpenAICompatLLM:
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
+            if isinstance(chunk.get("usage"), dict):
+                yield self._usage_delta(chunk["usage"])
             choices = chunk.get("choices") or []
             if not choices:
                 continue

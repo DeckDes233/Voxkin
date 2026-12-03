@@ -10,14 +10,53 @@
 // 本模块直接用 ctx.bot 的窗口模型读格子，并自己实现「拿起—逐个放入—放回」的精确搬运，
 // 免得 shift 快速移动把整叠都搬走，导致存取数量对不上。
 
-import { followNetherPath, reachableNetherGround } from '../dry_footing.js';
+import { followDryGround, followNetherPath, reachableDryGround, reachableNetherGround } from '../dry_footing.js';
+
+const MIXED_RUBBLE = ['granite', 'diorite', 'andesite', 'basalt', 'blackstone', 'netherrack', 'dirt'];
+const BUILDING_BLOCKS = ['cobblestone', 'cobbled_deepslate', ...MIXED_RUBBLE];
+
+function noDiscardExit() {
+  const error = new Error('附近没有已观察的干燥路线离开掉落物');
+  error.data = {reason: 'discard_route_unavailable'};
+  return error;
+}
 
 export const skills = {
   discard_rubble: {
-    description: '背包拥挤时丢出多余的普通采矿石料，至少保留两组该材料。',
-    parameters: [{name: 'item', type: 'string', required: true, description: '背包中的普通采矿石料。'}],
-    handler: async ({item}, ctx) => {
+    description: '背包拥挤时清理多余的普通采矿石料，保留建造储备。',
+    parameters: [{name: 'item', type: 'string', required: true, description: '背包中的普通采矿石料。'},
+      {name: 'mixed_reserve', type: 'boolean', required: false, default: false, description: '在安全干地腾空格，保留至少一组其他建造方块。'}],
+    handler: async ({item, mixed_reserve: mixedReserve}, ctx) => {
       const {bot} = ctx;
+      if (mixedReserve) {
+        const check = () => {
+          if (ctx.interrupted || bot.health < 14 || ctx.nearbyHostiles(10).length) throw new Error('清理材料前须确认附近安全');
+        };
+        const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+        const nether = dimension === 'the_nether';
+        if ((!nether && dimension !== 'overworld') || !MIXED_RUBBLE.includes(item) ||
+            BUILDING_BLOCKS.filter(name => name !== item).reduce((n, name) => n + countItem(ctx, name), 0) < 64) {
+          throw new Error('需要在主世界或下界，并留足至少一组其他建造方块');
+        }
+        check();
+        if (bot.currentWindow || bot.inventory.selectedItem) throw new Error('容器仍打开，暂不清理材料');
+        const startSlots = bot.inventory.emptySlotCount();
+        const stack = bot.inventory.items().find(entry => entry.name === item);
+        if (!stack) throw new Error('背包里已无指定材料');
+        const route = nether ? await reachableNetherGround(ctx, 160, 7) : await reachableDryGround(ctx, 160, 7, false, true);
+        const exit = route.points.find(p => Math.hypot(p.x - route.here.x, p.z - route.here.z) >= 4);
+        if (!exit) throw noDiscardExit();
+        const feet = bot.entity.position;
+        await bot.lookAt(feet.offset(route.here.x - exit.x, bot.entity.eyeHeight ?? 1.62, route.here.z - exit.z), true);
+        check();
+        await bot.tossStack(stack);
+        if (nether) await followNetherPath(ctx, route.parents, exit);
+        else await followDryGround(ctx, route.parents, exit, check);
+        await ctx.syncInventory();
+        const free = bot.inventory.emptySlotCount();
+        return {status: free > startSlots ? 'succeeded' : 'partial', detail: `清理后背包空格 ${free}`,
+          data: {inventory_free_slots: free}};
+      }
       if (!['cobblestone', 'cobbled_deepslate', 'basalt', 'blackstone', 'netherrack'].includes(item)) {
         throw new Error('只允许清理普通采矿石料');
       }
@@ -25,7 +64,7 @@ export const skills = {
       if (String(bot.game?.dimension).endsWith('the_nether')) {
         route = await reachableNetherGround(ctx, 100, 6);
         exit = route.points.find(p => Math.hypot(p.x - route.here.x, p.z - route.here.z) >= 4);
-        if (!exit) throw new Error('附近没有已观察的干燥路线离开掉落物');
+        if (!exit) throw noDiscardExit();
         await bot.look(Math.atan2(exit.x - route.here.x, exit.z - route.here.z), 0, true);
       }
       const before = countItem(ctx, item);

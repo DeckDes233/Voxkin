@@ -133,6 +133,57 @@ test('smelt_batch pins sufficient non-oak fuel through every furnace round', asy
   assert.equal(inventory.coal, 1);
 });
 
+test('stationary smelt_batch uses one local furnace and recovers it only after all output is observed', async () => {
+  const inventory = { raw_iron: 3, coal: 3, iron_ingot: 0 };
+  const station = {name: 'furnace'};
+  const calls = [];
+  const guard = () => calls.push('check');
+  const result = await skills.smelt_batch.handler({item: 'raw_iron', count: 3, fuel: 'coal', stationary: true}, {
+    countItem: name => inventory[name] || 0,
+    stationaryGuard: () => guard,
+    async openStationSite(name, check) {
+      assert.equal(name, 'furnace');
+      assert.equal(check, guard);
+      calls.push('place');
+      return {station, placed: true};
+    },
+    nearbyBlock() { assert.fail('就地生产不得找远处熔炉'); },
+    placeInventoryBlock() { assert.fail('就地生产不得走到另一个放置点'); },
+    async smeltItem(args, chosen, check) {
+      assert.deepEqual(args, {item: 'raw_iron', count: 3, fuel: 'coal'});
+      assert.equal(chosen, station);
+      assert.equal(check, guard);
+      calls.push('smelt');
+      inventory.raw_iron -= 3;
+      inventory.coal -= 1;
+    },
+    async syncInventory() {
+      calls.push('inventory');
+      inventory.iron_ingot += 3;
+    },
+    async recoverLocalStation(chosen, check) {
+      assert.equal(chosen, station);
+      assert.equal(check, guard);
+      calls.push('recover');
+    },
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(calls, ['place', 'check', 'smelt', 'inventory', 'recover']);
+  assert.deepEqual(inventory, {raw_iron: 0, coal: 2, iron_ingot: 3});
+});
+
+test('interrupted stationary smelt leaves the newly placed furnace intact', async () => {
+  const inventory = { raw_iron: 3, coal: 3, iron_ingot: 0 };
+  const station = {name: 'furnace'};
+  await assert.rejects(skills.smelt_batch.handler({item: 'raw_iron', count: 3, fuel: 'coal', stationary: true}, {
+    countItem: name => inventory[name] || 0,
+    stationaryGuard: () => () => {},
+    openStationSite: async () => ({station, placed: true}),
+    smeltItem: async () => { throw new Error('安全反射接管'); },
+    async recoverLocalStation() { assert.fail('炉内还有材料时不得挖掉熔炉'); },
+  }), /安全反射接管/);
+});
+
 test('prepare_bow_arrows uses available non-oak wood and verifies actual inventory', async () => {
   const ctx = makeBowContext({
     inventory: { spruce_log: 4, string: 3, feather: 16, flint: 16 },

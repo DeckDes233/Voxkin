@@ -79,6 +79,12 @@
 
 这项结果仅证明隔离环境能从本机导出的 GGUF/ONNX 组件生成 WAV。测试使用 CPython 3.14.0rc2，而 Core 当前运行依赖 Python 3.10；应使用独立 worker/subprocess 评估，不能直接把这套依赖装进项目环境。上游 `clone()` 同步生成完整结果后才返回，虽内部按 12 个 codec code 分块调用 decoder，但不提供增量文本输入接口；当前没有可证明的协作式取消。若接入，需要明确实现 PCM 队列/AudioSink 桥接、worker 生命周期及可靠取消，并验证参考音色质量；本次未做主观音质评分、扬声器播放或正式适配器集成。
 
+### 1.7 Qwen3-TTS 自然语言语气指令（2026-12-03）
+
+1.7B CustomVoice 支持选定同一预置音色后用 `instruct` 调整说话方式。1.7B VoiceDesign 可按描述生成音色。先前本机测试的 1.7B Base 用于参考音频克隆，官方也未给 0.6B CustomVoice 标注指令控制能力。这次选择 1.7B CustomVoice，能用同一 Vivian 音色对照两种语气。[Qwen3-TTS 官方版本表](https://github.com/QwenLM/Qwen3-TTS#released-models-description-and-download)
+
+官方托管演示实际返回平静和兴奋两条中文 PCM。样音时长分别是 4.00 秒和 2.40 秒。现有本机推理证据来自 1.7B Base，CustomVoice 的本机首音、取消和显存开销需单独测量。[样音基准](BENCHMARK_RESULTS.md#qwen3-tts-语气指令样音2026-12-03)
+
 ## 2. 语音识别
 
 | 项目 | 事实 | 来源 |

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from voxkin.config import BrainConfig
 from voxkin.llm.base import LLMAdapter
@@ -29,6 +30,9 @@ class _Decision:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     choice: str | None = None
     usable_until: float = 0.0
+    usage: dict = field(default_factory=dict)
+    outcome: str = ""
+    admitted: bool = False
 
 
 def _distinct_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -41,16 +45,21 @@ def _distinct_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 class DecisionBrain:
     def __init__(self, llm: LLMAdapter, config: BrainConfig) -> None:
         self._llm = llm
-        self._config = config
+        self.config = config
         self._decision: _Decision | None = None
         self._task: asyncio.Task[str | None] | None = None
         self._running: _Decision | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._counts: Counter[str] = Counter()
         self._closed = False
+        self._admit: Callable[[str, str], str] | None = None
+        self._finish: Callable[[str, str, dict], None] | None = None
+
+    def bind_accounting(self, admit: Callable[[str, str], str], finish: Callable[[str, str, dict], None]) -> None:
+        self._admit, self._finish = admit, finish
 
     def select(self, key: str, candidates: Mapping[str, str], facts: Mapping[str, Any]) -> str | None:
-        if self._closed or not self._config.enabled or not key or len(candidates) < 2:
+        if self._closed or not self.config.enabled or not key or len(candidates) < 2:
             self.cancel()
             return None
         loop = asyncio.get_running_loop()
@@ -68,7 +77,7 @@ class DecisionBrain:
         except (TypeError, ValueError, RecursionError):
             self._counts["invalid_context"] += 1
             return None
-        current = _Decision(key, offered, decision_id, prompt, loop.time() + self._config.timeout_s)
+        current = _Decision(key, offered, decision_id, prompt, loop.time() + self.config.timeout_s)
         self._decision = current
         self._timer = loop.call_at(current.deadline, self._timeout, current)
         if self._task is None:
@@ -91,17 +100,32 @@ class DecisionBrain:
             return current.choice
         return None
 
+    def pending_for(self, key: str) -> bool:
+        current = self._decision
+        return current is not None and current.key == key and not current.ready.is_set()
+
     def _start(self, decision: _Decision) -> None:
         self._running = decision
-        self._counts["requested"] += 1
         self._task = asyncio.create_task(self._choose(decision))
         self._task.add_done_callback(self._finished)
 
     async def _choose(self, decision: _Decision) -> str | None:
+        if self._decision is not decision or asyncio.get_running_loop().time() >= decision.deadline:
+            decision.outcome = "timed_out" if self._decision is decision else "cancelled"
+            return None
+        try:
+            admission = self._admit(decision.decision_id, decision.key) if self._admit else "admitted"
+        except sqlite3.Error:
+            admission = "accounting_unavailable"
+        if admission != "admitted":
+            decision.outcome = admission
+            return None
+        decision.admitted = True
+        self._counts["requested"] += 1
         chunks: list[str] = []
         size = 0
-        stream = self._llm.stream_chat([{"role": "system", "content": _PROMPT},
-                                        {"role": "user", "content": decision.prompt}])
+        request = getattr(self._llm, "stream_decision", self._llm.stream_chat) if self.config.fast_json else self._llm.stream_chat
+        stream = request([{"role": "system", "content": _PROMPT}, {"role": "user", "content": decision.prompt}])
         try:
             async for delta in stream:
                 if delta.kind == "text":
@@ -111,6 +135,8 @@ class DecisionBrain:
                     chunks.append(delta.text)
                 elif delta.kind == "tool_call":
                     return None
+                elif delta.kind == "usage" and isinstance(delta.usage, dict):
+                    decision.usage = delta.usage
         finally:
             close = getattr(stream, "aclose", None)
             if close is not None:
@@ -140,6 +166,13 @@ class DecisionBrain:
             # 提供商可能把认证或请求内容放入异常。对外只记录结果类别。
             outcome = "errors"
         current = self._decision
+        if finished:
+            outcome = finished.outcome or outcome
+            if finished.admitted and self._finish:
+                try:
+                    self._finish(finished.decision_id, outcome, finished.usage)
+                except sqlite3.Error:
+                    choice, outcome = None, "accounting_unavailable"
         if current is None or current.ready.is_set():
             return
         if asyncio.get_running_loop().time() >= current.deadline:
@@ -152,13 +185,14 @@ class DecisionBrain:
                 self._timer.cancel()
                 self._timer = None
             current.choice = choice
-            current.usable_until = asyncio.get_running_loop().time() + self._config.result_ttl_s
+            current.usable_until = asyncio.get_running_loop().time() + self.config.result_ttl_s
             self._counts[outcome] += 1
             current.ready.set()
 
     def _timeout(self, decision: _Decision) -> None:
         if self._decision is decision and not decision.ready.is_set():
             self._counts["timed_out"] += 1
+            decision.outcome = "timed_out"
             decision.ready.set()
             if self._running is decision and self._task:
                 self._task.cancel()
@@ -170,6 +204,7 @@ class DecisionBrain:
         current = self._decision
         self._decision = None
         if current and not current.ready.is_set():
+            current.outcome = "cancelled"
             self._counts["cancelled"] += 1
             current.ready.set()
             if self._running is current and self._task:
@@ -180,9 +215,9 @@ class DecisionBrain:
         self.cancel()
         if self._task:
             # 即使第三方适配器延迟处理取消，关闭也有界。LLM 连接由 Runtime 持有。
-            await asyncio.wait({self._task}, timeout=self._config.timeout_s)
+            await asyncio.wait({self._task}, timeout=self.config.timeout_s)
 
     def describe(self) -> dict[str, Any]:
-        return {"enabled": self._config.enabled and not self._closed,
+        return {"enabled": self.config.enabled and not self._closed,
                 "pending": self._decision is not None and not self._decision.ready.is_set(),
                 **self._counts}

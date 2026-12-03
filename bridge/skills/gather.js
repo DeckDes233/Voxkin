@@ -9,8 +9,10 @@
 //   如果 ctx 没有 craftItem，就只能在返回里说明缺什么。
 
 import { findBlocksWithExploration, resourceCandidates } from '../resource_search.js';
-import { besideDrop, dryMiningFooting, exposedMagmaCube, followDryGround, followNetherPath, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, walkDryCell, walkNetherCell } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, dryNetherRoof, exposedMagmaCube, followDryGround, followNetherPath, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, walkDryCell, walkNetherCell, withDryGroundMovement } from '../dry_footing.js';
+import { blazeBehindCover, MINE_HOSTILE_RADIUS } from '../combat_encounter.js';
 import { surfaceSkyLight, waterLike } from '../water_escape.js';
+import { ironApproaches, ironFaceInReach, scanIron } from '../iron_approach.js';
 import { scanSurfaceLogs } from '../surface_wood_scan.js';
 import { crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
 import { forwardCell } from './movement.js';
@@ -22,13 +24,13 @@ const COLLECT_DROP_RANGE = 6;
 const MINE_REACH = 4.5;
 // 挖矿途中血量低于这个值就中止。
 const LOW_HEALTH = 8;
-const MINE_HOSTILE_RADIUS = 8;
 const SURFACE_HEIGHT_OFFSETS = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8];
 // 火把间隔：每挖多少格放一个。
 const TORCH_INTERVAL = 8;
 // 钻石矿的两种 id，普通钻石矿在深层是 deepslate_diamond_ore。
 const DIAMOND_ORES = ['diamond_ore', 'deepslate_diamond_ore'];
 const PASSAGE_STONE = new Set(['stone', 'cobblestone', 'andesite', 'diorite', 'granite', 'tuff', 'deepslate', 'cobbled_deepslate']);
+const NETHER_PASSAGE_STONE = new Set(['netherrack', 'basalt', 'smooth_basalt', 'blackstone', 'soul_sand', 'soul_soil']);
 const OVERWORLD_LOGS = ['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak', 'mangrove', 'cherry'].map(name => `${name}_log`);
 // 深层必须躲开的两类洞穴怪。
 const DEEP_DANGER_MOBS = new Set(['enderman', 'ghast']);
@@ -78,7 +80,8 @@ export function offsetPos(pos, dx = 0, dy = 0, dz = 0) {
 }
 
 // 坐标计算：把实体位置取整成脚下的那一格。
-export function floorPos(pos) {
+export function floorPos(pos, bot = null) {
+  if (bot && typeof pos.floored === 'function') pos = dryFootCell(bot, pos);
   return { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
 }
 
@@ -307,12 +310,12 @@ function checkHealth(ctx, limit = LOW_HEALTH) {
   }
 }
 
-function checkNearbyHostiles(ctx) {
+function checkNearbyHostiles(ctx, detail) {
   if (typeof ctx.nearbyHostiles !== 'function') return;
   const hostiles = ctx.nearbyHostiles(MINE_HOSTILE_RADIUS);
   if (hostiles.length > 0) {
     const names = hostiles.map((hostile) => hostile.name).join('、');
-    const error = new Error(`附近 ${MINE_HOSTILE_RADIUS} 格内有敌对生物（${names}），停止采矿`);
+    const error = new Error(detail || `附近 ${MINE_HOSTILE_RADIUS} 格内有敌对生物（${names}），停止采矿`);
     error.data = {phase: 'safe_stop', reason: 'nearby_hostiles', hostiles};
     throw error;
   }
@@ -356,32 +359,32 @@ function isSourceFluid(block) {
   return Number.isFinite(level) && level === 0;
 }
 
-function findFluidSources(ctx, name, range, count = 64) {
+function findFluidSources(ctx, name, range, count = 64, accepts = () => true) {
   const bot = ctx.bot;
   const entry = registryOf(ctx)?.blocksByName?.[name];
   if (!entry || typeof bot.findBlocks !== 'function') return [];
   let positions = [];
+  const usable = block => block?.name === name && isSourceFluid(block) && accepts(block.position);
   try {
-    positions = bot.findBlocks({ matching: entry.id, maxDistance: range, count });
+    positions = bot.findBlocks({matching: entry.id, maxDistance: range, count, useExtraInfo: usable});
   } catch {
     return [];
   }
-  return positions.filter((position) => {
-    const block = blockAtPos(bot, position);
-    return block?.name === name && isSourceFluid(block);
-  });
+  return positions.filter(position => usable(blockAtPos(bot, position)));
 }
 
 function fluidSearchState() {
   return { steps: 0, heading: Math.random() * Math.PI * 2, scanned: false, excluded: new Set(), visited: new Set() };
 }
 
-async function searchFluidSources(ctx, name, range, state = fluidSearchState()) {
+async function searchFluidSources(ctx, name, range, state = fluidSearchState(), loadedOnly = false) {
   return findBlocksWithExploration(ctx, null, range, 64, (excludedCount) =>
-    findFluidSources(ctx, name, range, Math.min(256, 64 + excludedCount)).filter((position) =>
+    findFluidSources(ctx, name, range, Math.min(256, 64 + excludedCount),
+      position => name !== 'lava' || obsidianHasSolidBase(ctx.bot, position)).filter((position) =>
       !state.excluded.has(`${position.x},${position.y},${position.z}`),
     ),
     state,
+    () => loadedOnly,
   );
 }
 
@@ -400,7 +403,7 @@ async function waitForItemChange(ctx, itemName, previousCount, direction, timeou
   return ctx.countItem(itemName);
 }
 
-async function useBucketOn(ctx, bucketName, block, face = null) {
+async function useBucketOn(ctx, bucketName, block, face = null, aim = null) {
   const bot = ctx.bot;
   const bucket = findInventoryItem(ctx, bucketName);
   if (!bucket) throw new Error(`背包里没有${bucketName === 'bucket' ? '空桶' : '水桶'}`);
@@ -408,7 +411,7 @@ async function useBucketOn(ctx, bucketName, block, face = null) {
   checkInterrupted(ctx);
   if (typeof bot.activateItem === 'function' && typeof bot.lookAt === 'function') {
     // Java 桶使用物品的射线拾取液体源，视线落在指定方块或倾倒面上。
-    const hit = block.position.offset(0.5 + (face?.x || 0) * 0.5, 0.5 + (face?.y || 0) * 0.5, 0.5 + (face?.z || 0) * 0.5);
+    const hit = aim || block.position.offset(0.5 + (face?.x || 0) * 0.5, 0.5 + (face?.y || 0) * 0.5, 0.5 + (face?.z || 0) * 0.5);
     await bot.lookAt(hit, true);
     checkInterrupted(ctx);
     bot.activateItem();
@@ -419,11 +422,11 @@ async function useBucketOn(ctx, bucketName, block, face = null) {
   if (typeof ctx.syncInventory === 'function') await ctx.syncInventory();
 }
 
-async function moveNearBlock(ctx, position, action, needsSight = false) {
+async function moveNearBlock(ctx, position, action, needsSight = false, acceptsFeet = () => true) {
   const bot = ctx.bot;
   if (bot.pathfinder?.movements && typeof ctx.walkOnce === 'function') {
     const origin = bot.entity.position;
-    const usable = () => dryMiningFooting(bot, bot.entity.position) && distanceBetween(bot.entity.position, position) <= MINE_REACH &&
+    const usable = () => acceptsFeet(bot.entity.position.floored()) && dryMiningFooting(bot, bot.entity.position) && distanceBetween(bot.entity.position, position) <= MINE_REACH &&
       (!needsSight || !bot.canSeeBlock || bot.canSeeBlock(blockAtPos(bot, position)));
     if (usable()) return;
     const banks = [];
@@ -431,7 +434,7 @@ async function moveNearBlock(ctx, position, action, needsSight = false) {
       for (const dy of [0, 1, -1]) {
         for (const offset of [1, 2]) {
           const feet = position.offset(dir.x * offset, dy, dir.z * offset);
-          if (dryMiningFooting(bot, feet)) banks.push(feet);
+          if (acceptsFeet(feet) && dryMiningFooting(bot, feet)) banks.push(feet);
         }
       }
     }
@@ -457,6 +460,56 @@ async function moveNearBlock(ctx, position, action, needsSight = false) {
 
 async function fillWaterBucket(args, ctx) {
   return withDryMiningMovement(ctx, () => fillWaterFromBank(args, ctx));
+}
+
+const castingWater = new WeakMap();
+
+function sourceBucketAim(bot, position, feet = bot.entity.position) {
+  const eye = feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  const inset = offset => Math.max(0.1, Math.min(0.9, offset));
+  const targets = [position.offset(0.5, 0.5, 0.5), position.offset(inset(eye.x - position.x), 0.55, inset(eye.z - position.z))];
+  return targets.find(target => {
+    const ray = target.minus(eye);
+    const reach = ray.norm();
+    if (reach > MINE_REACH) return false;
+    if (!reach || !bot.world?.raycast || typeof bot.activateItem !== 'function' || typeof bot.lookAt !== 'function') return true;
+    const hit = bot.world.raycast(eye, ray.scaled(1 / reach), reach);
+    return !hit || hit.position.equals(position);
+  });
+}
+
+async function reclaimCastingWater(ctx) {
+  const bot = ctx.bot;
+  const recorded = castingWater.get(bot);
+  if (!recorded || recorded.world !== bot.world || recorded.dimension !== bot.game?.dimension) return false;
+  const position = recorded.position;
+  const observed = () => {
+    const block = blockAtPos(bot, position);
+    return block?.name === 'water' && isSourceFluid(block) ? block : null;
+  };
+  if (!observed()) return false;
+  requireConnected(ctx);
+  checkHealth(ctx);
+  checkNearbyHostiles(ctx, '附近有敌对生物，停止取回浇铸水源');
+  if (!sourceBucketAim(bot, position) && dryMiningFooting(bot, bot.entity.position)
+      && bot.pathfinder?.movements && typeof ctx.walkOnce === 'function') {
+    const {here, points, parents} = await reachableDryGround(ctx, 160, 8);
+    const bank = points.filter(feet => sourceBucketAim(bot, position, feet.offset(0.5, 0, 0.5)))
+      .sort((a, b) => here.distanceTo(a) - here.distanceTo(b))[0];
+    if (!bank || await withDryGroundMovement(bot, () => followDryGround(ctx, parents, bank,
+      () => checkInterrupted(ctx)), true) !== 'reached') return false;
+    if (!dryMiningFooting(bot, bot.entity.position)) return false;
+  }
+  const source = observed();
+  const aim = sourceBucketAim(bot, position);
+  if (!source || !aim) return false;
+  checkNearbyHostiles(ctx, '换位后发现敌对生物，停止取回浇铸水源');
+  const before = ctx.countItem('water_bucket');
+  await useBucketOn(ctx, 'bucket', source, null, aim);
+  if (await waitForItemChange(ctx, 'water_bucket', before, 'increase') <= before) return false;
+  castingWater.delete(bot);
+  ctx.log?.('已收回浇铸水源', formatPosition(position));
+  return true;
 }
 
 async function nearbyShoreSources(ctx, range) {
@@ -491,6 +544,9 @@ async function fillWaterFromBank(args, ctx) {
     return { detail: `背包已有水桶 ${ctx.countItem('water_bucket')} 个`, status: 'succeeded' };
   }
   if (ctx.countItem('bucket') < 1) throw new Error('需要一个空桶才能装水');
+  if (await reclaimCastingWater(ctx)) {
+    return {detail: '用空桶收回先前放下的浇铸水源', status: 'succeeded'};
+  }
   const range = clampInt(args.range, 32, 4, 64);
   const searchState = fluidSearchState();
   const failures = [];
@@ -555,15 +611,248 @@ function castingFace(bot, lava) {
   return null;
 }
 
-async function castOneObsidian(ctx, range, visited, searchState) {
+function obsidianHasSolidBase(bot, position) {
+  const base = blockAtPos(bot, position.offset(0, -1, 0));
+  return base?.boundingBox === 'block' && !isHazardBlock(base);
+}
+
+function obsidianOpeningIsDry(bot, position) {
+  return obsidianHasSolidBase(bot, position) &&
+    [position.offset(0, 1, 0), ...CARDINAL_HEADINGS.map(({x, z}) => position.offset(x, 0, z))]
+      .every(point => {
+        const block = blockAtPos(bot, point);
+        return block && !isHazardBlock(block);
+      });
+}
+
+function castingTrace(bot, eye, aim, {ignore = [], sources = false} = {}) {
+  const ray = aim.minus(eye);
+  const reach = ray.norm();
+  if (!reach || reach > MINE_REACH) return null;
+  return bot.world.raycast(eye, ray.scaled(1 / reach), reach + 0.01, (block, iterator) => {
+    if (ignore.some(position => position.equals(block.position))) return false;
+    if (sources && isHazardBlock(block) && isSourceFluid(block)) {
+      return !!iterator.intersect([[0, 0, 0, 1, 0.875, 1]], block.position);
+    }
+    return !!iterator.intersect(block.shapes, block.position);
+  });
+}
+
+function enclosedCastingMold(bot, water, cast) {
+  const solid = position => {
+    const block = blockAtPos(bot, position);
+    return block?.boundingBox === 'block' &&
+      (PASSAGE_STONE.has(block.name) || ['bedrock', 'obsidian'].includes(block.name));
+  };
+  return [water, cast].every(p => solid(p.offset(0, -1, 0)) &&
+    [1, 2].every(y => AIR_NAMES.has(blockAtPos(bot, p.offset(0, y, 0))?.name)) &&
+    CARDINAL_HEADINGS.every(({x, z}) => {
+      const neighbor = p.offset(x, 0, z);
+      return neighbor.equals(water) || neighbor.equals(cast) || solid(neighbor);
+    }));
+}
+
+export function findObsidianMold(bot, feet = bot.entity.position, required = null) {
+  const ground = feet.floored().offset(0, -1, 0);
+  const eye = feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  const stone = position => PASSAGE_STONE.has(blockAtPos(bot, position)?.name);
+  const candidates = [];
+  // 用掉两格围岩的凹槽，四边与底下仍是实心。人在原来的干地操作。
+  for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
+    const water = ground.offset(x, 0, z);
+    for (const {x: dx, z: dz} of CARDINAL_HEADINGS) {
+      const cast = water.offset(dx, 0, dz);
+      if (required && (!required.water.equals(water) || !required.cast.equals(cast))) continue;
+      const cells = [water, cast];
+      if (cells.some(p => p.equals(ground) || (!stone(p) && !AIR_NAMES.has(blockAtPos(bot, p)?.name))) ||
+          !enclosedCastingMold(bot, water, cast)) continue;
+      if (!cells.every(p => {
+        if (stone(p) && !castingTrace(bot, eye, p.offset(0.5, 1, 0.5))?.position.equals(p)) return false;
+        const floor = castingTrace(bot, eye, p.offset(0.5, 0, 0.5), {ignore: cells});
+        return floor?.position.equals(p.offset(0, -1, 0));
+      })) continue;
+      candidates.push({water, cast});
+    }
+  }
+  return candidates.sort((a, b) => ground.distanceTo(a.water) + ground.distanceTo(a.cast) -
+    ground.distanceTo(b.water) - ground.distanceTo(b.cast))[0];
+}
+
+function lavaSourceAim(bot, position, feet = bot.entity.position) {
+  const block = blockAtPos(bot, position);
+  if (block?.name !== 'lava' || !isSourceFluid(block)) return null;
+  const eye = feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  return [position.offset(0.5, 0.75, 0.5), position.offset(
+    Math.max(0.1, Math.min(0.9, eye.x - position.x)), 0.8,
+    Math.max(0.1, Math.min(0.9, eye.z - position.z)),
+  )].find(aim => castingTrace(bot, eye, aim, {sources: true})?.position.equals(position));
+}
+
+function checkTransportFooting(ctx) {
+  requireConnected(ctx);
+  checkInterrupted(ctx);
+  checkHealth(ctx, LOW_HEALTH + 2);
+  checkNearbyHostiles(ctx, '附近有敌对生物，停止搬运岩浆');
+  if (!dryMiningFooting(ctx.bot, ctx.bot.entity.position)) throw new Error('搬运浇铸失去干地站位');
+}
+
+async function finishTransportedObsidian(ctx, work) {
+  const {bot} = ctx;
+  const {position: water, cast} = work;
+  checkTransportFooting(ctx);
+  const cell = blockAtPos(bot, cast);
+  const source = blockAtPos(bot, water);
+  if (!enclosedCastingMold(bot, water, cast) || source?.name !== 'water' || !isSourceFluid(source) ||
+      !(AIR_NAMES.has(cell?.name) || cell?.name === 'water' && !isSourceFluid(cell))) {
+    throw new Error('围挡、备用水源或待浇铸格已变化');
+  }
+  const solid = blockAtPos(bot, cast.offset(0, -1, 0));
+  const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  if (!castingTrace(bot, eye, cast.offset(0.5, 0, 0.5))?.position.equals(solid.position)) {
+    throw new Error('浇铸格底面已无法安全瞄准');
+  }
+  const beforePour = ctx.countItem('bucket');
+  const beforeLava = ctx.countItem('lava_bucket');
+  await useBucketOn(ctx, 'lava_bucket', solid, cast.minus(solid.position));
+  if (await waitForItemChange(ctx, 'bucket', beforePour, 'increase') <= beforePour ||
+      ctx.countItem('lava_bucket') >= beforeLava || blockAtPos(bot, cast)?.name !== 'obsidian') {
+    throw new Error('搬运浇铸未同时确认黑曜石和空桶');
+  }
+  if (!await reclaimCastingWater(ctx)) {
+    const error = new Error(`没有成功收回围挡内的水源 ${formatPosition(water)}`);
+    error.data = {reason: 'casting_water_not_reclaimed', source: {x: water.x, y: water.y, z: water.z}};
+    throw error;
+  }
+  // 取回水后等槽内余水消退，交给已有干地采集并以背包验收。
+  for (let tick = 0; tick < 12; tick++) {
+    checkTransportFooting(ctx);
+    if (obsidianOpeningIsDry(bot, cast)) return cast;
+    await ctx.sleep(200);
+  }
+  throw new Error('已搬运浇铸黑曜石，围挡内余水还未退去');
+}
+
+async function resumeTransportedObsidian(ctx) {
+  const {bot} = ctx;
+  const work = castingWater.get(bot);
+  if (!work?.cast || work.world !== bot.world || work.dimension !== bot.game?.dimension ||
+      ctx.countItem('lava_bucket') <= work.lavaBefore) return;
+  checkTransportFooting(ctx);
+  if (!bot.entity.position.floored().equals(work.station)) {
+    const {parents} = await reachableDryGround(ctx, 400, 24);
+    if (!parents.has(work.station.toString()) || await followDryGround(ctx, parents, work.station,
+      () => checkTransportFooting(ctx)) !== 'reached') throw new Error('仍携带装好的岩浆，但回不到原围挡');
+  }
+  await finishTransportedObsidian(ctx, work);
+}
+
+async function castTransportedObsidian(ctx, range) {
+  const {bot} = ctx;
+  if (!bot.world?.raycast || typeof bot.activateItem !== 'function' || typeof bot.lookAt !== 'function') return null;
+  const validate = () => checkTransportFooting(ctx);
+  const sources = findFluidSources(ctx, 'lava', range, 64, p => isLavaBlock(blockAtPos(bot, p.offset(0, -1, 0))));
+  if (!sources.length || !dryMiningFooting(bot, bot.entity.position)) return null;
+  const canWalk = bot.pathfinder?.movements && typeof ctx.walkOnce === 'function';
+  const stationary = bot.entity.position.floored();
+  const centered = point => point.offset(0.5, 0, 0.5);
+  const routeFrom = position => reachableDryGround(ctx, 400, 32, false, false, -Infinity, false, position);
+  const routeHas = (route, point) => route.here.equals(point) || route.parents.has(point.toString());
+  const walk = async (route, point) => {
+    if (await followDryGround(ctx, route.parents, point, validate) !== 'reached') {
+      validate();
+      throw new Error('岩浆源和浇铸坑之间的干地路线中断');
+    }
+    validate();
+  };
+  const approach = canWalk ? await routeFrom(stationary) : {here: stationary, points: [], parents: new Map()};
+  let work;
+  let visibleBanks = 0;
+  for (const bank of [approach.here, ...approach.points]) {
+    const source = sources.find(point => lavaSourceAim(bot, point, centered(bank)));
+    if (!source) continue;
+    visibleBanks += 1;
+    const fromBank = bank.equals(approach.here) ? approach : await routeFrom(bank);
+    // 浇铸坑可以在同一条干地回程上，不要求取桶时能同时看见坑底。
+    for (const [index, station] of [bank, ...fromBank.points].slice(0, 40).entries()) {
+      if (index % 12 === 0) {
+        await yieldToGame();
+        validate();
+      }
+      if (!routeHas(approach, station)) continue;
+      const mold = findObsidianMold(bot, centered(station));
+      if (!mold) continue;
+      // 先证明回程不把要挖掉的两格用作支撑。
+      let step = station;
+      while (step && ![mold.water, mold.cast].some(cell => step.equals(cell.offset(0, 1, 0)))) {
+        if (step.equals(bank)) {
+          work = {source, bank, station, ...mold};
+          break;
+        }
+        step = fromBank.parents.get(step.toString());
+      }
+      if (work) break;
+    }
+    if (work || visibleBanks >= 8) break;
+  }
+  if (!work) {
+    const error = new Error(`已观察到 ${sources.length} 个深层静止岩浆源；检查了 ${visibleBanks} 个可装桶的干地站位，没有找到可沿干路返回的有底围挡`);
+    error.data = {reason: 'deep_lava_no_safe_mold', sources: sources.length, accessible_banks: visibleBanks};
+    throw error;
+  }
+  const {source, bank, station, water, cast} = work;
+  if (!station.equals(stationary)) await walk(approach, station);
+  validate();
+  if (!findObsidianMold(bot, bot.entity.position, work)) return null;
+  for (const position of [water, cast]) {
+    const block = blockAtPos(bot, position);
+    if (isAirBlock(block)) continue;
+    const result = await digAt(ctx, position, {passage: true, expectName: block.name});
+    validate();
+    if (!result.ok || !isAirBlock(blockAtPos(bot, position))) return null;
+  }
+  if (!findObsidianMold(bot, bot.entity.position, work)) return null;
+  const toBank = bank.equals(station) ? null : await routeFrom(station);
+  const toStation = toBank ? await routeFrom(bank) : null;
+  if (toBank && (!routeHas(toBank, bank) || !routeHas(toStation, station))) return null;
+  const up = water.offset(0, 1, 0).minus(water);
+  const emptyBefore = ctx.countItem('bucket');
+  const waterBefore = ctx.countItem('water_bucket');
+  const lavaBefore = ctx.countItem('lava_bucket');
+  const recorded = {position: water, cast, station, lavaBefore, world: bot.world, dimension: bot.game?.dimension};
+  castingWater.set(bot, recorded);
+  await useBucketOn(ctx, 'water_bucket', blockAtPos(bot, water.offset(0, -1, 0)), up);
+  if (await waitForItemChange(ctx, 'bucket', emptyBefore, 'increase') <= emptyBefore ||
+      ctx.countItem('water_bucket') >= waterBefore || blockAtPos(bot, water)?.name !== 'water' ||
+      !isSourceFluid(blockAtPos(bot, water))) throw new Error('围挡内放水未收到水源及桶的回执');
+  try {
+    validate();
+    if (toBank) await walk(toBank, bank);
+    const aim = lavaSourceAim(bot, source);
+    if (!aim) throw new Error('取岩浆前静止源已变化或被挡住');
+    await useBucketOn(ctx, 'bucket', blockAtPos(bot, source), null, aim);
+    if (await waitForItemChange(ctx, 'lava_bucket', lavaBefore, 'increase') <= lavaBefore ||
+        blockAtPos(bot, source)?.name === 'lava' && isSourceFluid(blockAtPos(bot, source))) {
+      throw new Error('取岩浆未收到源消失及岩浆桶的回执');
+    }
+    validate();
+    if (toStation) await walk(toStation, station);
+    return await finishTransportedObsidian(ctx, recorded);
+  } catch (error) {
+    if (!ctx.interrupted && ctx.countItem('lava_bucket') <= lavaBefore && ctx.countItem('bucket') > 0 &&
+        castingWater.get(bot) === recorded && error.data?.reason !== 'casting_water_not_reclaimed') {
+      await reclaimCastingWater(ctx);
+    }
+    throw error;
+  }
+}
+
+async function castOneObsidian(ctx, range, visited, searchState, loadedOnly) {
   if (ctx.countItem('water_bucket') < 1) throw new Error('没有水桶，无法把静止岩浆浇成黑曜石');
   while (true) {
     requireConnected(ctx);
     checkHealth(ctx, LOW_HEALTH + 2);
-    if (typeof ctx.nearbyHostiles === 'function' && ctx.nearbyHostiles(8).length > 0) {
-      throw new Error('附近有敌对生物，停止靠近岩浆浇铸');
-    }
-    const lavaPositions = await searchFluidSources(ctx, 'lava', range, searchState);
+    checkNearbyHostiles(ctx, '附近有敌对生物，停止靠近岩浆浇铸');
+    const lavaPositions = await searchFluidSources(ctx, 'lava', range, searchState, loadedOnly);
     if (!lavaPositions.length) return null;
     for (const position of lavaPositions) {
       const key = `${position.x},${position.y},${position.z}`;
@@ -571,34 +860,45 @@ async function castOneObsidian(ctx, range, visited, searchState) {
       visited.add(key);
       requireConnected(ctx);
       checkHealth(ctx, LOW_HEALTH + 2);
-      if (typeof ctx.nearbyHostiles === 'function' && ctx.nearbyHostiles(8).length > 0) {
-        throw new Error('附近有敌对生物，停止靠近岩浆浇铸');
-      }
+      checkNearbyHostiles(ctx, '附近有敌对生物，停止靠近岩浆浇铸');
       const bot = ctx.bot;
+      // 两层岩浆池的上层即使浇成黑曜石，下层也会烧掉挖出的物品。
+      if (!obsidianHasSolidBase(bot, position)) continue;
       try {
         await moveNearBlock(ctx, position, '岩浆源');
       } catch (error) {
         requireConnected(ctx);
         checkHealth(ctx, LOW_HEALTH + 2);
-        if (typeof ctx.nearbyHostiles === 'function' && ctx.nearbyHostiles(8).length > 0) {
-          throw new Error('寻路后发现敌对生物，停止浇铸');
-        }
+        checkNearbyHostiles(ctx, '寻路后发现敌对生物，停止浇铸');
         if (/被取消|取消|血量不足|低血|断开/.test(error.message)) throw error;
         continue;
       }
       requireConnected(ctx);
       checkHealth(ctx, LOW_HEALTH + 2);
-      if (typeof ctx.nearbyHostiles === 'function' && ctx.nearbyHostiles(8).length > 0) {
-        throw new Error('靠近岩浆后发现敌对生物，停止浇铸');
-      }
+      checkNearbyHostiles(ctx, '靠近岩浆后发现敌对生物，停止浇铸');
       const lava = blockAtPos(bot, position);
       if (lava?.name !== 'lava' || !isSourceFluid(lava)) continue;
-      const placement = castingFace(bot, position);
+      let placement = castingFace(bot, position);
+      if (!placement && loadedOnly && dryMiningFooting(bot, bot.entity.position)) {
+        // 只打开可见的岩顶，保留岩浆同层的隔挡和脚下支撑。
+        const roof = bot.blockAt(position.offset(0, 1, 0));
+        const feet = bot.entity.position.floored();
+        if (PASSAGE_STONE.has(roof?.name) && !feet.equals(roof.position.offset(0, 1, 0)) && bot.canSeeBlock?.(roof)) {
+          const dug = await digAt(ctx, roof.position, {passage: true});
+          if (dug.ok) {
+            requireConnected(ctx);
+            checkHealth(ctx, LOW_HEALTH + 2);
+            checkNearbyHostiles(ctx, '靠近岩浆后发现敌对生物，停止浇铸');
+            placement = castingFace(bot, position);
+          }
+        }
+      }
       if (!placement) continue;
       const waterPosition = placement.water;
 
       const beforeWaterBuckets = ctx.countItem('water_bucket');
       const beforeBuckets = ctx.countItem('bucket');
+      castingWater.set(bot, {position: waterPosition, world: bot.world, dimension: bot.game?.dimension});
       await useBucketOn(ctx, 'water_bucket', placement.block, placement.face);
       const deadline = Date.now() + 2500;
       let obsidian = null;
@@ -619,6 +919,7 @@ async function castOneObsidian(ctx, range, visited, searchState) {
       }
       // 池边的第一格会先凝固。保留水源数次流动更新，让水覆盖邻近的岩浆。
       for (let tick = 0; tick < 16; tick++) {
+        if (!dryMiningFooting(bot, bot.entity.position) || !sourceBucketAim(bot, waterPosition)) break;
         const molten = CARDINAL_HEADINGS.some(({ x, z }) => [1, 2].some(d =>
           blockAtPos(bot, position.offset(x * d, 0, z * d))?.name === 'lava'));
         if (!molten) break;
@@ -627,11 +928,11 @@ async function castOneObsidian(ctx, range, visited, searchState) {
         await ctx.sleep(250);
       }
 
-      const beforeRecovered = ctx.countItem('water_bucket');
-      const waterBlock = blockAtPos(bot, waterPosition);
-      await useBucketOn(ctx, 'bucket', waterBlock);
-      const recovered = await waitForItemChange(ctx, 'water_bucket', beforeRecovered, 'increase');
-      if (recovered <= beforeRecovered) throw new Error('黑曜石已生成，但没有成功收回水源');
+      if (!await reclaimCastingWater(ctx)) {
+        const error = new Error(`黑曜石已生成，但没有成功收回水源 ${formatPosition(waterPosition)}`);
+        error.data = {reason: 'casting_water_not_reclaimed', source: {x: waterPosition.x, y: waterPosition.y, z: waterPosition.z}};
+        throw error;
+      }
       return position;
     }
   }
@@ -650,12 +951,15 @@ async function collectObsidianOnLand(args, ctx) {
   }
   const want = clampInt(args.count, 10, 1, 10);
   const range = clampInt(args.range, 32, 8, 64);
+  if (args.water_only === true) return fillWaterFromBank({range}, ctx);
   if (ctx.countItem('obsidian') >= want) {
     return { detail: `背包已有 ${ctx.countItem('obsidian')} 个黑曜石`, status: 'succeeded' };
   }
   if (ctx.countItem('diamond_pickaxe') < 1 && ctx.countItem('netherite_pickaxe') < 1) {
     throw new Error('挖黑曜石需要钻石镐或下界合金镐');
   }
+  await resumeTransportedObsidian(ctx);
+  if (ctx.countItem('water_bucket') < 1 && ctx.countItem('bucket') > 0) await reclaimCastingWater(ctx);
   const lavaSearchState = fluidSearchState();
   const visited = lavaSearchState.excluded;
   let existingMiningFailure = '';
@@ -667,6 +971,7 @@ async function collectObsidianOnLand(args, ctx) {
     if (ctx.countItem('obsidian') >= want) {
       return { detail: `获得 ${ctx.countItem('obsidian')} 个黑曜石`, status: 'succeeded' };
     }
+    if (error.data?.reason === 'nearby_hostiles') throw error;
   }
   if (ctx.countItem('water_bucket') < 1 && ctx.countItem('bucket') > 0) {
     await fillWaterFromBank({ range }, ctx);
@@ -675,7 +980,8 @@ async function collectObsidianOnLand(args, ctx) {
   while (ctx.countItem('obsidian') < want) {
     requireConnected(ctx);
     checkHealth(ctx, LOW_HEALTH + 2);
-    const produced = await castOneObsidian(ctx, range, visited, lavaSearchState);
+    const produced = await castOneObsidian(ctx, range, visited, lavaSearchState, args.loaded_lava_only === true)
+      || await castTransportedObsidian(ctx, range);
     if (!produced) {
       const missing = want - ctx.countItem('obsidian');
       throw new Error(
@@ -692,6 +998,7 @@ async function collectObsidianOnLand(args, ctx) {
       if (ctx.countItem('obsidian') >= want) {
         return { detail: `获得 ${ctx.countItem('obsidian')} 个黑曜石`, status: 'succeeded' };
       }
+      if (error.data?.reason === 'nearby_hostiles') throw error;
     }
   }
   return { detail: `获得 ${ctx.countItem('obsidian')} 个黑曜石`, status: 'succeeded' };
@@ -780,7 +1087,8 @@ async function digAt(ctx, position, options = {}) {
     return { ok: false, reason: 'tool', message: `换工具失败：${error.message}` };
   }
   checkInterrupted(ctx);
-  const passageStone = options.clearByHand && PASSAGE_STONE.has(block.name);
+  const passageStone = options.clearByHand && (PASSAGE_STONE.has(block.name)
+    || ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension) && NETHER_PASSAGE_STONE.has(block.name));
   if (!passageStone && typeof block.canHarvest === 'function' && !block.canHarvest(bot.heldItem?.type ?? null)) {
     return { ok: false, reason: 'tool', block, message: '当前工具不能采得该方块的掉落物' };
   }
@@ -894,17 +1202,15 @@ async function stepForward(ctx, position, onStair = false) {
   return outcome;
 }
 
-// 往前挖一格：先确认前方不是岩浆/水，再把前方那一格和它的头顶两格挖开，
-// 确认走廊安全（头顶 2 格与前方 1 格都是空气）之后才走进去。
 function supportedNetherPassage(bot, position, front) {
   const next = toVec3(bot, front);
   return bot.blockAt(next.offset(0, -1, 0))?.boundingBox === 'block' && !netherRouteExclusion(bot, {position: next})
-    && !besideDrop(bot, next) && [position, front].every(base =>
-      [0, 1, 2].every(y => safeStairOpening(bot, offsetPos(base, 0, y, 0))));
+    && !besideDrop(bot, next) && [position, front].every(base => dryNetherRoof(bot, toVec3(bot, base))
+      && [0, 1].every(y => safeStairOpening(bot, offsetPos(base, 0, y, 0))));
 }
 
 export function observeNetherPassages(bot) {
-  const origin = floorPos(bot.entity.position);
+  const origin = floorPos(bot.entity.position, bot);
   const lengths = {};
   const cubes = Object.values(bot.entities || {}).filter(e => e?.name === 'magma_cube');
   for (const heading of CARDINAL_HEADINGS) {
@@ -923,7 +1229,9 @@ async function digForward(ctx, position, heading, state, options = {}) {
   const bot = ctx.bot;
   const front = offsetPos(position, heading.x, 0, heading.z);
   const frontBlock = blockAtPos(bot, front);
-  if (['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension)) {
+  const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension);
+  const preserveRoof = options.keepRoof || nether;
+  if (nether) {
     if (!supportedNetherPassage(bot, position, front)) {
       return {ok: false, reason: 'hazard', position: front, message: '下界前方缺少安全支撑或开挖会暴露危险'};
     }
@@ -937,10 +1245,16 @@ async function digForward(ctx, position, heading, state, options = {}) {
       message: `遇到${isLavaBlock(frontBlock) ? '岩浆' : '水'}`,
     };
   }
-  // 头顶两格不通就往上挖开，不然走过去会被卡住甚至窒息。
-  // 当前脚下这一格与前方那一格都要有 2 格净空。
+  if (options.keepRoof) {
+    const support = blockAtPos(bot, offsetPos(front, 0, -1, 0));
+    if (!frontBlock || !support || support.boundingBox !== 'block' || waterLike(support) ||
+        isHazardBlock(support) || !dryMiningFooting(bot, toVec3(bot, position))) {
+      return {ok: false, reason: 'hazard', position: front, message: '横移前方缺少安全支撑'};
+    }
+  }
+  // 先清出行走空间。低顶横移保留顶板，其他巷道预留额外一格净空。
   for (const base of [position, front]) {
-    for (const dy of [1, 2]) {
+    for (const dy of preserveRoof ? [1] : [1, 2]) {
       const at = offsetPos(base, 0, dy, 0);
       const block = blockAtPos(bot, at);
       if (isPassableBlock(block)) continue;
@@ -953,7 +1267,7 @@ async function digForward(ctx, position, heading, state, options = {}) {
           message: `头顶遇到${isLavaBlock(block) ? '岩浆' : '水'}`,
         };
       }
-      const dug = await digAt(ctx, at, {passage: true});
+      const dug = await digAt(ctx, at, {passage: true, clearByHand: nether && options.clearByHand});
       checkInterrupted(ctx);
       if (!dug.ok) {
         return { ok: false, reason: dug.reason, position: at, message: `头顶挖不开：${dug.message}` };
@@ -962,7 +1276,7 @@ async function digForward(ctx, position, heading, state, options = {}) {
     }
   }
   if (!isPassableBlock(frontBlock)) {
-    const dug = await digAt(ctx, front, {passage: true});
+    const dug = await digAt(ctx, front, {passage: true, clearByHand: nether && options.clearByHand});
     checkInterrupted(ctx);
     if (!dug.ok) {
       return { ok: false, reason: dug.reason, position: front, message: dug.message };
@@ -975,16 +1289,22 @@ async function digForward(ctx, position, heading, state, options = {}) {
   if (options.torch) {
     await placeTorch(ctx, front, state, options.notes || []);
   }
-  // 安全走廊：头顶 2 格与前方 1 格都得是空气才能走进去。
-  if (!isSafeCorridor(bot, position, heading)) {
+  // 确认走廊与支撑仍然安全才踏入下一格。
+  const corridorIsSafe = () => preserveRoof
+    ? [position, front].every(p => dryMiningFooting(bot, toVec3(bot, p)))
+    : isSafeCorridor(bot, position, heading);
+  if (!corridorIsSafe()) {
     await ctx.sleep(300);
-    if (!isSafeCorridor(bot, position, heading)) {
+    if (!corridorIsSafe()) {
       return { ok: false, reason: 'unsafe', position: front, message: '挖开之后走廊还是不通' };
     }
   }
-  const walk = await stepForward(ctx, front);
+  const walk = await stepForward(ctx, front, options.keepRoof);
   if (walk !== 'reached') {
     return { ok: false, reason: walk, position: front, message: '挖开了但走不过去' };
+  }
+  if (preserveRoof && (!toVec3(bot, front).equals(dryFootCell(bot, bot.entity.position)) || !dryMiningFooting(bot, bot.entity.position))) {
+    return {ok: false, reason: 'unreachable', position: front, message: '横移后没有确认干燥落点'};
   }
   if (options.countSteps !== false) state.steps += 1;
   return { ok: true, position: front };
@@ -1058,15 +1378,15 @@ async function placeTorch(ctx, cell, state, notes) {
 }
 
 // 沿有支撑的阶梯下降；不跨空腔、流体或未加载区块。
-async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY = null, returnable = false) {
+async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY = null, returnable = false, heading = null) {
   const bot = ctx.bot;
-  let preferred = directionFromYaw(bot.entity.yaw) || CARDINAL_HEADINGS[0];
+  let preferred = heading || directionFromYaw(bot.entity.yaw) || CARDINAL_HEADINGS[0];
   const triedStairs = new Set();
   for (let step = 0; step < depth; step += 1) {
     requireConnected(ctx);
     checkHealth(ctx, lowHealth);
     checkNearbyHostiles(ctx);
-    const feet = floorPos(bot.entity.position);
+    const feet = floorPos(bot.entity.position, bot);
     const headings = [preferred, ...CARDINAL_HEADINGS.filter((item) => item !== preferred)];
     let descended = false;
     const failures = [];
@@ -1161,7 +1481,7 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
         continue;
       }
       requireConnected(ctx);
-      const landed = floorPos(bot.entity.position);
+      const landed = floorPos(bot.entity.position, bot);
       const landedFoot = blockAtPos(bot, landed);
       const landedHead = blockAtPos(bot, offsetPos(landed, 0, 1, 0));
       const support = blockAtPos(bot, offsetPos(landed, 0, -1, 0));
@@ -1518,7 +1838,7 @@ async function approachNearbyOre(ctx, target) {
       if (!safe(p)) return 'unreachable';
       if (!isPassableBlock(bot.blockAt(p)) && !(await digAt(ctx, p)).ok) return 'unreachable';
     }
-    if (!dryMiningFooting(bot, route.next) || await stepForward(ctx, route.next) !== 'reached'
+    if (!dryMiningFooting(bot, route.next) || await stepForward(ctx, route.next, true) !== 'reached'
       || !bot.entity.position.floored().equals(route.next)) return 'unreachable';
   }
   return 'unreachable';
@@ -1557,6 +1877,8 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   requireConnected(ctx);
   const registry = registryOf(ctx);
   const blockName = String(args.block || 'stone').trim();
+  const netherForaging = ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension) &&
+    ['red_mushroom', 'brown_mushroom', 'crimson_stem', 'warped_stem'].includes(blockName);
   const requested = Number(args.count ?? 1);
   if (!Number.isInteger(requested) || requested < 1 || requested > 2304) throw new Error('count 必须是 1-2304 的整数');
   const want = requested;
@@ -1568,6 +1890,9 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   if (localVein && !/(?:coal|iron|diamond)_ore$/.test(blockName)) throw new Error('近矿短通道只支持煤、铁和钻石矿');
   const range = localVein ? clampInt(args.range, 12, 8, 16) : clampInt(args.range, 32, 8, blockName === 'wood_log' ? 128 : 64);
   const oreBase = blockName.replace(/^deepslate_/, '');
+  const ironRoutes = oreBase === 'iron_ore' && bot.world?.raycast && typeof ctx.walkOnce === 'function' &&
+    String(bot.game?.dimension).replace(/^minecraft:/,'') === 'overworld' ? ironApproaches(ctx, range) : null;
+  const failedIron = [];
   const family = blockName === 'wood_log' ? OVERWORLD_LOGS
     : ['iron_ore', 'coal_ore', 'diamond_ore'].includes(oreBase) ? [oreBase, `deepslate_${oreBase}`]
     : [blockName];
@@ -1598,7 +1923,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   // 满足硬需求后只取手边的储备，把远程寻路的时间留给下一步。
   const reserveOnly = () => minimum < want && countOwned() >= minimum;
   const withinReach = () => args.within_reach === true || reserveOnly();
-  const surfaceWood = blockName === 'wood_log' && args.surface_wood === true;
+  const surfaceWood = args.surface_wood === true && (blockName === 'wood_log' || OVERWORLD_LOGS.includes(blockName));
   const {x, y: startY, z} = bot.entity.position;
   const searchOrigin = {x, y: startY, z};
   const failedTrunks = new Set();
@@ -1606,6 +1931,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   let lastFailedAt = null;
   let reportedStall = false;
   let surfaceBatch = null;
+  let miningBatch = null;
   const surfacePaths = new WeakMap();
   // 只在地表补木时筛选；在区块扫描阶段就排除深处构件，避免它们占满最近候选。
   const surfaceLog = (position) => position.y >= startY - 16 && position.y <= startY + 32 &&
@@ -1622,9 +1948,19 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       const remaining = surfaceBatch.positions.filter(p => !excluded.has(`${p.x},${p.y},${p.z}`) && surfaceLog(p));
       if (remaining.length) return remaining;
     }
+    const reuseMiningBatch = !surfaceWood && !nearby;
+    if (reuseMiningBatch && miningBatch && distanceBetween(origin, miningBatch.origin) < 4) {
+      const remaining = miningBatch.positions.filter(p =>
+        !excluded.has(`${p.x},${p.y},${p.z}`) && distanceBetween(origin, p) <= range &&
+        acceptedBlockNames.has(blockAtPos(bot, p)?.name));
+      if (remaining.length) return remaining;
+    }
     const count = avoided.length ? 512 : Math.max(need * 4, surfaceWood && !nearby ? 128 : 8) + excludedCount;
     const matches = surfaceWood && !nearby && bot.world?.getColumn
       ? await scanSurfaceLogs(bot, targetEntries, range, count, startY, p => allowedSite(p) && surfaceLog(p), () => checkInterrupted(ctx))
+      : ironRoutes && bot.world.getColumn && targetEntries.every(b => Number.isInteger(b.minStateId) && Number.isInteger(b.maxStateId))
+      ? await scanIron(ctx, targetEntries, nearby ? Math.ceil(MINE_REACH) : range, Math.max(need * 4, 8),
+        p => !excluded.has(`${p.x},${p.y},${p.z}`) && allowedSite(p))
       : bot.findBlocks({ matching: ids, maxDistance: nearby ? Math.ceil(MINE_REACH) : range, count,
         ...(surfaceWood ? { useExtraInfo: block => allowedSite(block.position) && surfaceLog(block.position) } : {}) });
     const positions = matches
@@ -1634,6 +1970,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       positions.sort((a, b) => Math.hypot(a.x - origin.x, a.z - origin.z) - Math.hypot(b.x - origin.x, b.z - origin.z) || a.y - b.y);
     }
     if (batchOrigin) surfaceBatch = {origin: batchOrigin, positions};
+    if (reuseMiningBatch) miningBatch = {origin: origin.clone(), positions};
     return positions;
   };
   const chooseCandidate = (positions) => {
@@ -1643,18 +1980,28 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     }
     if (surfaceWood && !lastMinedPosition) return selectSurfaceTrunk(ctx, positions, surfacePaths);
     const origin = lastMinedPosition || bot.entity.position;
-    return positions.sort((a, b) => {
+    const ordered = positions.sort((a, b) => {
       const aAdjacent = lastMinedPosition && Math.abs(a.x - lastMinedPosition.x) + Math.abs(a.y - lastMinedPosition.y) + Math.abs(a.z - lastMinedPosition.z) === 1;
       const bAdjacent = lastMinedPosition && Math.abs(b.x - lastMinedPosition.x) + Math.abs(b.y - lastMinedPosition.y) + Math.abs(b.z - lastMinedPosition.z) === 1;
       if (aAdjacent !== bAdjacent) return aAdjacent ? -1 : 1;
       return distanceBetween(origin, a) - distanceBetween(origin, b);
-    })[0];
+    });
+    if (!surfaceWood && bot.canSeeBlock) {
+      const visible = ordered.find(p => {
+        if (distanceBetween(bot.entity.position, p) > MINE_REACH) return false;
+        const block = blockAtPos(bot, p);
+        return block && bot.canSeeBlock(block);
+      });
+      if (visible) return visible;
+    }
+    return ordered[0];
   };
   // 地表补木由阶段规划扩大搜索半径并核对换区。空扫描时保留原点，让下一轮复用已加载地形。
-  for await (const position of resourceCandidates(ctx, ids, range, Math.max(need * 4, 8), scan, chooseCandidate, () => localVein || knownBlocksOnly || surfaceWood || withinReach())) {
+  for await (const position of resourceCandidates(ctx, ids, range, Math.max(need * 4, 8), scan, chooseCandidate,
+    () => localVein || knownBlocksOnly || netherForaging || surfaceWood || withinReach() || (ironRoutes && failedIron.length > 0))) {
     if (countOwned() - owned >= need) break;
     requireConnected(ctx);
-    checkHealth(ctx);
+    checkHealth(ctx, netherForaging ? 2 : LOW_HEALTH);
     checkNearbyHostiles(ctx);
     tried += 1;
     const block = blockAtPos(bot, position);
@@ -1663,20 +2010,20 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       continue;
     }
     if (blockName === 'obsidian' && knownBlocksOnly && bot.pathfinder?.movements) {
-      const base = blockAtPos(bot, position.offset(0, -1, 0));
-      const feet = bot.entity.position.floored();
-      if (!base || base.boundingBox !== 'block' || isHazardBlock(base) ||
-          (feet.x === position.x && feet.z === position.z && feet.y === position.y + 1) ||
-          CARDINAL_HEADINGS.some(({ x, z }) => blockAtPos(bot, position.offset(x, 0, z))?.name === 'lava')) {
+      if (!obsidianOpeningIsDry(bot, position)) {
         failures.push(`${formatPosition(position)} 挖开后缺少安全落脚点或会引入岩浆`);
         continue;
       }
       try {
-        await moveNearBlock(ctx, position, '开采黑曜石', true);
+        await moveNearBlock(ctx, position, '开采黑曜石', true, feet => !feet.equals(position.offset(0, 1, 0)));
       } catch (error) {
         requireConnected(ctx);
         checkInterrupted(ctx);
         failures.push(error.message);
+        continue;
+      }
+      if (!obsidianOpeningIsDry(bot, position) || bot.entity.position.floored().equals(position.offset(0, 1, 0))) {
+        failures.push(`${formatPosition(position)} 在靠近后失去安全开采条件`);
         continue;
       }
     }
@@ -1687,10 +2034,41 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     if (shortMine || distance > MINE_REACH) {
       if (withinReach()) continue;
       let outcome;
-      if (shortMine) {
+      if (ironRoutes && !localVein) {
+        const path = ironFaceInReach(bot,position) ? [] : await ironRoutes.pathTo(position);
+        outcome = 'unreachable';
+        if (path) {
+          outcome = await withDryMiningMovement(ctx, async () => {
+            for (const stand of path) {
+              checkInterrupted(ctx);
+              checkHealth(ctx);
+              checkNearbyHostiles(ctx);
+              if (!dryMiningFooting(bot, stand)) return 'unreachable';
+              const walked = await stepForward(ctx, stand, true);
+              if (walked !== 'reached') return walked;
+            }
+            const approach = await approachNearbyOre(ctx, position);
+            if (approach === 'unreachable') ironRoutes.blockedFace(position);
+            return approach;
+          }, {surfaceOnly: true});
+        }
+      } else if (shortMine) {
         outcome = await withDryMiningMovement(ctx, () => approachNearbyOre(ctx, position), {surfaceOnly: true});
       } else if (surfaceWood) {
         outcome = await approachSurfaceLog(position, ctx, surfacePaths.get(position));
+      } else if (netherForaging && bot.pathfinder?.movements) {
+        const blazes = Object.values(bot.entities || {}).filter(entity => entity?.name === 'blaze' &&
+          entity.isValid !== false && entity.position);
+        outcome = await withDryGroundMovement(bot, () => {
+          const movements = bot.pathfinder.movements;
+          movements.exclusionAreasStep.push(block => {
+            if (!block?.position) return 1000;
+            const feet = block.position.offset(0.5, 0, 0.5);
+            return blazes.some(entity => entity.isValid !== false && entity.position.distanceTo(feet) <= 12 &&
+              !blazeBehindCover(bot, entity, feet)) ? 1000 : 0;
+          });
+          return ctx.travelToBlock(position, 15000);
+        }, true);
       } else {
         outcome = await ctx.travelToBlock(position, 30000);
       }
@@ -1699,6 +2077,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       if (outcome === 'low_health') throw new Error(`血量不足，撤退中止采集（血量 ${bot.health}）`);
       if (outcome !== 'reached') {
         failures.push(`${formatPosition(position)} 距离 ${distance.toFixed(1)} 格，太远走不过去`);
+        if (ironRoutes) failedIron.push({x:position.x,y:position.y,z:position.z});
         if (surfaceWood) {
           failedTrunks.add(`${position.x},${position.z}`);
           failedApproaches.push({x: position.x, y: position.y, z: position.z});
@@ -1713,11 +2092,15 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
         continue;
       }
     }
-    checkHealth(ctx);
+    checkHealth(ctx, netherForaging ? 2 : LOW_HEALTH);
     checkNearbyHostiles(ctx);
     const feet = floorPos(bot.entity.position);
     if ((localVein || PASSAGE_STONE.has(block.name) || /(?:iron|diamond)_ore$/.test(block.name)) && !safeStairOpening(bot, position)) {
       failures.push(`${formatPosition(position)} 邻接流体、未知空间或不稳定顶板，保留矿壁`);
+      continue;
+    }
+    if (ironRoutes && withinReach() && !ironFaceInReach(bot,position)) {
+      failures.push(`${formatPosition(position)} 的矿面被遮挡`);
       continue;
     }
     if (feet.x === position.x && feet.z === position.z && feet.y - 1 === position.y) {
@@ -1735,6 +2118,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       continue;
     }
     mined += 1;
+    ironRoutes?.terrainChanged();
     lastMinedPosition = { x: position.x, y: position.y, z: position.z };
     const dropped = await collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name));
     checkInterrupted(ctx);
@@ -1750,9 +2134,15 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     }
     const state = dropFailureState(ctx, position);
     failures.push(`${formatPosition(position)} ${classifyDropOutcome(state)}`);
+    if (surfaceWood) failedTrunks.add(`${position.x},${position.z}`);
   }
   const searchFailure = (reason, detail) => {
     const error = new Error(detail);
+    if (ironRoutes && failedIron.length) {
+      error.data = {reason:'ore_route_stalled', collected:countOwned()-owned,
+        resource_search:{resource:blockName,origin:searchOrigin,range,attempted:tried,route_scans:ironRoutes.scans,
+          failed_positions:failedIron.slice(0,32),inventory_count:countOwned()}};
+    }
     if (surfaceWood) {
       error.data = {reason, resource_search: {resource: blockName, origin: searchOrigin,
         range: withinReach() ? MINE_REACH : range, attempted: tried, failed_positions: failedApproaches,
@@ -1761,7 +2151,23 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     }
     return error;
   };
-  if (tried === 0 && !reserveOnly()) throw searchFailure('resource_not_found', `附近 ${withinReach() ? MINE_REACH : range} 格内没有${blockLabel}，一个都没有找到`);
+  if (tried === 0 && !reserveOnly()) {
+    const error = searchFailure('resource_not_found', `附近 ${withinReach() ? MINE_REACH : range} 格内没有${blockLabel}，一个都没有找到`);
+    // 采集范围之外的区块只能用来选下一段路。仍从服务端已加载、具备天光的方块中取线索。
+    if (surfaceWood && !withinReach() && range === 128 && !avoided.length && bot.time?.isDay
+        && bot.world?.getColumn && bot.entity.position.distanceTo(searchOrigin) <= 1) {
+      const origin = bot.entity.position.floored();
+      const [trunk] = await scanSurfaceLogs(bot, targetEntries, 160, 1, startY,
+        p => p.distanceSquared(origin) > range ** 2 && surfaceLog(p), () => checkInterrupted(ctx));
+      checkInterrupted(ctx);
+      checkNearbyHostiles(ctx);
+      if (trunk) {
+        error.data.resource_search.frontier_trunk = {x: trunk.x, y: trunk.y, z: trunk.z};
+        error.message += '；更远的已加载区块观察到一棵树，可沿干地靠近再搜索';
+      }
+    }
+    throw error;
+  }
   const gained = countOwned() - owned;
   if (gained <= 0 && !reserveOnly()) {
     throw searchFailure(failedApproaches.length ? 'surface_route_stalled' : 'resource_uncollected',
@@ -1795,7 +2201,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
 function safeStairOpening(bot, position) {
   const above = offsetPos(position, 0, 1, 0);
   const upper = blockAtPos(bot, above);
-  if (!upper || /(?:sand|gravel|anvil|concrete_powder)$/.test(upper.name)) return false;
+  if (!upper || (upper.name !== 'soul_sand' && /(?:sand|gravel|anvil|concrete_powder)$/.test(upper.name))) return false;
   const adjacent = CARDINAL_HEADINGS.map(h => offsetPos(position, h.x, 0, h.z));
   return [position, above, ...adjacent].every(at => {
     const block = blockAtPos(bot, at);
@@ -1870,10 +2276,59 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
   }
 }
 
+function stairOpening(feet, landing, rise) {
+  const cells = [offsetPos(landing, 0, 1, 0), landing];
+  if (rise) cells.unshift(offsetPos(feet, 0, 2, 0));
+  return cells;
+}
+
+function dryStairOpening(bot, p) {
+  const block = blockAtPos(bot, p);
+  return isPassableBlock(block) ? !waterLike(block) && !isHazardBlock(block) : safeStairOpening(bot, p);
+}
+
+function dryStairSupport(block) {
+  return block?.boundingBox === 'block' && !isHazardBlock(block) && !waterLike(block);
+}
+
+async function findDryStairDetour(ctx, origin, headings, limit, visited) {
+  const bot = ctx.bot;
+  const canOpen = (from, heading, rise) => {
+    const landing = offsetPos(from, heading.x, rise, heading.z);
+    return !visited.has(formatPosition(landing))
+      && dryStairSupport(blockAtPos(bot, offsetPos(landing, 0, -1, 0)))
+      && stairOpening(from, landing, rise).every(cell => dryStairOpening(bot, cell));
+  };
+  if (headings.some(heading => canOpen(origin, heading, 1))) return null;
+  // 只预读这一小段允许横移的岩层，找得到上一层的方向再开巷。
+  const queue = [{feet: origin, steps: 0, first: null}];
+  const seen = new Set([formatPosition(origin)]);
+  for (let i = 0; i < queue.length; i++) {
+    if (i && i % 16 === 0) {
+      await new Promise(resolve => setImmediate(resolve));
+      checkInterrupted(ctx);
+      checkHealth(ctx);
+      checkNearbyHostiles(ctx);
+    }
+    const {feet, steps, first} = queue[i];
+    if (first && headings.some(heading => canOpen(feet, heading, 1))) return first;
+    if (steps >= limit) continue;
+    for (const heading of headings) {
+      const next = offsetPos(feet, heading.x, 0, heading.z);
+      const key = formatPosition(next);
+      if (seen.has(key) || !canOpen(feet, heading, 0)) continue;
+      seen.add(key);
+      queue.push({feet: next, steps: steps + 1, first: first || heading});
+    }
+  }
+  return null;
+}
+
 async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
   const bot = ctx.bot;
   const headings = [preferred, ...CARDINAL_HEADINGS.filter(h => h.name !== preferred.name)];
   const visited = new Set();
+  const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension);
   let climbed = 0;
   let lateral = 0;
   while (climbed < count) {
@@ -1881,28 +2336,30 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
     checkInterrupted(ctx);
     checkHealth(ctx);
     checkNearbyHostiles(ctx);
-    const feet = floorPos(bot.entity.position);
+    const feet = floorPos(bot.entity.position, bot);
     visited.add(formatPosition(feet));
     let moved = false;
     const candidates = headings.map(heading => ({heading, rise: 1}));
-    // 沙砾覆盖上方时，保留顶板，从同一高度绕出；限制横向开挖总量。
-    if (lateral < 8) candidates.push(...headings.map(heading => ({heading, rise: 0})));
+    if (lateral < 8) {
+      const preferredSide = !nether && await findDryStairDetour(ctx, feet, headings, 8 - lateral, visited);
+      const sides = preferredSide ? [preferredSide, ...headings.filter(heading => heading !== preferredSide)] : headings;
+      candidates.push(...sides.map(heading => ({heading, rise: 0})));
+    }
     for (const {heading, rise} of candidates) {
       const landing = offsetPos(feet, heading.x, rise, heading.z);
       if (visited.has(formatPosition(landing))) continue;
       const floorAt = offsetPos(landing, 0, -1, 0);
-      let support = blockAtPos(bot, floorAt);
-      const placeFloor = !rise && fillGaps && (isPassableBlock(support) || support?.name === 'water')
-        && dryMiningFooting(bot, bot.entity.position) && ['stone','sandstone','dirt','deepslate','cobblestone'].includes(
-          blockAtPos(bot, offsetPos(floorAt, 0, -1, 0))?.name) && ctx.countItem('cobblestone') > 0;
-      if (!placeFloor && (!support || support.boundingBox !== 'block' || isHazardBlock(support) || waterLike(support))) continue;
-      const opening = [offsetPos(landing, 0, 1, 0), landing];
-      if (rise) opening.unshift(offsetPos(feet, 0, 2, 0));
+      const support = blockAtPos(bot, floorAt);
+      const solidBelow = ['stone', 'sandstone', 'dirt', 'deepslate', 'cobblestone'].includes(
+        blockAtPos(bot, offsetPos(floorAt, 0, -1, 0))?.name);
+      const dryNetherGap = nether && isPassableBlock(support) && !isHazardBlock(support) && !waterLike(support)
+        && !netherRouteExclusion(bot, {position: toVec3(bot, landing)}) && !besideDrop(bot, toVec3(bot, landing));
+      const placeFloor = !rise && fillGaps && (dryNetherGap || !nether && solidBelow && (isPassableBlock(support) || support?.name === 'water'))
+        && dryMiningFooting(bot, bot.entity.position) && ctx.countItem('cobblestone') > 0;
+      if (!placeFloor && !dryStairSupport(support)) continue;
+      const opening = stairOpening(feet, landing, rise);
       // 只挖有支撑的上行台阶。不能从头顶放出沙砾、水或岩浆。
-      const safeOpening = p => {
-        const cell = blockAtPos(bot, p);
-        return isPassableBlock(cell) ? !waterLike(cell) && !isHazardBlock(cell) : safeStairOpening(bot, p);
-      };
+      const safeOpening = p => dryStairOpening(bot, p);
       if (!opening.every(safeOpening)) continue;
       for (const cell of opening) {
         checkInterrupted(ctx);
@@ -1920,11 +2377,12 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
           continue;
         }
         checkInterrupted(ctx);
-        support = blockAtPos(bot, floorAt);
-        if (support?.name !== 'cobblestone' || support.boundingBox !== 'block') continue;
+        const placedSupport = blockAtPos(bot, floorAt);
+        if (placedSupport?.name !== 'cobblestone' || placedSupport.boundingBox !== 'block') continue;
       }
+      if (nether && fillGaps && !await widenNetherLanding(ctx, toVec3(bot, landing))) continue;
       const outcome = await stepForward(ctx, landing, true);
-      const actual = floorPos(bot.entity.position);
+      const actual = floorPos(bot.entity.position, bot);
       if (actual.x === landing.x && actual.y === landing.y && actual.z === landing.z) {
         if (!dryMiningFooting(bot, bot.entity.position)) throw new Error('上行后无法确认落点仍是干地');
         if (rise) climbed++;
@@ -1936,9 +2394,43 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
         throw new Error('上行中位置变化，停止开挖并重新观察');
       }
     }
-    if (!moved) throw new Error(`从 ${formatPosition(feet)} 未找到有支撑的安全上行台阶（已横移 ${lateral} 格）`);
+    if (!moved) {
+      const error = new Error(`从 ${formatPosition(feet)} 未找到有支撑的安全上行台阶（已横移 ${lateral} 格）`);
+      error.data = {phase: 'safe_stop', reason: 'no_safe_ascent', position: feet, progress: climbed, lateral};
+      throw error;
+    }
   }
-  return {status: 'succeeded', detail: `沿干燥台阶实际上升 ${count} 层，现在 Y=${floorPos(bot.entity.position).y}`};
+  return {status: 'succeeded', detail: `沿干燥台阶实际上升 ${count} 层，现在 Y=${floorPos(bot.entity.position, bot).y}`};
+}
+
+async function widenNetherLanding(ctx, landing) {
+  const bot = ctx.bot;
+  if (!besideDrop(bot, landing)) return true;
+  if (!dryMiningFooting(bot, landing) || netherRouteExclusion(bot, {position: landing}) ||
+      exposedMagmaCube(bot, landing, Object.values(bot.entities || {}))) return false;
+  const missing = [];
+  for (const {x, z} of CARDINAL_HEADINGS) {
+    const side = landing.offset(x, 0, z);
+    const column = [0, -1, -2, -3].map(y => bot.blockAt(side.offset(0, y, 0), false));
+    if (column.some(block => !block || waterLike(block) || isHazardBlock(block))) return false;
+    if (!column.some(block => block.boundingBox === 'block')) missing.push(side.offset(0, -1, 0));
+  }
+  if (ctx.countItem('cobblestone') < missing.length) return false;
+  for (const p of missing) {
+    checkInterrupted(ctx);
+    checkHealth(ctx);
+    checkNearbyHostiles(ctx);
+    if (!isPassableBlock(bot.blockAt(p, false))) return false;
+    try {
+      await ctx.placeBlock({block: 'cobblestone', x: p.x, y: p.y, z: p.z});
+    } catch (error) {
+      checkInterrupted(ctx);
+      ctx.log?.('加宽岩台停止', error.message);
+      return false;
+    }
+    if (bot.blockAt(p, false)?.name !== 'cobblestone') return false;
+  }
+  return !besideDrop(bot, landing);
 }
 
 async function stripMine(args, ctx) {
@@ -1956,12 +2448,31 @@ async function stripMine(args, ctx) {
   const torchInterval = clampInt(args.torchInterval, TORCH_INTERVAL, 0, 64);
   const targetY = args.y === undefined || args.y === null ? null : clampInt(args.y, 0, -64, 320);
   const targetName = args.target ? String(args.target) : '';
+  const keepRoof = args.keep_roof === true && ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension);
   const notes = [];
   const state = { mined: 0, torches: 0, branches: 0, steps: 0 };
-  const start = floorPos(bot.entity.position);
+  const start = floorPos(bot.entity.position, bot);
+  if (args.require_exit_bank === true && shaft > 0 && ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension)) {
+    const target = toVec3(bot, start).offset(0, -shaft, 0);
+    const safe = p => dryMiningFooting(bot, p) && !netherRouteExclusion(bot, {position: p});
+    let bank = false;
+    for (let dx = -4; dx <= 4 && !bank; dx++) {
+      for (let dz = -4; dz <= 4 && !bank; dz++) {
+        if (Math.abs(dx) + Math.abs(dz) > 4) continue;
+        const stand = target.offset(dx, 0, dz);
+        bank = safe(stand) && CARDINAL_HEADINGS.filter(h => safe(stand.offset(h.x, 0, h.z))).length >= 2;
+      }
+    }
+    if (!bank) {
+      const error = new Error('未观察到下层相连的干地，保留原来的岩台');
+      error.data = {phase: 'safe_stop', reason: 'no_exit_bank', position: start};
+      throw error;
+    }
+  }
   if (shaft > 0 && args.length === 0) {
-    await withDryMiningMovement(ctx, () => digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY, true), {surfaceOnly: true});
-    const end = floorPos(bot.entity.position);
+    const preferred = directionFromName(args.direction);
+    await withDryMiningMovement(ctx, () => digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY, true, preferred), {surfaceOnly: true});
+    const end = floorPos(bot.entity.position, bot);
     if (targetY !== null && end.y !== targetY) throw new Error(`下探停在 Y=${end.y}，目标 Y=${targetY}`);
     return {status: 'succeeded', detail: `已下行 ${start.y - end.y} 层并留出返程净空，落点 ${formatPosition(end)}`};
   }
@@ -1980,7 +2491,7 @@ async function stripMine(args, ctx) {
 
   let heading = args.direction ? directionFromName(args.direction) : directionFromYaw(bot.entity.yaw);
   if (!heading) heading = CARDINAL_HEADINGS[0];
-  let position = floorPos(bot.entity.position);
+  let position = floorPos(bot.entity.position, bot);
   if (targetY !== null && position.y !== targetY) {
     throw new Error(`无法到达目标 Y=${targetY}，当前在 Y=${position.y}，已停止挖矿`);
   }
@@ -1995,11 +2506,11 @@ async function stripMine(args, ctx) {
     const step = completedSteps + 1;
     requireConnected(ctx);
     checkHealth(ctx);
+    if (keepRoof) checkNearbyHostiles(ctx);
     const wantTorch = torchInterval > 0 && step % torchInterval === 0;
-    const result = await digForward(ctx, position, heading, state, {
-      torch: wantTorch,
-      notes,
-    });
+    const forward = () => digForward(ctx, position, heading, state,
+      {torch: wantTorch, notes, keepRoof, clearByHand: args.clear_by_hand === true});
+    const result = keepRoof ? await withDryMiningMovement(ctx, forward, {surfaceOnly: true}) : await forward();
     if (!result.ok) {
       if (args.direction && ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension)) {
         const error = new Error(`下界巷道沿${heading.name}方向在第 ${step} 格受阻：${result.message || result.reason}（已挖 ${state.steps} 格长度的巷道）`);
@@ -2007,9 +2518,11 @@ async function stripMine(args, ctx) {
         throw error;
       }
       if (result.reason === 'hazard') {
-        throw new Error(
+        const error = new Error(
           `${result.message}，已停止挖矿：坐标 ${formatPosition(result.position)}（已挖 ${state.steps} 格长度的巷道）`,
         );
+        error.data = {phase: 'safe_stop', reason: 'hazard', position: result.position, progress: state.steps};
+        throw error;
       }
       if (result.reason === 'unreachable' || result.reason === 'stopped') {
         throw new Error(`第 ${step} 格挖开后位置未确认，已停止挖矿`);
@@ -2048,7 +2561,7 @@ async function stripMine(args, ctx) {
   if (completedSteps < length) {
     throw new Error(`只挖成 ${completedSteps}/${length} 格巷道，已停止挖矿`);
   }
-  const end = floorPos(bot.entity.position);
+  const end = floorPos(bot.entity.position, bot);
   const parts = [
     `挖了 ${state.steps} 格长度的巷道（清掉 ${state.mined} 个方块），巷道终点 ${formatPosition(end)}`,
     `分支 ${state.branches} 条`,
@@ -2264,6 +2777,82 @@ async function plugLava(ctx, hazard, state, notes) {
   return false;
 }
 
+function gravelCellOccupied(bot, p) {
+  return [bot.entity, ...Object.values(bot.entities || {})].some(entity => {
+    if (entity?.isValid === false || !entity?.position ||
+        (entity !== bot.entity && !entity.username && !['mob', 'animal', 'player', 'hostile', 'passive'].includes(entity.type))) return false;
+    const {x, y, z} = entity.position, half = (entity.width || 0.6) / 2;
+    return x + half > p.x && x - half < p.x + 1 && z + half > p.z && z - half < p.z + 1 &&
+      y < p.y + 1 && y + (entity.height || 1.8) > p.y;
+  });
+}
+
+// 与 placeBlock 的首选支撑面一致：从眼睛看向下方方块顶面的中心。
+function gravelFaceVisible(bot, p, carve) {
+  if (!bot.world?.raycast) return true;
+  const eye = bot.entity.position.offset(0, bot.entity.eyeHeight || 1.62, 0);
+  const ray = p.offset(0.5, carve ? 0.5 : 0, 0.5).minus(eye);
+  const reach = ray.norm();
+  const hit = bot.world.raycast(eye, ray.scaled(1 / reach), reach + 0.05);
+  return !!hit?.position.equals(carve ? p : p.offset(0, -1, 0)) && (carve || hit.face === 1);
+}
+
+// 临时占用一格空地后，原本相连的出口仍须能沿四周绕行；也认天然地表的一级起伏。
+function canWalkAroundGravel(bot, current, patch) {
+  if (!dryMiningFooting(bot, patch)) return false;
+  const ring = [[0,-1],[1,-1],[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1]].map(([x, z]) => {
+    const column = patch.offset(x, 0, z);
+    return [column, column.offset(0, 1, 0), column.offset(0, -1, 0)].find(p => dryMiningFooting(bot, p));
+  });
+  const connected = (a, b) => {
+    if (!a || !b || Math.abs(a.y - b.y) > 1) return false;
+    return a.y === b.y || AIR_NAMES.has(bot.blockAt((a.y < b.y ? a : b).offset(0, 2, 0), false)?.name);
+  };
+  const start = ring.findIndex(p => p?.equals(current));
+  if (start < 0) return false;
+  const reachable = new Set([start]);
+  for (const step of [-1, 1]) {
+    let i = start;
+    for (let j = 1; j < ring.length; j++) {
+      const next = (i + step + ring.length) % ring.length;
+      if (!connected(ring[i], ring[next])) break;
+      reachable.add(next);
+      i = next;
+    }
+  }
+  return reachable.size > 1 && ring.every((p, i) => i % 2 || !connected(patch, p) || reachable.has(i));
+}
+
+export function findGravelWorksite(bot, failedPatches = new Set()) {
+  if (!bot.entity?.position?.floored || bot.entity.onGround === false || typeof bot.blockAt !== 'function' ||
+      !dryMiningFooting(bot, bot.entity.position)) return null;
+  const feet = dryFootCell(bot, bot.entity.position);
+  const rockAt = p => {
+    const name = bot.blockAt(p, false)?.name;
+    return PASSAGE_STONE.has(name) || name?.endsWith('_ore');
+  };
+  let sidewall = null, openGround = null;
+  for (const {x, z} of CARDINAL_HEADINGS) {
+    const floor = feet.offset(x, 0, z), shelf = floor.offset(0, 1, 0);
+    // 石架上下及背后均为实心围岩。这样放砂砾不会堵楼梯，取下后也不会暴露未知空间。
+    if (!failedPatches.has(shelf.toString()) && rockAt(floor) && rockAt(shelf.offset(0, 1, 0)) &&
+        rockAt(shelf.offset(x, 0, z)) && safeStairOpening(bot, shelf) && !gravelCellOccupied(bot, shelf)) {
+      const block = bot.blockAt(shelf, false);
+      if (AIR_NAMES.has(block.name) && gravelFaceVisible(bot, shelf, false)) return {position: shelf, kind: 'shelf'};
+      if (!sidewall && PASSAGE_STONE.has(block.name) && gravelFaceVisible(bot, shelf, true) &&
+          (!block.canHarvest || !bot.inventory?.items || bot.inventory.items().some(item => block.canHarvest(item.type))) &&
+          (!bot.canDigBlock || bot.canDigBlock(block))) sidewall = {position: shelf, kind: 'sidewall'};
+    }
+    // 空地至少可从两侧绕过临时方块，单宽过道及阶梯不占用。
+    if (openGround || failedPatches.has(floor.toString()) || !AIR_NAMES.has(bot.blockAt(floor, false)?.name) ||
+        gravelCellOccupied(bot, floor) || !safeStairOpening(bot, floor) || !gravelFaceVisible(bot, floor, false)) continue;
+    if (canWalkAroundGravel(bot, feet, floor)) {
+      openGround = {position: floor, kind: 'open_ground'};
+    }
+  }
+  return openGround || sidewall;
+}
+
 // 在有限数量的砂砾里寻找燧石，成功条件是燧石进入背包。
 async function collectFlint(args, ctx) {
   requireConnected(ctx);
@@ -2275,6 +2864,74 @@ async function collectFlint(args, ctx) {
   }
   const gravel = registryOf(ctx)?.blocksByName?.gravel;
   if (!gravel) throw new Error('当前 Minecraft 数据里没有 gravel 方块定义');
+  const bot = ctx.bot;
+  let broken = 0, worksite = null;
+  if (typeof ctx.placeBlock === 'function') {
+    const failedPatches = new Set();
+    const attempts = Math.min(128, (target - before) * 16);
+    // 上一段上阶刚收手时，角色还可能在空中。等物理落地再判断此处能否工作。
+    for (let tick = 0; ctx.countItem('gravel') > 0 && tick < 12 &&
+        (bot.entity.onGround === false || !dryMiningFooting(bot, bot.entity.position)); tick++) {
+      checkInterrupted(ctx);
+      checkHealth(ctx);
+      checkNearbyHostiles(ctx);
+      await ctx.sleep(50);
+    }
+    for (let i = 0; i < attempts && ctx.countItem('gravel') > 0 && ctx.countItem('flint') < target; i++) {
+      requireConnected(ctx);
+      checkHealth(ctx);
+      checkNearbyHostiles(ctx);
+      const site = findGravelWorksite(bot, failedPatches);
+      if (!site) break;
+      const patch = site.position;
+      if (site.kind === 'sidewall') {
+        const wall = bot.blockAt(patch);
+        const opened = await digAt(ctx, patch, {expectName: wall.name, passage: true});
+        checkInterrupted(ctx);
+        checkHealth(ctx);
+        checkNearbyHostiles(ctx);
+        const next = findGravelWorksite(bot, failedPatches);
+        if (!opened.ok || next?.kind !== 'shelf' || !next.position.equals(patch)) {
+          failedPatches.add(patch.toString());
+          continue;
+        }
+      }
+      const carried = ctx.countItem('gravel'), flint = ctx.countItem('flint');
+      try { await ctx.placeBlock({block: 'gravel', x: patch.x, y: patch.y, z: patch.z}); }
+      catch (error) {
+        checkInterrupted(ctx);
+        failedPatches.add(patch.toString());
+        ctx.log?.('砂砾放置点不可用', error.message);
+        continue;
+      }
+      const dig = await digAt(ctx, patch, {expectName: 'gravel'});
+      if (!dig.ok) break;
+      if (worksite?.position.toString() !== patch.toString()) worksite = site;
+      broken++;
+      // 新掉落物有拾取延时；先站在原处等近身拾取，避免为墙里的石屑寻路。
+      for (let tick = 0; tick < 8 && ctx.countItem('flint') === flint && ctx.countItem('gravel') < carried; tick++) {
+        await ctx.sleep(100);
+        checkInterrupted(ctx);
+      }
+      if (ctx.countItem('flint') > flint || ctx.countItem('gravel') >= carried) continue;
+      const drop = findDropEntities(bot, patch, 2).map(entity => entity.getDroppedItem?.()?.name)
+        .find(name => name === 'flint' || name === 'gravel');
+      if (drop) {
+        const collect = () => collectDrop(ctx, drop);
+        if (bot.pathfinder?.movements) await withDryGroundMovement(bot, collect, true);
+        else await collect();
+      }
+    }
+  }
+  if (ctx.countItem('flint') >= target) {
+    return {detail: `就地处理随身砂砾，背包已核对 ${ctx.countItem('flint')} 个燧石`, status: 'succeeded',
+      data: {gravel_search: {broken, worksite}}};
+  }
+  if (broken === 0 && ctx.countItem('gravel') > 0 && typeof ctx.placeBlock === 'function') {
+    const error = new Error('背包有砂砾，附近没有可用的干燥放置点，燧石还差 ' + (target - before) + ' 个');
+    error.data = {reason: 'gravel_no_dry_worksite', gravel_search: {broken: 0}};
+    throw error;
+  }
   const positions = resourceCandidates(
     ctx,
     gravel.id,
@@ -2282,19 +2939,23 @@ async function collectFlint(args, ctx) {
     Math.min(256, Math.max(64, (target - before) * 24)),
   );
   const failures = [];
-  let broken = 0;
+  let unreachable = 0, examined = 0;
   for await (const position of positions) {
     requireConnected(ctx);
     checkHealth(ctx);
+    checkNearbyHostiles(ctx);
     if (ctx.countItem('flint') >= target) break;
+    if (++examined > Math.max(80, target * 16) || (broken === 0 && unreachable >= 8)) break;
     const block = blockAtPos(ctx.bot, position);
-    if (!block || block.name !== 'gravel') continue;
+    if (!block || block.name !== 'gravel' || !safeStairOpening(bot, position)) continue;
     if (distanceBetween(ctx.bot.entity.position, position) > MINE_REACH) {
-      const outcome = await ctx.travelToBlock(position, 30000);
+      const travel = () => ctx.travelToBlock(position, 15000);
+      const outcome = bot.pathfinder?.movements ? await withDryGroundMovement(bot, travel, true) : await travel();
       checkInterrupted(ctx);
       if (outcome === 'cancelled' || outcome === 'stopped') throw new Error('寻找燧石时移动被取消');
       if (outcome === 'low_health') throw new Error(`血量不足（血量 ${ctx.bot.health}），停止寻找燧石`);
       if (outcome !== 'reached') {
+        unreachable++;
         failures.push(`${formatPosition(position)} 走不到`);
         continue;
       }
@@ -2306,13 +2967,19 @@ async function collectFlint(args, ctx) {
       continue;
     }
     broken += 1;
-    await collectDrop(ctx, 'flint');
+    const drop = findDropEntities(bot, position, 2).map(entity => entity.getDroppedItem?.()?.name)
+      .find(name => name === 'flint' || name === 'gravel');
+    await collectDrop(ctx, drop || 'flint');
     checkInterrupted(ctx);
     if (ctx.countItem('flint') >= target) break;
   }
   const gained = ctx.countItem('flint') - before;
   if (gained < target - before) {
-    throw new Error(`已挖 ${broken} 块砂砾，只获得 ${gained} 个燧石，还差 ${target - before - gained} 个${failures.length ? `；${failures.join('；')}` : ''}`);
+    const error = new Error(`已挖 ${broken} 块砂砾，只获得 ${gained} 个燧石，还差 ${target - before - gained} 个` +
+      (failures.length ? `；${failures.slice(0, 5).join('；')}` : ''));
+    error.data = {gravel_search: {examined, unreachable, broken, worksite},
+      ...(broken === 0 ? {reason: 'gravel_no_reachable_face'} : {})};
+    throw error;
   }
   return { detail: `挖了 ${broken} 块砂砾，获得 ${gained} 个燧石，背包共 ${ctx.countItem('flint')} 个`, status: 'succeeded' };
 }
@@ -2383,6 +3050,8 @@ export const skills = {
     parameters: [
       { name: 'count', type: 'number', required: false, default: 10, description: '目标黑曜石数量，最多 10 个。' },
       { name: 'range', type: 'number', required: false, default: 32, description: '搜索范围，8-64 格。' },
+      { name: 'loaded_lava_only', type: 'boolean', required: false, default: false, description: '只搜索已加载的岩浆源，空扫描后由上层选择下一条矿道。' },
+      { name: 'water_only', type: 'boolean', required: false, default: false, description: '只补充水桶，核验背包后结束。' },
     ],
     handler: collectObsidian,
   },
@@ -2420,8 +3089,10 @@ export const skills = {
       { name: 'branches', type: 'number', required: false, default: 2, description: '支巷数量。' },
       { name: 'branchLength', type: 'number', required: false, default: 8, description: '每条支巷的长度（格）。' },
       { name: 'shaft', type: 'number', required: false, default: 0, description: '开始前先挖多深的垂直竖井。' },
+      { name: 'require_exit_bank', type: 'boolean', required: false, default: false, description: '下界下探前先确认目标高度有相连的干地。' },
       { name: 'rise', type: 'number', required: false, default: 0, description: '只沿有支撑的干地向上开挖台阶，最多 8 层。' },
-      { name: 'fill_gaps', type: 'boolean', required: false, default: false, description: '上行横移时可用圆石填补底部有支撑的一格浅缺口。' },
+      { name: 'fill_gaps', type: 'boolean', required: false, default: false, description: '上行时用圆石补齐已观察的干地落脚格或狭窄岩台侧边。' },
+      { name: 'keep_roof', type: 'boolean', required: false, default: false, description: '在主世界低顶矿道仅开挖脚和头两格，保留上方顶板。' },
       { name: 'clear_by_hand', type: 'boolean', required: false, default: false, description: '缺镐时允许徒手清除上行通道中的普通岩石。' },
       { name: 'y', type: 'number', required: false, default: null, description: '目标 Y 高度，缺省就在当前高度挖。' },
       { name: 'direction', type: 'string', required: false, default: null, description: '主巷道方向：north / south / east / west，缺省按当前朝向。' },

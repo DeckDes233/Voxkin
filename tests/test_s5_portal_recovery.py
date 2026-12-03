@@ -8,6 +8,8 @@ import pytest
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.goal_methods import s5_portal_hint
 from voxkin.agent.goals import GOALS, evaluate_condition
+from voxkin.agent.late_game_methods import late_method_key, prepare_late_action
+from voxkin.agent.plans import S5_STEPS
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult, ActionStatusResult
@@ -40,6 +42,150 @@ def transition(source_dimension: str, source_position: dict[str, int], target_di
             "observed": "arrival_checkpoint",
         },
     }
+
+
+@pytest.mark.parametrize("has_trail", [True, False])
+def test_s5_remote_exit_approaches_before_dispatching_portal(has_trail):
+    def pos(x):
+        return {"x": x, "y": 81, "z": 50}
+
+    state = observation("current", 20, "the_nether", pos(61), {})
+    ledger = {"stage": "S5", "s5_portal_checkpoint": {
+        "transition": transition("overworld", pos(800), "the_nether", pos(0)),
+    }}
+    if has_trail:
+        ledger["action_history"] = [{
+            "tool": "raid_fortress", "receipt_confirmed": True, "status": "partial",
+            "terminal_observation": state,
+            "result_data": {"fortress_evidence": {"route": {
+                "dimension": "the_nether", "visited": [pos(7), pos(25), pos(43)],
+            }}},
+        }]
+    exit_step = S5_STEPS[10]
+    approach, index = prepare_late_action(exit_step, 10, state, ledger)
+    assert index is None
+    assert approach.tool == "goto" and approach.effect_class == "replan"
+    assert approach.arguments == {**pos(43 if has_trail else 0), "nether_safe": True, "nether_toward": not has_trail}
+    assert approach.verify["dimension"] == "the_nether"
+
+    ledger.setdefault("action_history", []).append({"status": "failed", "method_key": late_method_key("S5", approach, state["position"])})
+    retry, _ = prepare_late_action(exit_step, 10, state, ledger)
+    if has_trail:
+        assert retry.tool == "goto" and retry.arguments["nether_toward"]
+    else:
+        assert retry.tool == "goto" and retry.arguments["nether_avoid"] == []
+        assert retry.verify["type"] == "s5_nether_portal_detour"
+        ledger["action_history"].append({"status": "failed", "method_key": late_method_key("S5", retry, state["position"]),
+                                         "baseline_position": state["position"], "expected_condition": retry.verify})
+        waiting, _ = prepare_late_action(exit_step, 10, state, ledger)
+        assert waiting is None and ledger["late_game_wait_reason"]
+        reconsidered, _ = prepare_late_action(exit_step, 10, {**state, "nether_mining_hostiles": []}, ledger)
+        assert reconsidered.arguments["nether_avoid"] == [state["position"]]
+
+    crossing, index = prepare_late_action(exit_step, 10, {**state, "position": pos(10)}, ledger)
+    assert crossing.tool == "nether_travel" and index == 10
+    assert crossing.arguments["local_only"] is True and crossing.arguments["radius"] == 16
+    assert crossing.verify == {"type": "dimension", "value": "minecraft:overworld"}
+
+
+def test_s5_nether_portal_reapproach_requires_same_session_safety_receipt(tmp_path):
+    pos = {"x": 3, "y": 64, "z": 7}
+    world = observation("live", 11, "the_nether", pos, {})
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: world)
+    action = {
+        "tool": "nether_travel", "status": "preempted", "receipt_confirmed": True, "arguments": {"mode": "exit"},
+        "session_id": "live", "revision": 10,
+        "result_data": {"preempt_cause": "safety_priority", "safety_interruption": {"safety_action_id": "reflex"},
+                        "observation": world},
+    }
+    assert supervisor._late_action_recovery(action, world) == "resume_nether_portal_approach"
+    action["result_data"]["portal_transition"] = {"source": {"dimension": "minecraft:the_nether"}, "target": None}
+    assert supervisor._late_action_recovery(action, world) == "resume_nether_portal_approach"
+    assert not supervisor._late_action_recovery(action, {**world, "session_id": "other"})
+    assert not supervisor._late_action_recovery(action, {**world, "dimension": "overworld"})
+    action["result_data"]["portal_transition"]["target"] = {"dimension": "minecraft:overworld"}
+    assert not supervisor._late_action_recovery(action, world)
+
+
+def test_s5_interrupted_return_can_take_one_safe_cell_and_rechecks_after_material_change(tmp_path):
+    feet = {"x": 320, "y": 54, "z": 231}
+    portal = {"x": 9, "y": 86, "z": -9}
+    world = observation("live", 502, "the_nether", feet, {})
+    world.update(health=4.27, food=17, nether_mining_hostiles=[], nether_footing=feet)
+    ledger = {"stage": "S5", "s5_portal_checkpoint": {"transition": transition("overworld", portal, "the_nether", portal)}}
+    route, _ = prepare_late_action(S5_STEPS[10], 10, {**world, "health": 20}, ledger)
+    ledger["action_history"] = [{"tool": "goto", "method_key": late_method_key("S5", route, feet), "receipt_confirmed": True,
+                                 "status": "preempted", "result_data": {"preempt_cause": "safety_priority", "observation": world}}]
+    retreat, cursor = prepare_late_action(S5_STEPS[10], 10, world, ledger)
+    assert cursor is None and retreat.arguments["nether_safe"] and retreat.arguments["nether_retreat"]
+    assert retreat.verify["type"] == "s5_nether_short_retreat"
+    pending = {"session_id": "live", "revision": 501, "baseline_position": feet, "receipt_confirmed": True}
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: world)
+    def moved(end, status="succeeded"):
+        return supervisor._verify_pending_method_condition(retreat.verify, end, pending, status, {"observation": end})[0]
+    assert not moved(world)
+    landing = {**feet, "z": 230}
+    end = {**world, "position": landing, "nether_footing": landing}
+    assert moved(end) and not moved(end, "preempted")
+    assert not moved({**end, "nether_footing": None}) and not moved({**end, "session_id": "old"})
+    assert not moved({**end, "position": feet})
+    ledger["action_history"].append({"status": "blocked", "method_key": late_method_key("S5", retreat, feet)})
+    assert prepare_late_action(S5_STEPS[10], 10, world, ledger)[0] is None
+    changed = {**world, "nether_mining_hostiles": [{"name": "blaze", "distance": 6}]}
+    assert prepare_late_action(S5_STEPS[10], 10, changed, ledger)[0].arguments["nether_retreat"]
+
+
+def test_s5_partial_patrol_reconnects_return_graph_even_after_preemption(tmp_path):
+    def pos(x):
+        return {"x": x, "y": 52, "z": 10}
+    world = observation("live", 45, "the_nether", pos(55), {})
+    ledger = {"stage": "S5", "s5_portal_checkpoint": {"transition": transition("overworld", pos(800), "the_nether", pos(0))}}
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "tasks.db"), None, lambda: world)
+    supervisor.state = ledger
+    pending = {"tool": "collect_blaze_rods", "action_id": "patrol", "status": "running", "session_id": "live", "revision": 10}
+    ledger["pending_action"] = pending
+    for i, x in enumerate([25, 26, 41], 11):
+        packet = {**world, "revision": i, "position": pos(x), "nether_footing": pos(x),
+                  "executor": {"active_action_id": "patrol", "safety_active": False}}
+        supervisor.observe_fortress_footing({**packet, "session_id": "other"})
+        supervisor.observe_fortress_footing({**packet, "nether_footing": None})
+        supervisor.observe_fortress_footing({**packet, "executor": {"active_action_id": "reflex", "safety_active": True}})
+        supervisor.observe_fortress_footing(packet)
+        supervisor.observe_fortress_footing({**packet, "nether_footing": pos(3)})
+    assert ledger["s5_fortress_footsteps"] == [pos(25), pos(41)]
+    ledger["pending_action"] = None
+    receipt = observation("live", 31, "the_nether", pos(20), {})
+    ledger["action_history"] = [{"tool": "collect_blaze_rods", "status": "partial", "receipt_confirmed": True,
+                                 "session_id": "live", "revision": 12, "terminal_observation": receipt,
+                                 "result_data": {"observation": receipt, "patrol": {"visited": [pos(6), pos(15)]}}}]
+    back, _ = prepare_late_action(S5_STEPS[10], 10, world, ledger)
+    assert back.arguments == {**pos(41), "nether_safe": True, "nether_toward": False}
+    earlier, _ = prepare_late_action(S5_STEPS[10], 10, {**world, "position": pos(39)}, ledger)
+    assert earlier.arguments == {**pos(25), "nether_safe": True, "nether_toward": False}
+
+
+def test_s5_returns_through_confirmed_pearl_hunt_footsteps():
+    def pos(x):
+        return {"x": x, "y": 52, "z": 10}
+
+    world = observation("live", 45, "the_nether", pos(135), {})
+    receipt = observation("live", 31, "the_nether", pos(135), {})
+    ledger = {
+        "stage": "S5",
+        "s5_portal_checkpoint": {"transition": transition("overworld", pos(800), "the_nether", pos(0))},
+        "s5_fortress_footsteps": [pos(x) for x in (6, 24, 42, 60)],
+        "action_history": [{
+            "tool": "hunt_enderman", "status": "partial", "receipt_confirmed": True,
+            "session_id": "live", "revision": 12, "terminal_observation": receipt,
+            "result_data": {"observation": receipt, "pearl_search": {"visited": [pos(x) for x in (76, 92, 108, 120)]}},
+        }],
+    }
+    back, _ = prepare_late_action(S5_STEPS[10], 10, world, ledger)
+    assert back.arguments == {**pos(120), "nether_safe": True, "nether_toward": False}
+
+    ledger["action_history"][0]["result_data"]["observation"] = {**receipt, "session_id": "old"}
+    back, _ = prepare_late_action(S5_STEPS[10], 10, world, ledger)
+    assert back.arguments["nether_toward"] is True
 
 
 def test_s5_portal_receipt_from_old_session_is_confirmed_by_reconnected_observation(tmp_path):

@@ -21,8 +21,8 @@ class GenieTTS:
     """
 
     capability = {
-        "streaming_audio": True,
-        "streaming_text": True,
+        "streaming_audio": False,
+        "streaming_text": False,
         "word_timestamps": False,
         "emotion_control": False,
     }
@@ -93,6 +93,7 @@ class GenieTTS:
             await self.initialize()
         async with self._lock:
             self._active = True
+            completed = False
             try:
                 iterator = self._genie.tts_async(
                     character_name=self.config.character,
@@ -103,8 +104,14 @@ class GenieTTS:
                     if not chunk:
                         continue
                     yield np.frombuffer(chunk, dtype=np.int16)
+                completed = True
             finally:
-                self._active = False
+                try:
+                    if not completed:
+                        # ONNX 后台线程独立于异步生成器；结束旧会话后才释放合成锁。
+                        await self.stop()
+                finally:
+                    self._active = False
 
     async def stop(self) -> None:
         if self._genie is None:

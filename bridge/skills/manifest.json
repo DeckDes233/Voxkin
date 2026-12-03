@@ -278,6 +278,53 @@
           "description": "只沿已连通的下界干地回到附近路标。"
         },
         {
+          "name": "nether_toward",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "配合 nether_safe，只沿当前已加载干地向目标靠近一段。"
+        },
+        {
+          "name": "nether_retreat",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "配合 nether_safe 走短程退路，逐格检查支撑、崖边和烈焰人火线。"
+        },
+        {
+          "name": "nether_avoid",
+          "type": "array",
+          "required": false,
+          "default": null,
+          "description": "配合 nether_safe 绕路，按已加载干地选一个避开已试坐标的落脚点。",
+          "items": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "z"
+            ]
+          }
+        },
+        {
+          "name": "nether_column",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "沿脚下同列的已观察开口垫脚回到干燥上层，最多升到给定 y。"
+        },
+        {
           "name": "dry_only",
           "type": "boolean",
           "required": false,
@@ -864,6 +911,13 @@
           },
           "default": 16,
           "description": "搜索掉落物的范围。"
+        },
+        {
+          "name": "item",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "description": "指定只捡这一种物品。仅沿附近的干地接近，附近有威胁时停止。"
         }
       ],
       "preconditions": "桥接已连接且 bot 已进入世界；范围内有掉落物实体。",
@@ -914,6 +968,13 @@
           },
           "default": 1,
           "description": "要合成的数量。"
+        },
+        {
+          "name": "stationary",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "留在干燥掩护内，只使用可直接触及的工作台。"
         }
       ],
       "preconditions": "桥接已连接且 bot 已进入世界；背包里有合成所需材料；需要工作台的配方，附近 32 格内有工作台或背包里有工作台。",
@@ -1251,6 +1312,13 @@
           "description": "掉落物搜索半径。"
         },
         {
+          "name": "camp_spawner",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "在已观察的烈焰人刷怪笼激活范围内守候一轮，未接敌时留在掩体内。"
+        },
+        {
           "name": "timeout_s",
           "type": "number",
           "required": false,
@@ -1340,6 +1408,13 @@
           "required": false,
           "default": 32,
           "description": "搜索范围，8-64 格。"
+        },
+        {
+          "name": "loaded_lava_only",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "只搜索已加载的岩浆源，空扫描后由上层选择下一条矿道。"
         }
       ],
       "preconditions": "桥接已连接且 bot 已进入世界。",
@@ -1698,6 +1773,27 @@
           "required": false,
           "default": false,
           "description": "从脚下搜索连通干地，沿观察到的路点分段行走。"
+        },
+        {
+          "name": "surface_route",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "沿连通的露天干地换区，优先寻找远离旧点的草地。"
+        },
+        {
+          "name": "search_surface_bank",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "多处材料搜索失败后，可沿完整可见的水面前往未搜索的干岸。"
+        },
+        {
+          "name": "prefer_higher_ground",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "未指定资源方向时，优先选择地势较高的干燥落脚点。"
         },
         {
           "name": "toward",
@@ -2174,6 +2270,20 @@
           "required": false,
           "default": 10,
           "description": "血量不高于此值时停止猎取。"
+        },
+        {
+          "name": "search_heading",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "从已确认搜索轨迹延伸的方向，使用弧度，零朝东，π/2 朝南。"
+        },
+        {
+          "name": "nearby_only",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "只猎取附近观察到的目标，目标离开后停止，不继续探索。"
         }
       ],
       "preconditions": "桥接已连接且 bot 已进入世界。",
@@ -2405,6 +2515,13 @@
           "description": "庇护所边长，支持 3（内部 1×1）、4（内部 2×2，可放床）或 5（内部 3×3）。"
         },
         {
+          "name": "use_ground",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "先尝试利用脚下已确认干燥结实的方块和现成墙地封住一格。"
+        },
+        {
           "name": "block",
           "type": "string",
           "required": false,
@@ -2578,6 +2695,13 @@
           "description": "找下界门的搜索半径。"
         },
         {
+          "name": "local_only",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "只使用当前位置附近重新扫描到的门。"
+        },
+        {
           "name": "timeout_s",
           "type": "number",
           "required": false,
@@ -2716,11 +2840,32 @@
           "description": "只寻找烈焰人或走近堡垒方块，保留战斗给采集动作。"
         },
         {
+          "name": "recovery_survey_only",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "停在当前干地，只观察可达的要塞掩体路线。"
+        },
+        {
           "name": "surveyed",
           "type": "array",
           "required": false,
           "default": [],
           "description": "先前侦察实际到过的区域，用于选择新的安全落脚点。"
+        },
+        {
+          "name": "allow_branch_change",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "直行无路时允许先走向另一个未侦察的连通方向。"
+        },
+        {
+          "name": "min_survey_y",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "当前高层还有待探索时，侦察保留已到达的高度。"
         },
         {
           "name": "walk_misses",
@@ -2826,6 +2971,13 @@
           "required": false,
           "default": true,
           "description": "水填不了时是否绕到旁边没有水的竖井。"
+        },
+        {
+          "name": "require_exit_bank",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "先确认目标高度有相邻的干燥落脚点，再从当前竖井下降。"
         }
       ],
       "preconditions": "桥接已连接且 bot 已进入世界。",
@@ -3034,6 +3186,13 @@
           "required": false,
           "default": null,
           "description": "指定本批燃料物品，省略时选择库存足够的可燃材料。"
+        },
+        {
+          "name": "stationary",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "留在干燥掩护内，只使用可直接触及的熔炉。"
         }
       ],
       "preconditions": "桥接已连接且 bot 已进入世界。",
@@ -3055,7 +3214,7 @@
       "skill_id": "discard_rubble",
       "group": "专精类",
       "type": "act",
-      "description": "背包拥挤时丢出多余的普通采矿石料，至少保留两组该材料。",
+      "description": "背包拥挤时清理多余的普通采矿石料，保留建造储备。",
       "intent_examples": [
         "把多余的玄武岩丢一点",
         "留两组圆石就够了",
@@ -3068,21 +3227,28 @@
           "required": true,
           "default": null,
           "description": "背包中的普通采矿石料。"
+        },
+        {
+          "name": "mixed_reserve",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "在安全干地腾一格，保留至少一组其他建造方块。"
         }
       ],
-      "preconditions": "背包拥挤且有额外整组采矿石料。",
+      "preconditions": "背包拥挤，有多余石料且可以保留建造储备。",
       "observations": "读取背包堆叠、空格和打开的窗口。",
       "execution_steps": [
         "逐组丢出石料并与服务端同步。"
       ],
-      "postconditions": "保留至少两组该石料，记录实际空格。",
+      "postconditions": "按所选模式保留建造方块，记录实际空格。",
       "failure_conditions": [
-        "材料不在允许清理的范围，或无法腾出两格。"
+        "材料不在允许清理的范围，或没有核对到所需空格。"
       ],
       "recovery_strategy": "在新位置观察背包，附近有箱子时可存箱。",
       "timeout_s": 30,
       "cancellable": true,
-      "verifies": "背包中至少有两个空格。"
+      "verifies": "以同步后的背包空格确认是否有效。"
     },
     {
       "skill_id": "store_items",
@@ -3193,6 +3359,13 @@
           "description": "开始前先挖多深的垂直竖井。"
         },
         {
+          "name": "require_exit_bank",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "下界下探前先确认目标高度有相连的干地。"
+        },
+        {
           "name": "rise",
           "type": "number",
           "required": false,
@@ -3204,7 +3377,14 @@
           "type": "boolean",
           "required": false,
           "default": false,
-          "description": "上行横移时可用圆石填补底部有支撑的一格浅缺口。"
+          "description": "上行时用圆石补齐已观察的干地落脚格或狭窄岩台侧边。"
+        },
+        {
+          "name": "keep_roof",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "在主世界低顶矿道仅开挖脚和头两格，保留上方顶板。"
         },
         {
           "name": "clear_by_hand",

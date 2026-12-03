@@ -38,6 +38,7 @@ def test_question_about_ability_is_not_an_action() -> None:
 
 def test_is_stop() -> None:
     assert is_stop("不用跟着我了")
+    assert is_stop("停止跟随")
     assert is_stop("站住")
     assert not is_stop("跟我来")
     assert not is_stop("今天天气不错")

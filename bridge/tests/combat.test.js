@@ -1,8 +1,53 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import createEntity from 'prismarine-entity';
+import createItem from 'prismarine-item';
+import createRegistry from 'prismarine-registry';
 
-import { crystalAimPoint, nearbyFoodAnimal, skills, visibleCrystalAim } from '../skills/combat.js';
+import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, inHuntingReach, nearbyFoodAnimal, retreatFromBlaze, shieldFromCreeper, skills, visibleCrystalAim } from '../skills/combat.js';
 import { Vec3 } from 'vec3';
+
+test('瞄准猎物前复查实际剑距和遮挡', () => {
+  const pig = {name: 'pig', height: 0.9, position: new Vec3(2.5, 64, 0.5)};
+  const bot = {entity: {position: new Vec3(0.5, 64, 0.5)}, world: {raycast: () => ({name: 'stone'})}};
+  assert.equal(inHuntingReach(bot,pig),false);
+  bot.world.raycast = () => null;
+  assert.equal(inHuntingReach(bot,pig),true);
+  pig.position.x = 4.2;
+  assert.equal(inHuntingReach(bot,pig),false);
+});
+
+test('已经装备副手盾时，原地反击会先举盾再出剑，并在结束时收盾', async () => {
+  const position = new Vec3(0.5, 64, 0.5);
+  const target = {name: 'wither_skeleton', position: new Vec3(2.5, 64, 0.5), isValid: true};
+  const sword = {name: 'iron_sword'};
+  const steps = [];
+  const bot = {entity: {position}, health: 20, entities: {1: target},
+    inventory: {slots: {45: {name: 'shield'}}, items: () => [sword]},
+    blockAt: p => p.y === 63 ? {name: 'nether_bricks', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'},
+    async equip(item, slot) { assert.equal(item, sword); assert.equal(slot, 'hand'); },
+    async lookAt() {},
+    activateItem(offhand) { assert.equal(offhand, true); steps.push('raise'); },
+    deactivateItem() { steps.push('lower'); },
+    attack(enemy) { assert.equal(enemy, target); steps.push('attack'); enemy.isValid = false; },
+  };
+  assert.equal(await defendWitherSkeleton({bot, sleep: async () => {}, log() {}}, target), true);
+  assert.deepEqual(steps, ['raise', 'lower', 'attack', 'raise', 'lower']);
+});
+
+test('苦力怕消失前保持面向来袭方向并持续举盾', async () => {
+  const bot = {entity: {position: new Vec3(0.5, 64, 0.5)},
+    inventory: {slots: {45: {name: 'shield'}}},
+    async lookAt(point) { assert.equal(point.x, 4.5); },
+    activateItem(offhand) { assert.equal(offhand, true); this.usingHeldItem = true; },
+    deactivateItem() { this.usingHeldItem = false; },
+  };
+  const threat = {position: new Vec3(4.5, 64, 0.5), isValid: true};
+  const ctx = {bot, log() {}, async sleep(time) { if (time === 100) { assert.equal(bot.usingHeldItem, true); threat.isValid = false; } }};
+  assert.equal(await shieldFromCreeper(ctx, threat), true);
+  assert.equal(bot.usingHeldItem, false);
+});
 
 test('a healthy respawn can observe a nearby dry food source in daylight', () => {
   let wet = false;
@@ -170,6 +215,22 @@ test('hunt_material wool wanders when no sheep are loaded and verifies drops aft
   assert.equal(ctx.countItem('white_wool'), 3);
 });
 
+test('找羊毛时跳过走不到的羊，尚无该色羊毛就选择可达的颜色', async () => {
+  const gray = [makeSheep(1, 7), makeSheep(2, 7)];
+  gray[0].position = {x: 10, y: 1, z: 0};
+  gray[1].position = {x: 11, y: 1, z: 0};
+  const white = makeSheep(3);
+  const ctx = makeContext([...gray, white], {woolPerSheep: 1, shears: false});
+  const attempted = [];
+  const attacked = [];
+  ctx.approach = async target => {attempted.push(target.id); return false;};
+  ctx.attackEntity = async target => {attacked.push(target.id); target.isValid = false;};
+  const result = await skills.hunt_material.handler({item: 'wool', count: 1}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(attempted, [1, 2]);
+  assert.deepEqual(attacked, [3]);
+});
+
 function makePosition(x, y, z) {
   return {
     x,
@@ -185,7 +246,7 @@ function makeCombatSearchContext({ species = 'spider', item = 'string', targetAt
   const position = makePosition(0, 1, 0);
   const walked = [];
   let hostileAtStep = 0;
-  const bot = {
+  const bot = Object.assign(new EventEmitter(), {
     entity: { position },
     health: 20,
     entities: {},
@@ -209,9 +270,9 @@ function makeCombatSearchContext({ species = 'spider', item = 'string', targetAt
       }
       return supports;
     },
-    attack(target) { target.isValid = false; },
+    attack(target) { this.emit('entityDead', target); target.isValid = false; },
     async lookAt() {},
-  };
+  });
   const ctx = {
     bot,
     registry: {
@@ -287,6 +348,45 @@ test('combat material search advances to a new supported waypoint before hunting
   assert.equal(inventory.string, 1);
   assert.equal(walked.length, 2);
   assert.notDeepEqual(walked[0], walked[1]);
+});
+
+test('nearby material hunt stops when the observed target has left', async () => {
+  const { ctx, bot, walked } = makeCombatSearchContext();
+  bot.entity.position.floored = () => makePosition(0, 1, 0);
+  await assert.rejects(
+    skills.hunt_material.handler({item: 'string', count: 1, nearby_only: true}, ctx),
+    /还差 1 个string/,
+  );
+  assert.equal(walked.length, 0);
+});
+
+test('surface material search skips underground and failed targets before moving on', async () => {
+  const { ctx, bot, walked } = makeCombatSearchContext({ targetAtStep: 1 });
+  function onBlock() {
+    return makePosition(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z));
+  }
+  bot.game = { dimension: 'overworld' };
+  const underground = { id: 1, name: 'spider', position: makePosition(2, -5, 0) };
+  const inaccessible = { id: 2, name: 'spider', position: makePosition(5, 1, 0) };
+  bot.entities = { 1: underground, 2: inaccessible };
+  const approaches = [];
+  ctx.approach = async entity => {
+    approaches.push(entity.id);
+    return false;
+  };
+  for (const entity of [bot.entity, underground, inaccessible]) entity.position.floored = onBlock;
+  const originalWalk = ctx.walkOnce;
+  ctx.walkOnce = async (...args) => {
+    const result = await originalWalk(...args);
+    bot.entities[101].position.floored = onBlock;
+    return result;
+  };
+
+  const result = await skills.hunt_material.handler({ item: 'string', count: 1 }, ctx);
+
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(approaches, [2]);
+  assert.equal(walked.length, 1);
 });
 
 test('combat material search preserves partial drops when its waypoint budget is exhausted', async () => {
@@ -407,6 +507,7 @@ test('hunt_enderman uses melee and does not spend arrows even when a bow is avai
   ctx.shootAt = async () => { shots += 1; return true; };
   bot.attack = (target) => {
     attacks += 1;
+    bot.emit('entityDead', target);
     target.isValid = false;
   };
 
@@ -420,6 +521,122 @@ test('hunt_enderman uses melee and does not spend arrows even when a bow is avai
   assert.doesNotMatch(result.detail, /服务器曾报告末影人乘载状态/);
 });
 
+test('末影人离开加载范围时不报告击杀，也不把消失当成掉落', async () => {
+  const {ctx, inventory, bot} = makeCombatSearchContext({
+    species: 'enderman', item: 'ender_pearl', targetAtStep: 1,
+  });
+  bot.attack = target => {
+    bot.emit('entityMoved', target);
+    bot.emit('entityGone', target);
+    target.isValid = false;
+    delete bot.entities[target.id];
+  };
+  await assert.rejects(skills.hunt_enderman.handler({count: 1}, ctx), /只拿到 0 颗/);
+  assert.equal(inventory.ender_pearl, 0);
+  assert.equal(bot.listenerCount('entityDead'), 0);
+});
+
+test('有连续两格净高的掩体时在掩体内引末影人，直到它进入近战距离', async () => {
+  const {ctx, bot} = makeCombatSearchContext({species: 'enderman', item: 'ender_pearl'});
+  const start = new Vec3(0.5, 64, 0.5);
+  const target = {id: 80, name: 'enderman', isValid: true, position: start.offset(6, 0, 0)};
+  bot.entity.position = start;
+  bot.entities = {80: target};
+  bot.blockAt = p => p.y === 63 || (p.y === 66 && p.z === 0 && [-1, 0].includes(p.x))
+    ? {name: 'stone', boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]]}
+    : {name: 'air', boundingBox: 'empty'};
+  bot.world = {raycast: () => null};
+  const aims = [];
+  bot.lookAt = async aim => { aims.push(aim); };
+  ctx.approach = async () => assert.fail('从掩体走出去追末影人');
+  ctx.sleep = async () => {
+    if (aims.length === 1) target.position = start.offset(2.5, 0, 0);
+  };
+  const result = await skills.hunt_enderman.handler({count: 1}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(aims[0].y, 66.55);
+  assert.equal(aims[1].y, 65.25);
+  assert.equal(bot.entity.position, start);
+});
+
+test('下界搜末影人沿连通干地优先向已观察的诡异森林移动', async () => {
+  const {ctx, bot, inventory} = makeCombatSearchContext({species: 'enderman', item: 'ender_pearl'});
+  bot.game = {dimension: 'the_nether'};
+  bot.entity = {position: new Vec3(0.5, 64, 0.5), onGround: true};
+  const controls = {};
+  bot.blockAt = p => p.y === 63
+    ? {name: 'netherrack', boundingBox: 'block'}
+    : {name: 'air', boundingBox: 'empty', biome: {name: p.x >= 3 ? 'warped_forest' : 'nether_wastes'}};
+  bot.look = async yaw => { bot.yaw = yaw; };
+  bot.setControlState = (name, enabled) => { controls[name] = enabled; };
+  ctx.walkOnce = async () => assert.fail('下界搜索绕过逐格支撑核验');
+  ctx.sleep = async () => {
+    if (controls.forward) {
+      bot.entity.position = bot.entity.position.offset(-Math.sin(bot.yaw) * 0.25, 0, -Math.cos(bot.yaw) * 0.25);
+    }
+    if (bot.entity.position.x > 7 && !(41 in bot.entities)) {
+      bot.entities[41] = {id: 41, name: 'enderman', isValid: true, position: new Vec3(9.5, 64, 0.5)};
+    }
+  };
+  const result = await skills.hunt_enderman.handler({count: 1}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(inventory.ender_pearl, 1);
+  assert.ok(bot.entity.position.x > 7);
+  assert.equal(result.data.inventory.ender_pearl, 1);
+  const route = result.data.pearl_search.visited;
+  assert.deepEqual(route[0], {x: 1, y: 64, z: 0});
+  assert.deepEqual(route.at(-1), {x: 8, y: 64, z: 0});
+});
+
+test('低顶挡住末影人的眼睛时，沿干地走到能看清目标的檐口再引怪', async () => {
+  const {ctx, bot, inventory} = makeCombatSearchContext({species: 'enderman', item: 'ender_pearl'});
+  const {default: worldLoader} = await import('prismarine-world');
+  const {default: chunkLoader} = await import('prismarine-chunk');
+  const {default: dataLoader} = await import('minecraft-data');
+  const stone = dataLoader('1.21.1').blocksByName.stone.defaultState;
+  const World = worldLoader('1.21.1'), Chunk = chunkLoader('1.21.1');
+  const column = new Chunk();
+  bot.world = new World(null).sync;
+  for (let x = 0; x < 16; x++) for (let z = 0; z < 16; z++) {
+    column.setBlockStateId(new Vec3(x, 63, z), stone);
+    if (x >= 1 && x <= 8 && z >= 7 && z <= 9) column.setBlockStateId(new Vec3(x, 66, z), stone);
+  }
+  bot.world.setColumn(0, 0, column, false);
+  bot.blockAt = p => bot.world.getBlock(p);
+  bot.game = {dimension: 'the_nether'};
+  const start = new Vec3(3.5, 64, 8.5);
+  bot.entity = {position: start, onGround: true};
+  const target = {id: 81, name: 'enderman', isValid: true, position: start.offset(8, 0, 0)};
+  bot.entities = {81: target};
+  const obstruction = (aim) => {
+    const eye = bot.entity.position.offset(0, 1.62, 0);
+    const ray = aim.minus(eye);
+    const distance = ray.norm();
+    return bot.world.raycast(eye, ray.scaled(1 / distance), distance);
+  };
+  assert.equal(obstruction(target.position.offset(0, 2.55, 0))?.name, 'stone');
+  const controls = {};
+  let lured = false;
+  bot.look = async yaw => { bot.yaw = yaw; };
+  bot.setControlState = (key, value) => { controls[key] = value; };
+  bot.lookAt = async aim => {
+    if (aim.y < 66) return;
+    assert.equal(obstruction(aim), null);
+    assert.equal(bot.blockAt(bot.entity.position.offset(0, 2, 0)).name, 'stone');
+    lured = true;
+    target.position = bot.entity.position.offset(2.3, 0, 0);
+  };
+  ctx.approach = async () => assert.fail('在有可达檐口时离开掩体追怪');
+  ctx.sleep = async ms => {
+    if (controls.forward) bot.entity.position = bot.entity.position.offset(-Math.sin(bot.yaw) * .25, 0, -Math.cos(bot.yaw) * .25);
+    if (ms === 350 && !lured) assert.fail('目标眼睛被低顶遮挡时仍停在洞内等待');
+  };
+  const result = await skills.hunt_enderman.handler({count: 1}, ctx);
+  assert.equal(lured, true);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(inventory.ender_pearl, 1);
+});
+
 test('enderman search stops at its finite waypoint budget', async () => {
   const { ctx, walked } = makeCombatSearchContext({ species: 'enderman', item: 'ender_pearl' });
 
@@ -431,6 +648,28 @@ test('enderman search stops at its finite waypoint budget', async () => {
   assert.equal(walked.length, 8);
   assert.equal(ctx.bot.pathfinder.movements.liquidCost, 12);
   assert.deepEqual([...ctx.bot.pathfinder.movements.blocksToAvoid], [99]);
+});
+
+test('换位后能再次发现瞬移到剑距的同一只末影人', async () => {
+  const {ctx, bot} = makeCombatSearchContext({species: 'enderman', item: 'ender_pearl'});
+  bot.game = {dimension: 'the_nether'};
+  bot.entity = {position: new Vec3(0.5, 64, 0.5), onGround: true};
+  const target = {id: 71, name: 'enderman', isValid: true, position: new Vec3(15.5, 64, 0.5)};
+  bot.entities = {71: target};
+  bot.blockAt = p => p.y === 63 ? {name: 'netherrack', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+  let forward = false;
+  bot.look = async yaw => { bot.yaw = yaw; };
+  bot.setControlState = (key, value) => { if (key === 'forward') forward = value; };
+  ctx.sleep = async () => {
+    if (!forward) return;
+    bot.entity.position = bot.entity.position.offset(-Math.sin(bot.yaw) * .25, 0, -Math.cos(bot.yaw) * .25);
+    if (bot.entity.position.x >= 7.5 && target.position.x === 15.5) {
+      target.position = bot.entity.position.offset(2, 0, 0);
+    }
+  };
+  const result = await skills.hunt_enderman.handler({count: 1}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(target.isValid, false);
 });
 
 test('combat search stops on cancellation and restores pathfinder safety settings', async () => {
@@ -473,7 +712,7 @@ test('combat search stops when hostiles appear after a waypoint without continui
 
   await assert.rejects(
     skills.hunt_material.handler({ item: 'string', count: 1, radius: 48, min_health: 12 }, ctx),
-    /附近有敌对生物或无法确认安全/,
+    error => error.data.reason === 'nearby_hostiles' && error.data.radius === 12 && error.data.hostiles.length > 0,
   );
 
   assert.equal(walked.length, 1);
@@ -658,6 +897,25 @@ test('hunt_material verifies the requested drop count', async () => {
 
   assert.equal(result.status, 'succeeded');
   assert.equal(inventory.string, 1);
+});
+
+test('追羊超时但挪近一格也会换另一个可达猎物，不再为同一条失败路径续时', async () => {
+  const sheep={id:1,name:'sheep',position:new Vec3(8,64,0)}, pig={id:2,name:'pig',position:new Vec3(13,64,0)};
+  const bot={entity:{position:new Vec3(0,64,0)},health:20,food:20,entities:{1:sheep,2:pig}};
+  let pork=0;
+  const chased=[];
+  const ctx={bot, countItem:name=>name==='porkchop'?pork:0, itemLabel:name=>name, log(){}, async sleep(){},
+    async approach(target) {
+      chased.push(target.id);
+      if (target===sheep) { bot.entity.position.x++; return false; }
+      bot.entity.position.x=12;
+      return true;
+    },
+    async attackEntity(target, opts) { assert.equal(target,pig); assert.equal(opts.contactOnly,true); target.isValid=false; },
+    async collectDrops() { pork=1; return {picked:{porkchop:1}}; },
+  };
+  assert.equal((await skills.hunt_animal.handler({count:1},ctx)).status,'succeeded');
+  assert.deepEqual(chased,[1,2]);
 });
 
 test('hunt_animal can exclude sheep while hunting other meat sources', async () => {
@@ -1381,7 +1639,7 @@ test('shear_sheep stops before interaction after cancellation', async () => {
   assert.equal(sheep.metadata[17], 0);
 });
 
-test('fight_blaze collects and verifies a rod drop after killing a blaze', async () => {
+for (const death of [true, false]) test(`fight_blaze ${death ? 'collects after confirmed death' : 'does not count entity removal as a death'}`, async () => {
   const inventory = { blaze_rod: 0 };
   const position = {
     x: 0,
@@ -1407,14 +1665,19 @@ test('fight_blaze collects and verifies a rod drop after killing a blaze', async
       },
     },
   };
-  const bot = {
+  const bot = Object.assign(new EventEmitter(), {
     entity: { position, metadata: {} },
     entities: { [blaze.id]: blaze },
     health: 20,
     blockAt: () => null,
     async lookAt() {},
-    attack(target) { target.isValid = false; },
-  };
+    attack(target) {
+      if (death) this.emit('entityDead', target);
+      else this.emit('entityDead', {...target});
+      target.isValid = false;
+      this.emit('entityGone', target);
+    },
+  });
   let collected = 0;
   const ctx = {
     bot,
@@ -1433,11 +1696,212 @@ test('fight_blaze collects and verifies a rod drop after killing a blaze', async
     log() {},
   };
 
-  const result = await skills.fight_blaze.handler({ count: 1 }, ctx);
+  const action = skills.fight_blaze.handler({count: 1}, ctx);
+  if (death) {
+    const result = await action;
+    assert.equal(result.status, 'succeeded');
+    assert.match(result.detail, /1 只烈焰人死亡/);
+  } else {
+    await assert.rejects(action, /只拿到 0 根/);
+  }
+  assert.equal(inventory.blaze_rod, Number(death));
+  assert.equal(collected, Number(death));
+  assert.equal(bot.listenerCount('entityDead'), 0);
+});
 
+test('下界持盾交战优先攻击实际够得着的烈焰人', async () => {
+  const position = new Vec3(0.5, 64, 0.5);
+  const hidden = {id: 1, name: 'blaze', position: new Vec3(0.5, 64, 2.5), isValid: true};
+  const nearby = {id: 2, name: 'blaze', position: new Vec3(3, 65, 0.5), isValid: true};
+  const bot = Object.assign(new EventEmitter(), {entity: {position}, entities: {1: hidden, 2: nearby}, health: 20, game: {dimension: 'the_nether'},
+    inventory: {slots: {45: {name: 'shield'}}, items: () => [{name: 'iron_sword'}]},
+    blockAt: p => p.y === 63 ? {name: 'nether_bricks', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'},
+    world: {raycast: (_eye, direction) => direction.z > 0.5 ? {name: 'nether_bricks'} : null},
+    async equip() {}, async lookAt() {}, activateItem() {}, deactivateItem() {},
+    attack(entity) { assert.equal(entity, nearby); this.emit('entityDead', entity); },
+  });
+  let rods = 0;
+  const ctx = {bot, countItem: () => rods, findRangedWeapon: () => null, sleep: async () => {}, log() {},
+    async collectDrops() { rods++; }};
+  const result = await skills.fight_blaze.handler({count: 1}, ctx);
   assert.equal(result.status, 'succeeded');
-  assert.equal(inventory.blaze_rod, 1);
-  assert.equal(collected, 1);
+  assert.equal(hidden.isValid, true);
+  assert.equal(rods, 1);
+});
+
+function blazeCorner(hasCover = true) {
+  const target = {id: 9, name: 'blaze', position: new Vec3(0.5, 64, -4.1), isValid: true};
+  const actions = [], controls = {};
+  const bot = {
+    entity: {position: new Vec3(0.5, 64, 0.5), onGround: true}, entities: {9: target},
+    health: 11, game: {dimension: 'the_nether'}, inventory: {slots: {45:{name:'shield'}}, items: () => []},
+    blockAt(p) {
+      const solid = p.y <= 63 || p.z !== 0 || p.x < 0 || p.x > 1;
+      return {name: solid ? 'nether_bricks' : 'air', boundingBox: solid ? 'block' : 'empty'};
+    },
+    world: {raycast: p => hasCover && p.x >= 1.2 ? {name:'nether_bricks'} : null},
+    async lookAt(p) { actions.push('look'); assert.equal(p.z, target.position.z); },
+    setControlState(k, v) { controls[k] = v; },
+    activateItem(offHand) { assert.equal(offHand, true); this.usingHeldItem = true; actions.push('up'); },
+    deactivateItem() { this.usingHeldItem = false; actions.push('down'); },
+  };
+  const ctx = {bot, async sleep(ms) {
+    if (ms !== 50) return;
+    assert.ok(bot.usingHeldItem);
+    assert.ok(controls.right);
+    bot.entity.position.x += 0.25;
+  }};
+  return {ctx, bot, target, actions};
+}
+
+const dropRegistry = createRegistry('1.21.1');
+const NativeDropEntity = createEntity('1.21.1');
+const NativeDropItem = createItem('1.21.1');
+
+function nativeRodDrop(id, position) {
+  const entity = new NativeDropEntity(id);
+  entity.name = 'item';
+  entity.position = position;
+  const hydrate = () => {
+    entity.metadata[dropRegistry.supportFeature('metadataIxOfItem')] =
+      NativeDropItem.toNotch(new NativeDropItem(dropRegistry.itemsByName.blaze_rod.id, 1));
+  };
+  return {entity, hydrate};
+}
+
+test('举盾从相邻干地拾棒，回执分别确认客户端已见物品、拾取包与库存变化', async () => {
+  const {ctx, bot, target} = blazeCorner(false);
+  Object.setPrototypeOf(bot, EventEmitter.prototype);
+  EventEmitter.call(bot);
+  bot.health = 20;
+  target.position.z = -15;
+  bot.entities[10] = {id: 10, name: 'blaze', position: new Vec3(1.5, 64, -18), isValid: true};
+  const {entity: drop, hydrate} = nativeRodDrop(31, new Vec3(1.5, 64, 0.5));
+  hydrate();
+  bot.entities[drop.id] = drop;
+  let inventory = 0;
+  let armedAtPickup = false;
+  const move = ctx.sleep;
+  Object.assign(ctx, {countItem: () => inventory, log() {}, async sleep(ms) {
+    await move(ms);
+    if (bot.entity.position.distanceTo(drop.position) >= 0.3 || inventory) return;
+    armedAtPickup = bot.usingHeldItem;
+    bot.emit('playerCollect', bot.entity, drop);
+    inventory++;
+    drop.isValid = false;
+    delete bot.entities[drop.id];
+  }});
+  const result = await skills.fight_blaze.handler({count: 1}, ctx);
+  const record = result.data.blaze_combat;
+  assert.ok(armedAtPickup);
+  assert.equal(record.confirmed_deaths, 0);
+  assert.deepEqual(record.rod_drops.sightings, [{entity_id: 31, distance: 1,
+    position: {x: 1.5, y: 64, z: 0.5}, source: 'initial_entities', line_clear: true}]);
+  assert.deepEqual(record.rod_drops.pickups, [{entity_id: 31}]);
+  assert.equal(record.rod_drops.inventory_delta, 1);
+  assert.equal(result.data.inventory.blaze_rod, 1);
+  assert.equal(bot.listenerCount('itemDrop'), 0);
+  assert.equal(bot.listenerCount('playerCollect'), 0);
+});
+
+for (const cancelled of [false, true]) {
+  test(`真实物品元数据到达后保持掉落观测，${cancelled ? '取消' : '失败'}回执不冒充拾取`, async t => {
+    t.mock.timers.enable({apis: ['Date'], now: 10000});
+    const bot = Object.assign(new EventEmitter(), {entity: {position: new Vec3(0.5, 64, 0.5)}, entities: {},
+      world: {raycast: () => ({name: 'nether_bricks'})}});
+    const {entity: drop, hydrate} = nativeRodDrop(27, new Vec3(5.5, 64, 0.5));
+    const xp = new NativeDropEntity(42);
+    xp.name = 'experience_orb';
+    const ctx = {bot, countItem: () => 0, log() {}, async sleep(ms) {
+      bot.entities[drop.id] = drop;
+      bot.emit('itemDrop', drop);
+      hydrate();
+      bot.emit('itemDrop', drop);
+      bot.emit('itemDrop', drop);
+      bot.emit('playerCollect', {id: 200}, drop);
+      bot.emit('playerCollect', bot.entity, xp);
+      ctx.interrupted = cancelled;
+      t.mock.timers.tick(ms);
+    }};
+    await assert.rejects(skills.fight_blaze.handler({count: 1, timeout_s: 0.2}, ctx), error => {
+      const record = error.data.blaze_combat;
+      assert.equal(record.stop, cancelled ? 'interrupted' : 'deadline');
+      assert.deepEqual(record.rod_drops.sightings, [{entity_id: 27, distance: 5,
+        position: {x: 5.5, y: 64, z: 0.5}, source: 'item_drop', line_clear: false}]);
+      assert.deepEqual(record.rod_drops.pickups, []);
+      assert.equal(record.rod_drops.inventory_delta, 0);
+      return true;
+    });
+    assert.equal(bot.listenerCount('itemDrop'), 0);
+    assert.equal(bot.listenerCount('playerCollect'), 0);
+  });
+}
+
+test('持盾横移一格躲到墙后才算避开火球，侧退几乎没有拉开距离', async () => {
+  const {ctx, bot, target, actions} = blazeCorner();
+  const before = bot.entity.position.distanceTo(target.position);
+  assert.equal(await retreatFromBlaze(ctx, target), true);
+  assert.ok(bot.entity.position.distanceTo(target.position) < before + 1);
+  assert.equal(exposedBlaze(bot), null);
+  assert.deepEqual(actions.slice(0, 2), ['look','up']);
+  assert.equal(actions.at(-1), 'down');
+});
+
+test('无掩体仍暴露时保留盾并如实回报，敌人离开后才收盾', async () => {
+  const {ctx, bot, target, actions} = blazeCorner(false);
+  assert.equal(await retreatFromBlaze(ctx, target), false);
+  assert.equal(exposedBlaze(bot), target);
+  clearShelteredBlazeGuard(bot);
+  assert.equal(bot.usingHeldItem, true);
+  target.isValid = false;
+  clearShelteredBlazeGuard(bot);
+  assert.deepEqual(actions, ['look', 'up', 'down']);
+});
+
+test('射手被遮挡后，靠近的来袭火球经过之前仍保留进食窗口给盾', () => {
+  const {bot} = blazeCorner();
+  assert.equal(canEatOutsideBlazeFire(bot), false);
+  bot.entity.position.x = 1.5;
+  assert.equal(canEatOutsideBlazeFire(bot), true);
+  bot.entities[10] = {name: 'small_fireball', position: new Vec3(1.5, 65, -1), velocity: new Vec3(0, 0, 0.4)};
+  assert.equal(canEatOutsideBlazeFire(bot), false);
+  bot.entities[10].velocity.z = -0.4;
+  assert.equal(canEatOutsideBlazeFire(bot), true);
+});
+
+test('无弓时对十三格外可见的烈焰人先举盾，不直冲没有退路的走廊', async () => {
+  const {ctx, bot, target, actions} = blazeCorner(false);
+  bot.health = 20;
+  target.position.z = -18;
+  Object.assign(ctx, {log() {}, countItem: () => 0, findRangedWeapon: () => null,
+    retreatFrom: enemy => retreatFromBlaze(ctx, enemy), approach: () => assert.fail('不应普通寻路冲向烈焰人')});
+  await assert.rejects(skills.fight_blaze.handler({count:1}, ctx), error => {
+    assert.match(error.message, /没有确认到能回掩体/);
+    assert.equal(error.data.reason, 'fortress_approach_required');
+    assert.equal(error.data.blaze_combat.stop, 'no_melee_position');
+    assert.equal(error.data.blaze_combat.retreat, 'unconfirmed');
+    assert.deepEqual(error.data.blaze_combat.visited, []);
+    assert.equal(error.data.blaze_combat.confirmed_hits, 0);
+    assert.equal(error.data.blaze_combat.confirmed_deaths, 0);
+    return true;
+  });
+  assert.deepEqual(actions.slice(0, 2), ['look', 'up']);
+  assert.ok(bot.usingHeldItem);
+});
+
+test('外层剩余战斗预算耗尽，只回报已经观察到的证据', async t => {
+  t.mock.timers.enable({apis: ['Date'], now: 10000});
+  const bot = {entity: {position: new Vec3(1, 64, 1)}, entities: {}};
+  let waited = 0;
+  const ctx = {bot, countItem: () => 0, async sleep(ms) { waited += ms; t.mock.timers.tick(ms); }};
+  const action = skills.fight_blaze.handler({count: 1, timeout_s: 0.2}, ctx);
+  await assert.rejects(action, error => {
+    assert.equal(error.data.blaze_combat.stop, 'deadline');
+    assert.deepEqual(error.data.blaze_combat.visited, []);
+    assert.equal(error.data.reason, undefined);
+    return true;
+  });
+  assert.equal(waited, 200);
 });
 
 test('fight_blaze stops before collecting drops after cancellation', async () => {
@@ -1493,7 +1957,14 @@ test('fight_blaze stops before collecting drops after cancellation', async () =>
 
   await assert.rejects(
     skills.fight_blaze.handler({ count: 1 }, ctx),
-    /被新的指令打断/,
+    error => {
+      assert.match(error.message, /被新的指令打断/);
+      assert.equal(error.data.blaze_combat.stop, 'interrupted');
+      assert.equal(error.data.blaze_combat.swings, 1);
+      assert.equal(error.data.blaze_combat.confirmed_hits, 0);
+      assert.equal(error.data.reason, undefined);
+      return true;
+    },
   );
   assert.equal(collected, 0);
 });

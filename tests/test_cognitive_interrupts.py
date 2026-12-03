@@ -1,0 +1,459 @@
+import asyncio
+import json
+import sqlite3
+from copy import deepcopy
+
+import pytest
+from aiohttp import web
+
+from voxkin.agent.cognitive_recovery import (
+    EXPERIENCE_VERSION, fortress_move_verified, interrupt_plan, record_fortress_routes, record_original_attempt,
+    remember_outcome,
+)
+from voxkin.agent.decision_brain import DecisionBrain
+from voxkin.agent.goal_supervisor import GoalSupervisor
+from voxkin.agent.goals import GOALS
+from voxkin.agent.runner import StepSpec
+from voxkin.agent.tasks import TaskStore
+from voxkin.bridge.protocol import ActionResult
+from voxkin.config import BrainConfig, LLMConfig
+from voxkin.llm.openai_compat import OpenAICompatLLM
+
+
+def world():
+    return {"ready": True, "alive": True, "session_id": "paper", "revision": 10, "dimension": "overworld",
+            "position": {"x": 8, "y": 70, "z": 8}, "surface_access": {"connected_land": True},
+            "is_day": True, "food": 15, "health": 20, "inventory": {"bread": 2},
+            "executor": {"active_action_id": None, "safety_active": False}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_foot,has_survey,expected", [(False, False, "awaiting_footing"),
+                         (True, False, "no_current_survey"), (True, True, "routes_observed")])
+async def test_fortress_escalation_waits_once_for_real_footing_before_assessing_measured_routes(tmp_path, fresh_foot, has_survey, expected):
+    store = TaskStore(tmp_path / "footing.db")
+    store.initialize()
+    task = store.create_task("找烈焰棒", "S5")
+    foot = {"x": 259, "y": 56, "z": 253}
+    st = world()
+    st.update(session_id="trial26", revision=118, dimension="the_nether", nether_mining_hostiles=[], food=20,
+              position={"x": 259.357, "y": 55.766, "z": 253.5})
+    event = asyncio.Event()
+    supervisor = GoalSupervisor(GOALS["S5"], store, None, lambda: st, observation_event=event)
+    supervisor.task_id, supervisor.state = task.id, supervisor._new_state()
+    supervisor.request_cognitive_interrupt("NAV_LIVELOCK")
+    step = StepSpec("收集", "collect_blaze_rods", {"count": 2}, {"type": "inventory", "items": {"blaze_rod": 2}})
+    if has_survey:
+        record_fortress_routes(supervisor.state, {"tool": "raid_fortress", "status": "succeeded", "receipt_confirmed": True,
+                               "session_id": "trial26", "revision": 114, "action_id": "measured-scout"},
+                               {"observation": st, "fortress_recovery": {"origin": foot, "targets": [
+                                   {"position": {**foot, "z": 259}, "fortress_floor": True}]}})
+    pending = asyncio.create_task(supervisor._select_strategy(step, "rods", None, st))
+    await asyncio.sleep(0)
+    assert not pending.done()
+    assert store.load_goal_state(task.id)["cognitive_checkpoint"]["footing_check"]["revision"] == 118
+    assert not supervisor.state.get("pending_action") and store.cognitive_usage(task.id)["calls"] == 0
+    if fresh_foot:
+        st["nether_footing"] = foot
+    st["revision"] = 119
+    event.set()
+    assert await asyncio.wait_for(pending, 1) is None
+    choice = await asyncio.wait_for(supervisor._select_strategy(step, "rods", None, st), 1)
+    assert supervisor.state["cognitive_checkpoint"]["facts"]["fortress_recovery_status"] == expected
+    if has_survey:
+        assert choice[0].tool == "goto" and choice[0].verify["target"] == {**foot, "z": 259}
+    else:
+        assert choice is None and supervisor.state["block_reason"] == "budget_recovery_exhausted"
+    assert supervisor.state["counters"]["actions"] == 0 and store.cognitive_usage(task.id)["calls"] == 0
+    store.close()
+
+
+@pytest.mark.parametrize("changed", ["exposed", "enemy", "different_origin", "missing_survey"])
+def test_new_scout_invalidates_prior_routes_and_a_late_old_receipt_cannot_restore_them(changed):
+    foot = {"x": 259, "y": 56, "z": 253}
+    world26 = dict(world(), dimension="the_nether", nether_mining_hostiles=[], nether_footing=foot,
+                   position=foot, revision=118)
+    record = {"tool": "raid_fortress", "status": "succeeded", "receipt_confirmed": True,
+              "session_id": "paper", "action_id": "first", "revision": 114}
+    survey = {"origin": foot, "targets": [{"position": {**foot, "z": 259}, "fortress_floor": True}]}
+    original = {"observation": world26, "fortress_recovery": survey}
+    ledger = {}
+    record_fortress_routes(ledger, record, original)
+    assert ledger["s5_cognitive_survey"]["action_id"] == "first"
+    updated = dict(original, observation=dict(world26, revision=120))
+    if changed == "exposed":
+        updated["fortress_recovery"] = dict(survey, exposed=True, targets=[])
+    elif changed == "enemy":
+        updated["blaze_evidence"] = [{"position": {**foot, "z": 260}}]
+    elif changed == "different_origin":
+        updated["fortress_recovery"] = dict(survey, origin={**foot, "x": 260})
+    else:
+        del updated["fortress_recovery"]
+    record_fortress_routes(ledger, dict(record, revision=118, action_id="next"), updated)
+    record_fortress_routes(ledger, record, original)
+    assert "s5_cognitive_survey" not in ledger and ledger["s5_last_scout"]["action_id"] == "next"
+    assert ledger["s5_last_scout"]["measured_targets"] == {"exposed": 0, "missing_survey": None}.get(changed, 1)
+
+
+def test_confirmed_exposure_clears_old_survey_with_optional_model_interrupts_disabled(tmp_path):
+    store = TaskStore(tmp_path / "no-model.db")
+    store.initialize()
+    try:
+        foot = {"x": 259, "y": 56, "z": 253}
+        st = dict(world(), dimension="the_nether", position=foot, nether_footing=foot, nether_mining_hostiles=[])
+        supervisor = GoalSupervisor(GOALS["S5"], store, None, lambda: st, interrupts_enabled=False)
+        supervisor.task_id = store.create_task("找烈焰棒", "S5").id
+        supervisor.state = supervisor._new_state()
+        supervisor.state["s5_cognitive_survey"] = {"action_id": "older"}
+        pending = {"tool": "raid_fortress", "action_id": "exposed", "revision": 9, "session_id": "paper", "receipt_confirmed": True}
+        data = {"observation": st, "reason": "fortress_fireline_blocked",
+                "fortress_recovery": {"origin": foot, "exposed": True, "targets": []}}
+        supervisor._record_known_terminal_failure(pending, "failed", st, data, "当前处于火线")
+        assert "s5_cognitive_survey" not in supervisor.state
+        assert supervisor.state["s5_last_scout"]["exposed"] is True
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_physical_search_failures_recover_and_next_task_uses_verified_experience(tmp_path):
+    requests = []
+    async def chat(req):
+        request = json.loads((await req.json())["messages"][-1]["content"])
+        requests.append(request)
+        return web.json_response({"choices": [{"message": {"content": json.dumps(
+            {"decision_id": request["decision_id"], "candidate_id": "change_site"})}}],
+            "usage": {"total_tokens": 114}})
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", chat)
+    server = web.AppRunner(app)
+    await server.setup()
+    await web.TCPSite(server, "127.0.0.1", 0).start()
+    adapter = OpenAICompatLLM(LLMConfig(base_url=f"http://127.0.0.1:{server.addresses[0][1]}/v1", api_key="fixture", stream=False))
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    try:
+        for run, source in enumerate(("llm", "experience")):
+            state = world()
+            dispatched = []
+            async def dispatch(tool, args, timeout, **kwargs):
+                state["revision"] += 1
+                dispatched.append(tool)
+                data = {}
+                if dispatched.count("explore_mining_site"):
+                    if tool == "explore_mining_site":
+                        origin = dict(state["position"])
+                        state["position"]["x"] += 18
+                        data["relocation"] = {"origin": origin, "destination": dict(state["position"])}
+                    else:
+                        state["inventory"].update(wooden_pickaxe=1, crafting_table=1, oak_log=1)
+                    status = "succeeded"
+                else:
+                    data["reason"] = "resource_not_found"
+                    status = "blocked"
+                return ActionResult(action_id=kwargs["action_id"], ok=status == "succeeded", status=status,
+                                    detail=status, data={**data, "observation": deepcopy(state)})
+            brain = DecisionBrain(adapter, BrainConfig())
+            s = GoalSupervisor(GOALS["S0"], store, dispatch, lambda: deepcopy(state), decision_brain=brain)
+            task_id = store.create_task("恢复原采木任务", "S0").id
+            result = await asyncio.wait_for(s.run(task_id), 5)
+            assert result["ok"], result
+            assert dispatched == ["mine_collect", "mine_collect", "explore_mining_site", "mine_collect"]
+            assert len(requests) == 1 and requests[0]["facts"]["layer"] == "L2"
+            event = next(e for e in store.events(task_id) if e["kind"] == "cognitive_recovery_selected")
+            assert event["payload"]["source"] == source
+            usage = store.cognitive_usage(task_id)
+            assert usage["calls"] == (1 if run == 0 else 0)
+            if run == 0:
+                assert usage["reported_tokens"] == 114 and usage["unknown_cost"] == 1
+            failed = s.state["cognitive_failures"][-1]
+            rows = store.recovery_experiences(failed["context"], EXPERIENCE_VERSION)
+            assert any(r["outcome"] == "success" and r["candidate"] == "change_site" for r in rows)
+            verified = next(r for r in rows if r["outcome"] == "success" and r["task_id"] == task_id)
+            assert verified["evidence"]["scope"] == "original_resource"
+            assert verified["evidence"]["stock_before"] == 0 and verified["evidence"]["stock_after"] == 1
+            assert any(r["outcome"] == "action_verified" and r["action_id"] == verified["action_id"] for r in rows)
+            assert any(r["outcome"] == "failure" and r["task_id"] == task_id for r in rows)
+            assert store.recovery_experiences(failed["context"], EXPERIENCE_VERSION + 1) == []
+            await brain.close()
+    finally:
+        await adapter.close()
+        await server.cleanup()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_keeps_real_terminal_across_restarts_but_waits_for_original_resource(tmp_path, monkeypatch):
+    path = tmp_path / "tasks.db"
+    state = world()
+    store = TaskStore(path)
+    store.initialize()
+    task = store.create_task("木料", "S0").id
+
+    async def dispatch(tool, args, timeout, **kwargs):
+        state["revision"] += 1
+        if tool == "explore_mining_site":
+            start = dict(state["position"])
+            state["position"]["x"] += 18
+            data = {"observation": deepcopy(state), "relocation": {"origin": start, "destination": dict(state["position"])}}
+            return ActionResult(action_id=kwargs["action_id"], ok=True, status="succeeded", data=data)
+        return ActionResult(action_id=kwargs["action_id"], ok=False, status="blocked",
+                            data={"observation": deepcopy(state), "reason": "resource_not_found"})
+
+    step = StepSpec("查木", "mine_collect", {"block": "wood_log"},
+                    {"type": "inventory", "items": {"wood_log": 1}}, effect_class="replan")
+    supervisor = GoalSupervisor(GOALS["S0"], store, dispatch, lambda: deepcopy(state))
+    supervisor.task_id, supervisor.state = task, supervisor._new_state()
+    supervisor.request_cognitive_interrupt("NAV_LIVELOCK")
+    chosen, method, cursor = await supervisor._select_strategy(step, "wood", None, state)
+    context = supervisor.state["cognitive_checkpoint"]["context"]
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("Core stopped during experience accounting")
+
+    monkeypatch.setattr(supervisor, "_advance_after_success", crash)
+    try:
+        with pytest.raises(RuntimeError, match="Core stopped"):
+            await supervisor._execute_step(chosen, method, cursor)
+        pending = store.load_goal_state(task)["pending_action"]
+        assert pending["status"] == "succeeded" and pending["cognitive_terminal_saved"] is True
+        assert pending["result_data"]["observation"]["position"]["x"] == 26
+    finally:
+        store.close()
+
+    store = TaskStore(path)
+    store.initialize()
+    supervisor = GoalSupervisor(GOALS["S0"], store, dispatch, lambda: deepcopy(state))
+    supervisor.task_id, supervisor.state = task, store.load_goal_state(task)
+    try:
+        assert await supervisor._reconcile_pending(state)
+        rows = store.recovery_experiences(context, EXPERIENCE_VERSION)
+        assert [(r["outcome"], r["action_id"]) for r in rows] == [("action_verified", pending["action_id"])]
+        # 旧版的换位成功仍在审计，不能掩盖新版的原任务未进展。
+        store.record_experience(task, "legacy", "success", 1, context, "change_site", {}, 600)
+        assert supervisor.state.get("cognitive_followup")
+        await supervisor._execute_step(step, "wood", None)
+        failed = supervisor.state["action_history"][-1]
+        terminal = next(r for r in store.recovery_experiences(context, EXPERIENCE_VERSION) if r["outcome"] == "failure")
+        assert terminal["evidence"]["original_action_id"] == failed["action_id"]
+        assert terminal["evidence"]["stock_before"] == terminal["evidence"]["stock_after"] == 0
+        assert supervisor.state.get("cognitive_followup") is None
+
+        # 迟到或重复的报文不能把同一恢复重新写成成功。
+        later = deepcopy(failed["result_data"])
+        later["observation"]["inventory"]["oak_log"] = 1
+        record_original_attempt(store, task, supervisor.state, failed, later)
+        assert {r["outcome"] for r in store.recovery_experiences(context, EXPERIENCE_VERSION)} == {"action_verified", "failure"}
+        assert [r["action_id"] for r in store.recovery_experiences(context, 1)] == ["legacy"]
+    finally:
+        store.close()
+
+
+def test_sqlite_call_gate_survives_restart_and_unknown_limits_fail_closed(tmp_path):
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    store.initialize()
+    cfg = BrainConfig(max_calls_per_task=3, max_calls_per_fault=2, interrupt_cooldown_s=30)
+    def admit(ident, fault, event):
+        return store.admit_cognitive_call(3, ident, "L2", fault, event, cfg)
+    assert admit("a", "nav", "e1") == "admitted"
+    store.finish_cognitive_call("a", "timed_out", {})
+    store.close()
+    store = TaskStore(path)
+    assert admit("b", "nav", "e1") == "duplicate"
+    assert admit("b", "nav", "e2") == "cooldown"
+    cfg.max_reported_tokens = 100
+    assert admit("b", "different", "e2") == "token_limit_or_unknown"
+    cfg.max_reported_tokens = None
+    cfg.interrupt_cooldown_s = 0
+    assert admit("b", "nav", "e2") == "admitted"
+    assert admit("c", "nav", "e3") == "circuit_open"
+    assert admit("c", "other", "e4") == "admitted"
+    assert admit("d", "other", "e5") == "call_limit"
+    store.record_experience(3, "test", "success", 1, "env", "move", {}, -1)
+    assert store.recovery_experiences("env", 1) == []
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_new_revision_discards_provider_answer_and_no_route_suspends_checkpoint(tmp_path):
+    from voxkin.llm.base import LLMDelta
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    class Slow:
+        async def stream_chat(self, messages):
+            prompt = json.loads(messages[-1]["content"])
+            started.set()
+            await release.wait()
+            yield LLMDelta("text", json.dumps({"decision_id": prompt["decision_id"], "candidate_id": "change_site"}))
+
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    state = world()
+    brain = DecisionBrain(Slow(), BrainConfig())
+    s = GoalSupervisor(GOALS["S0"], store, None, lambda: deepcopy(state), decision_brain=brain)
+    s.task_id = store.create_task("停滞", "S0").id
+    s.state = s._new_state()
+    s.request_cognitive_interrupt("NAV_LIVELOCK")
+    step = StepSpec("取原木", "mine_collect", {"block": "wood_log"}, {})
+    task = asyncio.create_task(s._select_strategy(step, "wood", 2, deepcopy(state)))
+    await asyncio.wait_for(started.wait(), 1)
+    checkpoint = store.load_goal_state(s.task_id)["cognitive_checkpoint"]
+    assert checkpoint["original_method"] == "wood" and "candidate" not in checkpoint
+    state["revision"] += 1
+    release.set()
+    assert await task is None and "candidate" not in s.state["cognitive_checkpoint"]
+    state["surface_access"]["connected_land"] = False
+    assert await s._select_strategy(step, "wood", 2, deepcopy(state)) is None
+    assert store.load_goal_state(s.task_id)["block_reason"] == "budget_recovery_exhausted"
+    assert not s.state.get("pending_action")
+    await brain.close()
+    store.close()
+
+
+def test_failed_connected_route_excluded_and_first_level_recovery_keeps_control():
+    state = world()
+    row = {"revision": 9, "session_id": "paper", "tool": "explore_mining_site",
+           "receipt_confirmed": True, "status": "blocked", "arguments": {"connected_route": True},
+           "result_data": {"observation": deepcopy(state)}, "baseline_position": dict(state["position"])}
+    ledger = {"cognitive_signal": "NAV_LIVELOCK", "action_history": [row]}
+    original = StepSpec("取原木", "mine_collect", {"block": "wood_log"}, {})
+    assert set(interrupt_plan("S0", state, ledger, original, "wood").options) == {"take_meal"}
+    approved = StepSpec("局部恢复", "explore_mining_site", {}, {"type": "autonomy_relocation"})
+    assert interrupt_plan("S0", state, ledger, approved, "local_recovery") is None
+    row["receipt_confirmed"] = False
+    assert set(interrupt_plan("S0", state, ledger, original, "wood").options) == {"change_site", "take_meal"}
+
+
+@pytest.mark.parametrize("case", ["no_movement", "old_observation", "new_session", "unconfirmed", "not_started", "canceled"])
+def test_unverified_recovery_never_creates_success_experience(tmp_path, case):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    try:
+        state = world()
+        start = dict(state["position"])
+        state["position"]["x"] += 17 if case != "no_movement" else 0
+        data = {"observation": state}
+        row = {"action_id": "move", "status": "succeeded", "receipt_confirmed": case != "unconfirmed",
+               "session_id": "paper", "revision": 9,
+               "cognitive_recovery": {"position": start, "dimension": "overworld", "candidate": "change_site",
+                                      "goal": "S0", "event": "nav1", "fault": "nav", "source": "llm", "context": "env"}}
+        if case == "new_session":
+            state["session_id"] = "other"
+        if case == "old_observation":
+            row["revision"] = state["revision"]
+        if case == "not_started":
+            data["admission"] = {"started": False}
+        if case == "canceled":
+            row["status"] = "cancelled"
+        assert not remember_outcome(store, 1, row, data, success=True)
+        assert store.recovery_experiences("env", EXPERIENCE_VERSION) == []
+    finally:
+        store.close()
+
+
+def test_provider_budget_keeps_partial_usage_and_only_uses_named_usd_cost(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    try:
+        cfg = BrainConfig(max_reported_cost_usd=0.01)
+        assert store.admit_cognitive_call(1, "a", "L3", "fork", "1", cfg) == "admitted"
+        store.finish_cognitive_call("a", "completed", {"prompt_tokens": 8, "completion_tokens": 3, "cost_usd": .01})
+        assert store.cognitive_usage(1) == {"calls": 1, "reported_tokens": 11, "unknown_tokens": 0,
+                                             "reported_cost_usd": .01, "unknown_cost": 0}
+        assert store.admit_cognitive_call(1, "b", "L2", "nav", "2", cfg) == "cost_limit_or_unknown"
+        assert store.admit_cognitive_call(2, "c", "L3", "fork", "3", cfg) == "admitted"
+        store.finish_cognitive_call("c", "timed_out", {"prompt_tokens": 8, "total_cost": .005, "cost_usd": 10**500})
+        assert store.cognitive_usage(2)["unknown_cost"] == 1
+        assert store.cognitive_usage(2)["unknown_tokens"] == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_busy_accounting_falls_back_before_contacting_model(tmp_path):
+    from voxkin.llm.base import LLMDelta
+
+    class UnexpectedModel:
+        called = False
+
+        async def stream_chat(self, messages):
+            self.called = True
+            yield LLMDelta("text", "{}")
+
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    store.initialize()
+    provider = UnexpectedModel()
+    brain = DecisionBrain(provider, BrainConfig())
+    other = sqlite3.connect(str(path))
+    try:
+        other.execute("begin immediate")
+        brain.bind_accounting(lambda ident, key: store.admit_cognitive_call(1, ident, "L2", "nav", key, brain.config),
+                              store.finish_cognitive_call)
+        brain.select("event", {"move": "移步", "eat": "吃饭"}, {})
+        assert await brain.wait_ready("event") is None and not provider.called
+        assert brain.describe()["accounting_unavailable"] == 1
+        assert store.cognitive_usage(1)["calls"] == 0
+    finally:
+        await brain.close()
+        other.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_s5_covered_corridor_and_spawner_camp_need_verified_world_progress(tmp_path):
+    from voxkin.llm.base import LLMDelta
+
+    # 使用 _13 存档的砖面、最近掩体、刷怪笼和遮挡走廊坐标。此处的 Bridge 和模型为测试替身。
+    st = world()
+    foot = {"x": 270, "y": 56, "z": 250}
+    spawner = {"x": 276, "y": 59, "z": 264}
+    st.update(dimension="the_nether", nether_footing=foot, nether_mining_hostiles=[], food=20, off_hand="shield",
+              position={"x": 270.5, "y": 56, "z": 250.5}, inventory={"iron_sword": 1, "shield": 1})
+    route = {"origin": foot, "spawner": spawner, "targets": [
+        {"position": {**foot, "x": x}, "fortress_floor": True} for x in (278, 276)]}
+
+    class ChooseCamp:
+        async def stream_chat(self, messages):
+            ask = json.loads(messages[-1]["content"])
+            assert set(ask["candidates"]) == {"survey_corridor", "camp_spawner"}
+            assert ask["facts"]["survey_receipt"] == "scout"
+            st["revision"] += 1
+            supervisor.observe_decision_safety(st)
+            yield LLMDelta("text", json.dumps({"decision_id": ask["decision_id"], "candidate_id": "camp_spawner"}))
+
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    brain = DecisionBrain(ChooseCamp(), BrainConfig())
+    try:
+        supervisor = GoalSupervisor(GOALS["S5"], store, None, lambda: deepcopy(st), decision_brain=brain)
+        supervisor.task_id = store.create_task("烈焰棒", "S5").id
+        supervisor.state = supervisor._new_state()
+        record_fortress_routes(supervisor.state, {"tool": "raid_fortress", "status": "succeeded", "revision": 9,
+                               "session_id": "paper", "action_id": "scout", "receipt_confirmed": True},
+                               {"observation": deepcopy(st), "fortress_recovery": route})
+        supervisor.request_cognitive_interrupt("REPEATED_FAILURE")
+        step = StepSpec("收棒", "collect_blaze_rods", {"count": 2}, {})
+        selected, _, _ = await supervisor._select_strategy(step, "s5:collect", None, deepcopy(st))
+        assert selected.arguments["camp_spawner"] == spawner
+        checkpoint = supervisor.state["cognitive_checkpoint"]
+        assert checkpoint["source"] == "llm" and store.cognitive_usage(supervisor.task_id)["calls"] == 1
+        pending = {"tool": selected.tool, "status": "succeeded", "receipt_confirmed": True, "action_id": "camp",
+                   "session_id": st["session_id"], "revision": st["revision"], "cognitive_recovery": checkpoint,
+                   "expected_condition": selected.verify}
+        st["revision"] += 1
+        assert not remember_outcome(store, supervisor.task_id, pending, {"observation": deepcopy(st)}, success=True)
+        st["inventory"]["blaze_rod"] = 1
+        assert remember_outcome(store, supervisor.task_id, pending, {"observation": deepcopy(st)}, success=True)
+        target = route["targets"][0]["position"]
+        move = {**pending, "baseline_position": dict(st["position"]), "expected_condition": {"target": target}}
+        assert not fortress_move_verified(move, {"observation": st})
+        st.update(position=target, nether_footing=target)
+        assert fortress_move_verified(move, {"observation": st})
+        st["nether_footing"] = foot
+        assert not fortress_move_verified(move, {"observation": st})
+    finally:
+        await brain.close()
+        store.close()

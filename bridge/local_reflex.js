@@ -1,9 +1,242 @@
+import {besideDrop, dryFootCell, dryMiningFooting, miningRouteExclusion, reachableDryGround, walkDryCell} from './dry_footing.js';
+import {HOSTILE_MOBS} from './combat_encounter.js';
+
+const archers = new Set(['skeleton', 'stray', 'bogged']);
+
+export class CloseThreatWatch {
+  blocked = false;
+  nextCheckAt = 0;
+
+  poll(now, detect, onThreat, onClear) {
+    if (now < this.nextCheckAt) return;
+    this.nextCheckAt = now + 125;
+    const target = detect();
+    const wasBlocked = this.blocked;
+    // 反射技能退出仅代表本次动作结束。下一次感知确认脱险后才交还执行权。
+    this.blocked = Boolean(target);
+    if (target) onThreat(target);
+    else if (wasBlocked) onClear();
+  }
+}
+
+export function exposedOverworldArcher(bot, feet = bot?.entity?.position) {
+  if (!feet || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) return null;
+  let nearest = null, range = 16;
+  for (const entity of Object.values(bot.entities || {})) {
+    if (!archers.has(entity?.name) || entity.isValid === false || !entity.position) continue;
+    const distance = feet.distanceTo(entity.position);
+    if (distance > range) continue;
+    const eye = entity.position.offset(0, entity.eyeHeight ?? 1.65, 0);
+    const covered = bot.world?.raycast && [0.65, 1.55].every(height => {
+      const ray = feet.offset(0, height, 0).minus(eye), length = ray.norm();
+      return length > 0 && bot.world.raycast(eye, ray.scaled(1 / length), length);
+    });
+    if (!covered) { nearest = entity; range = distance; }
+  }
+  return nearest;
+}
+
+export async function consumeOutsideArcherFire(bot) {
+  if (exposedOverworldArcher(bot)) throw new Error('骷髅火线仍暴露，停止进食');
+  if (!['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) return bot.consume();
+  let stop;
+  const exposed = new Promise((_, reject) => {
+    stop = () => {
+      if (!exposedOverworldArcher(bot)) return;
+      bot.deactivateItem();
+      reject(new Error('进食时重新暴露在骷髅火线上'));
+    };
+    bot.on('physicsTick', stop);
+  });
+  try {
+    return await Promise.race([bot.consume(), exposed]);
+  } finally {
+    bot.removeListener('physicsTick', stop);
+  }
+}
+
+// 在同一片连通的实地上优先走到最近的遮挡处，途中不贴近其他怪，抵达后重新查射线。
+export async function takeArcherCover(ctx, archer) {
+  const bot = ctx.bot, start = bot.entity.position.clone();
+  if (!bot.entity.onGround || !bot.world?.raycast || !dryMiningFooting(bot, start)) return false;
+  const {here, points, parents} = await reachableDryGround(ctx, 144, 9);
+  const threats = Object.values(bot.entities || {}).filter(e => e?.position && e.isValid !== false &&
+    HOSTILE_MOBS.has(e.name) && e.position.distanceTo(start) <= 20);
+  const clear = feet => !threats.some(e => e.isValid !== false &&
+    e.position.distanceTo(feet) < Math.min(e.position.distanceTo(start), e.name === 'creeper' ? 7 : 4));
+  const allowed = new Set([here.toString()]);
+  for (const p of points) {
+    if (!allowed.has(parents.get(p.toString()).toString()) || miningRouteExclusion(bot, {position: p})) continue;
+    const feet = p.offset(0.5, 0, 0.5);
+    if (!clear(feet)) continue;
+    allowed.add(p.toString());
+    if (exposedOverworldArcher(bot, feet)) continue;
+    const steps = [];
+    for (let next = p; parents.has(next.toString()); next = parents.get(next.toString())) steps.push(next);
+    let shield = false;
+    try {
+      if (bot.inventory?.slots?.[45]?.name === 'shield') {
+        await bot.lookAt(archer.position.offset(0, 1.5, 0), true);
+        if (ctx.interrupted) return false;
+        bot.activateItem(true);
+        shield = true;
+      }
+      const aim = pos => {
+        const threat = exposedOverworldArcher(bot, pos) || archer;
+        return clear(pos) && threat.position.offset(0, 1.5, 0);
+      };
+      for (const next of steps.reverse()) {
+        if (ctx.interrupted || !clear(next.offset(0.5, 0, 0.5)) ||
+            await walkDryCell(ctx, next, 'overworld', true, shield ? aim : null) !== 'reached') return false;
+        if (!exposedOverworldArcher(bot) && dryMiningFooting(bot, bot.entity.position)) return true;
+      }
+      return false;
+    } finally {
+      if (shield) bot.deactivateItem();
+    }
+  }
+  return false;
+}
+
+export function creeperHasLineOfSight(bot, creeper, feet = bot.entity.position) {
+  if (!bot.world?.raycast) return true;
+  const eye = creeper.position.offset(0, creeper.eyeHeight ?? 1.53, 0);
+  return [0.65, 1.6].some(height => {
+    const ray = feet.offset(0, height, 0).minus(eye);
+    const length = ray.norm();
+    return length === 0 || !bot.world.raycast(eye, ray.scaled(1 / length), length);
+  });
+}
+
+export async function takeCreeperDistance(ctx, creeper) {
+  const bot = ctx.bot;
+  const start = bot.entity.position.clone();
+  if (!bot.entity.onGround || !dryMiningFooting(bot, dryFootCell(bot, start))) return false;
+  const threats = Object.values(bot.entities).filter(entity => entity?.name === 'creeper' &&
+    entity.isValid !== false && entity.position?.distanceTo(start) <= 12);
+  if (!threats.includes(creeper)) threats.push(creeper);
+  const distance = point => Math.min(...threats.map(entity => entity.position.distanceTo(point)));
+  const safe = point => threats.every(entity => entity.isValid === false ||
+    entity.position.distanceTo(point) >= 10 || !creeperHasLineOfSight(bot, entity, point));
+  const before = distance(start);
+  const {here, points, parents} = await reachableDryGround(ctx, 96, 7);
+  const allowed = new Set([here.toString()]);
+  let target = null;
+  let best = before + 0.75;
+  for (const point of points) {
+    if (!allowed.has(parents.get(point.toString())?.toString()) || besideDrop(bot, point)) continue;
+    const center = point.offset(0.5, 0, 0.5);
+    const gap = distance(center);
+    if (gap < before - 0.25) continue;
+    allowed.add(point.toString());
+    if (safe(center)) { target = point; break; }
+    if (gap > best) { target = point; best = gap; }
+  }
+  if (!target) return false;
+  const steps = [];
+  for (let point = target; parents.has(point.toString()); point = parents.get(point.toString())) steps.unshift(point);
+  ctx.log?.('苦力怕接近，沿相连干地撤离', `距离 ${before.toFixed(1)} 格`);
+  bot.setControlState('sprint', bot.food > 6);
+  try {
+    for (const step of steps) {
+      if (ctx.interrupted || distance(step.offset(0.5, 0, 0.5)) < distance(bot.entity.position) - 0.5) break;
+      if (await walkDryCell(ctx, step, 'overworld', true) !== 'reached') break;
+      if (safe(bot.entity.position)) return true;
+    }
+    return !ctx.interrupted && bot.entity.position.distanceTo(start) > 0.5 && distance(bot.entity.position) > before + 0.5;
+  } finally {
+    bot.setControlState('sprint', false);
+  }
+}
+
+const PIT_SOIL = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium']);
+const PIT_CAPS = ['dirt', 'cobblestone', 'cobbled_deepslate', 'stone', 'coarse_dirt'];
+
+export function emergencyPitPlan(bot) {
+  if (!bot.entity.onGround || bot.entity.isInWater || bot.entity.isInLava) return null;
+  const origin = bot.entity.position.floored();
+  const center = origin.offset(0.5, 0, 0.5);
+  if (center.distanceTo(bot.entity.position) > 0.38 || !dryMiningFooting(bot, origin)) return null;
+  const cuts = [1, 2, 3].map(depth => origin.offset(0, -depth, 0));
+  if (!cuts.every(point => PIT_SOIL.has(bot.blockAt(point, false)?.name))) return null;
+  for (const point of cuts) {
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const side = bot.blockAt(point.offset(dx, 0, dz), false);
+      if (!side || side.boundingBox !== 'block' || miningRouteExclusion(bot, side)) return null;
+    }
+  }
+  const support = bot.blockAt(origin.offset(0, -4, 0), false);
+  return support?.boundingBox === 'block' && !miningRouteExclusion(bot, support) ? {origin, cuts} : null;
+}
+
+export async function digEmergencyPit(ctx, canDigHere) {
+  const {bot} = ctx;
+  const plan = emergencyPitPlan(bot);
+  if (!plan || !canDigHere()) return null;
+  const {origin, cuts} = plan;
+  for (const point of cuts) {
+    const block = bot.blockAt(point, false);
+    const at = bot.entity.position.floored();
+    if (ctx.interrupted || !canDigHere() || at.x !== origin.x || at.z !== origin.z || at.y !== point.y + 1 ||
+        !bot.entity.onGround || !PIT_SOIL.has(block?.name) || !bot.canDigBlock(block)) return null;
+    await bot.dig(block, true, 'raycast');
+    for (let tick = 0; tick < 16 && !ctx.interrupted; tick++) {
+      if (bot.entity.onGround && bot.entity.position.floored().equals(point)) break;
+      await ctx.sleep(50);
+    }
+    if (!bot.entity.onGround || !bot.entity.position.floored().equals(point)) return null;
+  }
+  let cap;
+  for (let tick = 0; tick < 15 && !ctx.interrupted; tick++) {
+    if (PIT_CAPS.reduce((total, name) => total + ctx.countItem(name), 0) >= 3) {
+      cap = PIT_CAPS.find(name => ctx.countItem(name) > 0);
+    }
+    if (cap) break;
+    await ctx.sleep(50);
+  }
+  if (ctx.interrupted || !cap || !bot.entity.position.floored().equals(cuts[2])) return null;
+  const [roof] = cuts;
+  await ctx.placeBlock({block: cap, x: roof.x, y: roof.y, z: roof.z});
+  if (bot.blockAt(roof, false)?.name !== cap || !dryMiningFooting(bot, cuts[2])) return null;
+  return {origin, roof, cap, bottom: cuts[2]};
+}
+
+export async function evadeOverworldPursuit(ctx, threat, withdraw, cover) {
+  const deadline = Date.now() + 26000;
+  let stalled = 0;
+  let lastCoverColumn = '';
+  while (!ctx.interrupted && ctx.bot.health > 0 && Date.now() < deadline) {
+    const target = threat();
+    if (!target) {
+      await ctx.sleep(600);
+      if (!threat()) return 'clear';
+      continue;
+    }
+    const start = ctx.bot.entity.position.clone();
+    const priorGap = start.distanceTo(target.position);
+    const column = start.floored().toString();
+    if ((stalled > 0 || ctx.bot.health <= 10) && column !== lastCoverColumn) {
+      lastCoverColumn = column;
+      if (await cover()) return 'sheltered';
+      if (ctx.interrupted) break;
+    }
+    await withdraw(target);
+    const displaced = ctx.bot.entity.position.distanceTo(start);
+    const nearest = threat();
+    const gap = nearest ? ctx.bot.entity.position.distanceTo(nearest.position) : Infinity;
+    stalled = displaced < 0.6 || (gap < 7 && gap < priorGap + 0.25) ? stalled + 1 : 0;
+    if (stalled >= 3) break;
+  }
+  return ctx.interrupted ? 'cancelled' : 'exposed';
+}
+
 const PRIORITIES = Object.freeze({
   low_oxygen: 0,
-  low_health: 1,
-  damage: 2,
-  hostile_nearby: 3,
-  critical_hunger: 4,
+  end_knockback: 1,
+  low_health: 2,
+  damage: 3,
+  hostile_nearby: 4,
+  critical_hunger: 5,
 });
 
 export function canRunLocalSafety({ botPresent, botReady, health, deathPending, respawnReady }) {
@@ -12,6 +245,14 @@ export function canRunLocalSafety({ botPresent, botReady, health, deathPending, 
 
 export function shouldInterruptForHunger(food, edibleItem) {
   return Number.isFinite(food) && food <= 8 && Boolean(edibleItem);
+}
+
+// 朝门撤离已经在逐格避火、避崖。血量持平时继续走，血量下降或脚下重新遇险时让反射接手。
+export function continuingSafeRetreat(bot, startedAtHealth) {
+  const body = bot.entity;
+  return Number.isFinite(startedAtHealth) && bot.health > 0 && bot.health >= startedAtHealth
+    && ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension)
+    && !body.isInWater && !body.isInLava && (body.onGround || body.velocity?.y > -0.5);
 }
 
 export class LocalReflexScheduler {

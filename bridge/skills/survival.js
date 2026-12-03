@@ -752,6 +752,43 @@ function materialQueue(materials) {
   return queue;
 }
 
+export function insideShelterRoom(position, shelter) {
+  if (!position || !shelter?.position || ![3, 4, 5].includes(shelter.size)) return false;
+  const origin = shelter.position;
+  const min = -Math.floor(shelter.size / 2), max = min + shelter.size - 1;
+  const x = Math.floor(position.x) - origin.x, z = Math.floor(position.z) - origin.z;
+  const y = Math.floor(position.y) - origin.y;
+  return x > min && x < max && z > min && z < max && (y === 1 || y === 2);
+}
+
+async function clearShelterScaffold(ctx, plan, center) {
+  const shelter = {size: plan.size, position: center};
+  const player = ctx.bot.entity?.position;
+  if (!insideShelterRoom(player, shelter)) return false;
+  const solid = (cell, y) => {
+    const block = blockAt(ctx.bot, center.x + cell.x, center.y + y, center.z + cell.z);
+    return isSolidBlock(block) && !DANGER_BLOCKS.has(block.name);
+  };
+  if (!plan.blocks.every(cell => solid(cell, cell.y)) || !plan.footprintCells.every(cell => solid(cell, 0))) return false;
+  const scaffold = [];
+  for (const cell of plan.interiorCells) {
+    for (const dy of [2, 1]) {
+      const x = center.x + cell.x, y = center.y + dy, z = center.z + cell.z;
+      const block = blockAt(ctx.bot, x, y, z);
+      if (isOpenSpace(block)) continue;
+      if (!['dirt', 'cobblestone'].includes(block?.name) || Math.hypot(player.x - x, player.y - y, player.z - z) > 4) return false;
+      scaffold.push({x, y, z, name: block.name});
+    }
+  }
+  for (const {x, y, z, name} of scaffold) {
+    assertNotInterrupted(ctx, '清理庇护所内垫脚方块');
+    if (blockAt(ctx.bot, x, y, z)?.name !== name) return false;
+    await ctx.breakBlock({x, y, z});
+    if (!isOpenSpace(blockAt(ctx.bot, x, y, z))) return false;
+  }
+  return true;
+}
+
 // 逐格验收：所有墙和屋顶都是完整方块，内部两格保持空气。
 function assertShelterSealed(ctx, plan, center) {
   const bot = ctx.bot;
@@ -781,6 +818,55 @@ function assertShelterSealed(ctx, plan, center) {
       }
     }
   }
+}
+
+async function groundShelter(ctx) {
+  const start = botPosition(ctx);
+  if (!start || typeof ctx.breakBlock !== 'function' || typeof ctx.placeBlock !== 'function') return null;
+  const center = { ...start, y: start.y - 4 };
+  const plan = shelterPlan(3);
+  const solid = (x, y, z) => {
+    const block = blockAt(ctx.bot, x, y, z);
+    return isSolidBlock(block) && !DANGER_BLOCKS.has(block.name) && !waterLike(block);
+  };
+  const shell = [...plan.blocks, ...plan.footprintCells.map(cell => ({...cell, y: 0}))];
+  if (!shell.every(cell => solid(center.x + cell.x, center.y + cell.y, center.z + cell.z))) return null;
+  const levels = [start.y - 1, start.y - 2, start.y - 3];
+  const soil = /^(grass_block|dirt|coarse_dirt|stone|andesite|diorite|granite|cobblestone|sandstone|terracotta)$/;
+  if (!levels.every(y => soil.test(blockAt(ctx.bot, start.x, y, start.z)?.name))) return null;
+  const roof = inventoryItems(ctx).find(item => isShelterBlock(ctx, item.name));
+  if (!roof) return null;
+  const centered = () => Math.hypot(ctx.bot.entity.position.x - start.x - 0.5, ctx.bot.entity.position.z - start.z - 0.5) <= 0.18;
+  if (!centered()) {
+    const feet = ctx.bot.entity.position;
+    await ctx.bot.lookAt(feet.offset(start.x + 0.5 - feet.x, ctx.bot.entity.eyeHeight ?? 1.62, start.z + 0.5 - feet.z), true);
+    ctx.bot.setControlState('sneak', true);
+    ctx.bot.setControlState('forward', true);
+    try {
+      for (let tick = 0; tick < 10 && !centered(); tick++) {
+        await waitMs(ctx, 50);
+        assertNotInterrupted(ctx, '在庇护所位置站稳');
+      }
+    } finally {
+      ctx.bot.setControlState('forward', false);
+      ctx.bot.setControlState('sneak', false);
+    }
+  }
+  if (!centered()) return null;
+  for (const y of levels) {
+    assertNotInterrupted(ctx, '挖掘就地庇护所');
+    await ctx.breakBlock({ x: start.x, y, z: start.z });
+    for (let tick = 0; tick < 12 && botPosition(ctx)?.y > y; tick++) await waitMs(ctx, 50);
+    const actual = botPosition(ctx);
+    if (actual?.x !== start.x || actual.y !== y || actual.z !== start.z) throw new Error('未站稳在就地庇护所的下一层');
+  }
+  assertNotInterrupted(ctx, '封住就地庇护所');
+  await ctx.placeBlock({ block: roof.name, x: start.x, y: start.y - 1, z: start.z });
+  assertShelterSealed(ctx, plan, center);
+  const shelter = {position: center, size: 3};
+  ctx.rememberShelter?.(shelter);
+  return {status: 'succeeded', detail: '已进入地下两格净空的封闭庇护所，墙、地板与屋顶均已核对',
+    data: {shelter, sealed: true}};
 }
 
 /* ============================ 床 ============================ */
@@ -1103,6 +1189,13 @@ export const skills = {
         description: '庇护所边长，支持 3（内部 1×1）、4（内部 2×2，可放床）或 5（内部 3×3）。',
       },
       {
+        name: 'use_ground',
+        type: 'boolean',
+        required: false,
+        default: false,
+        description: '先尝试利用脚下已确认干燥结实的方块和现成墙地封住一格。',
+      },
+      {
         name: 'block',
         type: 'string',
         required: false,
@@ -1118,8 +1211,15 @@ export const skills = {
         throw new Error(`庇护所边长只支持 3、4、5，收到 ${args.size}`);
       }
       const size = requestedSize;
+      if (size === 3 && args.use_ground === true) {
+        const dug = await groundShelter(ctx);
+        if (dug) return dug;
+      }
       const plan = shelterPlan(size);
-      const centers = await findShelterCenters(ctx, plan);
+      const remembered = ctx.getRememberedShelter?.();
+      const restored = remembered?.size === size && remembered.position &&
+        await clearShelterScaffold(ctx, plan, remembered.position);
+      const centers = restored ? [remembered.position] : await findShelterCenters(ctx, plan);
       if (centers.length === 0) throw new Error(`附近没有 ${size}×${size} 的平地，缺少可以搭庇护所的地面`);
       assertNotInterrupted(ctx, '搭建庇护所');
       const requestedBlock = String(args.block || '').trim();
@@ -1129,7 +1229,7 @@ export const skills = {
       for (const candidate of centers.slice(0, 8)) {
         assertNotInterrupted(ctx, '搭建庇护所');
         const standing = botPosition(ctx);
-        if (!standing || standing.x !== candidate.x || standing.z !== candidate.z || standing.y !== candidate.y + 1) {
+        if (!restored && (!standing || standing.x !== candidate.x || standing.z !== candidate.z || standing.y !== candidate.y + 1)) {
           if (typeof ctx.travelTo !== 'function') {
             lastTravelError = new Error('桥接没有提供寻路能力');
             continue;
@@ -1256,6 +1356,7 @@ export const skills = {
         }
       }
       assertNotInterrupted(ctx, '搭建庇护所');
+      if (!restored) await clearShelterScaffold(ctx, plan, center);
       assertShelterSealed(ctx, plan, center);
       if (typeof ctx.reportProgress === 'function') {
         ctx.reportProgress('shelter_verified', `庇护所 ${size}×${size} 已通过墙、地面、屋顶逐格验收`, 1, {
@@ -1468,18 +1569,7 @@ export const skills = {
             isOpenSpace(block) || (isSolidBlock(block) && !DANGER_BLOCKS.has(block.name))
           );
           if (!clearable) continue;
-          exit = {
-            distance,
-            dir,
-            wallX,
-            wallZ,
-            outsideX,
-            outsideZ,
-            wallFoot,
-            wallHead,
-            outsideFoot,
-            outsideHead,
-          };
+          exit = {wallX, wallZ, outsideX, outsideZ};
           break;
         }
       }
@@ -1515,20 +1605,19 @@ export const skills = {
         }
       }
       try {
-        await ctx.travelTo(exit.outsideX, base.y, exit.outsideZ, 1);
+        // 墙洞与墙外目标只隔一格，容差为一格时寻路会停在墙洞内。
+        await ctx.travelTo(exit.outsideX, base.y, exit.outsideZ, 0);
       } catch (error) {
         throw new Error(`出口已经挖开，但从庇护所走到墙外失败：${error.message}`);
       }
       assertNotInterrupted(ctx, '离开庇护所');
       const finalPosition = botPosition(ctx);
-      const outsideProgress = finalPosition
-        ? (finalPosition.x - exit.wallX) * exit.dir.x + (finalPosition.z - exit.wallZ) * exit.dir.z
-        : 0;
-      const targetDistance = finalPosition
-        ? Math.hypot(finalPosition.x - exit.outsideX, finalPosition.z - exit.outsideZ)
-        : Infinity;
-      if (outsideProgress < 1 || targetDistance > 2) {
+      if (finalPosition?.x !== exit.outsideX || finalPosition.y !== base.y || finalPosition.z !== exit.outsideZ) {
         throw new Error('出口已经挖开，但没有验证到 bot 已经走到庇护所墙外');
+      }
+      const support = blockAt(bot, finalPosition.x, finalPosition.y - 1, finalPosition.z);
+      if (!isSolidBlock(support) || DANGER_BLOCKS.has(support.name)) {
+        throw new Error('出口已经挖开，但 bot 墙外的位置缺少安全支撑');
       }
       if (
         !isOpenSpace(blockAt(bot, finalPosition.x, finalPosition.y, finalPosition.z)) ||

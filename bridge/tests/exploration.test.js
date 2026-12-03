@@ -49,6 +49,20 @@ test('换矿区可沿连通的干燥走廊分段走出，自始至终核实位�
   assert.ok(steps.length >= 6 && data.relocation.destination.x - data.relocation.origin.x >= 16);
 });
 
+test('岸边换矿区沿已连通的干地优先上坡', async () => {
+  const ctx = context();
+  ctx.bot.blockAt = p => {
+    const groundY = 64 + Math.max(0, Math.min(5, Math.floor(-p.x / 4)));
+    return p.y < groundY ? {name: 'stone', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+  };
+  const {data, status} = await skills.explore_mining_site.handler(
+    {min_distance: 12, connected_route: true, prefer_higher_ground: true}, ctx,
+  );
+  assert.equal(status, 'succeeded');
+  assert.equal(data.relocation.destination.y, 69);
+  assert.ok(data.relocation.destination.x < -12);
+});
+
 test('补木换区沿连通的干地优先走向已观察的树干', async () => {
   const ctx = context(), toward = {x: -40, y: 64, z: 0};
   const result = await skills.explore_mining_site.handler({min_distance: 16, connected_route: true, toward}, ctx);
@@ -59,9 +73,10 @@ test('补木换区沿连通的干地优先走向已观察的树干', async () =>
 test('补木渡水只选择有完整水面和干岸的路线，取消后立即停止划水', async () => {
   const ctx = context(), bot = ctx.bot, start = bot.entity.position.floored(), toward = new Vec3(32, 64, 0);
   Object.assign(bot, {food: 19, game: {dimension: 'overworld'}, time: {isDay: true}});
-  let covered = false;
+  let covered = false, isolated = false;
   bot.blockAt = p => {
     if (p.z !== 0) return null;
+    if (isolated && p.x > 21) return null;
     if (p.x > 0 && p.x < 21 && p.y === 63) return p.x === 8 ? {name: 'kelp', boundingBox: 'empty'} : {name: 'water', metadata: 0};
     if (p.y < 64 || (covered && p.x === 10 && p.y === 65)) return {name: 'stone', boundingBox: 'block'};
     return {name: 'air', boundingBox: 'empty', skyLight: 15};
@@ -69,6 +84,11 @@ test('补木渡水只选择有完整水面和干岸的路线，取消后立即�
   const ground = {here: start, points: [], parents: new Map()};
   const route = await findSurfaceCrossing(ctx, ground, toward, 16, []);
   assert.deepEqual(route.bank, new Vec3(21, 64, 0));
+  assert.deepEqual((await findSurfaceCrossing(ctx, ground, null, 16, [start])).bank, route.bank);
+  assert.equal(await findSurfaceCrossing(ctx, ground, null, 16, [route.bank]), null);
+  isolated = true;
+  assert.equal(await findSurfaceCrossing(ctx, ground, null, 16, [start]), null);
+  isolated = false;
   const controls = {};
   bot.look = async () => {};
   bot.setControlState = (key, on) => { controls[key] = on; };
@@ -81,6 +101,7 @@ test('补木渡水只选择有完整水面和干岸的路线，取消后立即�
   ctx.interrupted = false;
   covered = true;
   assert.equal(await findSurfaceCrossing(ctx, ground, toward, 16, []), null);
+  assert.equal(await findSurfaceCrossing(ctx, ground, null, 16, [start]), null);
 });
 
 test('撤退通道背离实际敌怪，仍用角色位移和敌怪距离验收', async () => {

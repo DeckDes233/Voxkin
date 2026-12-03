@@ -6,7 +6,7 @@ import uuid
 from typing import Any, Awaitable, Callable
 
 from voxkin.audio.capture import Microphone
-from voxkin.pipeline import ConversationPipeline
+from voxkin.pipeline import ConversationPipeline, TurnInputTiming
 from voxkin.stt.vad import VadSegmenter
 from voxkin.stt.whisper import WhisperSTT
 
@@ -69,6 +69,7 @@ class VoiceLoop:
             chunk = await asyncio.to_thread(self.microphone.read, 0.5)
             if chunk is None:
                 continue
+            chunk_seen = time.perf_counter()
             chunk = self._apply_gain(chunk)
             speaking = self.pipeline.is_audible
             if self._was_speaking and not speaking:
@@ -88,16 +89,26 @@ class VoiceLoop:
                 await self._status("barge_in", {})
             was_active = self.vad._active
             utterances = self.vad.feed(chunk)
+            endpoint = time.perf_counter()
             if self.vad._active and not was_active:
                 await self._status("speech_start", {})
-            for utterance in utterances:
-                await self._handle_utterance(utterance, listen_only)
+            offsets = getattr(self.vad, "completed_offsets", ())
+            for index, utterance in enumerate(utterances):
+                speech_end, source = endpoint, "mic_endpoint_observed"
+                if index < len(offsets):
+                    after_endpoint, trailing_silence = offsets[index]
+                    speech_end = chunk_seen - (after_endpoint + trailing_silence) / self.vad.sample_rate
+                    source = "mic_vad_frame_estimate"
+                await self._handle_utterance(utterance, listen_only, speech_end, endpoint, source)
 
-    async def _handle_utterance(self, pcm, listen_only: bool) -> None:
-        speech_end = time.perf_counter()
+    async def _handle_utterance(
+        self, pcm, listen_only: bool, speech_end: float, endpoint: float, source: str
+    ) -> None:
+        stt_started = time.perf_counter()
         text = await asyncio.to_thread(self.stt.transcribe, pcm)
+        stt_final = time.perf_counter()
         self.last_transcript = text
-        self.last_stt_ms = round((time.perf_counter() - speech_end) * 1000, 1)
+        self.last_stt_ms = round((stt_final - stt_started) * 1000, 1)
         await self._status("transcript", {"text": text, "stt_ms": self.last_stt_ms})
         if self.emit is not None:
             await self.emit({"type": "stt_final", "text": text, "stt_ms": self.last_stt_ms})
@@ -105,10 +116,11 @@ class VoiceLoop:
             return
         await self._finish_reply("superseded")
         request_id = f"mic-{uuid.uuid4().hex[:12]}"
-        self._reply_task = asyncio.create_task(self._reply(text, request_id), name=request_id)
+        timing = TurnInputTiming(speech_end, stt_final, source, endpoint)
+        self._reply_task = asyncio.create_task(self._reply(text, request_id, timing), name=request_id)
 
-    async def _reply(self, text: str, request_id: str) -> None:
-        summary = await self.pipeline.respond(text, request_id)
+    async def _reply(self, text: str, request_id: str, timing: TurnInputTiming) -> None:
+        summary = await self.pipeline.respond(text, request_id, input_timing=timing)
         await self._status("reply", {"summary": summary})
 
     async def _finish_reply(self, reason: str) -> None:

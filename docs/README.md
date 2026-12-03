@@ -12,6 +12,7 @@
 | 修改 Core 或 Bridge | [架构](ARCHITECTURE.md) → [模块边界](MODULE_BOUNDARIES.md) → [开发指南](../CONTRIBUTING.md) |
 | 查看或扩展技能 | [技能总表](SKILLS.md) → [Bridge 协议](../bridge/README.md) → [技能模块开发](../bridge/skills/README.md) |
 | 调试音频与延迟 | [引擎评估](TECH_EVALUATION.md) → [真实基准](BENCHMARK_RESULTS.md) → [客户端 Mod](../mod/README.md) |
+| 查看认知运行时和实测 | [架构图](COGNITIVE_RUNTIME.md) → [VKIL 与行为注册表](VKIL.md) → [预算](AUTONOMY_BUDGET.md) → [认知中断](COGNITIVE_INTERRUPTS.md) → [测试表](evidence/COGNITIVE_RUNTIME_TESTS.md) |
 | 运行脚本与保存证据 | [scripts](../scripts/README.md) → [tools](../tools/README.md) → [runs](../runs/README.md) |
 
 ## 文档职责

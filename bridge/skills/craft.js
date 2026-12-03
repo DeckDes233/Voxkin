@@ -362,9 +362,13 @@ async function prepareBowArrows(args, ctx) {
   }
 
   if (requiredPlanks > 0) {
+    const walkOnSurface = ['overworld', 'minecraft:overworld'].includes(ctx.bot?.game?.dimension)
+      ? {surface_wood: true} : {};
     let source = findWoodForPlanks(ctx, requiredPlanks, range);
     if (!source && typeof ctx.runSkill === 'function') {
-      const outcome = await ctx.runSkill('mine_collect', { block: 'wood_log', count: Math.ceil(requiredPlanks / 4), range });
+      const outcome = await ctx.runSkill('mine_collect', {
+        block: 'wood_log', count: Math.ceil(requiredPlanks / 4), range, ...walkOnSurface,
+      });
       if (ctx.interrupted) throw new Error('制作弓箭被新的指令打断');
       if (outcome?.status !== 'succeeded') throw new Error(outcome?.detail || '探索后仍没有足够木材');
       source = findWoodForPlanks(ctx, requiredPlanks, range);
@@ -383,6 +387,7 @@ async function prepareBowArrows(args, ctx) {
         block: source.log,
         count: requiredLogs,
         range,
+        ...walkOnSurface,
       });
       if (outcome?.status !== 'succeeded') {
         throw new Error(outcome?.detail || `采集${labelOf(ctx, source.log)}失败`);
@@ -810,6 +815,7 @@ export const skills = {
         description: '期望的产物 ID，缺省按内置熔炼表推导。',
       },
       { name: 'fuel', type: 'string', required: false, description: '指定本批燃料物品，省略时选择库存足够的可燃材料。' },
+      { name: 'stationary', type: 'boolean', required: false, default: false, description: '留在干燥掩护内，只使用可直接触及的熔炉。' },
     ],
     handler: async (args, ctx) => {
       const name = String(args.item || '').trim();
@@ -840,8 +846,17 @@ export const skills = {
       }
 
       // 3) 熔炉：附近有就直接用，没有就自己放一个，结束时回收
-      let furnace = typeof ctx.nearbyBlock === 'function' ? ctx.nearbyBlock('furnace', 16) : null;
+      const check = args.stationary === true ? ctx.stationaryGuard() : null;
+      let furnace;
       let placed = false;
+      if (check) {
+        const site = await ctx.openStationSite('furnace', check);
+        furnace = site.station;
+        placed = site.placed;
+        if (!furnace) throw new Error('没有收到就地熔炉的方块回执');
+      } else {
+        furnace = typeof ctx.nearbyBlock === 'function' ? ctx.nearbyBlock('furnace', 16) : null;
+      }
       if (!furnace) {
         if (countOf(ctx, 'furnace') <= 0) throw new Error('附近没有熔炉，背包里也没有熔炉');
         if (typeof ctx.placeInventoryBlock !== 'function') {
@@ -862,23 +877,27 @@ export const skills = {
           if (stock < need) {
             throw new Error(`燃料不够，还差 ${need - stock} 个${labelOf(ctx, nowFuel.name)}`);
           }
+          check?.();
           const before = countOf(ctx, outputName);
-          const detail = await ctx.smeltItem({ item: name, count: size, fuel: fuel.name });
+          const detail = await ctx.smeltItem({ item: name, count: size, fuel: fuel.name }, furnace, check);
           if (typeof ctx.syncInventory === 'function') await ctx.syncInventory();
           const after = countOf(ctx, outputName);
-          if (after <= before) {
-            throw new Error(`熔炼了 ${labelOf(ctx, name)}，但没有取到${labelOf(ctx, outputName)}`);
+          if (after - before < size) {
+            throw new Error(`熔炼 ${labelOf(ctx, name)} 后只取到 ${after - before}/${size} 个${labelOf(ctx, outputName)}`);
           }
           produced.push(detail);
         }
       } finally {
-        if (placed && furnace) await recoverFurnace(ctx, furnace);
+        if (placed && furnace) {
+          if (!check) await recoverFurnace(ctx, furnace);
+          else if (produced.length === rounds.length) await ctx.recoverLocalStation(furnace, check);
+        }
       }
 
       return {
         detail:
           `熔炼出 ${count} 个${labelOf(ctx, outputName)}，背包共 ${countOf(ctx, outputName)} 个` +
-          `（这批用了 ${needFuel} 个${labelOf(ctx, fuel.name)}）；${produced.join('；')}`,
+          `（这批预留 ${needFuel} 个${labelOf(ctx, fuel.name)}）；${produced.join('；')}`,
         status: 'succeeded',
       };
     },

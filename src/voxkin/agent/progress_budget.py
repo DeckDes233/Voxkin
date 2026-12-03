@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import math
 
+from voxkin.agent.blaze_progress import combat_milestone
+from voxkin.agent.fortress_progress import fortress_bank_milestone
 from voxkin.agent.goal_methods import FOOD_ITEMS, S2_SHELTER_BLOCKS, S2_WOOD_BLOCKS, S4_TARGET_Y, _fresh_terminal_observation
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
+from voxkin.agent.progress_monitor import record_terminal, stage_progress
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
 
 
@@ -44,6 +47,9 @@ def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:
             if type(y) is int:
                 evidence["mining_depth"] = max(0, 320 - max(y, S4_TARGET_Y))
     if stage in {"S5", "S6"}:
+        if state.get("autonomy"):
+            for item, cap in (("feather", 12), ("flint", 12), ("arrow", 48), ("bow", 1), ("string", 3)):
+                evidence[item] = min(inventory_count(inventory, item), cap)
         target = "minecraft:the_nether" if stage == "S5" else "minecraft:the_end"
         evidence["target_dimension"] = int(dimension_id(observation.get("dimension")) == target)
     if stage == "S6":
@@ -53,6 +59,10 @@ def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:
         layers = descent.get("layers_completed") if isinstance(descent, dict) else None
         if type(layers) is int and 0 < layers <= 96:
             evidence["descent_layers"] = layers
+        corridor = search.get("corridor") or {}
+        cells = corridor.get("visited") if isinstance(corridor, dict) else None
+        if isinstance(cells, list) and 1 <= len(cells) <= 256:
+            evidence["stronghold_cells"] = len(cells)
         evidence["visible_frames"] = int(search.get("phase") == "frames_found" and
                                          (search.get("scan") or {}).get("line_of_sight") is True)
         health = state.get("s6_lowest_dragon_health")
@@ -67,6 +77,9 @@ def _extend(state: dict, reason: str, now: float) -> None:
     watchdog["action_limit"] = max(watchdog["action_limit"], state["counters"]["actions"] + budget["max_actions"])
     watchdog["last_progress"] = reason
     state["deadline_at"] = max(state["deadline_at"], now + budget["max_elapsed_s"])
+    if monitor := state.get("autonomy"):
+        state["deadline_at"] = min(state["deadline_at"], monitor["hard_deadline_at"])
+        watchdog["action_limit"] = min(watchdog["action_limit"], budget["hard_actions"])
 
 
 def observe_progress(state: dict, observation: dict, now: float) -> None:
@@ -101,8 +114,11 @@ def observe_progress(state: dict, observation: dict, now: float) -> None:
     gained = [item for item, count in milestones.items() if count > peaks.get(item, 0)]
     if gained:
         peaks.update({item: milestones[item] for item in gained})
-        watchdog["exploration_credits"] = 0
-        _extend(state, "milestone:" + gained[0], now)
+        for item in gained:
+            if stage_progress(state, item):
+                watchdog["exploration_credits"] = 0
+                _extend(state, "milestone:" + item, now)
+                break
     # 仅越过区块边界可能只移动了一步；新区域还须有实际水平位移。
     site = watchdog["last_site"]
     if (region and region not in watchdog["regions"] and watchdog["exploration_credits"] < 3
@@ -114,9 +130,12 @@ def observe_progress(state: dict, observation: dict, now: float) -> None:
             _extend(state, "region:" + region, now)
 
 
-def record_action_progress(state: dict, pending: dict, data: dict, now: float) -> None:
+def record_action_progress(state: dict, pending: dict, data: dict, now: float, *, verified: bool = False) -> None:
     watchdog = state.get("progress_watchdog")
     if not watchdog or (state.get("budget") or {}).get("mode") != "adaptive" or pending.get("receipt_confirmed") is not True:
+        return
+    admission = data.get("admission") or pending.get("admission") or {}
+    if state.get("autonomy") and isinstance(admission, dict) and admission.get("started") is False:
         return
     receipt = _fresh_terminal_observation(pending, data)
     if not pending.get("tool") or receipt is None or receipt["session_id"] != watchdog["session_id"]:
@@ -124,9 +143,32 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float) -
     revision = receipt.get("revision")
     if receipt.get("ready") is not True or receipt.get("alive") is not True:
         return
-    if type(revision) is not int or revision < watchdog["revision"]:
+    if type(revision) is not int:
+        return
+    monitor = state.get("autonomy")
+    action_id = pending.get("action_id")
+    if monitor and action_id in monitor.get("method_receipts", {}):
         return
     observe_progress(state, receipt, now)
+    if monitor and action_id and action_id not in monitor["receipt_ids"]:
+        reason = combat_milestone(state, pending, receipt, data) or fortress_bank_milestone(state, pending, receipt, data)
+        if reason:
+            method = pending.get("method_key")
+            if method:
+                # 只重开本方法的连续无效次数。动作数、该方法累计尝试和其它方法保持原账。
+                state["counters"].setdefault("method_failures", {})[method] = 0
+                monitor.setdefault("method_receipts", {})[action_id] = {"method": method, "progress": reason}
+            monitor["verified_progress"] += 1
+            monitor.update(phase="PROGRESSING", reason=reason, failed_streak=0, incident_open=False,
+                           recent_routes=[], review_reason="")
+            watchdog["last_progress"] = reason
+            budget = state["budget"]
+            watchdog["action_limit"] = min(budget["hard_actions"], max(
+                watchdog["action_limit"], state["counters"]["actions"] + budget["batch_actions"]))
+            state["deadline_at"] = min(monitor["hard_deadline_at"], max(state["deadline_at"], now + min(300, budget["max_elapsed_s"])))
+    record_terminal(state, pending, receipt, data, verified=verified, now=now)
+    if revision < watchdog["revision"]:
+        return
     # 方法名称和参数变化并非游戏进展。只认有实际探查坐标的回执。
     if watchdog["exploration_credits"] >= 3:
         return

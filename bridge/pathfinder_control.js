@@ -30,3 +30,36 @@ export async function gotoWithTimeout(pathfinder, goal, timeoutMs, message = '�
     }
   }
 }
+
+// 路上已经实际入包时，释放这一次拾取的目标和 Mineflayer goto 的监听器。
+export async function gotoUntilInventoryGain(pathfinder, goal, inventory, gained, cancelled, walk) {
+  if (!cancelled() && gained()) return;
+  const onSlot = () => {
+    if (!cancelled() && gained() && pathfinder.goal === goal) stopPathfinderAndClearGoal(pathfinder);
+  };
+  inventory.on('updateSlot', onSlot);
+  try {
+    await walk();
+  } catch (error) {
+    if (cancelled() || !gained()) throw error;
+  } finally {
+    inventory.removeListener('updateSlot', onSlot);
+  }
+}
+
+export function waitForInventoryGain(inventory, gained, timeoutMs, token) {
+  if (gained() || token?.cancelled) return Promise.resolve();
+  return new Promise(resolve => {
+    const hooks = token?.cancelHooks || (token ? (token.cancelHooks = new Set()) : null);
+    const finish = () => {
+      clearTimeout(timer);
+      hooks?.delete(finish);
+      inventory.removeListener('updateSlot', onSlot);
+      resolve();
+    };
+    const onSlot = () => { if (gained()) finish(); };
+    const timer = setTimeout(finish, timeoutMs);
+    inventory.on('updateSlot', onSlot);
+    hooks?.add(finish);
+  });
+}

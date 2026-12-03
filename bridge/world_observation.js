@@ -1,5 +1,7 @@
 import { inspectResourceSites } from './resource_sites.js';
+import { coveredWorkFooting, stationarySites } from './stationary_station.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
+import { dryFootCell, dryMiningFooting } from './dry_footing.js';
 import { onConnectedBank, shallowSurfaceExit, shoreHeadroomBlock, surfaceSkyLight, waterLike } from './water_escape.js';
 
 const portalRooms = new WeakMap();
@@ -59,6 +61,11 @@ function observeSurfaceAccess(bot, makeVec) {
   const sky = surfaceSkyLight(bot, makeVec(x, y + 1, z));
   if (!Number.isFinite(sky)) return null;
   const access = { sky_light: sky, exit: null };
+  if (sky < 12 && coveredWorkFooting(bot)) access.covered_footing = true;
+  if (sky < 12 && bot.time?.isDay === false) {
+    const sites = stationarySites(bot);
+    if (Object.keys(sites).length) access.stationary_work = Object.keys(sites);
+  }
   if (waterLike(bot.blockAt(makeVec(x, y, z), false))) {
     access.in_water = true;
     const roof = shoreHeadroomBlock(bot);
@@ -69,6 +76,7 @@ function observeSurfaceAccess(bot, makeVec) {
     });
   }
   if (sky >= 12) {
+    if (dryMiningFooting(bot, position)) access.dry_footing = true;
     if (onConnectedBank(bot)) access.connected_land = true;
     const walls = [[1, 0], [-1, 0], [0, 1], [0, -1]]
       .filter(([dx, dz]) => bot.blockAt(makeVec(x + dx, y + 2, z + dz), false)?.boundingBox === 'block');
@@ -226,12 +234,19 @@ export function createObservation(bot, options) {
   } = options;
   const health = Number(bot?.health);
   const position = bot?.entity?.position;
+  const netherFeet = ['the_nether', 'minecraft:the_nether'].includes(bot?.game?.dimension)
+    && position?.floored && bot.blockAt ? dryFootCell(bot, position) : null;
+  const playerFlags = bot?.entity?.metadata?.[0];
   const inventory = {};
   const items = bot?.inventory?.items?.() || [];
   for (const item of items) {
     inventory[item.name] = (inventory[item.name] || 0) + item.count;
   }
   const offHand = bot?.inventory?.slots?.[45];
+  const slots = bot?.inventory?.slots;
+  const armorSlots = Array.isArray(slots) && slots.length >= 9
+    ? Object.fromEntries(['helmet', 'chestplate', 'leggings', 'boots'].map((name, i) => [name, slots[5 + i]?.name ?? null]))
+    : null;
   // Java 1.21.1 的副手是单独的格子。已装备的盾仍满足持有装备的验收。
   if (offHand?.name === 'shield' && !items.some(item => item === offHand || item.slot === 45)) {
     inventory.shield = (inventory.shield || 0) + offHand.count;
@@ -252,6 +267,7 @@ export function createObservation(bot, options) {
     ready: Boolean(ready),
     executor: { ...executor },
     alive: Number.isFinite(health) ? health > 0 : null,
+    ...(typeof playerFlags === 'number' ? {on_fire: (playerFlags & 1) !== 0} : {}),
     position: position ? { x: position.x, y: position.y, z: position.z } : null,
     yaw: bot?.entity?.yaw,
     pitch: bot?.entity?.pitch,
@@ -264,6 +280,7 @@ export function createObservation(bot, options) {
     weather: bot?.thunderState > 0 ? 'thunder' : bot?.rainState > 0 ? 'rain' : 'clear',
     players,
     inventory,
+    ...(armorSlots ? {armor_slots: armorSlots} : {}),
     off_hand: offHand?.name || '',
     nearby_owned_crafting_table: Boolean(nearbyOwnedCraftingTable),
     nearby_food_animal: Boolean(nearbyFoodAnimal),
@@ -271,6 +288,9 @@ export function createObservation(bot, options) {
     surface_access: observeSurfaceAccess(bot, makeVec),
     ...(Array.isArray(options.overworldMiningHostiles) ? {overworld_mining_hostiles: options.overworldMiningHostiles} : {}),
     nether_portal_bank: observePortalBank(bot, makeVec),
+    ...(netherFeet?.y === Math.floor(position?.y) + 1 ? {nether_footing_y: netherFeet.y} : {}),
+    ...(netherFeet && bot.entity.onGround && dryMiningFooting(bot, netherFeet)
+      ? {nether_footing: {x: netherFeet.x, y: netherFeet.y, z: netherFeet.z}} : {}),
     ...(Array.isArray(options.netherMiningHostiles) ? {nether_mining_hostiles: options.netherMiningHostiles} : {}),
     end_portal_room: observePortalRoom(bot, sessionId),
     end_dragon: observeDragon(bot),

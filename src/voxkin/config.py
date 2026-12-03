@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass, field, fields, is_dataclass
+import tempfile
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, get_type_hints
 
@@ -25,8 +26,10 @@ class LLMConfig:
     max_tokens: int = 512
     timeout_s: float = 60.0
     stream: bool = True
+    include_stream_usage: bool = False
     headers: dict[str, str] = field(default_factory=dict)
     enable_tools: bool = True
+    reuse_connections: bool = False
 
     def resolve_api_key(self) -> str:
         if self.api_key:
@@ -139,6 +142,22 @@ class BrainConfig:
     enabled: bool = True
     timeout_s: float = 4.0
     result_ttl_s: float = 60.0
+    fast_json: bool = True
+    interrupts_enabled: bool = True
+    max_calls_per_task: int = 24
+    max_reported_tokens: int | None = None
+    max_reported_cost_usd: float | None = None
+    interrupt_cooldown_s: float = 30.0
+    max_calls_per_fault: int = 2
+
+
+@dataclass
+class InteractionConfig:
+    vkil_enabled: bool = False
+    studio_local_ack: bool = False
+    adaptive_segments: bool = False
+    tts_preconnect: bool = False
+    deepseek_non_thinking: bool = False
 
 
 @dataclass
@@ -153,8 +172,14 @@ class VoxkinConfig:
     voice_cache: VoiceCacheConfig = field(default_factory=VoiceCacheConfig)
     fast_path: FastPathConfig = field(default_factory=FastPathConfig)
     brain: BrainConfig = field(default_factory=BrainConfig)
+    interaction: InteractionConfig = field(default_factory=InteractionConfig)
 
     def validate(self) -> None:
+        if type(self.llm.reuse_connections) is not bool:
+            raise ValueError("llm.reuse_connections 必须是布尔值")
+        for name in ("vkil_enabled", "studio_local_ack", "adaptive_segments", "tts_preconnect", "deepseek_non_thinking"):
+            if type(getattr(self.interaction, name)) is not bool:
+                raise ValueError(f"interaction.{name} 必须是布尔值")
         if self.llm.provider not in {"openai_compat", "scripted"}:
             raise ValueError(f"未知的 LLM provider: {self.llm.provider}")
         if self.tts.engine not in {"genie", "gpt_sovits", "silent"}:
@@ -173,12 +198,24 @@ class VoxkinConfig:
             raise ValueError("voice_cache.ack_deadline_ms 必须为正数")
         if self.fast_path.min_confidence <= 0 or self.fast_path.action_min_confidence <= 0:
             raise ValueError("fast_path 的置信度阈值必须为正数")
-        if type(self.brain.enabled) is not bool:
-            raise ValueError("brain.enabled 必须是布尔值")
+        if any(type(v) is not bool for v in (self.brain.enabled, self.brain.interrupts_enabled, self.brain.fast_json)):
+            raise ValueError("brain.enabled、brain.interrupts_enabled 和 brain.fast_json 必须是布尔值")
         for name in ("timeout_s", "result_ttl_s"):
             value = getattr(self.brain, name)
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"brain.{name} 必须为有限正数")
+        for name in ("max_calls_per_task", "max_calls_per_fault", "max_reported_tokens"):
+            value = getattr(self.brain, name)
+            if name == "max_reported_tokens" and value is None:
+                continue
+            if type(value) is not int or value < 0:
+                raise ValueError(f"brain.{name} 必须为非负整数")
+        for name in ("interrupt_cooldown_s", "max_reported_cost_usd"):
+            value = getattr(self.brain, name)
+            if name == "max_reported_cost_usd" and value is None:
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"brain.{name} 必须为有限非负数")
 
 
 def _build(cls: type, data: Any) -> Any:
@@ -224,22 +261,48 @@ def load_config(path: Path | str | None = None, with_local: bool = True) -> Voxk
     return config
 
 
+def _write_yaml(path: Path, payload: dict) -> None:
+    contents = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(contents)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def save_config(config: VoxkinConfig, path: Path | str | None = None) -> Path:
     target = Path(path) if path else DEFAULT_CONFIG_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "llm": {k: v for k, v in config.llm.__dict__.items() if k not in {"api_key", "headers"}},
-        "tts": config.tts.__dict__,
-        "stt": config.stt.__dict__,
-        "audio": config.audio.__dict__,
-        "server": config.server.__dict__,
-        "persona": config.persona.__dict__,
-        "memory": config.memory.__dict__,
-        "voice_cache": config.voice_cache.__dict__,
-        "fast_path": config.fast_path.__dict__,
-        "brain": config.brain.__dict__,
-    }
-    target.write_text(
-        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8"
-    )
+    payload = asdict(config)
+    del payload["llm"]["api_key"], payload["llm"]["headers"]
+    _write_yaml(target, payload)
     return target
+
+
+def update_config_file(path: Path, changes: dict) -> list[str]:
+    # 只更新所选主文件的普通字段，保留原文件已有的字段，机器覆盖仍由 load_config 读取。
+    if not isinstance(changes, dict):
+        raise ValueError("配置须按段落提交")
+    stored = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    current = _build(VoxkinConfig, stored)
+    changed = []
+    for section, values in changes.items():
+        if section not in vars(current) or not isinstance(values, dict):
+            raise ValueError(f"无效配置段落: {section}")
+        target = getattr(current, section)
+        for key, value in values.items():
+            if key not in vars(target):
+                raise ValueError(f"未知配置键: {section}.{key}")
+            if section == "llm" and key in ("api_key", "headers"):
+                raise ValueError(f"请在私有配置文件中管理 llm.{key}")
+            old = getattr(target, key)
+            if old != value or type(old) is not type(value):
+                changed.append(f"{section}.{key}")
+            setattr(target, key, value)
+    current.validate()
+    if changed:
+        _write_yaml(path, _merge(stored, changes))
+    return changed

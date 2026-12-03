@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { shelterPlan, skills } from '../skills/survival.js';
+import { insideShelterRoom, shelterPlan, skills } from '../skills/survival.js';
 
 function makeBlock(name) {
   return { name, boundingBox: name === 'air' ? 'empty' : 'block' };
@@ -97,6 +97,46 @@ test('make_shelter verifies the complete walls, roof, floor, and clear interior'
   assert.equal(world.progress.at(-1).phase, 'shelter_verified');
   assert.equal(world.progress.at(-1).value, 1);
   assert.deepEqual(world.rememberedShelter, result.data.shelter);
+});
+
+test('make_shelter verifies a ground shelter by reusing dense terrain and placing just the roof opening', async () => {
+  const world = makeWorld({position: {x: 0.5, y: 4, z: 0.5}, inventory: 1});
+  for (let y = 1; y <= 3; y++) {
+    for (let x = -1; x <= 1; x++) {
+      for (let z = -1; z <= 1; z++) world.blocks.set(`${x},${y},${z}`, makeBlock('stone'));
+    }
+  }
+  const dig = world.ctx.breakBlock;
+  const dug = [];
+  world.ctx.breakBlock = async point => {
+    dug.push(point);
+    await dig(point);
+    world.bot.entity.position.y = point.y;
+  };
+
+  const result = await skills.make_shelter.handler({ size: 3, use_ground: true }, world.ctx);
+
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(dug.map(point => point.y), [3, 2, 1]);
+  assertShelterStructure(world);
+  assert.equal(world.getBlock(0, 3, 0).name, 'cobblestone');
+  assert.ok(insideShelterRoom(world.bot.entity.position, result.data.shelter));
+});
+
+test('拆除自己已封顶棚屋内的寻路垫块，复用原址完成验收', async () => {
+  const world = makeWorld({inventory: 0});
+  const position = {x: 0, y: 0, z: 0};
+  const shelter = {position, size: 4};
+  seedShelter(world, position, 4);
+  world.ctx.getRememberedShelter = () => shelter;
+  world.blocks.set('-1,1,-1', makeBlock('dirt'));
+  world.ctx.travelTo = () => { throw new Error('已在棚内'); };
+  const result = await skills.make_shelter.handler({size: 4}, world.ctx);
+  assert.equal(result.data.placed, 0);
+  assert.equal(result.data.reused, 40);
+  assertShelterStructure(world, position, 4);
+  assert.equal(insideShelterRoom({x:-1,y:1,z:-1}, shelter), true);
+  for (const cell of shelterPlan(4).blocks) assert.equal(insideShelterRoom(cell, shelter), false);
 });
 
 test('sleep_safe delegates new bed placement to the shared bridge bed helper', async () => {
@@ -341,13 +381,26 @@ test('make_shelter stops placing blocks after cancellation and does not report s
 test('leave_shelter verifies that the bot reached open space outside', async () => {
   const world = makeWorld();
   seedShelter(world);
+  world.ctx.travelTo = async (x, y, z, radius) => {
+    // 模拟寻路器在到达半径内停在墙洞。
+    world.bot.entity.position = { x: x - radius + 0.5, y, z: z + 0.5 };
+  };
 
   const result = await skills.leave_shelter.handler({}, world.ctx);
 
   assert.equal(result.status, 'succeeded');
-  assert.deepEqual(world.bot.entity.position, { x: 2, y: 1, z: 0 });
+  assert.deepEqual(world.bot.entity.position, { x: 2.5, y: 1, z: 0.5 });
   assert.equal(world.getBlock(1, 1, 0).name, 'air');
   assert.equal(world.getBlock(1, 2, 0).name, 'air');
+});
+
+test('leave_shelter refuses to accept a pathfinder endpoint at a different height', async () => {
+  const world = makeWorld();
+  seedShelter(world);
+  world.ctx.travelTo = async (x, y, z) => {
+    world.bot.entity.position = { x, y: y + 3, z };
+  };
+  await assert.rejects(skills.leave_shelter.handler({}, world.ctx), /没有验证到 bot 已经走到庇护所墙外/);
 });
 
 test('leave_shelter clears safe blocks outside before walking out', async () => {

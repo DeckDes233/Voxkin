@@ -112,6 +112,75 @@ def test_s3_night_shift_can_use_the_saved_mine_inventory_without_returning_to_su
     assert choose() is None and "夜间" in ledger["s3_preflight_wait_reason"]
 
 
+def _night_work_state() -> dict:
+    state = _s3_state({"raw_iron": 3, "coal": 3, "furnace": 1, "crafting_table": 1,
+                       "oak_planks": 4, "stick": 5, "mutton": 3, "stone_pickaxe": 1})
+    state.update(
+        position={"x": -35.643913544872255, "y": 70, "z": 122.500114337676},
+        is_day=False, health=16, food=16, ready=True, alive=True, on_fire=False,
+        overworld_mining_hostiles=[], collection_within_reach=True,
+        executor={"safety_active": False, "safety_handoff_pending": False},
+        surface_access={"sky_light": 0, "exit": {"x": -36, "y": 77, "z": 122}, "stationary_work": ["placement"]},
+    )
+    return state
+
+
+def test_s3_night_dry_station_turns_the_available_raw_iron_into_one_pickaxe_before_seeking_wood():
+    state = _night_work_state()
+    ledger = {}
+    ready, smelt = choose_s3_preflight_action(state, ledger)
+    assert ready is False
+    assert smelt.tool == "smelt_batch"
+    assert smelt.arguments == {"item": "raw_iron", "output": "iron_ingot", "fuel": "coal", "count": 3, "stationary": True}
+    assert smelt.verify["items"] == {"iron_ingot": 3}
+    assert smelt.retries == 0
+
+    state["inventory"].update(raw_iron=0, coal=2, iron_ingot=3)
+    ready, craft = choose_s3_preflight_action(state, ledger)
+    assert ready is False
+    assert (craft.tool, craft.arguments) == ("craft", {"item": "iron_pickaxe", "count": 1, "stationary": True})
+    assert craft.verify["items"] == {"iron_pickaxe": 1}
+
+    state["inventory"].update(iron_ingot=0, stick=3, iron_pickaxe=1)
+    assert choose_s3_preflight_action(state, ledger) == (False, None)
+    assert "出口下方" in ledger["s3_preflight_wait_reason"]
+
+
+@pytest.mark.parametrize("reason", ["feet", "burning", "hostile", "handoff", "fuel", "pickaxe"])
+def test_s3_station_rejects_unsound_night_work(reason):
+    state = _night_work_state()
+    if reason == "feet":
+        state["surface_access"].pop("stationary_work")
+    elif reason == "burning":
+        state["on_fire"] = True
+    elif reason == "hostile":
+        state["overworld_mining_hostiles"] = [{"name": "skeleton", "distance": 7}]
+    elif reason == "handoff":
+        state["executor"]["safety_handoff_pending"] = True
+    elif reason == "fuel":
+        # 一块煤可炼当前三块，之后的六块就只能消耗应留给盾牌的木板。
+        state["inventory"]["coal"] = 1
+    else:
+        state["inventory"].pop("stone_pickaxe")
+    _, step = choose_s3_preflight_action(state, {})
+    assert step is None or step.arguments.get("stationary") is not True
+
+
+def test_s3_station_does_not_repeat_confirmed_failed_or_interrupted_work_on_observation_changes():
+    state = _night_work_state()
+    _, first = choose_s3_preflight_action(state, {})
+    key = first.verify["stationary_method"]
+    for ledger in [
+        {"counters": {"attempts": {key: 1}}},
+        {"action_history": [{"method_key": key, "status": "preempted", "receipt_confirmed": True}]},
+    ]:
+        state.update(revision=21, session_id="new-connection", time=22500)
+        assert choose_s3_preflight_action(state, ledger) == (False, None)
+    state["position"]["z"] += 1
+    _, different_site = choose_s3_preflight_action(state, ledger)
+    assert different_site.verify["stationary_method"] != key
+
+
 def test_s3_packs_fuel_before_leaving_daylight_and_uses_hunger_gate():
     state = _s3_state({"stone_pickaxe": 1, "crafting_table": 1, "stick": 3,
                        "oak_planks": 6, "porkchop": 4})

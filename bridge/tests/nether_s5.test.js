@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { connectedSurvey, skills, surveyPassage } from '../skills/nether.js';
+import { connectedSurvey, fortressStair, observedFortressFloor, skills, surveyNetherBridge, surveyNetherGap, surveyPassage } from '../skills/nether.js';
 import { skills as movementSkills } from '../skills/movement.js';
 import { Vec3 } from 'vec3';
-import { returnToNetherWaypoint } from '../dry_footing.js';
+import { dryFootCell, dryMiningFooting, returnToNetherWaypoint, reachableNetherGround, walkNetherCell } from '../dry_footing.js';
 
 test('下界薄台下方的岩浆和未知地形都保留脚下支撑，有实地才逐格垫脚', async () => {
   for (const ground of ['lava', null, 'basalt']) {
-    const bot = {game: {dimension: 'the_nether'}, entity: {position: new Vec3(0.5, 86, 0.5), yaw: 0}};
+    const bot = {game: {dimension: 'the_nether'}, entity: {position: new Vec3(0.5, 86, 0.5), yaw: 0, onGround: true}};
     const placed = new Set();
     bot.blockAt = p => {
       const name = placed.has(p.toString()) ? 'cobblestone' : p.y === 85 ? 'basalt' : p.y === 75 ? ground : 'air';
@@ -27,6 +27,29 @@ test('下界薄台下方的岩浆和未知地形都保留脚下支撑，有实�
   }
 });
 
+test('逐层下降等角色站稳后才回报目标高度', async () => {
+  const entity = {position: new Vec3(0.5, 52, 0.5), yaw: 0, onGround: true};
+  let slept = 0;
+  const ctx = {
+    bot: {game: {dimension: 'overworld'}, entity, blockAt(p) {
+      return p.y <= 51 ? {name: 'stone', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+    }},
+    async breakBlock() {
+      entity.position.y = 51.92;
+      entity.onGround = false;
+    },
+    async sleep() {
+      slept++;
+      entity.position.y = 51;
+      entity.onGround = true;
+    },
+  };
+  const result = await movementSkills.safe_descend.handler({targetY: 51, maxLayers: 1, fill: false, detour: false}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(slept, 1);
+  assert.equal(entity.position.y, 51);
+});
+
 test('要塞侦察沿可步行地面选点，排除隔着深沟的远处平台', async () => {
   const origin = new Vec3(0, 80, 0);
   const bot = {game: {dimension: 'the_nether'}, entity: {position: origin}, blockAt(p) {
@@ -39,6 +62,227 @@ test('要塞侦察沿可步行地面选点，排除隔着深沟的远处平台',
   await assert.rejects(returnToNetherWaypoint({bot}, new Vec3(9, 80, 0)), /安全步行路径/);
 });
 
+test('灵魂沙上 7/8 格高的脚步与目标网格一致', async () => {
+  const here = new Vec3(0.5, 47.875, 0.5);
+  const bot = {game: {dimension: 'the_nether'}, entity: {position: here}, blockAt(p) {
+    if (p.y === 47) return {name: 'soul_sand', boundingBox: 'block'};
+    return {name: 'air', boundingBox: 'empty'};
+  }};
+  assert.equal(dryFootCell(bot, here).y, 48);
+  assert.equal(dryMiningFooting(bot, here), true);
+  const ground = await reachableNetherGround({bot}, 20, 3);
+  assert.equal(ground.here.y, 48);
+  assert.ok(ground.points.some(point => point.y === 48 && point.x > 0));
+});
+
+test('岩浆怪逼近时退路允许仍在警戒圈内但离怪更远的第一步', async () => {
+  const here = new Vec3(0.5, 80, 0.5);
+  const cube = {name: 'magma_cube', position: new Vec3(4.5, 80, 0.5)};
+  const bot = {game: {dimension: 'the_nether'}, entity: {position: here}, entities: {1: cube},
+    blockAt: p => p.y < 80 ? {name: 'basalt', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'}};
+  assert.equal((await reachableNetherGround({bot}, 100, 5)).points.length, 0);
+  const retreat = await reachableNetherGround({bot}, 100, 5, undefined, true);
+  assert.ok(retreat.points.some(p => p.x <= -3 && p.z === 0));
+  assert.ok(!retreat.points.some(p => p.x > 0 && p.z === 0));
+});
+
+test('下界单格岩台用潜行逐格确认支撑，动作结束恢复控制状态', async () => {
+  const here = new Vec3(0.5, 80, 0.5);
+  const controls = {};
+  const events = [];
+  const bot = {
+    health: 20, game: {dimension: 'the_nether'}, entity: {position: here, onGround: true},
+    blockAt: p => p.y === 79 && p.z === 0 && p.x >= 0 && p.x <= 4
+      ? {name: 'basalt', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'},
+    async look() {},
+    getControlState: name => controls[name],
+    setControlState(name, on) { controls[name] = on; events.push([name, on]); },
+  };
+  const ctx = {bot, async sleep() {
+    assert.equal(controls.sneak, true);
+    assert.equal(controls.forward, true);
+    bot.entity.position = here.offset(1, 0, 0);
+  }};
+  assert.ok((await reachableNetherGround(ctx, 100, 5)).points.some(p => p.x === 3));
+  assert.equal(await walkNetherCell(ctx, new Vec3(1, 80, 0)), 'reached');
+  assert.ok(events.some(([name, on]) => name === 'sneak' && on));
+  assert.equal(controls.sneak, false);
+  assert.equal(await walkNetherCell(ctx, new Vec3(1, 79, 1)), 'unreachable');
+});
+
+test('下界举盾向右挪一格时仍看向正面的敌人', async () => {
+  const start = new Vec3(0.5, 80, 0.5);
+  const aim = start.offset(0, 1, -5);
+  const controls = {};
+  const bot = {
+    health: 20, usingHeldItem: true, game: {dimension: 'the_nether'},
+    entity: {position: start, onGround: true},
+    blockAt: p => p.y === 79 ? {name: 'basalt', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'},
+    async lookAt(target) { assert.equal(target, aim); },
+    setControlState(name, on) { controls[name] = on; },
+  };
+  const ctx = {bot, async sleep() {
+    assert.equal(controls.right, true);
+    assert.equal(controls.forward, false);
+    bot.entity.position = start.offset(1, 0, 0);
+  }};
+  assert.equal(await walkNetherCell(ctx, new Vec3(1, 80, 0), false, () => aim), 'reached');
+  assert.equal(controls.right, false);
+});
+
+test('一格踏板只跨到已观察的对岸，岩浆和未加载支撑都排除', () => {
+  const start = new Vec3(0, 80, 0);
+  const route = {surveyed: [start]};
+  const bot = {game: {dimension: 'the_nether'}, blockAt(p) {
+    return p.y === 79 && p.z === 0 && [0, 2].includes(p.x)
+      ? {name: 'basalt', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+  }};
+  assert.ok(surveyNetherGap(bot, route, [start]).end.equals(new Vec3(2, 80, 0)));
+  const read = bot.blockAt;
+  for (const obstruction of [null, {name: 'lava', boundingBox: 'empty'}]) {
+    bot.blockAt = p => p.equals(new Vec3(1, 79, 0)) ? obstruction : read(p);
+    assert.equal(surveyNetherGap(bot, route, [start]), undefined);
+  }
+});
+
+test('玄武岩小岛用库存能铺完整的桥，可转弯到有后路的实地', async () => {
+  const start = new Vec3(0, 90, 0);
+  const bot = {game: {dimension: 'the_nether'}, entities: {}, health: 20, entity: {position: start}};
+  let missing = false;
+  bot.blockAt = p => {
+    if (Math.abs(p.x) > 12 || Math.abs(p.z) > 12 || missing && p.z === 2) return null;
+    const bank = p.x >= 3 && p.z >= 4;
+    const name = p.y === 89 && (p.x === 0 && p.z === 0 || bank) ? 'basalt' : 'air';
+    return {name, boundingBox: name === 'air' ? 'empty' : 'block'};
+  };
+  const route = {surveyed: [start]}, local = {launches: [start], parents: new Map()};
+  assert.equal(await surveyNetherBridge({bot}, route, local, 5), undefined);
+  const bridge = await surveyNetherBridge({bot}, route, local, 6);
+  assert.equal(bridge.tiles.length, 6);
+  assert.ok(bridge.end.equals(new Vec3(3, 90, 4)));
+  let previous = start;
+  for (const p of [...bridge.tiles, bridge.end]) {
+    assert.equal(previous.distanceTo(p), 1);
+    previous = p;
+  }
+  missing = true;
+  assert.equal(await surveyNetherBridge({bot}, route, local, 12), undefined);
+});
+
+test('多条可搭的桥中选择有新路可走的对岸，跳过已连通的旧岩台', async () => {
+  const start = new Vec3(0, 90, 0);
+  const bot = {game: {dimension: 'the_nether'}, entities: {}, health: 20, entity: {position: start}, blockAt(p) {
+    const ground = p.x === 0 && p.z === 0 || p.x === 2 && Math.abs(p.z) <= 2 || p.x >= 8;
+    const name = p.y === 89 && ground ? 'basalt' : 'air';
+    return {name, boundingBox: name === 'air' ? 'empty' : 'block'};
+  }};
+  const route = {surveyed: [start]}, local = {launches: [start], parents: new Map()};
+  assert.equal((await surveyNetherBridge({bot}, route, local, 12)).end.x, 8);
+  local.parents.set(new Vec3(2, 90, 0).toString(), start);
+  assert.equal(await surveyNetherBridge({bot}, route, local, 1), undefined);
+});
+
+test('堡垒侦察对封路的岩浆怪有界观察，出口重新安全才铺桥', async t => {
+  t.mock.timers.enable({apis: ['Date'], now: 100000});
+  for (const condition of ['moves', 'stays', 'cancelled', 'no_bank']) {
+    const start = new Vec3(0.5, 80, 0.5), cube = {name: 'magma_cube', position: new Vec3(3.5, 80, 0.5)};
+    const filled = new Set(), bot = {game: {dimension: 'the_nether'}, health: 20, entity: {position: start, onGround: true},
+      entities: {cube}, pathfinder: {movements: {exclusionAreasStep: []}}, setControlState() {},
+      async look(yaw) { this.entity.yaw = yaw; },
+      blockAt(p) {
+        const placed = filled.has(p.toString());
+        const bank = p.y === 79 && p.z === 0 && (p.x === 0 || condition !== 'no_bank' && p.x >= 2);
+        return {name: placed ? 'cobblestone' : bank ? 'basalt' : 'air', boundingBox: placed || bank ? 'block' : 'empty'};
+      }};
+    let waited = 0, landed = false;
+    const ctx = {bot, walkOnce: assert.fail, countItem: name => Number(name === 'cobblestone' && !filled.size),
+      async placeBlock({x, y, z}) {
+        assert.ok(cube.position.distanceTo(bot.entity.position) > 9.5);
+        filled.add(new Vec3(x, y, z).toString());
+      },
+      async sleep(ms) {
+        t.mock.timers.tick(ms);
+        if (ms === 250) {
+          assert.equal(filled.size, 0);
+          waited += ms;
+          if (condition === 'moves' && waited === 500) cube.position = start.offset(0, 0, 30);
+          if (condition === 'cancelled') ctx.interrupted = true;
+        } else if (ms === 50) {
+          bot.entity.position = bot.entity.position.offset(-Math.sin(bot.entity.yaw), 0, -Math.cos(bot.entity.yaw));
+        }
+      },
+      log(event) {
+        if (event === '下界桥面与对岸落脚均已确认') {
+          landed = true;
+          t.mock.timers.tick(12000);
+        }
+      }};
+    await assert.rejects(skills.raid_fortress.handler({scout_only: true, surveyed: [start.floored()], timeout_s: 10}, ctx), error => {
+      if (condition === 'no_bank') {
+        const {route} = error.data.fortress_evidence;
+        assert.equal(route.terrain_exhausted, true);
+        assert.equal(route.blocked_by, undefined);
+        return true;
+      }
+      if (condition === 'moves') {
+        const {crossings, visited} = error.data.fortress_evidence.route;
+        assert.equal(crossings.length, 1);
+        assert.deepEqual(crossings[0].supports, [[1, 79, 0, 'cobblestone']]);
+        assert.deepEqual(crossings[0].departure[0], [0, 80, 0]);
+        assert.deepEqual(crossings[0].arrival[0], [2, 80, 0]);
+        assert.deepEqual(crossings[0].landed, visited.at(-1));
+        return true;
+      }
+      if (condition !== 'stays') return /打断/.test(error.message);
+      const {route} = error.data.fortress_evidence;
+      assert.equal(route.blocked_by, 'magma_cube');
+      assert.equal(route.terrain_exhausted, undefined);
+      assert.equal(route.hazard_wait_ms, waited);
+      assert.equal(route.attempted_waypoints, 0);
+      return true;
+    });
+    assert.equal(waited, {moves: 500, stays: 5000, cancelled: 250, no_bank: 0}[condition]);
+    assert.equal(landed, condition === 'moves');
+    assert.equal(filled.size, Number(landed));
+  }
+});
+
+test('已观察的要塞在低层时挑可回走的实岩台阶，岩浆和薄岩台禁止开挖', () => {
+  const here = new Vec3(0, 90, 0), target = new Vec3(16, 58, 0);
+  for (const terrain of ['rock', 'thin', 'lava']) {
+    const bot = {game: {dimension: 'the_nether'}, entity: {position: here}, blockAt(p) {
+      let name = p.y < 90 && (terrain !== 'thin' || p.y === 89) ? 'basalt' : 'air';
+      if (terrain === 'lava' && p.y === 88) name = 'lava';
+      return {name, boundingBox: name === 'basalt' ? 'block' : 'empty'};
+    }};
+    const stair = fortressStair(bot, [here], target);
+    if (terrain === 'rock') {
+      assert.equal(stair.direction, 'east');
+      assert.equal(stair.length, 6);
+    } else assert.equal(stair, undefined);
+  }
+});
+
+test('隔墙看到桥墩只算发现结构，实际可走的砖面需要相邻落脚地、净空和支撑', async () => {
+  const marker = new Vec3(1, 64, 0);
+  const bot = {entity: {position: new Vec3(0.5, 68, 0.5)}, game: {dimension: 'the_nether'}};
+  let obstruction = 'basalt';
+  bot.blockAt = p => {
+    const corridor = p.x >= 4 && p.x <= 8 && Math.abs(p.z) <= 2;
+    const name = p.equals(marker) || corridor && p.y === 63 ? 'nether_bricks'
+      : corridor && p.y >= 64 && p.y <= 65 ? (p.x === 4 && p.y === 65 ? obstruction : 'air') : 'basalt';
+    return name && {name, boundingBox: ['air', 'lava'].includes(name) ? 'empty' : 'block'};
+  };
+  for (obstruction of ['basalt', 'lava', null]) {
+    const floor = await observedFortressFloor({bot}, marker);
+    assert.ok(floor.equals(new Vec3(5, 64, 0)));
+  }
+  obstruction = 'air';
+  assert.ok((await observedFortressFloor({bot}, marker)).equals(new Vec3(4, 64, 0)));
+  bot.blockAt = () => ({name: 'nether_bricks', boundingBox: 'block'});
+  assert.equal(await observedFortressFloor({bot}, marker), undefined);
+});
+
 test('a bounded fortress tunnel needs solid support and a dry wall along the entire passage', () => {
   const origin = new Vec3(0, 90, 0);
   const bot = { game: { dimension: 'the_nether' }, entity: { position: origin }, blockAt(p) {
@@ -48,10 +292,57 @@ test('a bounded fortress tunnel needs solid support and a dry wall along the ent
   const route = { surveyed: [origin] };
   assert.equal(surveyPassage(bot, route).direction, 'east');
   const baseline = bot.blockAt;
+  bot.blockAt = p => p.x > 0 && p.x <= 6 && p.z === 0 && p.y >= 90 && p.y <= 92
+    ? {name: 'soul_sand', boundingBox: 'block'} : baseline(p);
+  assert.equal(surveyPassage(bot, route).direction, 'east');
   bot.blockAt = p => p.x === 4 && p.z === 1 && p.y === 92 ? { name: 'lava', boundingBox: 'empty' } : baseline(p);
+  assert.equal(surveyPassage(bot, route).direction, 'east');
+  const covered = bot.blockAt;
+  bot.blockAt = p => p.x === 4 && p.z === 0 && p.y === 92 ? { name: 'air', boundingBox: 'empty' } : covered(p);
   assert.equal(surveyPassage(bot, route), undefined);
   bot.blockAt = p => p.x === 5 && p.z === 0 && p.y < 90 ? null : baseline(p);
   assert.equal(surveyPassage(bot, route), undefined);
+});
+
+test('下界连通侦察优先向外，受阻后可选另一段未侦察的干地', async () => {
+  const here = new Vec3(10, 80, 0);
+  const bot = {
+    game: {dimension: 'the_nether'}, entity: {position: here},
+    blockAt(p) {
+      const ground = p.y <= 79 && p.x >= 0 && p.x <= 11 && Math.abs(p.z) <= 1;
+      return ground ? {name: 'basalt', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+    },
+  };
+  const route = {anchor: {x: 0, z: 0}, surveyed: [here], walkMisses: []};
+  const {target, launches} = await connectedSurvey({bot}, route);
+  assert.equal(target, null);
+  assert.ok(launches.some(p => p.x < 6));
+  const alternate = await connectedSurvey({bot}, {...route, allowBranchChange: true});
+  assert.ok(alternate.target.x <= 4);
+  const visited = await connectedSurvey({bot}, {
+    ...route, allowBranchChange: true, surveyed: [here, alternate.target],
+  });
+  assert.equal(visited.target, null);
+  const otherLevel = await connectedSurvey({bot}, {
+    ...route, allowBranchChange: true, surveyed: [here, alternate.target.offset(0, 8, 0)],
+  });
+  assert.ok(otherLevel.target && otherLevel.target.x <= 4 && otherLevel.target.y === alternate.target.y);
+  const legacy = await connectedSurvey({bot}, {
+    ...route, allowBranchChange: true, surveyed: [here, {x: alternate.target.x, z: alternate.target.z}],
+  });
+  assert.equal(legacy.target, null);
+});
+
+test('新到的高层侦察不会沿低层路径折回旧区', async () => {
+  const here = new Vec3(0, 84, 0);
+  const bot = {game: {dimension: 'the_nether'}, entity: {position: here}, blockAt(p) {
+    const surface = p.x <= 0 ? 83 : 82;
+    const supported = p.x >= -1 && p.x <= 10 && Math.abs(p.z) <= 1 && p.y <= surface;
+    return supported ? {name: 'basalt', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+  }};
+  const route = {surveyed: [here], walkMisses: []};
+  assert.equal((await connectedSurvey({bot}, route)).target.y, 83);
+  assert.equal((await connectedSurvey({bot}, {...route, minimumY: 84})).target, null);
 });
 
 test('要塞侦察在已有隧道上从前端开巷', () => {
@@ -64,7 +355,8 @@ test('要塞侦察在已有隧道上从前端开巷', () => {
     return p.y < 58 || p.x > 0 && p.x <= 6 && [here.z, rear.z].includes(p.z) && p.y <= 60 ? rock : air;
   }};
   const route = {anchor, surveyed: [anchor, here, rear]};
-  assert.ok(surveyPassage(bot, route, here).clearance > surveyPassage(bot, route, rear).clearance);
+  assert.equal(surveyPassage(bot, route, here).direction, 'east');
+  assert.equal(surveyPassage(bot, route, rear), undefined);
 });
 
 class Position {
@@ -187,6 +479,51 @@ test('nether_travel records observed source portal and actual destination arriva
     position: { x: 22, y: 65, z: 33 },
     observed: 'arrival_checkpoint',
   });
+});
+
+test('靠着下界门侧柱时先对准门洞，踏入后停步等维度回执', async () => {
+  for (const axis of ['x', 'z']) {
+    for (const ground of ['grass_block', 'lava']) {
+      const point = (along, y, across) => axis === 'x' ? new Vec3(along, y, across) : new Vec3(across, y, along);
+      const portal = point(0, 65, 0);
+      const {bot, ctx} = makeContext('overworld', point(-0.27, 65, 1.30));
+      bot.entity.onGround = true;
+      bot.blockAt = p => {
+        const at = p.floored(), along = at[axis], across = axis === 'x' ? at.z : at.x;
+        const frame = along === -1 || along === 2;
+        let name = 'air';
+        if (at.y === 64) name = across === 0 ? 'obsidian' : ground;
+        else if (at.y >= 65 && at.y <= 67 && across === 0 && along >= -1 && along <= 2) name = frame ? 'obsidian' : 'nether_portal';
+        return {name, position: at, boundingBox: ['air', 'nether_portal', 'lava'].includes(name) ? 'empty' : 'block', getProperties: () => ({axis})};
+      };
+      let yaw = 0, forward = false, waiting = 0;
+      bot.look = async angle => { yaw = angle; };
+      bot.setControlState = (control, value) => { if (control === 'forward') forward = value; };
+      ctx.nearbyBlock = () => ({position: portal});
+      ctx.walkOnce = async () => assert.fail('门框旁一步可达，无需寻路');
+      ctx.travelTo = async () => assert.fail('门洞不能作为远程寻路终点');
+      ctx.sleep = async ms => {
+        if (forward) {
+          const dest = bot.entity.position.offset(-0.15 * Math.sin(yaw), 0, -0.15 * Math.cos(yaw));
+          assert.notEqual(bot.blockAt(dest).name, 'obsidian');
+          bot.entity.position = dest;
+        } else if (bot.blockAt(bot.entity.position).name === 'nether_portal') {
+          waiting += ms;
+          if (waiting >= 4000) bot.game.dimension = 'the_nether';
+        }
+      };
+      const attempt = skills.nether_travel.handler({mode: 'enter', timeout_s: 10}, ctx);
+      if (ground === 'grass_block') {
+        const result = await attempt;
+        assert.equal(result.data.portal_transition.target.dimension, 'minecraft:the_nether');
+        assert.ok(waiting >= 4000);
+      } else {
+        await assert.rejects(attempt, error => error.data.portal_transition.target === null);
+        assert.equal(waiting, 0);
+      }
+      assert.equal(forward, false);
+    }
+  }
 });
 
 test('a cached arrival point is never accepted as a portal without a fresh block scan', async () => {
@@ -416,7 +753,54 @@ test('scouting records a live blaze without initiating combat', async () => {
   assert.deepEqual(result.data.blaze_evidence.position, { x: 2, y: 64, z: 0 });
 });
 
-test('collect_blaze_rods asks combat for the inventory net shortage', async () => {
+test('原地要塞侦察只读干地和掩体，遇见火线或悬空时停下', async () => {
+  const feet = new Vec3(0.5, 56, 0.5);
+  const bot = {
+    game: {dimension: 'the_nether'},
+    entity: {position: feet, onGround: true},
+    entities: {},
+    blockAt(p) {
+      return p.y <= 55 ? {name: 'nether_bricks', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+    },
+  };
+  const forbidden = () => assert.fail('观察掩体不能移动、改方块或攻击');
+  const ctx = {bot, walkOnce: forbidden, travelTo: forbidden, runSkill: forbidden, placeBlock: forbidden, breakBlock: forbidden};
+  const survey = () => skills.raid_fortress.handler({recovery_survey_only: true}, ctx);
+  const reply = await survey();
+  assert.equal(reply.status, 'succeeded');
+  assert.deepEqual(reply.data.events, ['fortress_recovery_surveyed']);
+  assert.deepEqual(reply.data.fortress_recovery.origin, {x: 0, y: 56, z: 0});
+  assert.ok(reply.data.fortress_recovery.targets.length > 0);
+  assert.ok(reply.data.fortress_recovery.targets.every(p => p.fortress_floor));
+  assert.deepEqual(bot.entity.position, feet);
+
+  bot.entities[1] = {name: 'blaze', id: 1, position: feet.offset(2, 1, 0)};
+  await assert.rejects(survey(), error => error.data?.reason === 'fortress_fireline_blocked');
+  bot.entity.onGround = false;
+  await assert.rejects(survey(), /实踩的下界干地/);
+});
+
+test('墙后近处的烈焰人不能证明已经走进要塞', async () => {
+  const {bot, ctx} = makeContext('minecraft:the_nether', new Vec3(0, 64, 0));
+  bot.entities = {blaze: {name: 'blaze', position: new Vec3(3, 64, 0)}};
+  bot.world = {raycast: () => ({name: 'nether_bricks'})};
+  await withFakeClock(async ({sleep}) => {
+    ctx.sleep = sleep;
+    await assert.rejects(skills.raid_fortress.handler({scout_only: true, timeout_s: 10}, ctx));
+  });
+});
+
+test('远处看见烈焰人时继续侦察，不提前回报路线已到达', async () => {
+  const { bot, ctx } = makeContext();
+  bot.entities = { blaze: { name: 'blaze', position: new Position(59, 64, 0) } };
+  ctx.runSkill = () => assert.fail('侦察不应启动战斗');
+  await withFakeClock(async ({sleep}) => {
+    ctx.sleep = sleep;
+    await assert.rejects(skills.raid_fortress.handler({scout_only: true, radius: 64, timeout_s: 10}, ctx));
+  });
+});
+
+test('烈焰棒收集与战斗使用相同的背包总目标', async () => {
   const { bot, ctx } = makeContext();
   const blazePosition = new Position(2, 64, 0);
   bot.entities = {
@@ -427,12 +811,13 @@ test('collect_blaze_rods asks combat for the inventory net shortage', async () =
   ctx.countItem = () => rods;
   ctx.fightBlaze = async (options) => {
     requested = options.count;
-    rods += options.count;
+    assert.ok(options.timeout_s > 0 && options.timeout_s <= 10);
+    rods = options.count;
     return { status: 'succeeded', detail: '战斗完成' };
   };
 
   const result = await skills.collect_blaze_rods.handler({ count: 12, timeout_s: 10 }, ctx);
-  assert.equal(requested, 7);
+  assert.equal(requested, 12);
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(result.data.inventory, { blaze_rod: 12 });
   assert.equal(result.data.target, 12);
@@ -444,19 +829,40 @@ test('collect_blaze_rods propagates combat retreat instead of reporting success'
   bot.entities = {
     blaze: { name: 'blaze', position: new Position(2, 64, 0), isValid: true },
   };
-  ctx.fightBlaze = async () => {
-    throw new Error('还差目标；群怪威胁过高，已拉开距离，停止打烈焰人');
-  };
+  const nested = Object.assign(new Error('还差目标；群怪威胁过高，已拉开距离，停止打烈焰人'), {
+    data: {reason: 'fortress_approach_required', blaze_combat: {stop: 'crossfire', retreat: 'confirmed', confirmed_hits: 1}},
+  });
+  ctx.fightBlaze = async () => { throw nested; };
 
   await assert.rejects(
     skills.collect_blaze_rods.handler({ count: 1, timeout_s: 10 }, ctx),
-    /还差目标.*群怪威胁过高.*已拉开距离/,
+    error => {
+      assert.equal(error, nested);
+      assert.equal(error.data.blaze_combat.confirmed_hits, 1);
+      assert.equal(error.data.blaze_combat.retreat, 'confirmed');
+      assert.equal(error.data.reason, 'fortress_approach_required');
+      assert.deepEqual(error.data.inventory, {blaze_rod: 0});
+      assert.equal(error.data.missing, 1);
+      assert.equal(error.data.patrol.attempted, 0);
+      assert.deepEqual(error.data.blaze_evidence, [{dimension:'minecraft:the_nether', position:{x:2,y:64,z:0}}]);
+      return true;
+    },
   );
   assert.equal(ctx.countItem('blaze_rod'), 0);
 });
 
 test('collect_blaze_rods rejects a cached fortress coordinate without a fresh matching block', async () => {
   const { bot, ctx } = makeContext('minecraft:the_nether', new Position(0, 64, 0));
+  const fortress = {x: 10, y: 64, z: 0};
+  bot.registry.blocksByName = {nether_bricks: {id: 41}};
+  bot.findBlocks = ({matching}) => matching === 41 ? [fortress] : [];
+  await withFakeClock(async ({sleep}) => {
+    ctx.sleep = sleep;
+    await assert.rejects(skills.collect_blaze_rods.handler({count: 12, timeout_s: 10}, ctx), error => {
+      assert.deepEqual(error.data.fortress_evidence.observed_blocks[0].position, fortress);
+      return true;
+    });
+  });
   const travelTargets = [];
   bot.registry.blocksByName = {};
   bot.findBlocks = () => [];

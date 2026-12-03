@@ -13,6 +13,7 @@ from voxkin.bridge.protocol import (
     ActionRequest,
     ActionResult,
     ActionStatusResult,
+    safety_holds_executor,
 )
 
 # 桥接把 timeout_s 夹在 5 到 300 秒之间，Core 侧用同样的范围。
@@ -120,6 +121,15 @@ class ActionDispatcher:
     @property
     def pending_count(self) -> int:
         return len(self._pending)
+
+    async def player_attention(self) -> None:
+        sender = self._sender
+        if sender is not None:
+            try:
+                await sender({"type": "player_attention"})
+            except (ConnectionError, RuntimeError):
+                # 玩家的对话仍可继续，桥接断开由连接状态处理。
+                return
 
     def update_state(self, data: dict[str, Any], *, source: str = "state") -> bool:
         incoming = dict(data or {})
@@ -403,6 +413,12 @@ class ActionDispatcher:
         payload = self.check_arguments(tool, arguments)
         limit = float(timeout_s) if timeout_s else self.timeout_for(tool)
         snapshot = self.state_snapshot()
+        if self.require_protocol and tool != "stop" and safety_holds_executor(snapshot):
+            raise ActionError(
+                "本地安全反射仍持有执行权，动作未派发", status="blocked", action_id=action_id,
+                data={"admission": {"started": False, "retryable": True, "reason": "safety_active", "source": "core"},
+                      "observation": snapshot},
+            )
         if self.require_protocol and (
             snapshot.get("ready") is not True
             or not str(snapshot.get("session_id") or "")

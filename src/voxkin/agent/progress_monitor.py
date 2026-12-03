@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+
+from voxkin.agent.cognitive_recovery import FORTRESS_RECOVERY_SURVEY, next_fortress_recovery_survey, unspent_fortress_recovery
+from voxkin.agent.goals import dimension_id
+from voxkin.agent.resource_policy import choose_supply_opportunity
+from voxkin.agent.runner import StepSpec
+from voxkin.agent.strategy_choices import safe_to_deliberate
+
+
+NAVIGATION = {"goto", "explore_mining_site", "raid_fortress", "collect_blaze_rods", "hunt_material"}
+SEARCH = NAVIGATION | {"mine_collect", "hunt_animal", "collect_blocks", "search_resource"}
+
+
+def initialize_monitor(state: dict) -> None:
+    budget = state["budget"]
+    if budget.get("mode") == "adaptive" and budget.get("policy_version") == 2:
+        state.setdefault("autonomy", {
+            "phase": "PROGRESSING", "reason": "", "recent_routes": [], "receipt_ids": [],
+            "dispatches": (state.get("counters") or {}).get("actions", 0),
+            "action_reviews": 0, "window_end": (state.get("counters") or {}).get("actions", 0) + budget["batch_actions"],
+            "window_progress": 0, "window_failures": 0,
+            "objective": "", "failed_tool": "", "local_recoveries": 0, "verified_local_recoveries": 0,
+            "escalations": 0, "verified_progress": 0, "ineffective_actions": 0, "repeated_routes": 0,
+            "first_livelock_s": None, "failed_streak": 0, "incident_open": False,
+            "hard_deadline_at": state["created_at"] + budget["hard_elapsed_s"],
+        })
+        monitor = state["autonomy"]
+        fault_ids = ((state.get("cognitive_checkpoint") or {}).get("facts") or {}).get("failed_actions") or []
+        if monitor.get("phase") in {"SUSPENDED", "ESCALATING"} and "failed_action_id" not in monitor and fault_ids:
+            prior = next((row for row in reversed(state.get("action_history") or []) if row.get("action_id") == fault_ids[-1]
+                          and row.get("receipt_confirmed") is True and row.get("status") in {"blocked", "failed", "partial"}), None)
+            if prior and prior.get("tool"):
+                monitor.update(failed_tool=prior["tool"], failed_action_id=prior["action_id"])
+                if prior.get("method_key"):
+                    monitor["last_method"] = prior["method_key"]
+
+
+def stage_progress(state: dict, name: str) -> bool:
+    monitor = state.get("autonomy")
+    if monitor is None:
+        return True
+    # 制箭缺羽毛时，途中的补粮或合成木板不能重置找羽毛的失败次数。
+    if monitor["objective"] in {"feather", "flint", "string", "blaze_rod"} and name not in {
+        monitor["objective"], "arrow", "bow", "target_dimension", "blaze_rod", "ender_pearl", "visible_frames", "stronghold_cells",
+    }:
+        return False
+    monitor["verified_progress"] += 1
+    monitor.update(phase="PROGRESSING", reason="", failed_streak=0, incident_open=False,
+                   recent_routes=[], review_reason="", failed_tool="", failed_action_id="")
+    return True
+
+
+def _cell(position: dict) -> list[int]:
+    if not isinstance(position, dict) or not all(type(position.get(k)) in (int, float)
+                                                and math.isfinite(position[k]) for k in "xyz"):
+        return []
+    return [math.floor(position[k] / 2) for k in "xyz"]
+
+
+def nether_site(world: dict) -> list | None:
+    foot = world.get("nether_footing")
+    pos = world.get("position")
+    if (dimension_id(world.get("dimension")) != "minecraft:the_nether" or not _cell(pos)
+            or not isinstance(foot, dict) or not all(type(foot.get(a)) is int for a in "xyz")
+            or any(foot[a] != math.floor(pos[a]) for a in "xz") or abs(foot["y"] - pos["y"]) > 1):
+        return None
+    return [world.get("session_id"), foot["x"], foot["y"], foot["z"]]
+
+
+def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *, verified: bool, now: float) -> None:
+    monitor = state.get("autonomy")
+    if monitor is None:
+        return
+    action_id = pending.get("action_id")
+    if not action_id or action_id in monitor["receipt_ids"]:
+        return
+    monitor["receipt_ids"].append(action_id)
+    del monitor["receipt_ids"][:-32]
+    if (pending.get("expected_condition") or {}).get("type") == FORTRESS_RECOVERY_SURVEY:
+        # 原地观察按动作计数，但不会重写造成这次异常的工具，也不会增加探索进度。
+        if not verified:
+            monitor["ineffective_actions"] += 1
+        return
+    tool = pending["tool"]
+    progress = monitor["verified_progress"] > pending.get("progress_before", monitor["verified_progress"])
+    if progress:
+        monitor.update(failed_tool="", failed_action_id="")
+    if not verified and not progress:
+        monitor.update(failed_tool=tool, failed_action_id=action_id)
+        if pending.get("budget_phase") not in {"RECOVERING", "ESCALATING"}:
+            monitor["last_method"] = pending.get("method_key", "")
+    if tool in SEARCH:
+        monitor["last_search_tool"] = tool
+        if not monitor.get("failed_tool") and pending.get("budget_phase") not in {"RECOVERING", "ESCALATING"}:
+            monitor["last_method"] = pending.get("method_key", "")
+    args = pending.get("arguments") or {}
+    if tool == "hunt_material" and args.get("item"):
+        monitor["objective"] = args["item"]
+    if tool in {"raid_fortress", "collect_blaze_rods"}:
+        monitor["objective"] = "blaze_rod"
+        site = nether_site(observation)
+        patrol = data.get("patrol") or {}
+        if (site and not verified and tool == "collect_blaze_rods" and data.get("reason") == "fortress_approach_required"
+                and patrol.get("attempted") == 0 and patrol.get("visited") == [] and data.get("blaze_evidence") == []):
+            if site != monitor.get("empty_patrol_site"):
+                monitor.update(empty_patrol_site=site, empty_patrol_count=0)
+            monitor["empty_patrol_count"] += 1
+    # 终态回执与动作的启动时限配对。未结束的冶炼、挖掘或等待不作停滞判定。
+    duration = max(0.0, now - pending.get("started_at", now))
+    monitor["last_duration_s"] = round(duration, 3)
+    monitor["expected_duration_s"] = pending.get("timeout_s")
+    monitor["health"] = observation.get("health")
+    monitor["food"] = observation.get("food")
+    monitor["free_slots"] = observation.get("inventory_free_slots")
+    phase = pending.get("budget_phase")
+    if phase == "RECOVERING" and verified:
+        monitor["verified_local_recoveries"] += 1
+        if (pending.get("expected_condition") or {}).get("type") == "autonomy_relocation":
+            monitor["retry_site"] = {"method": monitor.get("last_method"), "dimension": observation.get("dimension"),
+                                     "position": observation.get("position"), "attempt": monitor["local_recoveries"]}
+    if phase in {"RECOVERING", "ESCALATING"}:
+        monitor["phase"] = "PROGRESSING" if progress else "STAGNATING"
+        if not verified and not progress:
+            monitor["review_reason"] = "RECOVERY_FAILED"
+    if progress:
+        return
+    if not verified:
+        monitor["ineffective_actions"] += 1
+        monitor["failed_streak"] += 1
+        monitor["phase"] = "STAGNATING"
+    if tool in NAVIGATION:
+        site = _cell(observation.get("position"))
+        if site:
+            route = [dimension_id(observation.get("dimension")), tool, args.get("item") or "", site, _cell(args)]
+            if tool == "goto" and _cell(args):
+                distance = math.dist([observation["position"][k] for k in "xyz"], [args[k] for k in "xyz"])
+                target = [route[0], args["x"], args["y"], args["z"]]
+                if target != monitor.get("target"):
+                    monitor.update(target=target, closest_distance=round(distance, 2))
+                if distance + 2 < monitor["closest_distance"]:
+                    monitor["closest_distance"] = round(distance, 2)
+                    monitor["failed_streak"] = 0
+                monitor["target_distance"] = round(distance, 2)
+            recent = monitor["recent_routes"]
+            if monitor.get("route_session") != observation["session_id"]:
+                recent.clear()
+                monitor["route_session"] = observation["session_id"]
+            recent.append({"route": route, "start": pending.get("started_at", now)})
+            del recent[:-8]
+            signatures = [row["route"] for row in recent]
+            stationary = len(recent) >= 3 and signatures[-3:] == [route] * 3 and (not verified or tool == "goto")
+            cycle = len(recent) >= 4 and signatures[-4:-2] == signatures[-2:] and signatures[-1] != signatures[-2]
+            if stationary or cycle:
+                sequence = cycle and signatures[-1][3] == signatures[-2][3] and signatures[-1][1] != signatures[-2][1]
+                if sequence:
+                    monitor["repeated_sequences"] = monitor.get("repeated_sequences", 0) + 1
+                else:
+                    monitor["repeated_routes"] += 1
+                if verified:
+                    monitor["ineffective_actions"] += 1
+                monitor["review_reason"] = "REPEATED_SEQUENCE" if sequence else "NAV_LIVELOCK"
+                if monitor["first_livelock_s"] is None:
+                    monitor["first_livelock_s"] = round(max(0, now - recent[-(3 if stationary else 4)]["start"]), 3)
+                monitor["phase"] = "STAGNATING"
+    if monitor["failed_streak"] >= state["budget"]["max_attempts_per_method"]:
+        monitor["review_reason"] = monitor.get("review_reason") or "RETRY_EXHAUSTED"
+
+
+def absolute_deadline(state: dict) -> float:
+    return float((state.get("autonomy") or {}).get("hard_deadline_at", state.get("deadline_at")) or 0)
+
+
+def site_method(monitor: dict, step: StepSpec, key: str, world: dict) -> str:
+    site = monitor.get("retry_site") or {}
+    pos = world.get("position")
+    if (step.tool not in SEARCH or site.get("method") != key or world.get("dimension") != site.get("dimension")
+            or not _cell(pos) or not _cell(site.get("position"))):
+        return key
+    if math.dist([pos[k] for k in "xyz"], [site["position"][k] for k in "xyz"]) > 16:
+        return key
+    return f"{key}:recovery_site:{site['attempt']}"
+
+
+def review(state: dict, world: dict, now: float, *,
+           terrain_detour: Callable[[], tuple[StepSpec, str] | None] | None = None) -> tuple[str, StepSpec | None]:
+    monitor = state["autonomy"]
+    budget = state["budget"]
+    used = state["counters"]["actions"]
+    if now >= monitor["hard_deadline_at"] or max(used, monitor["dispatches"]) >= budget["hard_actions"]:
+        return "budget_hard_limit", None
+    # 下界要塞的原地循环在主世界重生后已经失去位置依据。保留消耗、次数和全部硬上限。
+    route_alerts = {"REPEATED_SEQUENCE", "NAV_LIVELOCK"}
+    route_reason = monitor.get("review_reason") or state.get("cognitive_signal") or monitor.get("reason")
+    if (state.get("stage") == "S5" and type(state.get("last_death_at_action")) is int
+            and world.get("ready") is True and world.get("alive") is True
+            and str(world.get("dimension")).removeprefix("minecraft:") == "overworld"
+            and route_reason in route_alerts):
+        routes = (monitor.get("recent_routes") or [])[-4:]
+        if routes and all(row.get("route") and str(row["route"][0]).removeprefix("minecraft:") == "the_nether" for row in routes):
+            monitor.update(phase="PROGRESSING", incident_open=False, failed_streak=0, recent_routes=[])
+            for key in ("reason", "review_reason"):
+                if monitor.get(key) in route_alerts:
+                    monitor[key] = ""
+            if state.get("cognitive_signal") in route_alerts:
+                state.pop("cognitive_signal")
+    watchdog = state.get("progress_watchdog") or {}
+    due = monitor.get("review_reason")
+    if used >= monitor["window_end"]:
+        gains = monitor["verified_progress"] - monitor["window_progress"]
+        failures = monitor["ineffective_actions"] - monitor["window_failures"]
+        monitor["action_reviews"] += 1
+        monitor["last_window"] = {"progress": gains, "ineffective": failures, "ended_at_action": used}
+        monitor.update(window_end=used + budget["batch_actions"], window_progress=monitor["verified_progress"],
+                       window_failures=monitor["ineffective_actions"])
+        if not gains and failures * 2 >= budget["batch_actions"]:
+            due = due or "REPEATED_FAILURE"
+    if not due and (used >= watchdog.get("action_limit", budget["max_actions"]) or now >= state["deadline_at"]):
+        due = "STAGNATION"
+    if not due and monitor["phase"] not in {"RECOVERING", "ESCALATING"}:
+        return "", None
+    local = None
+    local_method = None
+    slots = world.get("inventory_free_slots")
+    if type(slots) is int and slots <= 1:
+        supply = choose_supply_opportunity(state["stage"], world, state)
+        if supply and supply[0].verify.get("type") == "inventory_free_slots":
+            local = supply[0]
+    eligible = ((due and not monitor["incident_open"] and monitor["local_recoveries"] < budget["max_local_recoveries"])
+                or (not due and monitor["phase"] == "RECOVERING"))
+    recovery_tool = monitor["failed_tool"] or monitor.get("last_search_tool")
+    if local is None and eligible and terrain_detour and recovery_tool in {"raid_fortress", "strip_mine"}:
+        # 路面已走尽时，原阶段可能已经算出一条有终点的开巷或撤离方法。
+        alternative = terrain_detour()
+        if alternative:
+            local, local_method = alternative
+    if local is None and recovery_tool in SEARCH:
+        nether = (state["stage"] == "S5" and monitor.get("empty_patrol_count", 0) >= 2
+                  and nether_site(world) == monitor.get("empty_patrol_site") and world.get("nether_mining_hostiles") == []
+                  and world.get("ready") is True and world.get("alive") is True and world.get("health", 0) >= 16
+                  and world.get("food", 0) >= 14 and not (world.get("executor") or {}).get("safety_active")
+                  and not (world.get("executor") or {}).get("active_action_id"))
+        if nether or safe_to_deliberate(world):
+            local = StepSpec("沿连通干地离开失效路线", "explore_mining_site",
+                             {"min_distance": 16, "connected_route": True, "avoid_positions": [dict(world["position"])]},
+                             {"type": "autonomy_relocation", "min_distance": 16, "dimension": world["dimension"]},
+                             timeout_s=60, effect_class="replan")
+    if local and eligible:
+        if local_method:
+            monitor["local_stage_method"] = local_method
+        else:
+            monitor.pop("local_stage_method", None)
+        if due:
+            _open_recovery_window(state, monitor, budget, watchdog, due, used, now)
+            monitor["local_recoveries"] += 1
+            monitor.update(phase="RECOVERING", incident_open=True, failed_streak=0)
+        return "", local
+    paid = unspent_fortress_recovery(world, state)
+    can_escalate = monitor["escalations"] < budget["max_escalations"]
+    if (state["stage"] == "S5" and recovery_tool in {"raid_fortress", "collect_blaze_rods"}
+            and (due or monitor["phase"] == "ESCALATING") and (can_escalate or paid or not due)):
+        survey = next_fortress_recovery_survey(world, state)
+        if survey:
+            if due:
+                monitor["review_reason"] = due
+            monitor["local_stage_method"] = "s5:" + FORTRESS_RECOVERY_SURVEY
+            return "", survey
+    if monitor["phase"] == "ESCALATING" and not due:
+        return "", None
+    if due:
+        _open_recovery_window(state, monitor, budget, watchdog, due, used, now)
+    if not can_escalate and not paid:
+        return "budget_recovery_exhausted", None
+    if not paid:
+        monitor["escalations"] += 1
+    monitor.update(phase="ESCALATING", incident_open=True, failed_streak=0)
+    return "interrupt", None
+
+
+def _open_recovery_window(state: dict, monitor: dict, budget: dict, watchdog: dict, reason: str, used: int, now: float) -> None:
+    monitor.update(reason=reason, review_reason="", last_review_action=used)
+    # 每次局部恢复或升级最多有四次动作检验原目标；只允许真实成果重新开放局部恢复。
+    watchdog["action_limit"] = min(used + min(4, budget["max_actions"]), budget["hard_actions"])
+    state["deadline_at"] = min(now + min(300.0, budget["max_elapsed_s"]), monitor["hard_deadline_at"])

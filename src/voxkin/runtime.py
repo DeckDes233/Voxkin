@@ -135,13 +135,18 @@ class Runtime:
             store.initialize()
             if isinstance(llm, OpenAICompatLLM):
                 writer = MemoryWriter(store, llm, config.memory)
+        async def publish_turn(event: dict[str, Any]) -> None:
+            await hub.publish(event)
+            if event.get("type") == "turn_started":
+                await dispatcher.player_attention()
+
         pipeline = ConversationPipeline(
             config=config,
             llm=llm,
             tts=tts,
             sink=sink,
             metrics=metrics,
-            emit=hub.publish,
+            emit=publish_turn,
             memory=store,
             memory_writer=writer,
         )
@@ -160,6 +165,7 @@ class Runtime:
             cancel_actions=arbiter.cancel_all,
             brain_factory=(lambda: DecisionBrain(llm, config.brain))
             if config.brain.enabled and isinstance(llm, OpenAICompatLLM) else None,
+            interrupts_enabled=config.brain.interrupts_enabled,
         )
         pipeline.set_stop_handler(run_manager.request_stop)
         supervisor = ServiceSupervisor(Path("logs") / "services")
@@ -204,6 +210,7 @@ class Runtime:
             await self.hub.publish({"type": "mic_status", "state": "ready"})
         elif kind == "speech_start":
             await self.hub.publish({"type": "mic_speech_start"})
+            await self.dispatcher.player_attention()
         elif kind == "barge_in":
             await self.hub.publish({"type": "mic_barge_in"})
 

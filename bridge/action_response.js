@@ -10,6 +10,16 @@ export function validateActionState(message, current) {
     };
   }
   const requestedRevision = message.state_revision ?? message.revision;
+  if (current.safetyBlocked) {
+    return {
+      status: 'blocked',
+      detail: '本地安全反射仍持有执行权；等待新的可接管观察',
+      data: {
+        expected_revision: current.revision,
+        admission: { started: false, retryable: true, reason: 'safety_active' },
+      },
+    };
+  }
   const readLatest = current.readLatest && message.session_id && message.session_id === current.sessionId
     && Number.isSafeInteger(Number(requestedRevision)) && Number(requestedRevision) >= 0
     && Number(requestedRevision) <= Number(current.revision);
@@ -30,6 +40,15 @@ export function validateActionState(message, current) {
   }
   if (!current.ready) {
     return { status: 'blocked', detail: current.reason || 'Bridge 尚未准备好接收普通动作', data: {} };
+  }
+  if (message.tool === 'strip_mine') {
+    const hostiles = current.miningHostiles?.();
+    if (hostiles?.length) {
+      return { status: 'blocked', detail: '敌怪已进入采矿警戒区，采矿未启动', data: {
+        hostiles, expected_revision: current.revision,
+        admission: { started: false, retryable: true, reason: 'mining_hostiles' },
+      }};
+    }
   }
   return null;
 }

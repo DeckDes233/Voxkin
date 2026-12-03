@@ -7,3 +7,9 @@ export function installArmorManagerApi(bot, plugin) {
   }
   return bot.armorManager;
 }
+
+export function hasCarriedArmor(bot) {
+  return bot.inventory.items().some(({name}) =>
+    name === 'shield' || name === 'totem_of_undying' || /_(helmet|chestplate|leggings|boots)$/.test(name)
+  );
+}

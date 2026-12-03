@@ -16,7 +16,8 @@ from voxkin.agent.arbiter import ActionTicket
 from voxkin.audio.sinks import WavDirSink
 from voxkin.bridge.protocol import ActionResult
 from voxkin.config import VoxkinConfig
-from voxkin.events import MetricsStore
+from voxkin.events import MetricsStore, TurnTimeline
+from voxkin.intent import plan
 from voxkin.llm.openai_compat import OpenAICompatLLM
 from voxkin.llm.base import LLMError
 from voxkin.pipeline import ConversationPipeline
@@ -479,6 +480,14 @@ async def test_fast_path_dedupes_identical_llm_tool_call(llm_port, tmp_path):
 
     assert len(calls) == 1
     assert summary["meta"]["deduped_actions"] == ["collect_blocks"]
+
+
+def test_fast_path_dedupes_follow_without_arguments():
+    follow = plan("跟我来吧")
+    assert follow is not None
+    turn = TurnTimeline.start()
+    turn.meta["submitted_actions"] = [follow.dedupe_key]
+    assert ConversationPipeline._already_submitted(turn, {"name": "follow_player", "arguments": {}})
 
 
 async def test_fast_path_ignores_small_talk(llm_port, tmp_path):

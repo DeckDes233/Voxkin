@@ -76,6 +76,20 @@ test('nether_travel waits for the requested overworld destination when exiting',
   assert.match(result.detail, /主世界/);
 });
 
+test('local Nether exit cannot start a long approach to a recorded portal', async () => {
+  const {ctx} = makeTravelContext('minecraft:the_nether');
+  ctx.nearbyBlock = () => null;
+  ctx.bot.blockAt = () => null;
+  let travelCalls = 0;
+  ctx.travelTo = async () => { travelCalls++; };
+  const portal_hint = {
+    source: {dimension: 'minecraft:overworld', position: {x: 800, y: 64, z: 0}, observed: 'nether_portal_block'},
+    target: {dimension: 'minecraft:the_nether', position: {x: 100, y: 64, z: 0}, observed: 'arrival_checkpoint'},
+  };
+  await assert.rejects(skills.nether_travel.handler({mode: 'exit', local_only: true, portal_hint}, ctx), /没有下界门/);
+  assert.equal(travelCalls, 0);
+});
+
 test('nether_travel rejects an unexpected destination dimension', async () => {
   const { ctx } = makeTravelContext('minecraft:the_nether', {
     destination: 'minecraft:the_end',

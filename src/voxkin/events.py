@@ -13,7 +13,10 @@ MARK_ORDER = (
     "t_cmd_final",
     "t_intent_done",
     "t2_llm_first_token",
+    "vkil_first_instruction",
+    "persona_rendered",
     "t3_first_sentence",
+    "tts_segment_enqueued",
     "t4_tts_first_text",
     "t_ack_ready",
     "t5_first_audio",
@@ -104,7 +107,13 @@ class TurnTimeline:
         return {
             "request_id": self.request_id,
             "stt_ms": self.latency("t0_speech_end", "t1_stt_final"),
+            "endpoint_wait_ms": self.latency("t0_speech_end", "t_vad_endpoint"),
+            "stt_decode_ms": self.latency("t_vad_endpoint", "t1_stt_final"),
             "llm_ttft_ms": self.latency("t1_stt_final", "t2_llm_first_token"),
+            "ttfi_ms": self.latency("t0_speech_end", "vkil_first_instruction"),
+            "ttfm_ack_ms": self.latency("t0_speech_end", "persona_rendered"),
+            "studio_local_ack_ms": self.latency("t0_speech_end", "persona_local_ack_rendered"),
+            "ttfa_ms": self.latency("t0_speech_end", "t5_first_audio"),
             "first_sentence_ms": self.latency("t1_stt_final", "t3_first_sentence"),
             "tts_queue_ms": self.latency("t3_first_sentence", "t4_tts_first_text"),
             "tts_first_audio_ms": self.latency("t4_tts_first_text", "t5_first_audio"),
@@ -123,7 +132,10 @@ class TurnTimeline:
 
 
 def percentile(values: Iterable[float], ratio: float) -> float | None:
-    data = sorted(v for v in values if v is not None)
+    return _sorted_percentile(sorted(v for v in values if v is not None), ratio)
+
+
+def _sorted_percentile(data: list[float], ratio: float) -> float | None:
     if not data:
         return None
     if len(data) == 1:
@@ -138,37 +150,34 @@ def percentile(values: Iterable[float], ratio: float) -> float | None:
 class MetricsStore:
     def __init__(self, capacity: int = 200):
         self._lock = threading.Lock()
-        self._turns: list[dict[str, Any]] = []
+        self._turns: dict[tuple[str, float], dict[str, Any]] = {}
         self._capacity = capacity
 
     def add(self, timeline: TurnTimeline) -> None:
-        record = timeline.summary()
-        with self._lock:
-            self._turns.append(record)
-            if len(self._turns) > self._capacity:
-                self._turns = self._turns[-self._capacity :]
+        self.update(timeline)
 
     def update(self, timeline: TurnTimeline) -> None:
         record = timeline.summary()
+        key = (timeline.request_id, timeline.created_at)
         with self._lock:
-            for index, existing in enumerate(self._turns):
-                if existing.get("request_id") == record["request_id"]:
-                    self._turns[index] = record
-                    return
-            self._turns.append(record)
+            self._turns[key] = record
             if len(self._turns) > self._capacity:
-                self._turns = self._turns[-self._capacity :]
+                del self._turns[next(iter(self._turns))]
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
-            return list(reversed(self._turns[-limit:]))
+            return list(reversed(list(self._turns.values())[-limit:]))
 
     def aggregate(self) -> dict[str, Any]:
         with self._lock:
-            turns = list(self._turns)
+            turns = list(self._turns.values())
         fields = (
             "stt_ms",
             "llm_ttft_ms",
+            "ttfi_ms",
+            "ttfm_ack_ms",
+            "studio_local_ack_ms",
+            "ttfa_ms",
             "first_sentence_ms",
             "tts_first_audio_ms",
             "first_audible_ms",
@@ -181,12 +190,15 @@ class MetricsStore:
         )
         result: dict[str, Any] = {"count": len(turns)}
         for name in fields:
-            values = [t[name] for t in turns if t.get(name) is not None]
+            values = sorted(t[name] for t in turns if t.get(name) is not None)
             result[name] = {
-                "p50": percentile(values, 0.5),
-                "p90": percentile(values, 0.9),
-                "min": round(min(values), 1) if values else None,
-                "max": round(max(values), 1) if values else None,
+                "n": len(values),
+                "p50": _sorted_percentile(values, 0.5),
+                "p90": _sorted_percentile(values, 0.9),
+                "p95": _sorted_percentile(values, 0.95),
+                "p99": _sorted_percentile(values, 0.99),
+                "min": round(values[0], 1) if values else None,
+                "max": round(values[-1], 1) if values else None,
             }
         return result
 

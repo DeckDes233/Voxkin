@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {EventEmitter} from 'node:events';
 import minecraftData from 'minecraft-data';
 import blockFactory from 'prismarine-block';
 import physicsModule from 'prismarine-physics';
+import entityFactory from 'prismarine-entity';
+import itemFactory from 'prismarine-item';
 import { Vec3 } from 'vec3';
-import { walkDryCell } from '../dry_footing.js';
+import WorldSync from 'prismarine-world/src/worldsync.js';
+import { findNetherGroundRoute, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
+import { skills as combatSkills } from '../skills/combat.js';
+import { skills as netherSkills } from '../skills/nether.js';
+import { deferBlazeMelee } from '../blaze_doorway.js';
+import {exposedOverworldArcher, takeArcherCover} from '../local_reflex.js';
+import {planOldPillarStairs, returnToObsidianFooting} from '../obsidian_return.js';
 
 function stairWorld(blockAt) {
   const data = minecraftData('1.21.1'), Block = blockFactory('1.21.1');
@@ -17,18 +26,254 @@ function stairWorld(blockAt) {
     b.position = p;
     return b;
   }};
-  const bot = {
+  const bot = Object.assign(new EventEmitter(), {
     version: '1.21.1', game: {dimension: 'overworld'}, health: 20, inventory: {slots: []},
     entity: {position: new Vec3(0.5, 61, 0.5), velocity: new Vec3(0, 0, 0), yaw: 0, pitch: 0,
       onGround: true, height: 1.8, eyeHeight: 1.62, effects: {}, attributes: {}},
     jumpTicks: 0, jumpQueued: false, fireworkRocketDuration: 0,
     blockAt: p => world.getBlock(p), setControlState: (name, value) => { controls[name] = value; },
     async look(yaw, pitch) { this.entity.yaw = yaw; this.entity.pitch = pitch; },
-  };
+  });
   const physics = physicsModule.Physics(data, world);
   const ctx = {bot, sleep: async () => physics.simulatePlayer(new physicsModule.PlayerState(bot, controls), world).apply(bot)};
   return {ctx, bot, controls};
 }
+
+test('有记录的旧圆石柱旁逐格开可回走的台阶，按 Java 碰撞下到原矿道', async () => {
+  const mined = new Set(), exit = {x:0,z:0,low:57,high:65};
+  const {ctx,bot} = stairWorld(p => {
+    if (mined.has(p.toString()) || p.y >= 65 || p.x === 0 && p.z >= 1 && p.z <= 3 && [57,58].includes(p.y)) return 'air';
+    return p.x === 0 && p.z === 0 && p.y >= 57 ? 'cobblestone' : 'stone';
+  });
+  bot.entity.position = new Vec3(.5,65,.5);
+  const target = new Vec3(0,57,2), foot = () => bot.entity.position.floored();
+  const plan = planOldPillarStairs(bot,foot(),exit);
+  assert.ok(plan && plan.steps.length >= 7);
+  bot.pathfinder = {movements:{scafoldingBlocks:[1],maxDropDown:4}};
+  ctx.nearbyHostiles = () => [];
+  ctx.equipToolFor = async () => {};
+  bot.canDigBlock = block => bot.entity.position.offset(0,1.62,0).distanceTo(block.position.offset(.5,.5,.5)) <= 4.5;
+  bot.world={getBlock:p=>bot.blockAt(p),raycast:WorldSync.prototype.raycast};
+  bot.dig = async block => { assert.ok(!foot().offset(0,-1,0).equals(block.position)); mined.add(block.position.toString()); };
+  ctx.walkOnce = async (x,y,z,radius) => {
+    assert.equal(bot.pathfinder.movements.maxDropDown,2);
+    assert.deepEqual(bot.pathfinder.movements.scafoldingBlocks,[]);
+    if (y === target.y && !mined.size) return 'unreachable';
+    let stand = new Vec3(x,y,z);
+    const {points,parents} = await reachableDryGround(ctx,140,14);
+    if (radius) stand = points.find(p=>p.distanceTo(stand)<=radius) || stand;
+    const path = [];
+    for (let p=stand; parents.has(p.toString()); p=parents.get(p.toString())) path.push(p);
+    if (!path.length && !stand.equals(foot())) return 'unreachable';
+    for (const p of path.reverse()) if (await walkDryCell(ctx,p,'overworld') !== 'reached') return 'unreachable';
+    return 'reached';
+  };
+  let result;
+  try { result = await returnToObsidianFooting(ctx,target,[exit]); }
+  catch(error) { assert.fail(`${error.message}，停点 ${foot()}，挖开 ${[...mined].join(' ')}`); }
+  assert.match(result, /已沿干地/);
+  assert.ok(mined.size >= 7);
+  assert.equal(bot.pathfinder.movements.maxDropDown,4);
+  assert.deepEqual(bot.pathfinder.movements.scafoldingBlocks,[1]);
+  const {points} = await reachableDryGround(ctx,200,16);
+  assert.ok(points.some(p=>p.y===65), '原出口仍然可以走回');
+});
+
+test('未观察到的旧柱、未知开口和临水的出口不建返程台阶', () => {
+  const start = new Vec3(0,65,0), exit = {x:0,z:0,low:57,high:65};
+  for (const hazard of ['stone','lava','unloaded']) {
+    const {bot} = stairWorld(p => p.y>=65 ? 'air' : p.y === 63 ? hazard === 'unloaded' ? 'stone' : hazard :
+      p.x===0 && p.z===0 && hazard!=='stone' ? 'cobblestone' : p.x===0 && p.z===1 && [57,58].includes(p.y) ? 'air' : 'stone');
+    const blockAt=bot.blockAt;
+    if(hazard==='unloaded')bot.blockAt=p=>p.y===63?null:blockAt(p);
+    assert.equal(planOldPillarStairs(bot,start,exit),null);
+  }
+});
+
+test('远铁沿已连通的弯道下一级台阶，核实铁矿面和背包，禁止通用 A*', async () => {
+  const ore = new Vec3(20,60,4), removed = new Set();
+  const {ctx,bot} = stairWorld(p => {
+    if (removed.has(p.toString())) return 'air';
+    if (p.equals(ore)) return 'iron_ore';
+    const corridor = p.z === 0 && p.x >= 0 && p.x <= 10 || p.x === 10 && p.z >= 0 && p.z <= 4 ||
+      p.z === 4 && p.x >= 10 && p.x < ore.x;
+    const floor = p.x < 7 ? 60 : 59;
+    return corridor && p.y > floor && p.y <= floor+3 ? 'cave_air' : 'bedrock';
+  });
+  const data = minecraftData('1.21.1');
+  ctx.registry = data;
+  bot.world = {getBlock:p=>bot.blockAt(p),raycast:WorldSync.prototype.raycast};
+  bot.findBlocks = () => removed.size ? [] : [ore];
+  bot.dig = async block => { assert.ok(block.position.equals(ore)); removed.add(ore.toString()); };
+  bot.canDigBlock = () => true;
+  bot.heldItem = {type:data.itemsByName.stone_pickaxe.id};
+  ctx.equipToolFor = async () => {};
+  let raw = 0;
+  ctx.countItem = name => name === 'raw_iron' ? raw : 0;
+  ctx.collectDrops = async () => { assert.ok(removed.has(ore.toString())); raw++; return {}; };
+  ctx.walkOnce = ctx.travelToBlock = () => assert.fail('相邻台阶已经测过，不应该启动 A*');
+  const result = await skills.mine_collect.handler({block:'iron_ore',count:1,range:32},ctx);
+  assert.equal(result.status,'succeeded');
+  assert.equal(raw,1);
+  assert.equal(bot.entity.position.y,60);
+  assert.ok(bot.entity.position.x>15);
+});
+
+test('骷髅距九格仍能射击，逐格横移至两格实墙后才算脱险', async () => {
+  let wallHeight = 62;
+  const {ctx, bot} = stairWorld(p => p.y <= 60 || p.x === 1 && p.z === -1 && p.y <= wallHeight ? 'stone' : 'air');
+  const skeleton = {name: 'skeleton', id: 875, isValid: true, position: new Vec3(0.5, 61, -9.1)};
+  bot.entities = {875: skeleton};
+  bot.world = {raycast(from, direction, length) {
+    for (let along=0; along < length; along += 0.05) {
+      const block = bot.blockAt(from.plus(direction.scaled(along)));
+      if (block.boundingBox === 'block') return block;
+    }
+    return null;
+  }};
+  assert.equal(exposedOverworldArcher(bot), skeleton);
+  assert.equal(await takeArcherCover(ctx, skeleton), true);
+  assert.equal(exposedOverworldArcher(bot), null);
+  assert.equal(bot.entity.position.floored().x, 1);
+  wallHeight = 61;
+  assert.equal(exposedOverworldArcher(bot), skeleton);
+});
+
+for (const flanked of [false, true]) test(`持盾沿折返走廊实走，${flanked ? '遭夹击停止并保留来路' : '走进剑距并核实掉落'}`, async t => {
+  t.mock.timers.enable({apis:['Date'],now:100000});
+  const {ctx,bot}=stairWorld(p=>{
+    const bridge=p.x>=0 && p.x<=9 && p.z>=0 && p.z<=10 && (p.x===0 || p.x>=7 || p.z>=9);
+    return bridge && p.y<=60 ? 'nether_bricks' : 'air';
+  });
+  const blaze={id:11,name:'blaze',position:new Vec3(8.5,61,0.5),isValid:true};
+  const sword={name:'iron_sword'};
+  bot.inventory.slots[45]={name:'shield'};
+  bot.inventory.items=()=>[sword];
+  bot.game.dimension='the_nether';
+  bot.entities={11:blaze};
+  bot.heldItem=sword;
+  bot.world={raycast:()=>null};
+  bot.lookAt=async p=>{ const pos=bot.entity.position; await bot.look(Math.atan2(pos.x-p.x,pos.z-p.z),0); };
+  bot.activateItem=()=>{bot.usingHeldItem=true;};
+  bot.deactivateItem=()=>{bot.usingHeldItem=false;};
+  bot.attack=e=>{
+    assert.ok(!bot.usingHeldItem && e.position.distanceTo(bot.entity.position)<3.6);
+    bot.emit('entityHurt', e, {...bot.entity});
+    bot.emit('entityHurt', e, bot.entity);
+    bot.emit('entityDead', e);
+    e.isValid=false;
+  };
+  const tick=ctx.sleep;
+  let rods=0, plans=0, furthest=0;
+  ctx.sleep=async ms=>{
+    t.mock.timers.tick(ms);
+    await tick();
+    assert.ok(bot.entity.position.y>=61);
+    furthest=Math.max(furthest,bot.entity.position.z);
+    if (flanked && furthest > 5 && !bot.entities[12]) {
+      bot.entities[12] = {id: 12, name: 'blaze', position: bot.entity.position.offset(-7, 2, 4), isValid: true};
+    }
+  };
+  ctx.findRangedWeapon=()=>null;
+  ctx.countItem=()=>rods;
+  ctx.collectDrops=async()=>{rods++;};
+  ctx.retreatFrom=async()=>{ assert.ok(flanked); return false; };
+  ctx.log=msg=>{if(msg.includes('通向烈焰人剑距')) plans++;};
+  ctx.runSkill=(name, args)=>combatSkills[name].handler(args,ctx);
+  const action=netherSkills.collect_blaze_rods.handler({count:1},ctx);
+  if (flanked) {
+    await assert.rejects(action,error=>{
+      const data=error.data, combat=data.blaze_combat;
+      assert.equal(data.reason,'fortress_approach_required');
+      assert.equal(combat.stop,'crossfire');
+      assert.equal(combat.retreat,'unconfirmed');
+      assert.ok(combat.visited.length >= 4);
+      assert.ok(combat.end.z >= 5);
+      assert.ok(data.blaze_evidence.length);
+      assert.equal(combat.confirmed_hits,0);
+      assert.equal(combat.confirmed_deaths,0);
+      assert.deepEqual(combat.hit_target_ids, []);
+      assert.deepEqual(combat.death_target_ids, []);
+      assert.deepEqual(data.inventory,{blaze_rod:0});
+      assert.equal(data.missing,1);
+      return true;
+    });
+    return;
+  }
+  const result=await action;
+  assert.equal(result.status,'succeeded');
+  assert.equal(rods,1);
+  assert.equal(plans,1);
+  assert.ok(furthest>=9);
+  const combat = result.data.blaze_combat;
+  assert.equal(combat.swings, 1);
+  assert.equal(combat.confirmed_hits, 1);
+  assert.equal(combat.confirmed_deaths, 1);
+  assert.deepEqual(combat.hit_target_ids, [blaze.id]);
+  assert.deepEqual(combat.death_target_ids, [blaze.id]);
+  assert.equal(combat.retreat, 'not_attempted');
+  assert.ok(combat.visited.some(p => p.z >= 9));
+  assert.deepEqual(combat.visited.at(-1), combat.end);
+  assert.ok(combat.last_approach.distance_after < combat.last_approach.distance_before);
+});
+
+for (const outcome of ['入包', '实体消失', '火球来袭', '近敌']) test(`远处目标暂缓交战时辨认真实烈焰棒，拾取结果为${outcome}`, async () => {
+  const {ctx, bot} = stairWorld(p => p.y <= 60 ? 'nether_bricks' : 'air');
+  const data = minecraftData('1.21.1'), Item = itemFactory('1.21.1'), Entity = entityFactory('1.21.1');
+  const blaze = {id: 31, name: 'blaze', position: new Vec3(0.5, 61, -14), isValid: true};
+  const drop = new Entity(32);
+  drop.name = 'item';
+  drop.position = new Vec3(1.5, 61.1, 0.5);
+  drop.metadata[data.entitiesByName.item.metadataKeys.indexOf('item')] = Item.toNotch(new Item(data.itemsByName.blaze_rod.id, 1));
+  assert.equal(drop.getDroppedItem().name, 'blaze_rod');
+  bot.entities = {31: blaze, 32: drop};
+  if (outcome === '火球来袭') {
+    bot.entities[33] = {name: 'small_fireball', position: new Vec3(0.5, 62, -2), velocity: new Vec3(0, 0, 0.4)};
+  }
+  if (outcome === '近敌') blaze.position.z = -5;
+  bot.inventory.slots[45] = {name: 'shield'};
+  bot.inventory.items = () => [];
+  bot.game.dimension = 'the_nether';
+  bot.world = {raycast: () => null};
+  bot.lookAt = async aim => {
+    assert.ok(aim.z < bot.entity.position.z);
+    const pos = bot.entity.position;
+    await bot.look(Math.atan2(pos.x - aim.x, pos.z - aim.z), 0);
+  };
+  bot.activateItem = () => { bot.usingHeldItem = true; };
+  bot.deactivateItem = () => { bot.usingHeldItem = false; };
+  let rods = 0;
+  const tick = ctx.sleep;
+  ctx.sleep = async () => {
+    assert.equal(bot.usingHeldItem, true);
+    await tick();
+    if (bot.entity.position.distanceTo(drop.position) < 0.32) {
+      drop.isValid = false;
+      if (outcome === '入包') rods = 1;
+    }
+  };
+  ctx.findRangedWeapon = () => null;
+  ctx.countItem = () => rods;
+  ctx.log = () => {};
+  ctx.runSkill = (name, args) => combatSkills[name].handler(args, ctx);
+  let retreats = 0;
+  ctx.retreatFrom = async () => { retreats++; return false; };
+  ctx.travelTo = ctx.collectDrops = bot.attack = () => assert.fail('远处火线前应保持举盾横移');
+  deferBlazeMelee(bot, blaze);
+  const action = netherSkills.collect_blaze_rods.handler({count: 1}, ctx);
+  if (outcome === '入包') {
+    const result = await action;
+    assert.equal(result.status, 'succeeded');
+    assert.match(result.detail, /0 只烈焰人死亡/);
+    assert.equal(result.data.inventory.blaze_rod, 1);
+    assert.equal(retreats, 0);
+  } else {
+    await assert.rejects(action, /只拿到 0 根/);
+    assert.equal(retreats, 1);
+    if (outcome === '实体消失') assert.equal(drop.isValid, false);
+    else assert.equal(bot.entity.position.x, 0.5);
+  }
+});
 
 test('主世界矿道逐格上下台阶，使用 Java 1.21.1 方块和 Prismarine 碰撞', async () => {
   const {ctx, bot, controls} = stairWorld();
@@ -37,6 +282,85 @@ test('主世界矿道逐格上下台阶，使用 Java 1.21.1 方块和 Prismarin
     assert.ok(bot.entity.onGround);
     assert.ok(Object.values(controls).every(value => !value));
   }
+});
+
+test('从临崖护墙向要塞内侧下一格，只在宽阔实地放开潜行', async () => {
+  const from = new Vec3(0, 61, 0), to = new Vec3(0, 60, 1);
+  const floor = p => (p.z === 0 && p.y === 60) ||
+    (p.z >= 0 && p.z <= 3 && Math.abs(p.x) <= 2 && p.y <= 59);
+  const {ctx, bot, controls} = stairWorld(p => floor(p) ? 'nether_bricks' : 'air');
+  bot.game.dimension = 'the_nether';
+  bot.getControlState = name => controls[name];
+  bot.lookAt = p => bot.look(Math.atan2(bot.entity.position.x - p.x, bot.entity.position.z - p.z), 0);
+  bot.usingHeldItem = true;
+  controls.sneak = true;
+  assert.ok(supportedInwardDescent(bot, from, to));
+  assert.equal(supportedInwardDescent(bot, from, from.offset(0, -1, -1)), false);
+  const route = await findNetherGroundRoute(ctx, to, p => p.equals(to));
+  assert.ok(route.target?.equals(to));
+  const landing = await walkDryCell(ctx, to, 'the_nether', true, pos => pos.offset(-8, 1, 1));
+  assert.equal(landing, 'reached', bot.entity.position.toString());
+  assert.equal(bot.entity.onGround, true);
+  assert.ok(bot.entity.position.floored().equals(to));
+  assert.equal(controls.sneak, true);
+  const narrow = stairWorld(p => floor(p) && !(p.x === 1 && p.z === 1) ? 'nether_bricks' : 'air');
+  narrow.bot.game.dimension = 'the_nether';
+  assert.equal(supportedInwardDescent(narrow.bot, from, to), false);
+  assert.equal(await walkDryCell(narrow.ctx, to, 'the_nether'), 'unreachable');
+  assert.ok(narrow.bot.entity.position.floored().equals(from));
+});
+
+test('短撤能从居中护墙格下一格回到宽阔砖面，火线阻断时先掩护', async () => {
+  const geometry = p => ((p.y === 60 && p.z === 0) || (p.y <= 59 && p.z >= 0 && p.z <= 4 && Math.abs(p.x) <= 2))
+    ? 'nether_bricks' : 'air';
+  const {ctx, bot} = stairWorld(geometry);
+  bot.game.dimension = 'the_nether';
+  const target = new Vec3(0,60,2);
+  await returnToNetherWaypoint(ctx, target, true, null,
+    {exposedAt: () => null, takeCover: () => assert.fail('无火线')});
+  assert.ok(bot.entity.position.floored().equals(target));
+  const underFire = stairWorld(geometry);
+  underFire.bot.game.dimension = 'the_nether';
+  let coverAttempts = 0;
+  await assert.rejects(returnToNetherWaypoint(underFire.ctx,target,true,null,
+    {exposedAt: () => ({name:'blaze'}),takeCover: () => {coverAttempts++;return false;}}), /遮挡/);
+  assert.equal(coverAttempts, 1);
+  assert.ok(underFire.bot.entity.position.floored().equals(new Vec3(0,61,0)));
+});
+
+test('旧下界存档沿连通干地靠近远处门址，在途中遇到的门前停下', async () => {
+  const {ctx, bot} = stairWorld(p => {
+    if (p.y <= 60 || p.z !== 0 || p.y > 63) return 'netherrack';
+    if (p.x === 14 && p.y <= 62) return 'nether_portal';
+    return 'air';
+  });
+  bot.game.dimension = 'the_nether';
+  await returnToNetherWaypoint(ctx, new Vec3(90, 61, 0), true);
+  assert.equal(Math.floor(bot.entity.position.x), 13);
+  assert.ok(bot.entity.onGround);
+});
+
+test('低血量回门时可沿有遮挡的干地先实走一格，火线挡住下一格时停下', async () => {
+  const {ctx, bot} = stairWorld(p => p.y <= 60 || p.z !== 0 || p.x < 0 || p.x > 3 || p.y > 63 ? 'netherrack' : 'air');
+  bot.health = 4;
+  bot.game.dimension = 'the_nether';
+  const guard = {exposedAt: feet => feet.x >= 2, takeCover: () => assert.fail('起点已经在掩体里')};
+  const target = new Vec3(90, 61, 0);
+  await assert.rejects(returnToNetherWaypoint(ctx, target, true), /安全步行路径/);
+  await returnToNetherWaypoint(ctx, target, true, null, guard);
+  assert.equal(Math.floor(bot.entity.position.x), 1);
+  await assert.rejects(returnToNetherWaypoint(ctx, target, true, null, guard), /安全步行路径/);
+  assert.ok(bot.entity.onGround);
+  assert.equal(Math.floor(bot.entity.position.x), 1);
+});
+
+test('向门址走不通时沿已加载干地绕路，避开原地试过的位置', async () => {
+  const {ctx, bot} = stairWorld(p => p.y <= 60 || p.z !== 0 || p.x >= 1 || p.y > 63 ? 'netherrack' : 'air');
+  bot.game.dimension = 'the_nether';
+  const target = new Vec3(90, 61, 0);
+  await assert.rejects(returnToNetherWaypoint(ctx, target, true), /安全步行路径/);
+  await returnToNetherWaypoint(ctx, target, true, [{x: -6, y: 61, z: 0}]);
+  assert.equal(Math.floor(bot.entity.position.x), -12);
 });
 
 test('高处原木旁有一级台阶，角色实走到能采到原木的站位', async () => {

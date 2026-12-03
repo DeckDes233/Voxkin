@@ -64,6 +64,38 @@ main {
 .panel.wide { grid-column: 1 / -1; }
 .panel h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
 
+.persona-stage {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-height: 94px;
+  margin-bottom: 12px;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: #121924;
+}
+.persona-stage[hidden] { display: none; }
+.persona-avatar {
+  width: 82px;
+  height: 58px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--persona-border, #7796b6);
+  border-radius: 16px 16px 18px 18px;
+  background: var(--persona-color, #b7d6f3);
+  background: color-mix(in srgb, var(--persona-color, #b7d6f3) 70%, #fff 30%);
+  color: #101724;
+  font-weight: 750;
+  font-size: 16px;
+  white-space: nowrap;
+  transform-origin: center 80%;
+  transition: background-color var(--persona-blend, 100ms), border-color var(--persona-blend, 100ms);
+}
+.persona-title { font-weight: 600; }
+.persona-status { color: var(--muted); margin-top: 4px; }
+.persona-audio { margin-left: 8px; color: var(--ok); font-size: 12px; }
+
 .row { display: flex; gap: 8px; align-items: center; }
 input, select {
   background: #0f131b;

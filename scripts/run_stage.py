@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import math
+import re
 import sqlite3
 import json
 import os
@@ -22,6 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import yaml
@@ -41,6 +44,8 @@ ISOLATED_RCON_PORT = 25676
 ISOLATED_STUDIO_PORT = 8766
 BRIDGE_RESTART_BASE_BACKOFF_S = 0.5
 BRIDGE_RESTART_MAX_BACKOFF_S = 5.0
+NATURAL_CLAIM = "natural_stage_run"
+STAGE_FINISH_GRACE_S = 30.0
 
 
 def rcon(host: str, port: int, password: str, command: str, timeout: float = 10.0) -> str:
@@ -150,7 +155,9 @@ def validate_isolated_ports(game_port: int, rcon_port: int, studio_port: int) ->
             raise SystemExit(f"隔离端口 {port} 已被占用")
 
 
-def configure_server_properties(server_dir: Path, game_port: int, rcon_port: int, password: str) -> None:
+def configure_server_properties(
+    server_dir: Path, game_port: int, rcon_port: int, password: str, *, natural_seed: str | None = None
+) -> None:
     path = server_dir / "server.properties"
     if not path.is_file():
         raise SystemExit("源服务器缺少 server.properties，无法安全配置隔离端口")
@@ -162,7 +169,11 @@ def configure_server_properties(server_dir: Path, game_port: int, rcon_port: int
         "rcon.password": password,
         "rcon.ip": "127.0.0.1",
     }
-    lines = path.read_text(encoding="utf-8").splitlines()
+    if natural_seed is not None:
+        values.update({"level-name": "world", "level-seed": natural_seed, "gamemode": "survival",
+                       "difficulty": "normal", "enable-command-block": "false", "hardcore": "false",
+                       "online-mode": "false"})
+    lines = [] if natural_seed is not None else path.read_text(encoding="utf-8").splitlines()
     updated: list[str] = []
     seen: set[str] = set()
     for line in lines:
@@ -179,8 +190,39 @@ def configure_server_properties(server_dir: Path, game_port: int, rcon_port: int
     path.write_text("\n".join(updated) + "\n", encoding="utf-8")
 
 
+def read_natural_seed(source: Path, node: str) -> str:
+    properties = dict(line.split("=", 1) for line in
+                      (source / "server.properties").read_text(encoding="utf-8").splitlines() if "=" in line)
+    name = properties.get("level-name", "world").strip()
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise SystemExit("源服务器的 level-name 必须是单一目录名")
+    level = source / name / "level.dat"
+    if not level.is_file():
+        seed = properties.get("level-seed", "").strip()
+        if not seed:
+            raise SystemExit("源服务器没有世界种子，需有效 level.dat 或 level-seed")
+        return seed
+    script = (
+        "const nbt=require('prismarine-nbt');"
+        "nbt.parse(require('fs').readFileSync(process.argv[1])).then(result=>{"
+        "const seed=nbt.simplify(result.parsed).Data?.WorldGenSettings?.seed;"
+        "if(seed==null)process.exitCode=1;else process.stdout.write(String(seed));"
+        "}).catch(()=>{process.exitCode=1});"
+    )
+    try:
+        result = subprocess.run([node, "-e", script, str(level)], cwd=ROOT / "bridge",
+                                capture_output=True, text=True, check=True, timeout=15,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        seed = result.stdout.strip()
+        if seed != str(int(seed)) or not -(2**63) <= int(seed) < 2**63:
+            raise ValueError
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise SystemExit("无法读取源世界的实际种子；检查 level.dat 与 bridge 的 npm 依赖") from None
+    return seed
+
+
 def create_isolated_studio_config(
-    studio_dir: Path, studio_port: int, runtime_dir: Path | None = None
+    studio_dir: Path, studio_port: int, runtime_dir: Path | None = None, *, natural: bool = False
 ) -> Path:
     source = ROOT / "config/voxkin.yaml"
     if not source.is_file():
@@ -201,6 +243,9 @@ def create_isolated_studio_config(
         audio["output"] = "wav_dir"
         audio["wav_dir"] = str(((runtime_dir or studio_dir) / "audio_out").resolve())
     tts = config.get("tts", {})
+    if natural:
+        tts = {"engine": "silent", "manage_service": False}
+        config["tts"] = tts
     if isinstance(tts, dict):
         reference = tts.get("reference_audio")
         if reference and not Path(reference).is_absolute():
@@ -212,20 +257,51 @@ def create_isolated_studio_config(
 
 
 
-def continuation_manifest(server: Path, task_id: int) -> dict:
+def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) -> dict:
     db = server / ".voxkin-studio/data/tasks.db"
     world = server / "world"
     if not db.is_file() or not world.is_dir() or not (world / "level.dat").is_file():
         raise SystemExit("续跑来源缺少世界或任务数据库")
-    connection = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    if natural:
+        dimensions = ("world", "world_nether", "world_the_end")
+        if db.resolve() != db or any(db.with_name(db.name + suffix).exists() for suffix in ("-wal", "-journal")):
+            raise SystemExit("自然续跑数据库必须在来源内且已完成检查点")
+        if any((server / name).resolve() != server / name or not (server / name / "level.dat").is_file()
+               for name in dimensions):
+            raise SystemExit("自然续跑来源缺少三界存档")
+        if not any(path.is_file() for path in (world / "playerdata").glob("*.dat")):
+            raise SystemExit("自然续跑来源缺少玩家存档")
+    connection = sqlite3.connect(db.resolve().as_uri() + ("?mode=ro&immutable=1" if natural else "?mode=ro"), uri=True)
     try:
         row = connection.execute("SELECT stage, status FROM tasks WHERE id=?", (task_id,)).fetchone()
         goal_row = connection.execute("SELECT payload FROM goal_states WHERE task_id=?", (task_id,)).fetchone()
-        if not row or row[0] != "S3" or not goal_row:
-            raise SystemExit("续跑 task 必须是存在的 S3 目标")
+        stages = {f"S{i}" for i in range(7)} if natural else {"S3"}
+        if not row or row[0] not in stages or not goal_row:
+            raise SystemExit("续跑 task 必须是来源中已有的阶段目标")
         goal = json.loads(goal_row[0])
-        if goal.get("goal_id") != "stage:s3" or goal.get("status") not in {"paused_by_user", "disconnected", "preempted", "recovering", "waiting"}:
-            raise SystemExit("S3 目标状态不允许隔离续跑")
+        resumable = {"paused_by_user", "disconnected", "preempted", "recovering", "waiting"}
+        if natural:
+            resumable.add("active")
+            block_reason = goal.get("block_reason")
+            if (row[1] == "blocked" and goal.get("status") == "blocked" and block_reason
+                    and block_reason not in {"budget_hard_limit", "budget_elapsed", "budget_actions"}):
+                # 路况或方法挂起可经同一任务重新核验。动作和时限上限单独校验。
+                resumable.add("blocked")
+            pending = goal.get("pending_action")
+            if (row[1] == "failed" and goal.get("status") == "failed"
+                    and (goal.get("recovery") or {}).get("reason") == "supervisor_failure"
+                    and isinstance(pending, dict) and pending.get("action_id") and pending.get("tool")
+                    and pending.get("effect_class") == "replan"):
+                # 调度器抛错前已持久化的可重规划动作，由同一 resume API 继续对账。
+                resumable.add("failed")
+        valid_task = row[1] in resumable or (row[1] == "cancelled" and goal.get("status") == "paused_by_user")
+        if (goal.get("goal_id") != f"stage:{row[0].lower()}" or goal.get("status") not in resumable
+                or (natural and (not valid_task or (goal.get("autonomy") or {}).get("phase") == "EXHAUSTED"))):
+            raise SystemExit("目标状态不允许隔离续跑")
+        if natural:
+            current_task = connection.execute("SELECT max(id) FROM tasks").fetchone()[0]
+            if current_task != task_id:
+                raise SystemExit("自然续跑必须使用该世界最后一个任务")
         if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise SystemExit("续跑任务数据库校验失败")
     finally:
@@ -240,12 +316,91 @@ def continuation_manifest(server: Path, task_id: int) -> dict:
     for root in (server / "world", server / "world_nether", server / "world_the_end"):
         if root.is_dir():
             for path in sorted(root.rglob("*")):
+                if natural and (path.is_symlink() or path.resolve() != path):
+                    raise SystemExit("自然续跑存档不能引用来源之外的文件")
                 if path.is_file() and path.name != "session.lock":
                     files[path.relative_to(server).as_posix()] = digest(path)
     files[".voxkin-studio/data/tasks.db"] = digest(db)
     return {"task_id": task_id, "task_status": row[1], "goal_status": goal.get("status"),
             "deadline_at": goal.get("deadline_at"), "counters": goal.get("counters"),
-            "pending_action": goal.get("pending_action"), "files": files}
+            "pending_action": goal.get("pending_action"), "files": files,
+            **({"stage": row[0], "budget_mode": (goal.get("budget") or {}).get("mode", "acceptance"),
+                "action_budget": goal.get("budget"), "autonomy_dispatches": (goal.get("autonomy") or {}).get("dispatches", 0),
+                "hard_deadline_at": (goal.get("autonomy") or {}).get("hard_deadline_at"),
+                "paused_at": goal.get("paused_at", goal.get("updated_at"))} if natural else {})}
+
+
+def paper_saved_all_dimensions(source: Path) -> bool:
+    latest = source / "logs/latest.log"
+    log_path = latest if latest.is_file() else source / "logs/run_stage_console.log"
+    if not log_path.is_file():
+        return False
+    try:
+        messages = []
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = re.search(r"\[Server thread/INFO\]: (.*)", line)
+            if match:
+                messages.append(match[1])
+    except OSError:
+        return False
+    saved: set[str] = set()
+    stopping = False
+    for message in messages:
+        if message.startswith(("Done (", "Starting minecraft server version ")):
+            stopping = False
+            saved.clear()
+        elif message == "Stopping server":
+            stopping = True
+            saved.clear()
+        elif stopping and message.startswith("ThreadedAnvilChunkStorage"):
+            if message.endswith("All dimensions are saved"):
+                saved.update(("world", "DIM-1", "DIM1"))
+            match = re.fullmatch(r"ThreadedAnvilChunkStorage \(([^)]+)\): All chunks are saved", message)
+            if match:
+                saved.add(match[1])
+    return {"world", "DIM-1", "DIM1"} <= saved
+
+
+def validate_natural_resume_source(args: argparse.Namespace) -> None:
+    source, _ = validate_isolated_paths(Path(args.isolate_from), Path(args.isolate_target))
+    if args.output is not None and args.output.resolve().is_relative_to(source):
+        raise SystemExit("自然续跑汇总不能写入来源目录")
+    if not (source / ".voxkin-studio/data/tasks.db").is_file():
+        raise SystemExit("自然续跑来源缺少同目录 .voxkin-studio/data/tasks.db")
+    if not (source / "server.properties").is_file():
+        raise SystemExit("自然续跑来源缺少 server.properties")
+    properties = dict(line.split("=", 1) for line in (source / "server.properties").read_text(encoding="utf-8").splitlines()
+                      if "=" in line and not line.startswith("#"))
+    required = {"level-name": "world", "gamemode": "survival", "difficulty": "normal", "enable-command-block": "false"}
+    if any(properties.get(key) != value for key, value in required.items()):
+        raise SystemExit("自然续跑来源必须是 world、survival、normal 且关闭命令方块")
+    for key, host_key in (("server-port", "server-ip"), ("rcon.port", "rcon.ip")):
+        value = properties.get(key, "")
+        if not value.isdecimal() or not 0 < int(value) < 65536:
+            raise SystemExit("自然续跑来源的 Paper 端口配置无效")
+        if port_open(properties.get(host_key) or "127.0.0.1", int(value)):
+            raise SystemExit("自然续跑来源的 Paper 端口仍在监听")
+    if not paper_saved_all_dimensions(source):
+        raise SystemExit("自然续跑来源的最新 Paper 日志缺少正常关服及三界存盘记录")
+    manifest = continuation_manifest(source, args.natural_resume, natural=True)
+    mode = manifest["budget_mode"]
+    from voxkin.agent.goals import goal_for_stage
+
+    goal = goal_for_stage(manifest["stage"], budget_mode=mode) if mode in {"acceptance", "adaptive"} else None
+    action_key = "hard_actions" if mode == "adaptive" else "max_actions"
+    action_limit = (manifest["action_budget"] or {}).get(action_key, getattr(goal.budget, action_key) if goal else None)
+    counters = manifest["counters"] or {}
+    used = (counters.get("actions", 0), manifest["autonomy_dispatches"])
+    deadline = manifest["hard_deadline_at"] if mode == "adaptive" else manifest["deadline_at"]
+    stopped = manifest["paused_at"] if manifest["goal_status"] == "paused_by_user" else time.time()
+    if (goal is None or type(action_limit) is not int or not all(type(n) is int and 0 <= n < action_limit for n in used)
+            or not all(type(value) in (int, float) and math.isfinite(value) for value in (deadline, stopped))
+            or deadline <= stopped):
+        raise SystemExit("自然续跑目标没有可用的剩余预算")
+    args._source_continuation_manifest = manifest
+    args._planned_resume_task_id = args.natural_resume
+    args.budget_mode = mode
+    args.stage = manifest["stage"]
 
 
 def validate_continuation_source(args: argparse.Namespace) -> None:
@@ -274,22 +429,50 @@ def prepare_isolated(args: argparse.Namespace) -> None:
     source, target = validate_isolated_paths(Path(source_value), Path(target_value))
     if not (source / "paper.jar").is_file():
         raise SystemExit("指定的源目录不是完整 Paper 服务端目录")
+    if not (source / "server.properties").is_file():
+        raise SystemExit("源服务器缺少 server.properties，无法安全配置隔离端口")
+    natural = getattr(args, "natural_start", False)
+    natural_resume = getattr(args, "natural_resume", None)
+    seed = read_natural_seed(source, getattr(args, "node", DEFAULT_NODE)) if natural else None
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = target.with_name(f".{target.name}.preparing-{secrets.token_hex(6)}")
     try:
-        shutil.copytree(source, staging)
+        if natural or natural_resume:
+            # 只复制 Paper 启动文件；续跑另带三界和同一任务账本。
+            allowed = {"paper.jar", "server.properties", "eula.txt", "cache", "libraries", "versions"}
+            if natural_resume:
+                allowed.update(("world", "world_nether", "world_the_end"))
+                size = (source / ".voxkin-studio/data/tasks.db").stat().st_size
+                for name in allowed:
+                    path = source / name
+                    contents = path.rglob("*") if path.is_dir() else (path,)
+                    for entry in contents:
+                        if entry.is_file():
+                            size += entry.stat().st_size
+                if shutil.disk_usage(target.parent).free <= size:
+                    raise SystemExit("自然续跑目标磁盘空间不足以复制存档")
+            shutil.copytree(source, staging, ignore=lambda folder, names:
+                            set(names) - allowed if Path(folder) == source else {"session.lock"} & set(names))
+            if natural_resume:
+                db = Path(".voxkin-studio/data/tasks.db")
+                (staging / db).parent.mkdir(parents=True)
+                shutil.copy2(source / db, staging / db)
+        else:
+            shutil.copytree(source, staging)
         if args.rcon_password == "voxkin":
             args.rcon_password = secrets.token_urlsafe(24)
-        if getattr(args, "continue_task", None):
-            copied = continuation_manifest(staging, args.continue_task)
-            current = continuation_manifest(source, args.continue_task)
+        resume_id = natural_resume or getattr(args, "continue_task", None)
+        if resume_id:
+            copied = continuation_manifest(staging, resume_id, natural=bool(natural_resume))
+            current = continuation_manifest(source, resume_id, natural=bool(natural_resume))
             if copied != args._source_continuation_manifest or current != args._source_continuation_manifest:
                 raise SystemExit("续跑复制前后来源或副本不一致")
         staging_studio_dir = staging / ".voxkin-studio"
-        create_isolated_studio_config(staging_studio_dir, studio_port, target / ".voxkin-studio")
-        configure_server_properties(staging, game_port, rcon_port, args.rcon_password)
+        create_isolated_studio_config(staging_studio_dir, studio_port, target / ".voxkin-studio",
+                                      natural=natural or bool(natural_resume))
+        configure_server_properties(staging, game_port, rcon_port, args.rcon_password, natural_seed=seed)
         staging.rename(target)
-    except Exception:
+    except BaseException:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -302,26 +485,63 @@ def prepare_isolated(args: argparse.Namespace) -> None:
     args.isolated_mode = True
     args.isolated_studio_dir = studio_dir
     args.isolated_config_path = config_path
+    if natural:
+        args.natural_seed = seed
     print(f"隔离评测副本已准备: {target}", flush=True)
 
 
 def studio_launch_command(python: Path, config_path: Path) -> list[str]:
     bootstrap = (
-        "import asyncio,os,sys; from pathlib import Path; "
-        "from voxkin.config import load_config; import voxkin.__main__ as app; "
-        "config_path=Path(sys.argv[1]); app.DEFAULT_CONFIG_PATH=config_path; "
-        "os.chdir(config_path.parent); "
-        "asyncio.run(app.run_serve(load_config(config_path, with_local=False)))"
+        "import runpy,sys; from pathlib import Path; "
+        "runpy.run_path(sys.argv[2])['serve_isolated_studio'](Path(sys.argv[1]))"
     )
-    return [str(python), "-c", bootstrap, str(config_path)]
+    return [str(python), "-c", bootstrap, str(config_path), str(Path(__file__).resolve())]
 
 
-def isolated_studio_environment(source: dict[str, str]) -> dict[str, str]:
+def isolated_studio_environment(source: dict[str, str], brain_config: Path | None = None) -> dict[str, str]:
     env = dict(source)
-    for key in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
-        env.pop(key, None)
+    env.pop("VOXKIN_ISOLATED_BRAIN_CONFIG", None)
+    if brain_config is None:
+        for key in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
+            env.pop(key, None)
+    else:
+        env["VOXKIN_ISOLATED_BRAIN_CONFIG"] = str(brain_config)
     env["PYTHONUTF8"] = "1"
     return env
+
+
+def read_isolated_studio_config(config_path: Path):
+    from voxkin.config import BrainConfig, LLMConfig, _build, load_config
+
+    config = load_config(config_path, with_local=False)
+    private_path = os.environ.get("VOXKIN_ISOLATED_BRAIN_CONFIG")
+    if not private_path:
+        config.llm.api_key = ""
+        config.llm.api_key_env = ""
+        return config
+    try:
+        private = yaml.safe_load(Path(private_path).read_text(encoding="utf-8"))
+        if not isinstance(private, dict) or not isinstance(private.get("llm"), dict):
+            raise ValueError
+        config.llm = _build(LLMConfig, private["llm"])
+        if "brain" in private:
+            if not isinstance(private["brain"], dict):
+                raise ValueError
+            config.brain = _build(BrainConfig, private["brain"])
+        config.validate()
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        raise SystemExit("无法载入私有 LLM/brain 配置；核对 YAML 结构与字段") from None
+    return config
+
+
+def serve_isolated_studio(config_path: Path) -> None:
+    import asyncio
+    import voxkin.__main__ as app
+
+    config = read_isolated_studio_config(config_path)
+    app.DEFAULT_CONFIG_PATH = config_path
+    os.chdir(config_path.parent)
+    asyncio.run(app.run_serve(config))
 
 
 def node_version(node: str) -> str:
@@ -610,7 +830,7 @@ def ensure_studio(args: argparse.Namespace) -> subprocess.Popen[bytes] | None:
         raise SystemExit(f"找不到 {python}，先安装依赖")
     isolated = getattr(args, "isolated_mode", False)
     env = (
-        isolated_studio_environment(os.environ)
+        isolated_studio_environment(os.environ, getattr(args, "brain_config", None))
         if isolated
         else {**os.environ, "PYTHONUTF8": "1"}
     )
@@ -629,6 +849,7 @@ def ensure_studio(args: argparse.Namespace) -> subprocess.Popen[bytes] | None:
         stdout=out,
         stderr=err,
         env=env,
+        **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if isolated else {}),
     )
     if isolated:
         args._studio_process = process
@@ -745,6 +966,7 @@ def reset_world(server_dir: Path, isolated: bool = False) -> None:
 
 
 def start_server(args: argparse.Namespace) -> subprocess.Popen[bytes]:
+    ensure_runtime_marker_allows_launch(getattr(args, "_natural_run_token", None))
     server_dir = Path(args.server_dir).resolve()
     log_dir = server_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -755,6 +977,8 @@ def start_server(args: argparse.Namespace) -> subprocess.Popen[bytes]:
         stdout=log_file,
         stderr=subprocess.STDOUT,
     )
+    if getattr(args, "natural_start", False) or getattr(args, "natural_resume", None):
+        args._isolated_server_process = process
     deadline = time.time() + args.server_timeout
     while time.time() < deadline:
         if process.poll() is not None:
@@ -791,6 +1015,114 @@ def apply_world_rules(args: argparse.Namespace) -> None:
             raise SystemExit(f"RCON 命令执行失败: {command} ({last_error})")
 
 
+def runtime_marker_path() -> Path:
+    return ROOT / "work/refactor_validation_20261027/active_progress.json"
+
+
+def read_runtime_marker() -> dict:
+    path = runtime_marker_path()
+    if not path.exists():
+        return {}
+    try:
+        marker = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(marker, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        raise SystemExit("无法核对实机 progress marker，停止启动 Paper") from None
+    return marker
+
+
+def ensure_runtime_marker_allows_launch(owner_token: str | None = None, *, marker: dict | None = None) -> None:
+    marker = read_runtime_marker() if marker is None else marker
+    if marker.get("cleanup_pending") is True:
+        raise SystemExit("实机 progress marker 为 cleanup_pending，先完成现有运行的清理")
+    if marker.get("runtime_blocked") is True:
+        raise SystemExit("实机 progress marker 为 runtime_blocked，待确认环境恢复并更新 marker 后再运行")
+    if marker.get("runtime_active") is True:
+        raise SystemExit("实机 progress marker 仍标记运行中，拒绝另起 Paper")
+    if owner_token and NATURAL_CLAIM not in marker:
+        raise SystemExit("本次自然生存运行认领已丢失，拒绝继续启动")
+    if NATURAL_CLAIM in marker:
+        claim = marker[NATURAL_CLAIM]
+        if not (isinstance(claim, dict) and owner_token and claim.get("token") == owner_token
+                and claim.get("pid") == os.getpid()):
+            raise SystemExit("已有自然生存运行认领；先核对进程和端口，确认清理后再启动")
+
+
+def write_runtime_marker(marker: dict) -> None:
+    path = runtime_marker_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as stream:
+            json.dump(marker, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+@contextmanager
+def natural_launch_claim(args: argparse.Namespace):
+    # 与 quickstart_player 共用同一个字节锁，覆盖检查、认领、运行和正常释放。
+    lock_path = ROOT / "work/quickstart_player/launch.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit("另一条 Voxkin 启动命令正在运行，请稍候") from None
+        marker = read_runtime_marker()
+        ensure_runtime_marker_allows_launch(marker=marker)
+        token = secrets.token_hex(16)
+        claim = {"pid": os.getpid(), "token": token, "started_at": time.time(),
+                 "target": str(rooted_path(Path(args.isolate_target)).resolve()),
+                 "ports": {"game": args.isolate_port, "rcon": args.isolate_rcon_port,
+                           "studio": args.isolate_studio_port}}
+        marker[NATURAL_CLAIM] = claim
+        write_runtime_marker(marker)
+        args._natural_run_token = token
+        try:
+            yield
+        finally:
+            if getattr(args, "_cleanup_errors", None):
+                print("[warn] 保留自然生存运行认领，进程清理尚未确认", file=sys.stderr, flush=True)
+            else:
+                primary = sys.exc_info()[1]
+                try:
+                    release_natural_claim(args, claim)
+                except (OSError, SystemExit, subprocess.TimeoutExpired) as error:
+                    if primary is None:
+                        raise SystemExit(f"保留自然生存运行认领：{error}") from None
+                    print(f"[warn] 保留自然生存运行认领：{error}", file=sys.stderr, flush=True)
+
+
+def release_natural_claim(args: argparse.Namespace, claim: dict) -> None:
+    process = getattr(args, "_isolated_server_process", None)
+    if process is not None and process.poll() is None:
+        process.wait(timeout=20)
+    owned = [process, getattr(args, "_studio_process", None), *_owned_bridge_processes(args)]
+    if any(child is not None and child.poll() is None for child in owned):
+        raise SystemExit("仍有本次运行的子进程存活")
+    if getattr(args, "isolated_mode", False) and any(
+        port_open("127.0.0.1", port) for port in claim["ports"].values()
+    ):
+        raise SystemExit("仍有本次运行端口在监听")
+    marker = read_runtime_marker()
+    current = marker.get(NATURAL_CLAIM)
+    if not isinstance(current, dict) or current.get("token") != claim["token"]:
+        raise SystemExit("运行认领已变化，未清除 marker")
+    marker.pop(NATURAL_CLAIM)
+    write_runtime_marker(marker)
+
+
 def bridge_state(studio: str) -> dict:
     try:
         return http_json(f"{studio}/api/bridge/state", timeout=5.0)
@@ -819,6 +1151,9 @@ def goal_budget_exhausted(status: dict, now: float | None = None) -> tuple[bool,
     if not is_schema2_goal_status(status):
         return False, ""
     action_budget = status.get("action_budget") or {}
+    if action_budget.get("mode", ((status.get("goal") or {}).get("budget") or {}).get("mode")) == "adaptive":
+        # 自主阶段在软窗口边界评估进展、局部恢复和升级。终态由监督器持久化后统一读取。
+        return False, ""
     try:
         used = int(action_budget.get("used", 0) or 0)
         limit = int(action_budget.get("limit", 0) or 0)
@@ -1039,6 +1374,7 @@ def wait_for_bridge(
 
 
 def run_once(args: argparse.Namespace, index: int) -> dict:
+    ensure_runtime_marker_allows_launch(getattr(args, "_natural_run_token", None))
     ensure_studio(args)
     ensure_bridge(args)
     restart_block = getattr(args, "_bridge_restart_blocked", None)
@@ -1049,18 +1385,21 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
             "difficulty": args.difficulty,
             "ok": False,
             "status": "blocked",
+            "paper_started": False,
             "duration_s": 0.0,
             "steps_done": 0,
             "steps_total": 0,
             "detail": bridge_restart_failure_detail(restart_block),
         }
     stop_server(args)
-    if not getattr(args, "continue_task", None):
+    natural_resume = getattr(args, "natural_resume", None)
+    natural = getattr(args, "natural_start", False) or bool(natural_resume)
+    if not getattr(args, "continue_task", None) and not natural:
         reset_world(Path(args.server_dir).resolve(), isolated=getattr(args, "isolated_mode", False))
     process = start_server(args)
     if getattr(args, "isolated_mode", False):
         args._isolated_server_process = process
-    if not getattr(args, "continue_task", None):
+    if not getattr(args, "continue_task", None) and not natural:
         apply_world_rules(args)
     if getattr(args, "isolated_mode", False):
         args._isolated_server_started = True
@@ -1073,6 +1412,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
             "difficulty": args.difficulty,
             "ok": False,
             "status": "blocked" if restart_block is not None else "bridge_unavailable",
+            "paper_started": True,
             "duration_s": 0.0,
             "steps_done": 0,
             "steps_total": 0,
@@ -1091,16 +1431,26 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
             rcon(args.host, args.rcon_port, args.rcon_password, "time set night")
             rcon(args.host, args.rcon_port, args.rcon_password, "weather clear")
         started = time.time()
-        if getattr(args, "continue_task", None) and stage == "S3":
-            http_json(f"{args.studio}/api/run/resume", {"task_id": args.continue_task}, timeout=15.0)
+        resume_id = (natural_resume or getattr(args, "continue_task", None)) if not stage_records else None
+        if resume_id:
+            http_json(f"{args.studio}/api/run/resume", {"task_id": resume_id}, timeout=15.0)
         else:
-            http_json(f"{args.studio}/api/run/start", {"stage": stage}, timeout=15.0)
-        result, recovery_history, final_status = wait_for_stage_result(args, stage, args.stage_timeout)
+            payload = {"stage": stage}
+            if getattr(args, "budget_mode", "acceptance") == "adaptive" and stage in {f"S{i}" for i in range(7)}:
+                payload["budget_mode"] = "adaptive"
+            http_json(f"{args.studio}/api/run/start", payload, timeout=15.0)
+        outer_timeout = stage_outer_timeout(args, stage)
+        result, recovery_history, final_status = wait_for_stage_result(args, stage, outer_timeout)
+        finished = time.time()
         final_goal = final_status.get("goal") if isinstance(final_status.get("goal"), dict) else {}
         stage_records.append({
             "stage": stage_label,
-            "ok": bool(result.get("ok")),
-            "duration_s": round(time.time() - started, 1),
+            **({"outer_timeout_s": outer_timeout} if natural else {}),
+            "ok": bool(result.get("ok")) and (not natural_resume or not resume_id or final_status.get("task_id") == resume_id),
+            "duration_s": round(finished - started, 1),
+            "stage_started_at": started,
+            "stage_finished_at": finished,
+            "task_id": final_status.get("task_id"),
             "status": result.get("status"),
             "steps_done": result.get("steps_done", result.get("method_index", result.get("cursor"))),
             "steps_total": result.get("steps_total"),
@@ -1121,7 +1471,9 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
     record = {
         "index": index,
         "stage": (
-            "S3→S4（续跑）"
+            "→".join(stages) + "（自然续跑）"
+            if natural_resume
+            else "S3→S4（续跑）"
             if getattr(args, "continue_task", None)
             else "S0→S1→S2→S3→S4"
             if getattr(args, "chain_s0_s4", False)
@@ -1133,6 +1485,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
         ),
         "difficulty": args.difficulty,
         "ok": all(item["ok"] for item in stage_records),
+        "paper_started": True,
         "duration_s": round(duration, 1),
         "steps_done": result.get("steps_done"),
         "steps_total": result.get("steps_total"),
@@ -1149,6 +1502,8 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
 
 
 def stages_for(args: argparse.Namespace) -> tuple[str, ...]:
+    if getattr(args, "natural_resume", None):
+        return tuple(f"S{stage}" for stage in range(int(args._source_continuation_manifest["stage"][1:]), 7))
     if getattr(args, "continue_task", None):
         return ("S3", "S4")
     if getattr(args, "chain_s0_s6", False):
@@ -1164,14 +1519,35 @@ def stages_for(args: argparse.Namespace) -> tuple[str, ...]:
 
 def configure_isolated_run(args: argparse.Namespace) -> None:
     args.runs = 1
+    if getattr(args, "natural_start", False) or getattr(args, "natural_resume", None):
+        return
     if getattr(args, "chain_s0_s6", False):
         args.stage_timeout = max(args.stage_timeout, 3600.0)
     elif getattr(args, "chain_survival", False):
         args.stage_timeout = max(args.stage_timeout, 2700.0)
 
 
+def stage_outer_timeout(args: argparse.Namespace, stage: str) -> float:
+    if getattr(args, "natural_resume", None) and stage == args._source_continuation_manifest["stage"]:
+        manifest = args._source_continuation_manifest
+        deadline = manifest["hard_deadline_at"] if args.budget_mode == "adaptive" else manifest["deadline_at"]
+        stopped = manifest["paused_at"] if manifest["goal_status"] == "paused_by_user" else time.time()
+        timeout = max(0.0, deadline - stopped) + STAGE_FINISH_GRACE_S
+        return min(timeout, args.stage_timeout) if args.stage_timeout is not None else timeout
+    if args.stage_timeout is not None:
+        return args.stage_timeout
+    from voxkin.agent.goals import goal_for_stage
+
+    mode = args.budget_mode
+    budget = goal_for_stage(stage, budget_mode=mode).budget
+    wall = budget.hard_elapsed_s if mode == "adaptive" else budget.max_elapsed_s
+    return wall + STAGE_FINISH_GRACE_S
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=DESCRIPTION)
+    parser.add_argument("--budget-mode", choices=("acceptance", "adaptive"), default="acceptance",
+                        help="正式验收使用固定预算；adaptive 交由监督器按进展恢复并执行任务硬上限。")
     parser.add_argument("--stage", default="S0", help="阶段名，对应 agent.plans.PLANS")
     parser.add_argument("--runs", type=int, default=10, help="重复次数")
     parser.add_argument("--host", default="127.0.0.1")
@@ -1181,7 +1557,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--server-dir", default=str(ROOT / "work/mc/eval_server"))
     parser.add_argument("--studio", default="http://127.0.0.1:8765")
     parser.add_argument("--difficulty", default="normal", choices=["peaceful", "easy", "normal", "hard"])
-    parser.add_argument("--stage-timeout", type=float, default=900.0, help="单次阶段超时（秒）")
+    parser.add_argument("--stage-timeout", type=float, default=None,
+                        help="单次阶段外层超时（秒）；自然模式默认沿用阶段墙钟预算")
     parser.add_argument("--server-timeout", type=float, default=120.0, help="服务器启停超时（秒）")
     parser.add_argument("--java", default=str(DEFAULT_JAVA))
     parser.add_argument(
@@ -1206,6 +1583,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--continue-task", type=int, help="仅隔离模式：恢复复制的 S3 task，验收后继续 S4")
     parser.add_argument("--isolate-from", help="隔离评测的源服务器目录；启用后只运行副本")
     parser.add_argument("--isolate-target", help="新隔离副本路径，必须位于 work/mc/ 且不存在")
+    parser.add_argument("--natural-start", action="store_true",
+                        help="仅隔离模式：继承种子、生成全新三界和空背包，不注入时间、天气或物品")
+    parser.add_argument("--natural-resume", type=int, metavar="TASK_ID",
+                        help="仅隔离模式：复制已正常关闭的自然世界，从原阶段任务和剩余预算继续至 S6")
+    parser.add_argument("--brain-config", type=Path,
+                        help="仅隔离模式：Studio 子进程读取外部私有 YAML 的 llm 和 brain")
     parser.add_argument("--isolate-port", type=int, default=ISOLATED_GAME_PORT)
     parser.add_argument("--isolate-rcon-port", type=int, default=ISOLATED_RCON_PORT)
     parser.add_argument("--isolate-studio-port", type=int, default=ISOLATED_STUDIO_PORT)
@@ -1226,6 +1609,34 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    natural_resume = getattr(args, "natural_resume", None)
+
+    if natural_resume is not None:
+        if natural_resume < 1 or not (args.isolate_from and args.isolate_target):
+            raise SystemExit("--natural-resume 必须指定正 task ID 和隔离来源/目标")
+        if args.natural_start or args.continue_task is not None or args.chain_survival or args.chain_s0_s4 or args.chain_s0_s6:
+            raise SystemExit("--natural-resume 不能与新世界、其他续跑或连跑选项混用")
+        if args.stage != "S0" or args.difficulty != "normal":
+            raise SystemExit("--natural-resume 的阶段及难度由原任务和世界决定")
+        if args.stage_timeout is not None and (not math.isfinite(args.stage_timeout) or args.stage_timeout <= 0):
+            raise SystemExit("--stage-timeout 必须是有限正数")
+    elif getattr(args, "natural_start", False):
+        if not (args.isolate_from and args.isolate_target):
+            raise SystemExit("--natural-start 必须指定 --isolate-from 和 --isolate-target")
+        if args.continue_task is not None or args.chain_survival or args.stage not in {f"S{i}" for i in range(7)}:
+            raise SystemExit("--natural-start 不支持旧任务续跑或强制三夜等脚本")
+        if args.difficulty != "normal":
+            raise SystemExit("--natural-start 使用 normal 难度")
+        if args.stage_timeout is not None and (not math.isfinite(args.stage_timeout) or args.stage_timeout <= 0):
+            raise SystemExit("--stage-timeout 必须是有限正数")
+    elif getattr(args, "stage_timeout", None) is None:
+        args.stage_timeout = 900.0
+    if getattr(args, "brain_config", None):
+        if not (args.isolate_from and args.isolate_target):
+            raise SystemExit("--brain-config 只允许隔离评测")
+        args.brain_config = rooted_path(args.brain_config).resolve()
+        if not args.brain_config.is_file():
+            raise SystemExit("--brain-config 必须指向已存在的私有 YAML")
 
     if getattr(args, "bridge_entry", None):
         if not (args.isolate_from and args.isolate_target):
@@ -1248,6 +1659,15 @@ def main() -> int:
         raise SystemExit("S0→S4 连跑只允许在新建隔离服务器副本中运行")
     if args.bridge_restarts < 0:
         raise SystemExit("--bridge-restarts 不能小于 0")
+    if getattr(args, "natural_start", False) or natural_resume is not None:
+        with natural_launch_claim(args):
+            if natural_resume is not None:
+                validate_natural_resume_source(args)
+            return run_configured_stages(args)
+    return run_configured_stages(args)
+
+
+def run_configured_stages(args: argparse.Namespace) -> int:
     if args.isolate_from or args.isolate_target:
         prepare_isolated(args)
         configure_isolated_run(args)
@@ -1267,6 +1687,8 @@ def main() -> int:
             if getattr(args, "_isolated_server_process", None) is not None:
                 try:
                     stop_server(args)
+                    if getattr(args, "_natural_run_token", None):
+                        args._isolated_server_process.wait(timeout=20)
                 except BaseException as error:
                     cleanup_errors.append(_cleanup_error_record("Paper server", error))
             try:
@@ -1295,7 +1717,9 @@ def main() -> int:
     durations = sorted(item["duration_s"] for item in passed)
     summary = {
         "stage": (
-            "S3→S4（续跑）"
+            "→".join(stages_for(args)) + "（自然续跑）"
+            if getattr(args, "natural_resume", None)
+            else "S3→S4（续跑）"
             if getattr(args, "continue_task", None)
             else "S0→S1→S2→S3→S4→S5→S6"
             if getattr(args, "chain_s0_s6", False)
@@ -1306,6 +1730,10 @@ def main() -> int:
             else args.stage
         ),
         "difficulty": args.difficulty,
+        "isolated": getattr(args, "isolated_mode", False),
+        "budget_mode": getattr(args, "budget_mode", "acceptance"),
+        **({"world_start": "natural", "world_seed": args.natural_seed}
+           if getattr(args, "natural_start", False) else {}),
         "node": {
             "path": args.node,
             "args": list(args.node_args),
@@ -1323,13 +1751,17 @@ def main() -> int:
         "max_s": durations[-1] if durations else None,
         "records": records,
     }
-    if getattr(args, "continue_task", None):
-        source_after = continuation_manifest(rooted_path(Path(args.isolate_from)).resolve(), args.continue_task)
+    natural_resume = getattr(args, "natural_resume", None)
+    resume_id = natural_resume or getattr(args, "continue_task", None)
+    if resume_id:
+        source = rooted_path(Path(args.isolate_from)).resolve()
+        source_after = continuation_manifest(source, resume_id, natural=bool(natural_resume))
         summary["continuation"] = {
-            "source": str(rooted_path(Path(args.isolate_from)).resolve()),
+            "source": str(source),
             "target": str(Path(args.server_dir).resolve()),
             "source_before": args._source_continuation_manifest,
             "source_unchanged": source_after == args._source_continuation_manifest,
+            **({"mode": "natural", "resumed_task_id": resume_id} if natural_resume else {}),
         }
     registry = (
         Path(args.isolated_studio_dir) / "runs/registry"
@@ -1339,6 +1771,11 @@ def main() -> int:
     registry.mkdir(parents=True, exist_ok=True)
     target = args.output.resolve() if args.output is not None else registry / f"{args.stage}-{int(time.time())}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
+    database = registry.parent.parent / "data" / "tasks.db"
+    if database.is_file():
+        # 在同一盘上保留相对路径，便于连同账本一并搬走；Windows 跨盘没有相对路径。
+        same_drive = database.resolve().drive.lower() == target.drive.lower()
+        summary["task_database"] = Path(os.path.relpath(database, target.parent)).as_posix() if same_drive else database.as_posix()
     target.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
         f"\n{summary['stage']} {args.difficulty}: {summary['passed']}/{summary['runs']} "

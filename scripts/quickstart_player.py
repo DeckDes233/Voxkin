@@ -163,6 +163,8 @@ def start_player(args):
     if not listening(args.host, args.port):
         raise SystemExit(f"无法连接 Minecraft {args.host}:{args.port}，请先开启服务器或局域网世界。")
     marker = json.loads(MARKER.read_text(encoding="utf-8-sig")) if MARKER.exists() else {}
+    if "natural_stage_run" in marker:
+        raise SystemExit("已有自然生存运行认领；先核对进程和端口，确认清理后再启动。")
     current = marker.get("user_world_25565_run") or {}
     target = f"{args.host}:{args.port}"
     same = current.get("target") in {target, "user-provided " + target}

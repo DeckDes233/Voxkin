@@ -1,4 +1,4 @@
-import { dryMiningFooting, followDryGround } from './dry_footing.js';
+import { dryMiningFooting, followDryGround, reachableDryGround } from './dry_footing.js';
 import { surfaceSkyLight, waterLike } from './water_escape.js';
 
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -21,15 +21,19 @@ export async function findSurfaceCrossing(ctx, ground, toward, minimum, avoid) {
   const bot = ctx.bot, start = ground.here;
   if (!bot.time?.isDay || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)
       || bot.health < 16 || bot.food < 10 || !dryMiningFooting(bot, start)) return null;
-  const shores = [start, ...ground.points].sort((a, b) => distance(a, toward) - distance(b, toward));
+  const distanceFromSearch = p => avoid.reduce((nearest, site) => Math.min(nearest, distance(p, site)), 72);
+  const shores = [start, ...ground.points].sort((a, b) => toward
+    ? distance(a, toward) - distance(b, toward)
+    : distanceFromSearch(b) - distanceFromSearch(a));
   const lines = new Set();
   const cells = new Map();
+  const inlandRoutes = new Map();
   const isOpen = p => {
     const key = p.toString();
     if (!cells.has(key)) cells.set(key, openWater(bot, p));
     return cells.get(key);
   };
-  let best = null, bestDistance = distance(start, toward) - minimum;
+  let best = null, bestScore = toward ? minimum - distance(start, toward) : -Infinity;
   for (let i = 0; i < shores.length && lines.size < 80; i++) {
     if (i % 16 === 0) {
       await new Promise(resolve => setImmediate(resolve));
@@ -40,11 +44,11 @@ export async function findSurfaceCrossing(ctx, ground, toward, minimum, avoid) {
       const water = [-1, -2].map(dy => shore.offset(dx, dy, dz)).find(isOpen);
       if (!water) continue;
       // 沿水面按半格采样，两岸最多相隔 72 格。
-      const heading = Math.atan2(toward.z - water.z, toward.x - water.x);
+      const heading = toward ? Math.atan2(toward.z - water.z, toward.x - water.x) : Math.atan2(dz, dx);
       for (const offset of [0, 0.3, -0.3, 0.6, -0.6]) {
         const ux = Math.cos(heading + offset), uz = Math.sin(heading + offset);
         if (dx * ux + dz * uz < 0.5) continue;
-        const key = water.toString() + '/' + offset;
+        const key = water.toString() + '/' + (heading + offset);
         if (lines.has(key) || lines.size >= 80) continue;
         lines.add(key);
         let last = water;
@@ -55,10 +59,21 @@ export async function findSurfaceCrossing(ctx, ground, toward, minimum, avoid) {
           const groundAtWaterline = bot.blockAt(p, false);
           if (groundAtWaterline?.boundingBox !== 'block' || waterLike(groundAtWaterline)) break;
           const bank = [1, 2].map(dy => p.offset(0, dy, 0)).find(q => dryMiningFooting(bot, q));
-          if (bank && step >= 3 && distance(start, bank) >= minimum + 1 && distance(bank, toward) < bestDistance
-              && avoid.every(q => distance(q, bank) >= 9)) {
-            bestDistance = distance(bank, toward);
-            best = {shore, water, bank};
+          if (bank && step >= 3 && distance(start, bank) >= minimum + 1 && avoid.every(q => distance(q, bank) >= 9)) {
+            const grass = bot.blockAt(bank.offset(0, -1, 0), false)?.name === 'grass_block';
+            const score = toward ? -distance(bank, toward) : distanceFromSearch(bank) + Number(grass) * 16 - step / 4;
+            if (score > bestScore) {
+              if (!toward) {
+                const key = bank.toString();
+                if (!inlandRoutes.has(key)) {
+                  const inland = await reachableDryGround(ctx, 160, 12, false, true, -Infinity, false, bank);
+                  inlandRoutes.set(key, inland.points.some(p => distance(p, bank) >= 8));
+                }
+                if (!inlandRoutes.get(key)) break;
+              }
+              bestScore = score;
+              best = {shore, water, bank};
+            }
           }
           break;
         }

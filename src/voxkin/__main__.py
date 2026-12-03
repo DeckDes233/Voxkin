@@ -55,14 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def run_serve(config) -> None:
+async def run_serve(config, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     from aiohttp import web
     from voxkin.runtime import Runtime
 
     logger = setup_logging()
     runtime = await Runtime.create(config)
     await runtime.start()
-    studio = StudioServer(runtime, config_path=DEFAULT_CONFIG_PATH)
+    studio = StudioServer(runtime, config_path=config_path)
     app = studio.build()
     runner = web.AppRunner(app)
     await runner.setup()
@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config = load_config(args.config)
     if args.command == "serve":
-        asyncio.run(run_serve(config))
+        asyncio.run(run_serve(config, args.config))
     elif args.command == "say":
         asyncio.run(run_say(config, args.text))
     elif args.command == "tts":

@@ -1,8 +1,120 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {EventEmitter} from 'node:events';
+import {Vec3} from 'vec3';
 
 import { ExecutionController } from '../execution_controller.js';
-import { canRunLocalSafety, LocalReflexScheduler, shouldInterruptForHunger } from '../local_reflex.js';
+import { CloseThreatWatch, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, digEmergencyPit, evadeOverworldPursuit, LocalReflexScheduler, shouldInterruptForHunger } from '../local_reflex.js';
+import { validateActionState } from '../action_response.js';
+
+test('持续可见的苦力怕在三次反射结束后仍持有执行权，下一次确实脱险才交还', async () => {
+  const watch = new CloseThreatWatch();
+  let release, i = 0, clears = 0;
+  const finished = [];
+  const executor = new ExecutionController({onChange: ({reason}) => {
+    if (reason === 'finished') finished.push({active: executor.safetyActive, held: watch.blocked});
+  }});
+  const reflex = new LocalReflexScheduler({executor, idFactory: () => 'creeper-' + ++i,
+    run: () => new Promise(resolve => { release = () => resolve({status: 'succeeded'}); })});
+  let target = {id: 4357};
+  const poll = now => watch.poll(now, () => target, () => reflex.dispatch('hostile_nearby'), () => { clears++; });
+  for (const [now, revision] of [[0, 591], [3600, 595], [7300, 600]]) {
+    poll(now);
+    assert.equal(executor.safetyActive, true);
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(finished.at(-1), {active: false, held: true});
+    const current = {sessionId: 'world', revision, ready: !watch.blocked, safetyBlocked: watch.blocked};
+    for (const request of [revision - 1, revision]) {
+      assert.equal(validateActionState({session_id: 'world', state_revision: request}, current).data.admission.reason, 'safety_active');
+    }
+  }
+  target = null;
+  poll(7500);
+  assert.equal(clears, 1);
+  const current = {sessionId: 'world', revision: 604, ready: !watch.blocked, safetyBlocked: watch.blocked};
+  assert.equal(validateActionState({session_id: 'world', state_revision: 600}, current).data.admission.reason, 'stale_observation');
+  assert.equal(validateActionState({session_id: 'world', state_revision: 604}, current), null);
+});
+
+test('一次走到撤退点后仍有追兵时继续移动，重新观察确认脱险', async () => {
+  const bot = {health: 20, entity: {position: new Vec3(0.5, 64, 0.5)}};
+  const chaser = {position: new Vec3(-3, 64, 0)};
+  let runs = 0;
+  const ctx = {bot, sleep: async () => {}};
+  const result = await evadeOverworldPursuit(ctx, () => runs < 3 ? chaser : null, async () => {
+    bot.entity.position = bot.entity.position.offset(3, 0, 0);
+    runs++;
+  }, async () => false);
+  assert.equal(runs, 3);
+  assert.equal(result, 'clear');
+});
+
+test('无进展后只在当前格试一次就地封洞', async () => {
+  const ctx = {bot: {health: 15, entity: {position: new Vec3(0.5, 64, 0.5)}}, sleep: async () => {}};
+  let cover = 0;
+  const result = await evadeOverworldPursuit(ctx, () => ({position: new Vec3(-4, 64, 0)}), async () => {}, async () => {
+    cover++;
+    return false;
+  });
+  assert.equal(cover, 1);
+  assert.equal(result, 'exposed');
+});
+
+test('挖三填一拒绝下方空洞，完整土层逐格到位后确认封顶', async () => {
+  const empty = {name: 'air', boundingBox: 'empty'};
+  const soil = {name: 'dirt', boundingBox: 'block'};
+  const changed = new Map();
+  const cuts = [];
+  const bot = {entity: {position: new Vec3(0.5, 64, 0.5), onGround: true},
+    blockAt(point) { return {...(changed.get(point.toString()) || (point.y < 64 ? soil : empty)), position: point}; },
+    canDigBlock() { return true; },
+    async dig(block) {
+      cuts.push(block.position.y);
+      changed.set(block.position.toString(), empty);
+      this.entity.position = this.entity.position.offset(0, -1, 0);
+    }};
+  const ctx = {bot, sleep: async () => {}, countItem: name => name === 'dirt' ? cuts.length : 0,
+    async placeBlock({x,y,z}) { changed.set(new Vec3(x,y,z).toString(), soil); }};
+  const support = new Vec3(0, 60, 0);
+  changed.set(support.toString(), empty);
+  assert.equal(await digEmergencyPit(ctx, () => true), null);
+  assert.equal(cuts.length, 0);
+  changed.delete(support.toString());
+  const pit = await digEmergencyPit(ctx, () => true);
+  assert.deepEqual(cuts, [63, 62, 61]);
+  assert.ok(bot.entity.position.floored().equals(pit.bottom));
+  assert.equal(bot.blockAt(pit.roof).name, 'dirt');
+});
+
+test('进食前查箭线，进食途中射手绕出掩体会立即放下食物', async () => {
+  let cover = true, eats = 0, stops = 0;
+  const bot = Object.assign(new EventEmitter(), {
+    game: {dimension: 'overworld'}, entity: {position: new Vec3(0,64,0)},
+    entities: {875: {name: 'skeleton', position: new Vec3(0,64,-9)}},
+    world: {raycast: () => cover ? {name:'stone'} : null},
+    consume() { eats++; return new Promise(() => {}); }, deactivateItem() { stops++; },
+  });
+  const eating = consumeOutsideArcherFire(bot);
+  cover = false;
+  bot.emit('physicsTick');
+  await assert.rejects(eating, /重新暴露/);
+  assert.equal(stops,1);
+  assert.equal(bot.listenerCount('physicsTick'), 0);
+  await assert.rejects(consumeOutsideArcherFire(bot), /仍暴露/);
+  assert.equal(eats,1);
+});
+
+test('返门短撤期间相同低血不重复抢占，新伤害、掉落和岩浆仍可抢占', () => {
+  const bot = {health: 4.26, game: {dimension: 'the_nether'}, entity: {onGround: true}};
+  assert.ok(continuingSafeRetreat(bot, 4.26));
+  assert.equal(continuingSafeRetreat(bot, undefined), false);
+  assert.equal(continuingSafeRetreat(bot, 5), false);
+  bot.entity.isInLava = true;
+  assert.equal(continuingSafeRetreat(bot, 4.26), false);
+  bot.entity = {onGround: false, velocity: {y: -0.7}};
+  assert.equal(continuingSafeRetreat(bot, 4.26), false);
+});
 
 test('hunger interrupts an action only when the local reflex can eat', () => {
   assert.equal(shouldInterruptForHunger(8, null), false);
