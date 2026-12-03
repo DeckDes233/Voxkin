@@ -506,6 +506,18 @@ S5 在 75.1 秒仍以 `budget_recovery_exhausted` 结束，模型请求 0。Pape
 
 同一 S5 后续独立动作 `dba60099c697` revision 71 对烈焰人 104 再命中 1 次并确认死亡。掉落实体 351 有一次目击和一条实际拾取回执，背包 0→1。Paper 关服存盘独立确认角色新增 1 次烈焰人击杀、1 次烈焰棒拾取，背包真实保留 1 根，角色存活。S5 在 144.0 秒后因 `REPEATED_SEQUENCE` 挂起，目标需 2 根，阶段未通过。Paper 退出 0、保存三界，源玩家文件哈希一致。本机证据在 `spider-safety-live-v6/work/acceptance/agent3_20261204_blaze_doorway_saved_02/`。 [Minecraft Java 烈焰人掉落规则](https://minecraft.wiki/w/Blaze)
 
+### cc0799b 原生烈焰人近身命中后，避险仍锁住普通派发
+
+三轮均使用 `cc0799bc009533c2886c82e2170f431e4fd56b3a`，从关闭的 `_29` 要塞原档复制，保留原脚位、装备及已有实体，新开自适应 S5 task 1。实际模型请求均为 0。各轮关闭后对照原三界、人物及要塞区块共五项指纹，均一致。
+
+`agent3_20261204_s5_native_blaze_guard_01` 未启用布景。原生烈焰人 123 在约 3.81 格触发常规避险，`db1f59d3c85f` 在普通动作开始前收到真实安全拒绝。本轮没有确认采棒在途时两格内的近敌伤害。`3e5c7c5573a4`、`96626ce3fb2b` 两次实际采棒各确认命中一次，击杀和库存增量均为 0。87.0 秒后 S5 因 `budget_recovery_exhausted` 阻塞。07:09:13 Paper 保存三界。
+
+随后两轮预备受控复测，两轮实际均未加入布景实体或施加伤害。`agent3_20261204_s5_close_blaze_guard_02` 的夹具把 Bridge 暂未发送的 `on_fire` 作为中止条件，十条在途采棒观察均未进入 Paper 检查。该轮 43.1 秒，07:14:17 正常保存三界。`agent3_20261204_s5_close_blaze_guard_03` 改为由 Paper 直接读取 Fire。观察器捕获正在执行的真实 `13246387d7d8 collect_blaze_rods` revision 10，原角色在 (266.501,56,259.398)。随后 Bridge 的物理轨迹已离开该脚位，Paper 的位置和落地条件回复 `No entity was found`，夹具就此退出。
+
+同一 `_03` 过程中，未加标签的原生烈焰人 117 自然接近并击中实际在途的采棒动作。07:18:04 的账本事件 7 确认真伤源，revision 15–16 的独立观察确认附近烈焰人距离约 1.30 格，revision 17 的角色生命 20→14，真采棒回执为 `preempted`。revision 21、24 等帧的执行器已经空闲，但仍有 `safety_handoff_pending=true` 及 `ready=false`。从 revision 15 到 76 的约 16.44 秒内没有派出新的普通任务动作。期间另有一次同烈焰人的真正伤害，角色仍存活。在同会话实际移到 (269.32,56,251.44) 后，revision 76 的近敌报告为空且仍锁定，直到 revision 77 放行。原 S5 task 1 的 `b012fa674525` 随即实际执行并完成进食，随后真实采棒 `f9970af17304` 部分完成，背包烈焰棒仍 0。该轮直接证实真实近身命中、普通派发保持受控及同任务恢复。没有单独埋点区分新增近身状态与一般威胁状态，释放时也没有同目标的精确横向距离或遮挡判据。
+
+`_03` 63.0 秒后仍以 `budget_recovery_exhausted` 阻塞，角色存活，闭服统计的死亡无增量。Paper 于 07:18:51 保存三界，三轮清理均无错误。证据索引在 `s5-native-blaze-live-v16/work/acceptance/agent3_20261204_s5_native_blaze_guard_01/` 及 `s5-controlled-blaze-live-v16/work/acceptance/agent3_20261204_s5_close_blaze_guard_0{2,3}/`，包括同轮账本、真实世界帧和布景守门记录。 [Minecraft Java 烈焰人的近战伤害](https://minecraft.wiki/w/Blaze)
+
 ## S6 原生末地保存点的独立复验
 
 `agent3_20261204_s6_native_dragon_01` 使用 `4a2425a4a8916290189216b341725b67caeacc51`。从历史 `_head_15` 正常关闭的 Paper Java 1.21.1 副本原位开启新 S6 task 1，原脚位 (-13.5719,63,-0.6774)、生命 20、原剑盾、熟牛排 42、末影珍珠 8。原档有一条活龙，生命 30.5657，末地 `DragonKilled=0`、玩家 `seenCredits=0`。关闭前的旧任务账本仅用来核对来源。此轮固定验收预算、外层 895 秒，无传送、物资注入或模型。
