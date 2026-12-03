@@ -42,7 +42,7 @@ import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
 import { BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
-import { dryStationAlcove, inspectSupportedPlacementTargets, visiblePlacementSupport } from './placement.js';
+import { dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, visiblePlacementSupport } from './placement.js';
 import {coveredWorkFooting, openStationSite, pinnedStation} from './stationary_station.js';
 import { inspectPositionTerrain } from './world_readiness.js';
 import { installBridgeSessionLifecycle } from './session_lifecycle.js';
@@ -1319,11 +1319,17 @@ async function breakBlock(args) {
   return `挖掉了 ${blockLabel(block.name)}，位置 (${position.x}, ${position.y}, ${position.z})`;
 }
 
-async function placeBlock(args) {
+async function placeBlock(args, {dryTarget = false} = {}) {
   const name = String(args.block || '');
   if (![args.x, args.y, args.z].every(Number.isFinite)) throw new Error('坐标无效');
   const target = vec(args.x, args.y, args.z);
   const existing = bot.blockAt(target);
+  const token = executor.active?.token;
+  const assertDryTarget = block => {
+    assertActionToken(token);
+    if (!isDryPlacementTarget(block)) throw new Error(`无法在 (${target.x}, ${target.y}, ${target.z}) 放置：目标是${block?.name || '未知方块'}`);
+  };
+  if (dryTarget) assertDryTarget(existing);
   if (existing && existing.boundingBox !== 'empty') throw new Error('目标位置已经有方块');
   if (/_bed$/.test(name)) {
     if (bot.entity.position.distanceTo(target) > 4) {
@@ -1355,6 +1361,7 @@ async function placeBlock(args) {
   for (const [dx, dy, dz] of faces) {
     const reference = bot.blockAt(target.offset(dx, dy, dz));
     if (!reference || reference.boundingBox !== 'block') continue;
+    if (dryTarget) assertDryTarget(bot.blockAt(target));
     try {
       await bot.placeBlock(reference, vec(-dx, -dy, -dz));
       for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -1827,6 +1834,7 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
       const distance = bot.entity.position.distanceTo(targetPosition);
       if (!table && distance > 4) await travelTo(target.x, target.y, target.z, 2);
       if (interrupted) throw new Error('被新的指令打断');
+      if (!isDryPlacementTarget(bot.blockAt(targetPosition))) continue;
       openSpots += 1;
       if (table) {
         const item = bot.inventory.items().find(entry => entry.name === name);
@@ -1835,10 +1843,10 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
         assertActionToken(token);
         const support = visiblePlacementSupport(bot, targetPosition);
         if (!support || bot.entity.position.distanceTo(targetPosition) > 4 ||
-            bot.blockAt(targetPosition)?.boundingBox !== 'empty') continue;
+            !isDryPlacementTarget(bot.blockAt(targetPosition))) continue;
         await bot.placeBlock(support, vec(0, 1, 0));
       } else {
-        await placeBlock({ block: name, x: target.x, y: target.y, z: target.z });
+        await placeBlock({ block: name, x: target.x, y: target.y, z: target.z }, {dryTarget: true});
       }
       const placed = bot.blockAt(targetPosition);
       if (placed?.name === name) return placed;

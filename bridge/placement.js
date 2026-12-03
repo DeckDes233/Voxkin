@@ -1,5 +1,12 @@
 import { waterLike } from './water_escape.js';
 
+// Java 1.21.1 可替换方块中适合干地施工的空气和草蕨。液体、花、作物与设施保留。
+const DRY_PLACEMENT_TARGETS = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'large_fern']);
+
+export function isDryPlacementTarget(block) {
+  return block?.boundingBox === 'empty' && DRY_PLACEMENT_TARGETS.has(block.name) && !waterLike(block);
+}
+
 export function placementOffsets(radius = 4) {
   const limit = Math.max(1, Math.floor(Number(radius) || 1));
   const offsets = [];
@@ -106,7 +113,8 @@ export function inspectSupportedPlacementTargets({
       const target = { x, y: y + 1, z };
       const above = read(target, 'candidate_above');
       const above2 = read({ ...target, y: target.y + 1 }, 'candidate_body');
-      if ([above, above2].every(cell => cell?.boundingBox === 'empty' && !waterLike(cell) && !['lava', 'fire', 'soul_fire', 'powder_snow'].includes(cell.name))) {
+      if (isDryPlacementTarget(above) && above2?.boundingBox === 'empty' && !waterLike(above2)
+          && !['lava', 'fire', 'soul_fire', 'powder_snow'].includes(above2.name)) {
         targets.push({ target, ground });
       }
     }
