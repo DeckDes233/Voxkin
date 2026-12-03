@@ -3290,9 +3290,14 @@ async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12,
   if (waterEscapeBusy) return false;
   waterEscapeBusy = true;
   try {
-    log('水中自救', reason);
+    log('水中自救', reason, { oxygen: bot.oxygenLevel ?? null, position: bot.entity?.position?.toString() });
     const started = Date.now();
-    if (!await escapeWater(bot, { token, timeoutMs, radius })) return false;
+    if (!await escapeWater(bot, { token, timeoutMs, radius })) {
+      log('水中自救未确认呼吸恢复', { oxygen: bot.oxygenLevel ?? null, position: bot.entity?.position?.toString() });
+      return false;
+    }
+    // 没收到氧气元数据时，前一步已用持续的服务端世界刻确认呼吸。
+    const dryBreathingConfirmed = bot.oxygenLevel == null;
     const remaining = Math.max(0, timeoutMs - (Date.now() - started));
     const placeLanding = async p => {
       if (!countItem('cobblestone') || token?.cancelled) return false;
@@ -3303,7 +3308,8 @@ async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12,
         return false;
       }
     };
-    const landed = await reachShore(bot, { token, timeoutMs: remaining, radius, connected, placeLanding });
+    const landed = await reachShore(bot, { token, timeoutMs: remaining, radius, connected, placeLanding, dryBreathingConfirmed });
+    if (landed && waterRecoveryCanRelease(bot, dryBreathingConfirmed)) waterEscapeRequired = false;
     log(landed ? '水中自救已靠岸' : '已恢复呼吸但未找到安全岸边');
     return landed;
   } finally {

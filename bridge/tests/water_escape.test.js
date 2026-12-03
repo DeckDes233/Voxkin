@@ -85,6 +85,23 @@ test('纯上浮直到眼部空气和氧气恢复', async () => {
   const f = fixture((x,y,z) => y >= 59 ? air : water, (b,c) => { if(c.jump) b.entity.position.y += .4; if(b.entity.position.y >= 57.4) b.oxygenLevel = 20; });
   assert.equal(await escapeWater(f.bot, f.options), true); assert.ok(f.bot.entity.position.y > 57); assert.equal(f.controls.jump, false);
 });
+test('眼点在低顶上方时仍要游到净空水柱才确认恢复呼吸', async () => {
+  for (const oxygenLevel of [20, undefined]) {
+    const f = fixture((x, y, z) => {
+      if (x === 0 && z === 98) return y <= 58 ? water : air;
+      if (x === 0 && z === 99) return y <= 58 ? water : y === 59 ? stone : air;
+      return stone;
+    }, (bot, controls, looks) => {
+      if (controls.forward && looks.at(-1)?.z < 99) bot.entity.position = new Vec3(0.5, 58.4, 98.5);
+      bot.time.age += 8;
+    });
+    Object.assign(f.bot, { oxygenLevel, time: { age: 0 } });
+    f.bot.entity.position = new Vec3(0.5, 58.78, 99.5);
+    assert.equal(await escapeWater(f.bot, f.options), true);
+    assert.equal(f.bot.entity.position.z, 98.5);
+  }
+});
+
 test('在水底岩浆块上回气时潜行横移，离开气泡柱后再上浮', async () => {
   const magma = block('magma_block', 'block'), bubble = block('bubble_column', 'empty', {drag: true});
   for (const escape of [escapeWater, reachShore]) {
@@ -366,6 +383,49 @@ test('低顶水柱能换气但无干岸时，游到相邻气穴再开低台', as
   assert.equal(f.looks[0].z, 98.5);
   assert.deepEqual(dug, [new Vec3(1, 60, 98), new Vec3(1, 59, 98)]);
   assert.equal(waterRecoveryCanRelease(f.bot), true);
+});
+
+test('水柱旁只有一格盖板时，确认垫块后再开台阶', async () => {
+  const work = [];
+  const f = fixture((x, y, z) => {
+    if (x === 0 && z === 99) return y <= 58 ? water : y < 62 ? air : stone;
+    if ((z === 100 || z === 98) && y <= 58) {
+      return x === 0 && z === 100 && y === 58 && work.includes('place') ? block('cobblestone', 'block') : water;
+    }
+    if (x === 0 && z === 100 && y >= 59) {
+      return y >= 60 || work.includes('dig') ? air : { ...block('dirt', 'block'), position: new Vec3(x, y, z) };
+    }
+    return stone;
+  }, (bot, controls, looks) => {
+    if (!controls.jump && !controls.forward && bot.entity.position.z > 100) {
+      bot.entity.position = new Vec3(0.5, 59, 100.5);
+      bot.entity.onGround = true;
+    } else if (controls.forward && looks.at(-1)?.z > 100 && work.includes('dig')) {
+      bot.entity.position = new Vec3(0.5, 60.17, 100.5);
+    }
+  });
+  Object.assign(f.bot, {
+    oxygenLevel: undefined,
+    entity: { position: new Vec3(0.5, 58.6, 99.5), eyeHeight: 1.62, onGround: false },
+    pathfinder: { bestHarvestTool: () => null },
+    canDigBlock: () => true,
+    digTime: () => 250,
+    async dig(cap) {
+      assert.deepEqual(cap.position, new Vec3(0, 59, 100));
+      assert.deepEqual(work, ['place']);
+      work.push('dig');
+    },
+  });
+  const placeLanding = async support => {
+    assert.deepEqual(support, new Vec3(0, 58, 100));
+    work.push('place');
+    return true;
+  };
+  assert.equal(await reachShore(f.bot, { ...f.options, placeLanding }), false);
+  assert.deepEqual(work, []);
+  assert.equal(await reachShore(f.bot, { ...f.options, placeLanding, dryBreathingConfirmed: true }), true);
+  assert.deepEqual(work, ['place', 'dig']);
+  assert.equal(waterRecoveryCanRelease(f.bot, true), true);
 });
 
 test('低顶气穴旁已有干岸时先清出自己起跳所需的净空', async () => {

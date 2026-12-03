@@ -8,6 +8,17 @@ export function breathable(block) {
   return !!block && /^(air|cave_air|void_air|bubble_column)$/.test(block.name);
 }
 
+function breathingAir(block) {
+  return breathable(block) && block.name !== 'bubble_column';
+}
+
+function hasBreathingReserve(bot, minimum, dryBreathingConfirmed) {
+  if (Number.isFinite(bot.oxygenLevel)) return bot.oxygenLevel >= minimum;
+  const position = bot.entity?.position;
+  return bot.oxygenLevel == null && dryBreathingConfirmed && position &&
+    breathingAir(bot.blockAt(position.offset(0, bot.entity.eyeHeight ?? 1.62, 0)));
+}
+
 export function touchesWater(bot) {
   const feet = bot?.entity?.position;
   return Boolean(feet && [0, 1, bot.entity.eyeHeight ?? 1.62]
@@ -18,11 +29,11 @@ export function requiresDryWorksite(tool) {
   return tool === 'craft' || tool === 'smelt' || tool === 'smelt_batch';
 }
 
-export function waterRecoveryCanRelease(bot) {
+export function waterRecoveryCanRelease(bot, dryBreathingConfirmed = false) {
   const feet = bot?.entity?.position;
-  if (!feet || bot.entity.onGround !== true || bot.oxygenLevel < 19 || !Number.isFinite(bot.oxygenLevel)) return false;
+  if (!feet || bot.entity.onGround !== true || !hasBreathingReserve(bot, 19, dryBreathingConfirmed)) return false;
   const eye = bot.blockAt(feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0), false);
-  return breathable(eye) && eye.name !== 'bubble_column' &&
+  return breathingAir(eye) &&
     dryStandingSpot(bot, Math.floor(feet.x), Math.floor(feet.y), Math.floor(feet.z), feet);
 }
 export function avoidWaterScaffolding(bot, block) {
@@ -128,21 +139,23 @@ export async function escapeWater(bot, { token = null, timeoutMs = 25000, radius
       if (!bot.entity || Number(bot.health ?? 20) <= 0) throw new Error('角色已死亡或离开世界');
       const pos = bot.entity.position;
       if (await leaveHotCurrent(bot, pos, token, sleep)) { path = null; continue; }
+      const head = bot.blockAt(pos.offset(0, 1, 0));
       const eye = bot.blockAt(pos.offset(0, bot.entity.eyeHeight ?? 1.62, 0));
-      if (breathable(eye) && eye.name !== 'bubble_column') {
+      // 眼点偶尔越过低顶时，身体仍可能卡在顶板下，先找可浮出的净空。
+      if (passable(head) && breathingAir(eye)) {
         if (Number.isFinite(bot.oxygenLevel) && bot.oxygenLevel >= 19) return true;
         if (Number.isFinite(bot.time?.age)) {
           dryEyeTick ??= bot.time.age;
           if (bot.oxygenLevel == null && bot.time.age - dryEyeTick >= 100) return true;
         }
       } else dryEyeTick = null;
-      const moved = Math.hypot(pos.x-last.x, pos.y-last.y, pos.z-last.z);
+      const moved = Math.hypot(pos.x-last.x, path?.length ? 0 : pos.y-last.y, pos.z-last.z);
       still = moved < 0.12 ? still+1 : 0;
       last = pos.clone();
       if (path?.length && Math.hypot(pos.x-path[0].x,pos.z-path[0].z) < 0.12) path.shift();
       if (path?.length && still >= 3) { excluded.add(path[0].key); path = null; still = 0; }
       const above = bot.blockAt(pos.offset(0,2,0));
-      if ((!path || !path.length) && (!passable(above) || still >= 3)) {
+      if ((!path || !path.length) && (!passable(head) || !passable(above) || still >= 3)) {
         path = route(bot,pos,searchRadius,excluded); still = 0;
       }
       bot.setControlState('jump', true);
@@ -320,6 +333,20 @@ function safeShoreOpening(bot, block) {
   });
 }
 
+function supportedWaterStep(bot, position) {
+  const surface = localWaterSurface(bot, position);
+  if (!surface) return null;
+  for (const [dx, dz] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
+    const support = surface.offset(dx, 0, dz);
+    if (bot.blockAt(support)?.name !== 'water') continue;
+    const cap = bot.blockAt(support.offset(0, 1, 0));
+    if (!cap?.position || !shoreRock.test(cap.name) || !bot.canDigBlock?.(cap) ||
+        !safeShoreOpening(bot, cap) || ![2, 3].every(dy => breathingAir(bot.blockAt(support.offset(0, dy, 0))))) continue;
+    return { support, cap };
+  }
+  return null;
+}
+
 export function shoreHeadroomBlock(bot) {
   const pos = bot.entity?.position;
   const base = pos?.floored && localWaterSurface(bot, pos);
@@ -331,16 +358,18 @@ export function shoreHeadroomBlock(bot) {
   return bank ? roof : null;
 }
 
-async function digShoreBlocks(bot, blocks, token, deadline, now, sleep) {
+async function digShoreBlocks(bot, blocks, token, deadline, now, sleep, dryBreathingConfirmed) {
   for (const block of blocks) {
-    const canContinue = () => !token?.cancelled && bot.entity && Number(bot.health ?? 20) > 0 && bot.oxygenLevel >= 16;
+    const canContinue = () => !token?.cancelled && bot.entity && Number(bot.health ?? 20) > 0 &&
+      hasBreathingReserve(bot, 16, dryBreathingConfirmed);
     const canBreathe = () => {
       const eye = bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0));
-      return breathable(eye) && eye.name !== 'bubble_column';
+      return breathingAir(eye);
     };
     const breathDeadline = Math.min(deadline, now() + 1000);
-    while (canContinue() && now() < breathDeadline && (!canBreathe() || bot.oxygenLevel < 19)) await sleep(100);
-    if (!canContinue() || !canBreathe() || bot.oxygenLevel < 19 || !safeShoreOpening(bot, block)) return false;
+    const ready = () => canBreathe() && hasBreathingReserve(bot, 19, dryBreathingConfirmed);
+    while (canContinue() && now() < breathDeadline && !ready()) await sleep(100);
+    if (!canContinue() || !ready() || !safeShoreOpening(bot, block)) return false;
     const tool = bot.pathfinder.bestHarvestTool(block);
     if (tool) await bot.equip(tool, 'hand');
     const digMs = bot.digTime(block);
@@ -366,8 +395,8 @@ async function digShoreBlocks(bot, blocks, token, deadline, now, sleep) {
   return true;
 }
 
-async function openShoreStep(bot, pos, token, deadline, now, sleep) {
-  if (!bot.canDigBlock || !bot.dig || !bot.pathfinder?.bestHarvestTool || bot.oxygenLevel < 19) return null;
+async function openShoreStep(bot, pos, token, deadline, now, sleep, dryBreathingConfirmed) {
+  if (!bot.canDigBlock || !bot.dig || !bot.pathfinder?.bestHarvestTool) return null;
   const origin = localWaterSurface(bot, pos);
   if (!origin) return null;
   for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
@@ -389,16 +418,20 @@ async function openShoreStep(bot, pos, token, deadline, now, sleep) {
     const wall = cells.filter(b => !breathable(b));
     if (!wall.length) continue;
     if (!wall.every(b => safeShoreOpening(bot, b))) continue;
-    if (!await digShoreBlocks(bot, wall, token, deadline, now, sleep) ||
+    if (!await digShoreBlocks(bot, wall, token, deadline, now, sleep, dryBreathingConfirmed) ||
         !dryStandingSpot(bot, feet.x, feet.y, feet.z, pos)) return null;
-    return { x: feet.x + 0.5, y: feet.y, z: feet.z + 0.5,
-      key: `${feet.x},${feet.y},${feet.z}`, prepared: true };
+    return preparedShoreTarget(feet);
   }
   return null;
 }
 
+function preparedShoreTarget(feet) {
+  return { x: feet.x + 0.5, y: feet.y, z: feet.z + 0.5,
+    key: `${feet.x},${feet.y},${feet.z}`, prepared: true };
+}
+
 export async function reachShore(bot, { token = null, timeoutMs = 25000, radius = 12, connected = false, placeLanding = null,
-  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now } = {}) {
+  dryBreathingConfirmed = false, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now } = {}) {
   const deadline = now() + timeoutMs;
   const searchRadius = Math.max(1, Math.min(12, Math.floor(radius)));
   const excluded = new Set();
@@ -413,10 +446,18 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
       const pos = bot.entity.position;
       if (await leaveHotCurrent(bot, pos, token, sleep)) { target = null; path = []; continue; }
       const x = Math.floor(pos.x), y = Math.floor(pos.y), z = Math.floor(pos.z);
-      if (suitableBank(bot, x, y, z, pos, connected) && (!target?.prepared || bot.entity.onGround !== false)) return true;
+      if (suitableBank(bot, x, y, z, pos, connected) && bot.entity.onGround !== false) return true;
       if (connected && target?.prepared && target.key === `${x},${y},${z}` && bot.entity.onGround === true &&
           suitableBank(bot, x, y, z, pos, false)) return false;
+      if (target?.prepared && x === Math.floor(target.x) && z === Math.floor(target.z) && pos.y >= target.y &&
+          dryStandingSpot(bot, x, target.y, z, pos)) {
+        // 到了低台上方就松开跳键，等真正站稳。
+        release(bot);
+        await sleep(100);
+        continue;
+      }
       const eye = bot.blockAt(pos.offset(0, bot.entity.eyeHeight ?? 1.62, 0));
+      const canWorkFromWater = breathingAir(eye) && hasBreathingReserve(bot, 19, dryBreathingConfirmed);
       const key = `${x},${z}`;
       if (!workByColumn.has(key)) workByColumn.set(key, {});
       const worked = workByColumn.get(key);
@@ -426,18 +467,24 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
         previous = null;
         still = 0;
       }
-      if (!worked.headroom && breathable(eye) && bot.oxygenLevel >= 19 && bot.pathfinder?.bestHarvestTool && bot.dig) {
+      if (!worked.headroom && canWorkFromWater && bot.pathfinder?.bestHarvestTool && bot.dig) {
         const roof = shoreHeadroomBlock(bot);
         if (roof) {
           worked.headroom = true;
           bot.setControlState('forward', false);
           bot.setControlState('jump', true);
-          if (await digShoreBlocks(bot, [roof], token, deadline, now, sleep)) { target = null; path = []; excluded.clear(); continue; }
+          if (await digShoreBlocks(bot, [roof], token, deadline, now, sleep, dryBreathingConfirmed)) {
+            target = null;
+            path = [];
+            excluded.clear();
+            continue;
+          }
         }
       }
-      if (!breathable(eye) && (!Number.isFinite(bot.oxygenLevel) || bot.oxygenLevel < 12)) {
+      if (!breathingAir(eye) && (!Number.isFinite(bot.oxygenLevel) || bot.oxygenLevel < 12)) {
         if (target) excluded.add(target.key);
         if (!await escapeWater(bot, { token, timeoutMs: deadline - now(), radius, sleep, now })) return false;
+        dryBreathingConfirmed = bot.oxygenLevel == null;
         target = null;
         path = [];
         previous = null;
@@ -469,11 +516,11 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
         const plan = shoreRoute(bot, pos, searchRadius, excluded, connected);
         target = plan?.target || null;
         path = plan?.path || [];
-        if (!target && !worked.step && breathable(eye) && bot.oxygenLevel >= 19) {
+        if (!target && !worked.step && canWorkFromWater) {
           worked.step = true;
           bot.setControlState('forward', false);
           bot.setControlState('jump', true);
-          const prepared = await openShoreStep(bot, pos, token, deadline, now, sleep);
+          const prepared = await openShoreStep(bot, pos, token, deadline, now, sleep, dryBreathingConfirmed);
           if (prepared) {
             // 刚挖出的落脚点已逐格检查，别让旧的高岸候选把它覆盖掉。
             target = prepared;
@@ -484,11 +531,29 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
           }
         }
         // 低顶水柱可能能换气却无法施工，先游到已观察到的邻侧气穴再查岸。
-        if (!target && !connected && breathable(eye) && bot.oxygenLevel >= 19 && inspectedAirPockets.size < 5) {
+        if (!target && !connected && canWorkFromWater && inspectedAirPockets.size < 5) {
           target = adjacentAirPocket(bot, pos, inspectedAirPockets);
           if (target) {
             previous = null;
             still = 0;
+          }
+        }
+        if (!target && !connected && placeLanding && !worked.landing && canWorkFromWater && bot.pathfinder?.bestHarvestTool && bot.dig) {
+          const supported = supportedWaterStep(bot, pos);
+          if (supported) {
+            worked.landing = true;
+            bot.setControlState('forward', false);
+            bot.setControlState('jump', true);
+            const { support, cap } = supported;
+            // 先确认水格已有支撑，再移除顶上的单格障碍。
+            if (await placeLanding(support) && bot.blockAt(support)?.name === 'cobblestone' &&
+                await digShoreBlocks(bot, [cap], token, deadline, now, sleep, dryBreathingConfirmed) &&
+                dryStandingSpot(bot, cap.position.x, cap.position.y, cap.position.z, bot.entity.position)) {
+              target = preparedShoreTarget(cap.position);
+              previous = null;
+              still = 0;
+              continue;
+            }
           }
         }
       }
