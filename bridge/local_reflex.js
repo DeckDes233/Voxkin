@@ -438,19 +438,30 @@ export async function holdShieldAgainstSpider(ctx, spider, deadline, hasSingleTh
   const {bot} = ctx;
   if (spider?.name !== 'spider' || !bot.entity || typeof bot.lookAt !== 'function' ||
       typeof bot.activateItem !== 'function' || typeof bot.deactivateItem !== 'function') return;
-  const origin = dryFootCell(bot, bot.entity.position);
+  const player = bot.entity;
+  const origin = dryFootCell(bot, player.position);
+  const flagsIndex = bot.registry?.entitiesByName?.player?.metadataKeys?.indexOf('living_entity_flags');
+  // Java 1.21.1 的服务端状态以 bit 0 记录使用物品，bit 1 记录副手。
+  const serverUsesOffhand = () => bot.entity === player && (player.metadata?.[flagsIndex] & 3) === 3;
+  let observedOffhandUse = false;
+  const isHolding = () => {
+    const active = serverUsesOffhand();
+    observedOffhandUse ||= active;
+    // Mineflayer 收到任意 entity_status 会清掉本地标志，格挡回执不会收起服务端的盾。
+    return observedOffhandUse ? active : bot.usingHeldItem;
+  };
   const canHold = () => {
     const body = bot.entity;
     const shield = bot.inventory?.slots?.[45];
     return !ctx.interrupted && Date.now() < deadline && bot.health > 0 &&
       ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) &&
-      body?.onGround && !body.isInWater && !body.isInLava && !body.isInWeb &&
+      body === player && body.onGround && !body.isInWater && !body.isInLava && !body.isInWeb &&
       dryFootCell(bot, body.position).equals(origin) && dryMiningFooting(bot, body.position) && !besideDrop(bot, origin) &&
       shield?.name === 'shield' && Number.isFinite(shield.durabilityUsed) && shield.durabilityUsed < shield.maxDurability &&
       spider.isValid !== false && spider.position && body.position.distanceTo(spider.position) <= SPIDER_PURSUIT_RANGE &&
       hasSingleThreat();
   };
-  if (!canHold() || bot.usingHeldItem) return;
+  if (!canHold() || bot.usingHeldItem || serverUsesOffhand()) return;
   let raised = false;
   const aim = () => spider.position.offset(0, (spider.height ?? 0.9) / 2, 0);
   const onBlock = packet => {
@@ -461,20 +472,20 @@ export async function holdShieldAgainstSpider(ctx, spider, deadline, hasSingleTh
   };
   try {
     await bot.lookAt(aim(), true);
-    if (!canHold()) return;
+    if (!canHold() || bot.usingHeldItem || serverUsesOffhand()) return;
     bot._client?.on('entity_status', onBlock);
     raised = true;
     bot.activateItem(true);
     ctx.log?.('干地退路受阻，面向普通蜘蛛举副手盾', {spider: spider.id, position: origin});
-    while (canHold() && bot.usingHeldItem) {
+    while (canHold() && isHolding()) {
       await ctx.sleep(50);
-      if (canHold() && bot.usingHeldItem) await bot.lookAt(aim(), true);
+      if (canHold() && isHolding()) await bot.lookAt(aim(), true);
     }
   } catch (error) {
     if (!ctx.interrupted && bot.health > 0) ctx.log?.('未能继续持盾', error.message);
   } finally {
     bot._client?.removeListener('entity_status', onBlock);
-    if (raised && bot.usingHeldItem) {
+    if (raised && bot.entity === player && (bot.usingHeldItem || serverUsesOffhand())) {
       try { bot.deactivateItem(); } catch (error) { ctx.log?.('未能收盾', error.message); }
     }
   }
