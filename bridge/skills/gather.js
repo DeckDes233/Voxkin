@@ -2773,7 +2773,7 @@ function safeStairOpening(bot, position) {
   });
 }
 
-export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attempted, walkOnly = false) {
+export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attempted, walkOnly = false, threatRadius = 10) {
   const bot = ctx.bot;
   const danger = threat.position.clone();
   const initialHealth = bot.health;
@@ -2782,7 +2782,7 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
     const {points, parents} = await reachableDryGround(ctx, 400, minimum + 8);
     const separation = origin.distanceTo(danger);
     const exits = points.filter(p => distance(origin, p.offset(0.5, 0, 0.5)) >= minimum + 0.5
-      && p.distanceTo(danger) > Math.max(11, separation));
+      && p.distanceTo(danger) > Math.max(threatRadius + 1, separation));
     exits.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
     for (const exit of exits) {
       const path = [];
@@ -2792,7 +2792,7 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
       for (const next of path.reverse()) {
         checkInterrupted(ctx);
         if (bot.health < initialHealth || bot.health <= 10) throw new Error('沿旧矿道撤离时受伤，转入生存恢复');
-        const nearest = ctx.findHostile(10)?.position;
+        const nearest = ctx.findHostile(threatRadius)?.position;
         if (nearest && next.offset(0.5, 0, 0.5).distanceTo(nearest) < Math.max(4, bot.entity.position.distanceTo(nearest) - 0.5)) break;
         if (await walkDryCell(ctx, next, 'overworld') !== 'reached') break;
       }
@@ -2800,7 +2800,7 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
     }
   }
   if (walkOnly) {
-    if (distance(bot.entity.position, origin) >= minimum && !ctx.nearbyHostiles(10).length) return;
+    if (distance(bot.entity.position, origin) >= minimum && !ctx.nearbyHostiles(threatRadius).length) return;
     const error = new Error('已观察的干燥矿道未能通到足够远的安全位置');
     error.data = {reason: 'no_dry_retreat'};
     throw error;
@@ -2808,8 +2808,8 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
   for (let i = 0; i < minimum + 8; i++) {
     checkInterrupted(ctx);
     const actual = bot.entity.position;
-    if (distance(actual, origin) >= minimum && !ctx.nearbyHostiles(10).length) return;
-    const currentThreat = ctx.findHostile(10);
+    if (distance(actual, origin) >= minimum && !ctx.nearbyHostiles(threatRadius).length) return;
+    const currentThreat = ctx.findHostile(threatRadius);
     const source = currentThreat?.position || danger;
     const feet = actual.floored();
     const candidates = CARDINAL_HEADINGS.map(h => feet.offset(h.x, 0, h.z))

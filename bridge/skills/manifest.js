@@ -1555,6 +1555,13 @@ module.exports = {
           description: "步行撤退失败后允许背离敌怪开挖干燥通道。",
         },
         {
+          name: 'wool_search_recovery',
+          type: 'boolean',
+          required: false,
+          default: false,
+          description: "找羊遇敌时沿连通干地撤离，按找羊的十二格范围复查。",
+        },
+        {
           name: 'connected_route',
           type: 'boolean',
           required: false,

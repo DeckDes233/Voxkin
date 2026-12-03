@@ -1,5 +1,6 @@
 // 自动战斗共享的威胁评估；实体元数据索引由当前版本的 registry 提供。
 export const MINE_HOSTILE_RADIUS = 8;
+export const COMBAT_SEARCH_HOSTILE_RADIUS = 12;
 export const HOSTILE_MOBS = new Set([
   'zombie', 'skeleton', 'spider', 'creeper', 'witch', 'enderman', 'slime',
   'magma_cube', 'pillager', 'vindicator', 'drowned', 'husk', 'stray',
