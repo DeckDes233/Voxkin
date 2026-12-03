@@ -51,6 +51,7 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
   let revisits = 0;
   let firstLivelockAt = null;
   let lastTraceAt = -Infinity;
+  let lastSampleAt = -Infinity;
   let lastPointAt = -Infinity;
   let manualRoute = null;
 
@@ -79,7 +80,8 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
   function sample() {
     const position = point(bot.entity?.position);
     if (!position) return;
-    const timestamp = now();
+    const timestamp = Math.max(now(), lastSampleAt + 1);
+    lastSampleAt = timestamp;
     const mode = manualRoute ? 'manual' : movementMode(bot);
     const liveTarget = manualRoute?.target ?? goalTarget(bot.pathfinder?.goal);
     const currentDimension = String(bot.game?.dimension || '');
@@ -188,6 +190,7 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
       path: [...(manualRoute?.path ?? path)],
       recent_positions: [...recentPositions],
     },
+    manualActive: () => Boolean(manualRoute),
     trackManual(cells) {
       const nodes = cells.map(cell => point(cell.offset(0.5, 0, 0.5))).filter(Boolean);
       const route = {target: nodes.at(-1), path: nodes.slice(0, MAX_PATH_POINTS)};
@@ -202,7 +205,7 @@ export function navigationSnapshot(bot) {
 }
 
 export function navigationActive(bot) {
-  return Boolean(bot?.entity && movementMode(bot) !== 'idle');
+  return Boolean(bot?.entity && (telemetry.get(bot)?.manualActive() || movementMode(bot) !== 'idle'));
 }
 
 export function trackManualNavigation(bot, cells) {
