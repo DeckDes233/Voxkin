@@ -25,7 +25,7 @@ import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEnd
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
-import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, isOverworldSpiderThreat, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
+import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
@@ -3728,11 +3728,13 @@ async function runLocalSafety(event, data, token) {
       const ctx = buildSkillContext(null, token);
       try {
         const threat = lowHealthSpider ? () => findHostile(SPIDER_PURSUIT_RANGE) || exposedOverworldArcher(bot) : pursueThreat;
+        const guardWhenStalled = lowHealthSpider ? (target, deadline) => holdShieldAgainstSpider(ctx, target, deadline,
+          () => threat() === target && !findHostile(SPIDER_PURSUIT_RANGE, target.id) && !exposedOverworldArcher(bot)) : undefined;
         const outcome = await evadeOverworldPursuit(ctx, threat, async (target, deadline) => {
           if (target.name === 'creeper' && await takeCreeperDistance(ctx, target)) return;
           const spiderPursuit = lowHealthSpider && target.name === 'spider';
           await retreatFrom(target, {spiderPursuit, deadline: spiderPursuit ? deadline : undefined});
-        }, () => playerOverworld && sealPursuitShelter(ctx));
+        }, () => playerOverworld && sealPursuitShelter(ctx), {guardWhenStalled});
         if (lowHealthSpider && outcome === 'clear' &&
             (!bot?.entity?.onGround || !dryMiningFooting(bot, bot.entity.position))) {
           return {status: 'blocked', detail: '附近暂未见追兵，仍未确认干地落脚'};

@@ -14,7 +14,7 @@ import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
 import { deferBlazeMelee } from '../blaze_doorway.js';
-import {evadeOverworldPursuit, exposedOverworldArcher, takeArcherCover, takeSpiderDistance} from '../local_reflex.js';
+import {evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, takeArcherCover, takeSpiderDistance} from '../local_reflex.js';
 import {planOldPillarStairs, returnToObsidianFooting} from '../obsidian_return.js';
 
 function stairWorld(blockAt) {
@@ -274,6 +274,97 @@ test('绕弯途中出现新的威胁或原蜘蛛逼近时松开脚步', async ()
     assert.ok(bot.entity.position.distanceTo(start) < 0.5);
     assert.equal(controls.forward, false);
     assert.equal(controls.sprint, false);
+  }
+});
+
+function easternSpiderPocket() {
+  const columns = new Map([['102,122', -16], ['101,122', -16], ['100,122', -16], ['102,121', -16], ['101,121', -17],
+    ['100,121', -17], ['100,120', -17], ['100,119', -18]]);
+  const {ctx, bot, controls} = stairWorld(p => {
+    const feet = columns.get(`${p.x},${p.z}`);
+    return feet === undefined || p.y < feet || p.y > feet + 2 ? 'deepslate' : 'air';
+  });
+  bot.entity.position = new Vec3(102.499, -16, 122.475);
+  bot.entity.velocity.y = -0.08;
+  bot.entity.id = 42;
+  bot.health = 3.33;
+  bot.food = 16;
+  bot.inventory.slots[45] = {name: 'shield', maxDurability: 336, durabilityUsed: 0};
+  bot._client = new EventEmitter();
+  const shield = {up: 0, down: 0, aim: []};
+  bot.lookAt = async point => { shield.aim.push(point.clone()); };
+  bot.activateItem = offhand => {
+    assert.equal(offhand, true);
+    shield.up++;
+    bot.usingHeldItem = true;
+  };
+  bot.deactivateItem = () => { shield.down++; bot.usingHeldItem = false; };
+  // 真实试验保存了间距和脚位。移动替身从相容角度逼近停点。
+  const spider = {name: 'spider', id: 232, position: new Vec3(101.5, -17, 116.4)};
+  return {ctx, bot, controls, shield, spider};
+}
+
+test('东侧洞口连续走不动时同一次撤离举盾，格挡回执不算脱险', async () => {
+  const {ctx, bot, controls, shield, spider} = easternSpiderPocket();
+  const origin = bot.entity.position.clone();
+  const logs = [];
+  ctx.log = (label, data) => logs.push({label, data});
+  let steps = 0, ticks = 0, alone = true;
+  let actionDeadline;
+  const tick = ctx.sleep;
+  ctx.sleep = async () => {
+    await tick();
+    const towards = bot.entity.position.minus(spider.position);
+    if (towards.norm() > 0.17) spider.position = spider.position.plus(towards.scaled(0.17 / towards.norm()));
+    ticks++;
+    if (ticks === 5) bot._client.emit('entity_status', {entityId: 84, entityStatus: 29});
+    if (ticks === 26) bot._client.emit('entity_status', {entityId: bot.entity.id, entityStatus: 29});
+    if (ticks === 28) alone = false;
+  };
+  const result = await evadeOverworldPursuit(ctx, () => spider, (target, deadline) => {
+    steps++;
+    actionDeadline ??= deadline;
+    assert.equal(deadline, actionDeadline);
+    return takeSpiderDistance(ctx, target, () => [{name: spider.name, entity: spider, distance: spider.position.distanceTo(origin)}],
+      {pursuing: true, deadline});
+  }, () => false, {guardWhenStalled: (target, deadline) => {
+    assert.equal(deadline, actionDeadline);
+    return holdShieldAgainstSpider(ctx, target, deadline, () => alone);
+  }});
+  assert.equal(result, 'exposed');
+  assert.equal(steps, 3);
+  assert.ok(bot.entity.position.equals(origin));
+  assert.equal(shield.up, 1);
+  assert.equal(shield.down, 1);
+  assert.ok(shield.aim.length >= 26, JSON.stringify({ticks, looks: shield.aim.length, logs, onGround: bot.entity.onGround}));
+  assert.equal(logs.filter(entry => entry.label === '服务端确认副手盾格挡').length, 1);
+  assert.equal(bot._client.listenerCount('entity_status'), 0);
+  assert.equal(controls.sprint, false);
+  assert.equal(controls.forward, false);
+});
+
+test('脚位不稳、副手盾未知或多威胁时不开始停步防守', async () => {
+  for (const problem of ['footing', 'shield', 'crowd']) {
+    const {ctx, bot, shield, spider} = easternSpiderPocket();
+    if (problem === 'footing') bot.entity.onGround = false;
+    if (problem === 'shield') delete bot.inventory.slots[45].durabilityUsed;
+    await holdShieldAgainstSpider(ctx, spider, Date.now() + 1000, () => problem !== 'crowd');
+    assert.equal(shield.up, 0);
+    assert.equal(shield.down, 0);
+  }
+});
+
+test('停步持盾遇到取消或死亡后放下盾并移除格挡监听', async () => {
+  for (const cancelled of [true, false]) {
+    const {ctx, bot, shield, spider} = easternSpiderPocket();
+    ctx.sleep = async () => {
+      if (cancelled) ctx.interrupted = true;
+      else bot.health = 0;
+    };
+    await holdShieldAgainstSpider(ctx, spider, Date.now() + 1000, () => true);
+    assert.equal(shield.up, 1);
+    assert.equal(shield.down, 1);
+    assert.equal(bot._client.listenerCount('entity_status'), 0);
   }
 });
 

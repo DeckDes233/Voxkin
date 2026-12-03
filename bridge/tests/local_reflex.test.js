@@ -115,6 +115,19 @@ test('无进展后只在当前格试一次就地封洞', async () => {
   assert.equal(result, 'exposed');
 });
 
+test('追兵距离尚未拉开但角色实际每轮仍在走时不进入停步守卫', async () => {
+  const bot = {health: 5, entity: {position: new Vec3(0.5, 64, 0.5)}};
+  const chaser = {position: new Vec3(-3, 64, 0.5)};
+  let moves = 0;
+  const result = await evadeOverworldPursuit({bot, sleep: async () => {}}, () => chaser, async () => {
+    bot.entity.position = bot.entity.position.offset(1, 0, 0);
+    chaser.position = chaser.position.offset(1, 0, 0);
+    moves++;
+  }, () => false, {guardWhenStalled: () => assert.fail('实际向前移动时不应举盾')});
+  assert.equal(moves, 3);
+  assert.equal(result, 'exposed');
+});
+
 test('挖三填一拒绝下方空洞，完整土层逐格到位后确认封顶', async () => {
   const empty = {name: 'air', boundingBox: 'empty'};
   const soil = {name: 'dirt', boundingBox: 'block'};
