@@ -43,7 +43,7 @@ def test_s4_relocates_when_every_stair_stop_is_water():
     assert step.verify["type"] == "s4_surface_relocation"
 
 
-@pytest.mark.parametrize("last_reason", ["up_stair_support", "unstable_opening"])
+@pytest.mark.parametrize("last_reason", ["up_stair_support", "return_headroom", "unstable_opening"])
 def test_s4_replans_from_a_new_site_when_directions_support_return_stairs(tmp_path, last_reason):
     position = {"x": 118, "y": 62, "z": 11}
     state = s4_state(position=position, revision=377, surface_access={"sky_light": 15, "connected_land": True})
@@ -68,6 +68,46 @@ def test_s4_replans_from_a_new_site_when_directions_support_return_stairs(tmp_pa
     assert supervisor._method_failure_count(pending["method_key"]) == 1
     assert not supervisor.state.get("unresolved_action")
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_s4_recovers_an_observed_return_headroom_stop_after_pickaxe_breaks(tmp_path):
+    store, task = make_store_task(tmp_path)
+    position = {"x": 81.5, "y": 5, "z": 65.659}
+    stopped = s4_state(position=position, revision=858, surface_access={"sky_light": 0, "covered_footing": True},
+                       inventory={"apple": 8, "cobblestone": 250, "oak_log": 13, "oak_planks": 3, "stick": 8,
+                                  "crafting_table": 1, "furnace": 1, "iron_sword": 1, "water_bucket": 1, "shield": 1})
+    current = dict(stopped, revision=859)
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, arguments))
+        return ActionResult(action_id, False, status="unknown")
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: current)
+    receipt = {
+        "phase": "safe_stop", "reason": "no_safe_stair", "position": {"x": 81, "y": 5, "z": 65},
+        "candidates": [{"loaded": True, "reason": reason} for reason in
+                       ("return_headroom", "return_headroom", "up_stair_support", "return_headroom")],
+        "observation": stopped,
+    }
+    original = {"action_id": "d5ec31a7dbdd", "tool": "strip_mine", "method_key": "s4:descend:6:-6",
+                "status": "blocked", "receipt_confirmed": True, "revision": 853, "session_id": stopped["session_id"],
+                "expected_condition": {"type": "s4_depth_reached", "target_y": -6}, "result_data": receipt}
+    saved = saved_s4_state(supervisor, action_history=[original], status="blocked",
+                          unresolved_action={key: original[key] for key in ("action_id", "tool", "status", "receipt_confirmed")},
+                          s4_safe_stair_stops=1, s4_safe_route_fallback_used=True, s4_descent_segments=6)
+    store.save_goal_state(task.id, saved, task_status="blocked")
+    try:
+        result = await supervisor.run(task.id, resume=True)
+        after = store.load_goal_state(task.id)
+        assert result["status"] == "unknown" and calls == [("craft", {"item": "stone_pickaxe", "count": 1})]
+        assert after["s4_safe_route_fallback_pending"] and "unresolved_action" not in after
+        assert after["s4_safe_stair_stops"] == 1 and after["s4_last_descent_failure"]["action_id"] == original["action_id"]
+        next_step = choose_s4_resource_action(current, after)
+        assert next_step.tool == "explore_mining_site" and receipt["position"] in next_step.arguments["avoid_positions"]
+    finally:
+        store.close()
 
 
 def test_s4_confirmed_horizontal_interrupt_replans_from_safe_observation(tmp_path):
