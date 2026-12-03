@@ -269,6 +269,24 @@ function shoreRoute(bot, pos, radius, excluded, connected = false) {
   return null;
 }
 
+function adjacentAirPocket(bot, position, visited) {
+  const surface = localWaterSurface(bot, position);
+  if (!surface) return null;
+  visited.add(surface.toString());
+  for (const [dx, dz] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
+    const next = surface.offset(dx, 0, dz);
+    const key = next.toString();
+    if (visited.has(key) || !waterLike(bot.blockAt(next)) || hotCurrent(bot, next)) continue;
+    if (![1, 2].every(dy => {
+      const block = bot.blockAt(next.offset(0, dy, 0));
+      return breathable(block) && !waterLike(block);
+    })) continue;
+    visited.add(key);
+    return { x: next.x + 0.5, y: next.y, z: next.z + 0.5, key, airPocket: true };
+  }
+  return null;
+}
+
 async function clearBlockingLeaves(bot, block, token) {
   if (!block || !/_leaves$/.test(String(block.name)) || typeof bot.dig !== 'function'
       || typeof bot.canDigBlock !== 'function' || !bot.canDigBlock(block)
@@ -384,8 +402,9 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
   const deadline = now() + timeoutMs;
   const searchRadius = Math.max(1, Math.min(12, Math.floor(radius)));
   const excluded = new Set();
+  const inspectedAirPockets = new Set();
+  const workByColumn = new Map();
   let target = null, path = [], previous = null, still = 0;
-  let triedStep = false, triedLanding = false, triedHeadroom = false;
   release(bot);
   try {
     while (now() < deadline) {
@@ -398,10 +417,19 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
       if (connected && target?.prepared && target.key === `${x},${y},${z}` && bot.entity.onGround === true &&
           suitableBank(bot, x, y, z, pos, false)) return false;
       const eye = bot.blockAt(pos.offset(0, bot.entity.eyeHeight ?? 1.62, 0));
-      if (!triedHeadroom && breathable(eye) && bot.oxygenLevel >= 19 && bot.pathfinder?.bestHarvestTool && bot.dig) {
+      const key = `${x},${z}`;
+      if (!workByColumn.has(key)) workByColumn.set(key, {});
+      const worked = workByColumn.get(key);
+      if (target?.airPocket && x === Math.floor(target.x) && z === Math.floor(target.z) && breathable(eye)) {
+        target = null;
+        path = [];
+        previous = null;
+        still = 0;
+      }
+      if (!worked.headroom && breathable(eye) && bot.oxygenLevel >= 19 && bot.pathfinder?.bestHarvestTool && bot.dig) {
         const roof = shoreHeadroomBlock(bot);
         if (roof) {
-          triedHeadroom = true;
+          worked.headroom = true;
           bot.setControlState('forward', false);
           bot.setControlState('jump', true);
           if (await digShoreBlocks(bot, [roof], token, deadline, now, sleep)) { target = null; path = []; excluded.clear(); continue; }
@@ -423,10 +451,10 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
       if (target && still >= 5) { excluded.add(target.key); target = null; path = []; still = 0; }
       if (path.length && Math.hypot(pos.x - path[0].x, pos.z - path[0].z) < 0.3) path.shift();
       if (!target) {
-        if (!connected && placeLanding && !triedLanding && (triedStep || excluded.size) && breathable(eye)) {
+        if (!connected && placeLanding && !worked.landing && (worked.step || excluded.size) && breathable(eye)) {
           const cells = waterLanding(bot);
           if (cells.length) {
-            triedLanding = true;
+            worked.landing = true;
             bot.setControlState('forward', false);
             bot.setControlState('jump', true);
             for (const p of cells) {
@@ -441,8 +469,8 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
         const plan = shoreRoute(bot, pos, searchRadius, excluded, connected);
         target = plan?.target || null;
         path = plan?.path || [];
-        if (!target && !triedStep && breathable(eye) && bot.oxygenLevel >= 19) {
-          triedStep = true;
+        if (!target && !worked.step && breathable(eye) && bot.oxygenLevel >= 19) {
+          worked.step = true;
           bot.setControlState('forward', false);
           bot.setControlState('jump', true);
           const prepared = await openShoreStep(bot, pos, token, deadline, now, sleep);
@@ -455,6 +483,14 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
             continue;
           }
         }
+        // 低顶水柱可能能换气却无法施工，先游到已观察到的邻侧气穴再查岸。
+        if (!target && !connected && breathable(eye) && bot.oxygenLevel >= 19 && inspectedAirPockets.size < 5) {
+          target = adjacentAirPocket(bot, pos, inspectedAirPockets);
+          if (target) {
+            previous = null;
+            still = 0;
+          }
+        }
       }
       bot.setControlState('jump', true);
       bot.setControlState('forward', false);
@@ -465,7 +501,8 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
           continue;
         }
         const distance = Math.hypot(waypoint.x - pos.x, waypoint.z - pos.z);
-        const ahead = distance > 0 ? pos.offset((waypoint.x - pos.x) / distance, 0, (waypoint.z - pos.z) / distance) : pos;
+        const fraction = 1 / Math.max(1, distance);
+        const ahead = pos.offset((waypoint.x - pos.x) * fraction, 0, (waypoint.z - pos.z) * fraction);
         const feetAhead = bot.blockAt(ahead), headAhead = bot.blockAt(ahead.offset(0, 1, 0));
         const leaf = [feetAhead, headAhead].find(block => /_leaves$/.test(String(block?.name || '')));
         if (leaf) {

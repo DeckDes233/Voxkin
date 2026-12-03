@@ -335,6 +335,39 @@ test('水穴按水面找低台，浮起时跳过高岸并允许安全的慢速�
   assert.equal(waterRecoveryCanRelease(f.bot), true);
 });
 
+test('低顶水柱能换气但无干岸时，游到相邻气穴再开低台', async () => {
+  const dug = [];
+  const f = fixture((x, y, z) => {
+    if (x === 0 && z === 98 && y < 62) return y <= 58 ? water : air;
+    if ((z === 99 || z === 100) && y <= 58) return water;
+    if (x === 0 && z === 99 && y >= 60) return air;
+    const pos = new Vec3(x, y, z);
+    return dug.some(removed => removed.equals(pos)) ? air : { ...block('stone', 'block'), position: pos };
+  }, (bot, controls, looks) => {
+    if (!controls.forward) return;
+    const target = looks.at(-1);
+    if (target.z < 99) bot.entity.position = new Vec3(0.5, 58.4, 98.5);
+    if (dug.length === 2 && target.x > 1) {
+      bot.entity.position = new Vec3(1.5, 59, 98.5);
+      bot.entity.onGround = true;
+    }
+  });
+  Object.assign(f.bot, {
+    entity: { position: new Vec3(0.5, 58.779, 99.5), eyeHeight: 1.62, onGround: false },
+    oxygenLevel: 20,
+    canDigBlock: () => true,
+    pathfinder: { bestHarvestTool: () => null },
+    digTime: () => 250,
+    async dig(block) { dug.push(block.position); },
+  });
+  assert.equal(await reachShore(f.bot, f.options), true, JSON.stringify({
+    position: f.bot.entity.position, lookedAt: f.looks, dug,
+  }));
+  assert.equal(f.looks[0].z, 98.5);
+  assert.deepEqual(dug, [new Vec3(1, 60, 98), new Vec3(1, 59, 98)]);
+  assert.equal(waterRecoveryCanRelease(f.bot), true);
+});
+
 test('低顶气穴旁已有干岸时先清出自己起跳所需的净空', async () => {
   let cap = 'air', removed = false;
   const f = fixture((x,y,z) => {
