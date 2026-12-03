@@ -3092,6 +3092,12 @@ class GoalSupervisor:
             history = self.state.get("action_history") or []
             if history and history[-1].get("action_id"):
                 self.state.setdefault("late_material_relocation_after", {})[condition["item"]] = history[-1]["action_id"]
+        if self._method_stage == "S4" and (pending.get("expected_condition") or {}).get("site") == "s4_short_wood_relocation":
+            observed = _fresh_terminal_observation(pending, data) or {}
+            if self._finite_position(observed.get("position")):
+                self.state["s4_wood_rescan_site"] = {
+                    "position": dict(observed["position"]), "session_id": observed["session_id"], "action_id": pending["action_id"],
+                }
         if (pending.get("expected_condition") or {}).get("type") == "s4_threat_relocation":
             self.state.pop("s4_threat_position", None)
         if self._method_stage == "S4" and (pending.get("expected_condition") or {}).get("type") in {"s4_surface_relocation", "s4_ledge_bypass"}:
@@ -3413,6 +3419,12 @@ class GoalSupervisor:
         return step, key
 
     def _plan_surface_wood_search(self, step: StepSpec, state: dict, local_key: str) -> tuple[StepSpec, str]:
+        site = self.state.get("s4_wood_rescan_site") or {}
+        position, arrived = state.get("position"), site.get("position")
+        if (self._method_stage == "S4" and site.get("action_id") and site.get("session_id") == state.get("session_id")
+                and self._finite_position(position) and self._finite_position(arrived)
+                and math.dist([position[a] for a in "xyz"], [arrived[a] for a in "xyz"]) < 8):
+            local_key += f":after_move:{site['action_id']}"
         evidence = surface_wood_evidence(self.state.get("action_history", []), state)
         if (not self._method_failure_count(local_key) and not evidence.stalled_here
                 and evidence.searched_range < step.arguments.get("range", 64)):
@@ -3441,12 +3453,14 @@ class GoalSupervisor:
         relocation_key = f"{local_key}:relocate"
         connected_key = f"{relocation_key}:connected"
         survey = {}
+        survey_at_feet = False
         seen_site = False
         for entry in reversed(self.state.get("action_history", [])):
             key = str(entry.get("method_key") or "")
             if (key != connected_key and not key.startswith(connected_key + ":site:")) or not entry.get("receipt_confirmed"):
                 continue
-            measured = (entry.get("result_data") or {}).get("relocation") or {}
+            data = entry.get("result_data") or {}
+            measured = data.get("relocation") or {}
             start = measured.get("origin")
             if entry.get("status") not in {"blocked", "failed"} or not self._finite_position(start):
                 continue
@@ -3454,12 +3468,29 @@ class GoalSupervisor:
             if abs(position["y"] - start["y"]) < 3 and math.hypot(position["x"] - start["x"], position["z"] - start["z"]) < 8:
                 survey = measured
                 connected_key = key
+                if self._method_stage == "S4" and measured.get("attempted_positions") == []:
+                    observed = _fresh_terminal_observation(entry, data) or {}
+                    end = observed.get("position")
+                    survey_at_feet = (
+                        observed.get("alive") is True and observed.get("session_id") == state.get("session_id")
+                        and self._finite_position(end)
+                        and all(math.dist([p[a] for a in "xyz"], [position[a] for a in "xyz"]) <= 1 for p in (start, end))
+                    )
                 break
         if seen_site and not survey:
             # 角色已上到另一层或走出旧岸边，旧地面的半径与次数不能描述此处的通路。
             connected_key += ":site:" + ":".join(str(math.floor(position[axis])) for axis in "xyz")
-        pocket = self._finite_number(survey.get("dry_ground_extent")) and survey["dry_ground_extent"] < 16
-        if (self._method_failure_count(relocation_key) and ((self._finite_number(sky) and sky < 12) or confined or pocket)
+        extent = survey.get("dry_ground_extent")
+        on_surface = access.get("connected_land") is True or (self._finite_number(sky) and sky >= 12)
+        connected = bool(on_surface and (self._method_failure_count(relocation_key) or frontier))
+        # 连通干地的候选必须比期望位移多一格。已测不到 17 格时，先沿现有干地短走。
+        short_supported = (connected and survey_at_feet and access.get("dry_footing") is True
+                           and type(extent) in (float, int) and 13 <= extent < 17)
+        short_key = f"{connected_key}:short"
+        use_short = short_supported and not self._method_failure_count(short_key)
+        pocket = short_supported or self._finite_number(extent) and float(extent) < 16
+        if (not use_short and self._method_failure_count(relocation_key)
+                and ((self._finite_number(sky) and sky < 12) or confined or pocket)
                 and str(state.get("dimension")).removeprefix("minecraft:") == "overworld" and not _s3_relocation_emergency(state)):
             ascent, ascent_key = self._surface_ascent(state, local_key)
             if nearest and pocket and ascent.tool == "strip_mine" and "direction" not in ascent.arguments:
@@ -3474,9 +3505,7 @@ class GoalSupervisor:
         if not any(math.hypot(p["x"] - position["x"], p["z"] - position["z"]) < 8 for p in avoid):
             avoid.append({axis: position[axis] for axis in "xyz"})
         del avoid[:-128]
-        on_surface = access.get("connected_land") is True or (self._finite_number(sky) and sky >= 12)
-        connected = bool(on_surface and (self._method_failure_count(relocation_key) or frontier))
-        minimum = 16 if connected else 40
+        minimum = (12 if use_short else 16) if connected else 40
         arguments = {"min_distance": minimum, "avoid_positions": list(avoid)}
         if connected:
             arguments["connected_route"] = True
@@ -3484,10 +3513,12 @@ class GoalSupervisor:
                 arguments["toward"] = nearest
             if frontier:
                 arguments["surface_route"] = True
+        verification = {"type": "s3_wood_relocation", "min_distance": minimum}
+        if use_short:
+            verification["site"] = "s4_short_wood_relocation"
         relocation = StepSpec("离开已搜索的林木区域，寻找新的干燥落脚点", "explore_mining_site", arguments,
-                              {"type": "s3_wood_relocation", "min_distance": minimum},
-                              retries=1, timeout_s=180, effect_class="replan")
-        return relocation, connected_key if connected else relocation_key
+                              verification, retries=1, timeout_s=180, effect_class="replan")
+        return relocation, short_key if use_short else connected_key if connected else relocation_key
 
     def _recover_s4_known_stair_stop(self, entry: dict, current: dict) -> bool:
         if (self._method_stage != "S4" or entry.get("tool") != "strip_mine" or entry.get("receipt_confirmed") is not True
