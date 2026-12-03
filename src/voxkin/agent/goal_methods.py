@@ -1458,6 +1458,11 @@ def choose_s4_preflight_action(
     needs_iron_pickaxe = needs_diamond_mining and not any(
         inventory_count(inventory, item) > 0 for item in S4_DIAMOND_MINING_PICKAXES
     )
+    needs_stone_pickaxe = (
+        needs_diamond_mining and not needs_iron_pickaxe
+        and (goal_state.get("s4_last_diamond_search") or {}).get("opening_tool_limited") is True
+        and inventory_count(inventory, "stone_pickaxe") < 1
+    )
     if inventory_count(inventory, "crafting_table") < 1 and not _nearby_crafting_table(state):
         step = wood_step(4, "工作台")
         if step is not None:
@@ -1502,6 +1507,8 @@ def choose_s4_preflight_action(
                       for planks, log in S3_OVERWORLD_WOOD_SOURCES), default=0)
         makeable = inventory_count(inventory, "stick") + boards // 2 * 4
         stick_target = max(stick_target, min(8, makeable))
+    if needs_stone_pickaxe:
+        stick_target = max(stick_target, 2)
     goal_state.pop("s3_preflight_wait_reason", None)
     goal_state.pop("s3_preflight_terminal_reason", None)
     stick_step = _s3_ensure_sticks(inventory, stick_target, "S4 工具", state, goal_state)
@@ -1524,6 +1531,13 @@ def choose_s4_preflight_action(
                 return False, None
             return block("缺少可挖钻石的镐，且当前库存无法安全补齐铁镐")
         return False, safe_gathering_step(iron_step)
+    if needs_stone_pickaxe:
+        stone_step = _s4_ensure_stone_pickaxe(inventory, state, goal_state)
+        if stone_step is not None:
+            return False, safe_gathering_step(stone_step)
+        if propagate_wood_wait_or_block():
+            return False, None
+        return block("当前无法补齐开挖钻矿围岩所需的石镐")
 
     if needs_diamond_mining and health <= S4_MIN_HEALTH:
         if food_stock > 0 and food < 20:
@@ -1675,14 +1689,24 @@ def record_s4_diamond_outcome(
     if not _fresh_terminal_state(pending, status, state):
         return False
     before = int(pending.get("baseline_diamond_count", 0))
-    after = inventory_count(state.get("inventory") or {}, "diamond")
-    search = (pending.get("result_data") or {}).get("resource_search")
-    exhausted = (arguments.get("dry_ore_approach") is True and isinstance(search, dict)
+    inventory = state.get("inventory") or {}
+    after = inventory_count(inventory, "diamond")
+    result_data = pending.get("result_data") or {}
+    search = result_data.get("resource_search")
+    guarded_approach = arguments.get("dry_ore_approach") is True
+    exhausted = (guarded_approach and isinstance(search, dict)
                  and search.get("resource") == "diamond_ore" and search.get("local_routes_exhausted") is True
                  and type(search.get("inventory_count")) is int and search["inventory_count"] == after)
+    opening_tool_limited = (
+        guarded_approach and status in {"blocked", "failed"}
+        and result_data.get("phase") == "safe_stop"
+        and result_data.get("reason") == "diamond_pickaxe_needs_durability"
+    )
+    can_continue_after_supply = opening_tool_limited and inventory_count(inventory, "stone_pickaxe") < 1
     gained_and_can_continue = after > before and not exhausted
     goal_state["s4_diamond_no_progress"] = (
-        0 if gained_and_can_continue else int(goal_state.get("s4_diamond_no_progress", 0)) + 1
+        0 if gained_and_can_continue or can_continue_after_supply
+        else int(goal_state.get("s4_diamond_no_progress", 0)) + 1
     )
     goal_state["s4_last_diamond_search"] = {
         "action_id": pending.get("action_id"),
@@ -1690,6 +1714,7 @@ def record_s4_diamond_outcome(
         "observed": after,
         "position": state.get("position"),
         "local_routes_exhausted": exhausted,
+        "opening_tool_limited": opening_tool_limited,
     }
     return True
 
@@ -1848,6 +1873,36 @@ def _s4_mine_stone_material(
     )
 
 
+def _s4_ensure_stone_pickaxe(
+    inventory: dict[str, Any], state: dict[str, Any], goal_state: dict[str, Any]
+) -> StepSpec | None:
+    stone_materials = _s4_stone_material_count(inventory)
+    if stone_materials >= 3:
+        return _s3_action(
+            "用现有石料合成石镐",
+            "craft",
+            {"item": "stone_pickaxe", "count": 1},
+            {"type": "inventory", "items": {"stone_pickaxe": 1}},
+            60.0,
+        )
+    if inventory_count(inventory, "wooden_pickaxe") > 0:
+        return _s4_mine_stone_material(inventory, 3, state, "重做石镐")
+    plank_step = _s3_ensure_planks(inventory, 3, "木镐", state, goal_state)
+    if plank_step is not None:
+        return plank_step
+    if inventory_count(inventory, "stick") < 2:
+        return _s3_ensure_sticks(inventory, 2, "木镐", state, goal_state)
+    if any(inventory_count(inventory, item) >= 3 for item in (*S3_WOOD_PLANKS, "bamboo_planks")):
+        return _s3_action(
+            "先合成采石用木镐，再恢复石镐",
+            "craft",
+            {"item": "wooden_pickaxe", "count": 1},
+            {"type": "inventory", "items": {"wooden_pickaxe": 1}},
+            60.0,
+        )
+    return None
+
+
 def _s4_ensure_mining_pickaxe(
     inventory: dict[str, Any], state: dict[str, Any], goal_state: dict[str, Any]
 ) -> StepSpec | None:
@@ -1873,30 +1928,7 @@ def _s4_ensure_mining_pickaxe(
     furnace = has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace"))
     needs_stone_mining_tool = raw_iron < raw_target or (not furnace and stone_materials < 8)
     if stone_pickaxe < 1 and needs_stone_mining_tool:
-        if stone_materials >= 3:
-            return _s3_action(
-                "用现有石料重做可挖铁矿的石镐",
-                "craft",
-                {"item": "stone_pickaxe", "count": 1},
-                {"type": "inventory", "items": {"stone_pickaxe": 1}},
-                60.0,
-            )
-        if inventory_count(inventory, "wooden_pickaxe") > 0:
-            return _s4_mine_stone_material(inventory, 3, state, "重做石镐")
-        plank_step = _s3_ensure_planks(inventory, 3, "木镐", state, goal_state)
-        if plank_step is not None:
-            return plank_step
-        if inventory_count(inventory, "stick") < 2:
-            return _s3_ensure_sticks(inventory, 2, "木镐", state, goal_state)
-        if any(inventory_count(inventory, item) >= 3 for item in (*S3_WOOD_PLANKS, "bamboo_planks")):
-            return _s3_action(
-                "先合成采石用木镐，再恢复石镐",
-                "craft",
-                {"item": "wooden_pickaxe", "count": 1},
-                {"type": "inventory", "items": {"wooden_pickaxe": 1}},
-                60.0,
-            )
-        return None
+        return _s4_ensure_stone_pickaxe(inventory, state, goal_state)
 
     can_mine_stone = any(
         inventory_count(inventory, item) > 0
@@ -1997,7 +2029,10 @@ def s4_method_key(step: StepSpec, state: dict[str, Any], goal_state: dict[str, A
         if block == "diamond_ore":
             context = _s3_wood_search_context(state) or "unknown"
             baseline = inventory_count(inventory, "diamond")
-            return f"s4:diamond_search:{context}:{baseline}"
+            key = f"s4:diamond_search:{context}:{baseline}"
+            if step.arguments.get("dry_ore_approach") is True and inventory_count(inventory, "stone_pickaxe") > 0:
+                key += ":stone_pickaxe"
+            return key
         if block in {*S3_OVERWORLD_WOOD_LOGS, "wood_log"}:
             context = _s3_wood_search_context(state) or "unknown"
             return f"s4:wood_search:{context}:{block}"
