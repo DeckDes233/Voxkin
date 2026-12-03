@@ -7,10 +7,60 @@ import WorldSync from 'prismarine-world/src/worldsync.js';
 import {Vec3} from 'vec3';
 import {behindBlazeScreen, insideBlazeShieldAngle, shelteredBlazeApproach, turnBlazeCorner} from '../blaze_doorway.js';
 import {blazeBehindCover} from '../combat_encounter.js';
+import {netherRouteExclusion} from '../dry_footing.js';
 import {retreatFromBlaze, skills} from '../skills/combat.js';
 
 const registry = minecraftData('1.21.1');
 const Block = blockFactory('1.21.1');
+
+test('贴身烈焰堵住 _13 墙角时不穿地火，邻格恢复后走干地到掩体', async () => {
+  // _13 保存的 x258–267、z262–268 地形。烈焰人只用已观察距离重建于西侧。
+  const layers = [
+    ['#....##...', '#.........', '#.........', '#..f......', '#....##...', '########..', 'nnn#####..'],
+    ['#....##...', '#.........', '#.........', '#.........', '.....##...', '#+#+####..', 'nnn#####..'],
+    ['#....##...', '#.........', '#.........', '..........', '.....##...', '#+#+####..', 'nnn#####..'],
+  ];
+  const names = {'#': 'nether_bricks', '.': 'air', f: 'fire', n: 'netherrack', '+': 'nether_brick_fence'};
+  const blocks = new Map();
+  layers.forEach((rows, layer) => rows.forEach((row, z) => {
+    [...row].forEach((cell, x) => blocks.set(new Vec3(258 + x, 56 + layer, 262 + z).toString(), names[cell]));
+  }));
+  const {bot, ctx, controls} = courtyard(0.2, () => {}, blocks);
+  const log = [];
+  ctx.log = (...args) => log.push(args);
+  const start = new Vec3(262.47797213696344, 56, 266.64728850755046);
+  bot.entity.position = start.clone();
+  bot.health = 14;
+  const target = {id: 241, position: start.offset(-1.2996317590255713, 0, 0), name: 'blaze', isValid: true};
+  bot.entities = {241: target};
+  bot.inventory.slots[45] = {name: 'shield'};
+  bot.inventory.items = () => [];
+  bot.activateItem = () => { bot.usingHeldItem = true; };
+  bot.deactivateItem = () => { bot.usingHeldItem = false; };
+  const tick = ctx.sleep;
+  ctx.sleep = async ms => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 50) await tick(50);
+  };
+  for (const stand of [new Vec3(261, 56, 266), new Vec3(262, 56, 265)]) {
+    assert.equal(netherRouteExclusion(bot, {position: stand}), 1000);
+  }
+  assert.equal(await retreatFromBlaze(ctx, target), false);
+  assert.ok(bot.entity.position.equals(start));
+  assert.equal(bot.usingHeldItem, true);
+  assert.ok(!Object.values(controls).some(Boolean));
+
+  // 下一次观察时真读到火已熄灭，并以实机曾出现的 3.37 格间距重新检查。
+  blocks.set(new Vec3(261, 56, 265).toString(), 'air');
+  target.position = start.offset(-Math.sqrt(3.37 ** 2 - 0.15 ** 2), 0, 0.15);
+  assert.equal(await retreatFromBlaze(ctx, target), false);
+  assert.ok(bot.entity.position.distanceTo(target.position) > 5);
+  assert.equal(blazeBehindCover(bot, target), false);
+  assert.equal(await retreatFromBlaze(ctx, target), true, JSON.stringify({position: bot.entity.position, log}));
+  assert.ok(!bot.entity.position.floored().equals(start.floored()));
+  assert.equal(bot.entity.onGround, true);
+  assert.ok(blazeBehindCover(bot, target));
+  assert.ok(!Object.values(controls).some(Boolean));
+});
 
 for (const outcome of ['cooldown','continuous','refused']) test(`要塞五只射手夹击时用可见支撑面筑墙与撤回，${outcome}`, async t => {
   t.mock.timers.enable({apis:['Date'],now:100000});

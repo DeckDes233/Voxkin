@@ -37,6 +37,75 @@ test('持续可见的苦力怕在三次反射结束后仍持有执行权，下�
   assert.equal(validateActionState({session_id: 'world', state_revision: 604}, current), null);
 });
 
+test('采棒的真实贴身伤害在三次反射间仍由本地避险接管', async () => {
+  const watch = new CloseThreatWatch();
+  const body = {position: new Vec3(262.478, 56, 266.647), onGround: true};
+  const source = {id: 241, name: 'blaze', position: body.position.offset(-1.300, 0, 0)};
+  const bot = {game: {dimension: 'the_nether'}, health: 20, entity: body, entities: {241: source},
+    blockAt: p => ({name: p.y === 55 ? 'nether_bricks' : 'air', boundingBox: p.y === 55 ? 'block' : 'empty'})};
+  let covered = false;
+  const poll = (now, onThreat = () => {}) =>
+    watch.poll(now, () => watch.blazeRetreatTarget(bot, 'nether-session', () => covered), onThreat, () => {});
+
+  // _13 的主动采棒可以运行，开始近身受伤才保留避险所有权。
+  watch.rememberBlazeHit(bot, 'nether-session', source, 'raid_fortress');
+  watch.rememberBlazeHit(bot, 'nether-session', {...source}, 'collect_blaze_rods');
+  assert.equal(watch.blocked, false);
+  watch.rememberBlazeHit(bot, 'nether-session', source, 'collect_blaze_rods');
+  assert.equal(watch.blocked, true);
+
+  const attempts = [];
+  const executor = new ExecutionController();
+  const reflex = new LocalReflexScheduler({executor, run: async event => {
+    attempts.push(event);
+    return {status: 'partial', detail: '原火线还在，未到达掩体'};
+  }});
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const stillHeld = revision => {
+    assert.equal(executor.safetyActive, false);
+    const current = {sessionId: 'nether-session', revision, ready: !watch.blocked, safetyBlocked: watch.blocked};
+    assert.equal(validateActionState({session_id: 'nether-session', state_revision: revision}, current).data.admission.reason,
+      'safety_active');
+  };
+  // 第一次交还时仍在一格内，随后暂被拉到 3.37 格，再贴身两次。
+  reflex.dispatch('damage', {source_id: 241});
+  await settle();
+  stillHeld(77);
+  body.position = new Vec3(262.7, 56, 266.647);
+  source.position = body.position.offset(-3.37, 0, 0);
+  poll(1600, target => reflex.dispatch('hostile_nearby', {entity_id: target.id}));
+  await settle();
+  assert.deepEqual(attempts, ['damage', 'hostile_nearby']);
+  stillHeld(81);
+  source.position = body.position.offset(-1, 5, 0);
+  poll(1700);
+  stillHeld(82);
+  source.position = body.position.offset(-6, 0, 0);
+  poll(1900);
+  stillHeld(83);
+  for (const [now, health, gap, revision] of [[12900, 14, 0.653, 105], [15920, 2, 1.245, 115]]) {
+    bot.health = health;
+    source.position = body.position.offset(-gap, 0, 0);
+    reflex.dispatch('damage', {source_id: 241});
+    await settle();
+    poll(now);
+    stillHeld(revision);
+  }
+  covered = true;
+  body.onGround = false;
+  poll(16100);
+  assert.equal(watch.blocked, true);
+  body.onGround = true;
+  poll(16300);
+  assert.equal(watch.blocked, false);
+
+  covered = false;
+  watch.rememberBlazeHit(bot, 'nether-session', source, 'collect_blaze_rods');
+  bot.entities[241] = {...source};
+  poll(16500);
+  assert.equal(watch.blocked, false);
+});
+
 test('普通蜘蛛只在确认蛛眼位于亮处且没有交战时放行', () => {
   const spider = {name: 'spider', position: new Vec3(5.5, 70.5, -2.5)};
   let light = {skyLight: 15, light: 0};

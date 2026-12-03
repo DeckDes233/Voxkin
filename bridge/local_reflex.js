@@ -1,5 +1,5 @@
 import {besideDrop, dryFootCell, dryMiningFooting, miningRouteExclusion, reachableDryGround, walkDryCell} from './dry_footing.js';
-import {HOSTILE_MOBS, creeperIsFusing, retreatSafetyScore} from './combat_encounter.js';
+import {HOSTILE_MOBS, confirmedBlazeDeath, creeperIsFusing, retreatSafetyScore} from './combat_encounter.js';
 
 const archers = new Set(['skeleton', 'stray', 'bogged']);
 export const SPIDER_PURSUIT_RANGE = 16;
@@ -7,11 +7,45 @@ const SPIDER_LEAP_RANGE = 4;
 const SPIDER_DETOUR_GAP = 5;
 const SPIDER_DETOUR_LOSS = 1.25;
 const SPIDER_DETOUR_STEPS = 2;
+const BLAZE_RETREAT_RELEASE_RANGE = 8;
 
 export class CloseThreatWatch {
   blocked = false;
   nextCheckAt = 0;
   target = null;
+  #blazeHit = null;
+
+  rememberBlazeHit(bot, sessionId, source, tool) {
+    const body = bot.entity;
+    const dimension = bot.game?.dimension;
+    if (tool !== 'collect_blaze_rods' || !sessionId || !['the_nether', 'minecraft:the_nether'].includes(dimension) ||
+        !body?.position || !(bot.health > 0) || source?.name !== 'blaze' || source.isValid === false ||
+        confirmedBlazeDeath(source) || !Number.isInteger(source.id) || bot.entities?.[source.id] !== source ||
+        !source.position || body.position.distanceTo(source.position) >= 2) return;
+    this.#blazeHit = {body, dimension, sessionId, source};
+    // 受击即保留交还等待，反射结束后仍由下一次物理观察决定何时放行。
+    this.blocked = true;
+    this.target = source;
+  }
+
+  blazeRetreatTarget(bot, sessionId, covered) {
+    const hit = this.#blazeHit;
+    if (!hit) return null;
+    const {body, dimension, source} = hit;
+    if (hit.sessionId !== sessionId || bot.entity !== body || bot.game?.dimension !== dimension ||
+        !(bot.health > 0) || source.isValid === false || confirmedBlazeDeath(source) ||
+        bot.entities?.[source.id] !== source || !source.position) {
+      this.#blazeHit = null;
+      return null;
+    }
+    const lateralGap = Math.hypot(body.position.x - source.position.x, body.position.z - source.position.z);
+    if (body.onGround === true && dryMiningFooting(bot, body.position) &&
+        (lateralGap > BLAZE_RETREAT_RELEASE_RANGE || covered())) {
+      this.#blazeHit = null;
+      return null;
+    }
+    return source;
+  }
 
   poll(now, detect, onThreat, onClear) {
     if (now < this.nextCheckAt) return;
