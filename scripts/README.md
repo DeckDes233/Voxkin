@@ -25,6 +25,14 @@
 
 满足运行前条件后，默认连接本机 `25565`；可通过 `--host`、`--port` 指定目标。`--resume-current` 只用于同一世界已有任务的恢复，不能用来绕过 blocked 或未完成清理。
 
+在已连接真实 Bridge 的玩家模式 Studio 中点击「连续生存」。当前阶段实际验收后，Core 会自行启动下一阶段。自动化检查可向同一入口提交一次请求，端口换成正在使用的本机 Studio 地址。
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/api/run/survival/start' -ContentType 'application/json' -Body '{}'
+```
+
+HTTP 202 表示开始请求已接收。后续在 Studio 或任务账本里查看阶段验收、新任务与动作回执。 [实机跨阶段凭据](../docs/evidence/HEADLESS_VALIDATION_20261203.md#713800d-的-studio-连续生存入口)
+
 ## 评测入口
 
 ```powershell
