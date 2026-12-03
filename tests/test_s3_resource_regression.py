@@ -42,6 +42,7 @@ def test_s3_recovers_known_iron_from_its_safe_furnace_before_mining_more():
     step = choose_s3_resource_action(state, {})
     assert step.tool == "smelt_batch" and step.arguments["recover_owned"] is True
     assert step.verify["items"] == {"iron_ingot": 1}
+    assert choose_s3_preflight_action(state, {}) == (False, step)
     method = step.verify["furnace_recovery_method"]
     assert choose_s3_resource_action(state, {"counters": {"attempts": {method: 1}}}).tool == "mine_collect"
     assert choose_s3_resource_action({**state, "nearby_owned_furnace": False}, {}).tool == "mine_collect"

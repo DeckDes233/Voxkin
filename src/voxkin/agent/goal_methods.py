@@ -728,6 +728,11 @@ def choose_s3_preflight_action(
     if not isinstance(shelter.get("inside"), bool):
         return wait("等待 Bridge 明确观察角色位于庇护所内还是室外")
 
+    if health > 10 and food >= S3_SAFE_FOOD:
+        recovery = _s3_recover_furnace_work(state, goal_state)
+        if recovery is not None:
+            goal_state.pop("s3_preflight_wait_reason", None)
+            return False, recovery
     if inside:
         if food < S3_SAFE_FOOD and food_stock > 0:
             return eat()
@@ -1081,29 +1086,43 @@ def _s3_new_mining_area_after_reconnect(state: dict, ledger: dict) -> bool:
     return math.hypot(a["x"] - b["x"], a["z"] - b["z"]) > 128
 
 
+def _s3_recover_furnace_work(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
+    if (state.get("nearby_owned_furnace") is not True or _danger_now(state)
+            or goal_state.get("s3_low_oxygen_relocation_required")):
+        return None
+    retained = state.get("nearby_owned_furnace_work")
+    station = retained.get("position") if isinstance(retained, dict) else None
+    if (not isinstance(station, dict) or not all(type(station.get(axis)) is int for axis in "xyz")
+            or retained.get("item") != "raw_iron" or type(retained.get("count")) is not int or retained["count"] <= 0):
+        return None
+    inventory = state.get("inventory") or {}
+    ingots = inventory_count(inventory, "iron_ingot")
+    if ingots >= _s3_iron_ingot_requirement(inventory):
+        return None
+    location = ",".join(str(station[a]) for a in "xyz")
+    recovery_key = f"s3:recover_furnace:{state.get('session_id', '')}:{location}:{retained['count']}:{ingots}"
+    if ((goal_state.get("counters") or {}).get("attempts") or {}).get(recovery_key):
+        return None
+    return _s3_action(
+        "收取安全自用炉内的铁锭，再补缺少的材料", "smelt_batch",
+        {"item": "raw_iron", "count": 1, "output": "iron_ingot", "recover_owned": True},
+        {"type": "inventory", "items": {"iron_ingot": ingots + 1}, "furnace_recovery_method": recovery_key},
+        120.0,
+    )
+
+
 def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
     """按缺失铁制品净成本选择采矿、熔炼与逐件合成动作。"""
     if goal_state.get("s3_low_oxygen_relocation_required"):
         return _s3_relocate(state, goal_state)
+    recovery = _s3_recover_furnace_work(state, goal_state)
+    if recovery is not None:
+        return recovery
     inventory = state.get("inventory") or {}
     ingots = inventory_count(inventory, "iron_ingot")
     raw_iron = inventory_count(inventory, "raw_iron")
     iron_needed = _s3_iron_ingot_requirement(inventory)
     if ingots < iron_needed:
-        retained = state.get("nearby_owned_furnace_work")
-        station = retained.get("position") if isinstance(retained, dict) else None
-        if (state.get("nearby_owned_furnace") is True and not _danger_now(state)
-                and isinstance(station, dict) and all(type(station.get(axis)) is int for axis in "xyz")
-                and retained.get("item") == "raw_iron" and type(retained.get("count")) is int and retained["count"] > 0):
-            location = ",".join(str(station[a]) for a in "xyz")
-            recovery_key = f"s3:recover_furnace:{state.get('session_id', '')}:{location}:{retained['count']}:{ingots}"
-            if not (goal_state.get("counters", {}).get("attempts") or {}).get(recovery_key):
-                return _s3_action(
-                    "收取安全自用炉内的铁锭，再补缺少的材料", "smelt_batch",
-                    {"item": "raw_iron", "count": 1, "output": "iron_ingot", "recover_owned": True},
-                    {"type": "inventory", "items": {"iron_ingot": ingots + 1}, "furnace_recovery_method": recovery_key},
-                    120.0,
-                )
         raw_target = iron_needed - ingots
         if raw_iron < raw_target:
             position = state.get("position") or {}
