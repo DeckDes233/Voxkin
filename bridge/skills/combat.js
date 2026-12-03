@@ -2552,7 +2552,7 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
           const facingSafe = feet => others.every(e => coveredByShield(feet, e) || blazeBehindCover(bot, e, feet));
           const visible = !blazeBehindCover(bot, blaze);
           const currentPlan = meleeRoute.entity === blaze && (!visible || meleeRoute.enemy.distanceTo(blaze.position) < 3) &&
-            meleeRoute.cell.equals(cell);
+            meleeRoute.cell?.equals(cell);
           if (!currentPlan) {
             const route = visible ? await findNetherGroundRoute(ctx, blaze.position, point => {
               const feet = point.offset(0.5, 0, 0.5);
@@ -2579,7 +2579,8 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
               ? findIncomingProjectile(ctx)?.position || (visible ? blaze.position : meleeRoute.enemy).offset(0,1.1,0) : null;
             if (sheltered && await walkDryCell(ctx, next, 'the_nether', false, aim) === 'reached') {
               meleeRoute.steps.pop();
-              meleeRoute.cell = next;
+              // 保留找不到路线的缓存。走完真实路线后，若下一轮仍够不到，重新从当前脚位搜索。
+              meleeRoute.cell = meleeRoute.steps.length ? next : null;
               routeSteps++;
               recordStep();
               moveAttempts = 0;
