@@ -72,6 +72,10 @@ class TaskStore:
                 payload text not null default '{}',
                 created_at real not null
             );
+            create index if not exists tasks_dashboard_stage on tasks(stage, updated_at, id);
+            create index if not exists events_dashboard_task on events(task_id, id);
+            create index if not exists events_dashboard_cognitive on events(task_id, id)
+                where kind glob 'cognitive_*';
             create index if not exists events_goal_task_id on events (task_id)
                 where kind = 'goal_event';
             create index if not exists events_action_outcome on events (task_id, json_extract(payload, '$.action_id'))
@@ -584,6 +588,76 @@ class TaskStore:
             (task_id, kind),
         )
         return any(json.loads(row["payload"]).get("event") == event for row in rows)
+
+    def dashboard_stage_task(self, stage: str, current: int | None) -> dict | None:
+        row = self._connection.execute(
+            "select id, stage, status, created_at, updated_at from tasks "
+            "where id=? and stage=?", (current, stage),
+        ).fetchone()
+        if row is None:
+            row = self._connection.execute(
+                "select id, stage, status, created_at, updated_at from tasks "
+                "where stage=? and status not in ('queued','queue_cancelled') "
+                "order by updated_at desc, id desc limit 1", (stage,),
+            ).fetchone()
+        if row is None:
+            return None
+        view = dict(row)
+        # 只取看板需要的字段，避免发送整个动作历史。
+        goal = self._connection.execute(
+            "select json_extract(payload,'$.status') status, "
+            "json_extract(payload,'$.detail') detail, json_extract(payload,'$.block_reason') reason, "
+            "json_extract(payload,'$.autonomy.phase') phase, "
+            "json_extract(payload,'$.night_required') night_required, "
+            "json_extract(payload,'$.sleep_confirmed') sleep_confirmed, "
+            "json_extract(payload,'$.guarded_night_confirmed') guarded_night_confirmed, "
+            "case when json_extract(payload,'$.status')='done' "
+            "then json_extract(payload,'$.last_observation') end last_observation "
+            "from goal_states where task_id=?", (view["id"],),
+        ).fetchone()
+        view["last_observation"] = None
+        if goal:
+            view.update({key: goal[key] for key in ("status", "detail", "reason", "phase") if goal[key] is not None})
+            if goal["last_observation"]:
+                view["last_observation"] = json.loads(goal["last_observation"])
+            for key in ("night_required", "sleep_confirmed", "guarded_night_confirmed"):
+                if goal[key] is not None:
+                    view[key] = bool(goal[key])
+        return view
+
+    def dashboard_events(self, task_id: int, *, limit: int, cognitive: bool = False,
+                         request_id: str | None = None) -> list[dict]:
+        extra = "and kind glob 'cognitive_*' " if cognitive else ""
+        values: tuple = (task_id,)
+        if request_id is not None:
+            extra += "and json_extract(payload, '$.request_id')=? "
+            values += (request_id,)
+        rows = self._connection.execute(
+            "select id, task_id, kind, payload, created_at from events where task_id=? "
+            + extra + "order by id desc limit ?", (*values, limit),
+        ).fetchall()
+        return [{**dict(row), "payload": json.loads(row["payload"])} for row in reversed(rows)]
+
+    def dashboard_calls(self, task_id: int, limit: int = 8) -> list[dict]:
+        rows = self._connection.execute(
+            "select * from cognitive_calls where task_id=? order by started desc, request_id desc limit ?",
+            (task_id, limit),
+        ).fetchall()
+        # 兼容旧账本以及提供者没有回传的字段。
+        keys = ("request_id", "layer", "fault", "event_key", "started", "outcome", "tokens", "cost_usd",
+                "input_tokens", "output_tokens", "provider", "requested_model", "model", "http_status",
+                "ttft_ms", "elapsed_ms", "candidate_id")
+        return [{key: row.get(key) for key in keys} for row in map(dict, rows)]
+
+    def dashboard_resource_outcomes(self, task_id: int, request_id: str, limit: int = 8) -> list[dict]:
+        rows = self._connection.execute(
+            "select action_id, outcome, evidence from recovery_experiences where task_id=? "
+            "and outcome in ('success','failure') "
+            "and json_extract(evidence, '$.scope')='original_resource' "
+            "and json_extract(evidence, '$.request_id')=? order by recorded desc limit ?",
+            (task_id, request_id, limit),
+        ).fetchall()
+        return [{**dict(row), "evidence": json.loads(row["evidence"])} for row in rows]
 
     def close(self) -> None:
         self._connection.close()

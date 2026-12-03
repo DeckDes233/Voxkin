@@ -192,7 +192,7 @@ class GPTSoVITSClient:
             await response.read()
 
     def _payload(self, text: str, speed: float = 1.0) -> dict[str, Any]:
-        return {
+        payload = {
             "text": text,
             "text_lang": self.config.text_lang,
             "ref_audio_path": str(Path(self.config.reference_audio).resolve()),
@@ -204,6 +204,9 @@ class GPTSoVITSClient:
             "media_type": "wav",
             "streaming_mode": True,
         }
+        if self.config.parallel_infer is not None:
+            payload["parallel_infer"] = self.config.parallel_infer
+        return payload
 
     def synthesize(self, text: str) -> AsyncIterator[np.ndarray]:
         return self.synthesize_with_prosody(text, speed=1.0)

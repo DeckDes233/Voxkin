@@ -22,6 +22,7 @@ from voxkin.agent.runlog import RunLogger
 from voxkin.agent.runner import StepSpec, TaskRunner, Verifier
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import safety_holds_executor
+from voxkin.studio_dashboard import task_dashboard
 
 Dispatch = Callable[..., Awaitable[Any]]
 Announce = Callable[[str], Awaitable[None]]
@@ -102,7 +103,7 @@ class RunManager:
         """返回最近持久化的庇护所锚点，只用于 Bridge 重新观察结构。"""
         return self._store.latest_shelter_hint()
 
-    def status(self, *, studio: bool = False) -> dict[str, Any]:
+    def status(self, *, studio: bool = False, dashboard: bool = False) -> dict[str, Any]:
         if self._task_id is None and self._runner is None:
             latest_task = self._store.latest_task(dispatched_only=True)
             if latest_task is not None:
@@ -168,6 +169,8 @@ class RunManager:
             if goal_state.get("status") in {"paused_by_user", "cancelled"}:
                 common["autonomy"].update(phase="SUSPENDED", reason=goal_state.get("block_reason") or "user_stop")
         if studio:
+            if dashboard:
+                common["dashboard"] = task_dashboard(self._store, task_id, goal_state)
             # Studio 只展示当前目标和动作，回执、观察和历史留给完整接口。
             goal = _display_fields(goal_state, "goal_id", "title", "status", "block_reason", "detail")
             if goal is not None:
@@ -387,7 +390,9 @@ class RunManager:
             goal_state["block_reason"] = ""
             goal_state.setdefault("recovery", {})["needs_reconcile"] = True
             goal_state["recovery"]["reason"] = "explicit_resume"
-            self._store.save_goal_state(task.id, goal_state)
+            # 旧任务的 dead 状态供监督器重建死亡观察，由首次存活派发更新该行。
+            task_status = None if task.status == "dead" else "active"
+            self._store.save_goal_state(task.id, goal_state, task_status=task_status)
             self._stage = task.stage
             return await self._launch_goal(goal, task.id, resume=True)
         if steps is None:

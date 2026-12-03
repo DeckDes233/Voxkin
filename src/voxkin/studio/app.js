@@ -1,4 +1,5 @@
 import {createPersonaView} from './persona.js';
+import {createDashboard} from './dashboard.js';
 
 const state = {
   socket: null,
@@ -8,6 +9,7 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+const dashboard = createDashboard();
 const persona = createPersonaView($('personaStage'), (message) => {
   if (state.socket?.readyState === WebSocket.OPEN) state.socket.send(JSON.stringify(message));
 });
@@ -26,7 +28,7 @@ function renderPills(status) {
     ["STT", status.stt.loaded ? status.stt.model : `${status.stt.model} 待加载`, status.stt.loaded ? "ok" : "warn"],
     ["语音缓存", cacheLabel, cache.count ? "ok" : "warn"],
     ["音频", status.audio.output, "ok"],
-    ["状态", status.speaking ? "正在说话" : "空闲", status.speaking ? "warn" : "ok"],
+    ["对话状态", status.speaking ? "进行中" : "空闲", status.speaking ? "warn" : "ok"],
   ];
   const box = $("pills");
   box.replaceChildren();
@@ -36,11 +38,11 @@ function renderPills(status) {
     item.textContent = `${label}：${text}`;
     box.appendChild(item);
   });
-  $("uptime").textContent = `${status.persona} · 运行 ${status.uptime_s}s · ${status.audio.output}`;
+  $("uptime").textContent = "本地控制终端";
 }
 
 async function loadStatus() {
-  const response = await fetch("/api/status?view=studio");
+  const response = await fetch("/api/status?view=studio", {signal: AbortSignal.timeout(5000)});
   const status = await response.json();
   state.status = status;
   renderPills(status);
@@ -79,10 +81,16 @@ function pushEvent(kind, text, cls) {
   row.append(time, label, message);
   box.appendChild(row);
   box.scrollTop = box.scrollHeight;
-  while (box.childElementCount > 400) box.removeChild(box.firstChild);
+  trimChatEvents();
 }
 
 const streamRows = new Map();
+
+function trimChatEvents() {
+  const box = $("events");
+  while (box.childElementCount > 400) box.removeChild(box.firstChild);
+  for (const [id, row] of streamRows) if (!row.isConnected) streamRows.delete(id);
+}
 
 function streamDelta(requestId, text) {
   if (!text) return;
@@ -102,7 +110,8 @@ function streamDelta(requestId, text) {
     box.appendChild(row);
     streamRows.set(requestId, row);
   }
-  row.lastElementChild.textContent += text.replace(/\n/g, " ");
+  row.lastElementChild.textContent = (row.lastElementChild.textContent + text.replace(/\n/g, " ")).slice(-12000);
+  trimChatEvents();
   box.scrollTop = box.scrollHeight;
 }
 
@@ -135,7 +144,7 @@ function renderTurns() {
 }
 
 async function loadMetrics() {
-  const response = await fetch("/api/metrics?limit=20");
+  const response = await fetch("/api/metrics?limit=20", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   state.turns = data.recent;
   renderTurns();
@@ -146,14 +155,28 @@ function connect() {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   const socket = new WebSocket(`${scheme}://${location.host}/ws`);
   state.socket = socket;
+  socket.onopen = () => {
+    dashboard.socketChanged(true);
+    loadRunStatus();
+    refreshMetrics();
+  };
   socket.onmessage = (message) => {
     const received = performance.now();
-    const payload = JSON.parse(message.data);
+    let payload;
+    try {
+      payload = JSON.parse(message.data);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== "object") return;
     persona.event(payload, received);
+    dashboard.event(payload);
     handleEvent(payload);
   };
   socket.onclose = () => {
     persona.disconnect();
+    streamRows.clear();
+    dashboard.socketChanged(false);
     pushEvent("断线", "WebSocket 连接关闭，3 秒后重试", "error");
     setTimeout(connect, 3000);
   };
@@ -200,7 +223,7 @@ function handleEvent(payload) {
         `${stt}首字 ${fmt(s.llm_ttft_ms)}ms · 首次可听 ${fmt(s.first_audible_ms)}ms`,
         "sentence"
       );
-      loadMetrics();
+      refreshMetrics();
       break;
     }
     case "turn_interrupted":
@@ -216,7 +239,14 @@ function handleEvent(payload) {
       pushEvent("行动", `${payload.tool} ${JSON.stringify(payload.arguments || {})}`);
       break;
     case "action_finished":
-      pushEvent("行动完成", payload.tool);
+      pushEvent("行动回执", [payload.tool, payload.detail].filter(Boolean).join(" · "));
+      break;
+    case "action_failed":
+    case "action_skipped":
+      pushEvent("行动未完成", [payload.tool, payload.error || payload.reason].filter(Boolean).join(" · "), "error");
+      break;
+    case "action_cancelled":
+      pushEvent("行动已取消", payload.tool);
       break;
     case "player_death":
       pushEvent("死亡恢复", `角色死亡，已暂停当前步骤${payload.interrupted_actions?.length ? `，中断动作 ${payload.interrupted_actions.join("、")}` : ""}`, "error");
@@ -231,15 +261,18 @@ function handleEvent(payload) {
       break;
     case "mic_transcript":
       pushEvent("你说", `${payload.text}（${payload.stt_ms} ms）`, "sentence");
-      $("micLog").textContent += `\n你说：${payload.text}`;
+      $("micLog").textContent = ($("micLog").textContent + `\n你说：${payload.text}`).slice(-8000);
       break;
     case "mic_reply": {
       const spoken = payload.summary.meta.spoken;
-      $("micLog").textContent += `\n沃心：${spoken}`;
+      $("micLog").textContent = ($("micLog").textContent + `\n沃心：${spoken}`).slice(-8000);
       pushEvent("回复", `首次可听 ${payload.summary.first_audible_ms} ms`, "sentence");
       break;
     }
     case "bridge_state":
+    case "bridge_navigation":
+    case "bridge_action_result":
+    case "action_progress":
       break;
     case "mic_error":
       pushEvent("麦克风", payload.error, "error");
@@ -303,11 +336,11 @@ async function saveConfig() {
   $("configNote").textContent = data.saved
     ? `已保存 ${data.changed.length} 项，重启服务后生效`
     : "保存失败";
-  loadStatus();
+  refreshStatus();
 }
 
 async function loadMic() {
-  const response = await fetch("/api/mic");
+  const response = await fetch("/api/mic", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   const labels = { stopped: "未启动", starting: "启动中", running: "正在聆听", ready: "正在聆听" };
   const state = labels[data.state] || data.state;
@@ -521,31 +554,73 @@ function updateRunControls(data) {
   const hasGoal = Boolean(goal && (goal.title || goal.goal_id) || data.current_goal);
   const hasTask = (data.task_id !== null && data.task_id !== undefined) || hasGoal || Boolean(data.stage || data.result);
   const completed = status === "done" || data.result?.status === "done";
-  $("runStart").disabled = Boolean(data.running);
-  $("runResume").disabled = Boolean(data.running) || !hasTask || completed;
-  $("runStop").disabled = !data.running;
+  const playerActive = Boolean(data.player_control?.survival_requested);
+  const busy = Boolean(data.running) || playerActive;
+  $("runStart").disabled = runCommandPending || busy;
+  $("runSurvival").disabled = runCommandPending || busy || data.player_control?.enabled !== true;
+  $("runResume").disabled = runCommandPending || busy || !hasTask || completed;
+  $("runStop").disabled = runCommandPending || !busy;
 }
 
-async function loadRunStatus() {
-  const response = await fetch("/api/run/status?view=studio");
-  const data = await response.json();
-  $("runStatus").textContent = formatGoalStatus(data);
-  updateRunControls(data);
+let runStatusPending = null;
+let lastRunStatus = {};
+let runCommandPending = false;
+
+function loadRunStatus() {
+  if (runStatusPending) return runStatusPending;
+  runStatusPending = fetch("/api/run/status?view=dashboard", { cache: "no-store", signal: AbortSignal.timeout(5000) })
+    .then(async (response) => {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const data = await response.json();
+      lastRunStatus = data;
+      $("runStatus").textContent = formatGoalStatus(data);
+      updateRunControls(data);
+      dashboard.setRun(data);
+    }).catch(() => {
+      $("runStatus").textContent = "任务状态暂时不可读，正在重试。";
+      for (const id of ["runStart", "runSurvival", "runResume", "runStop"]) $(id).disabled = true;
+    }).finally(() => { runStatusPending = null; });
+  return runStatusPending;
+}
+
+function runFeedback(status, message) {
+  const node = $("runFeedback");
+  node.hidden = false;
+  node.dataset.tone = status === "error" ? "negative" : status === "pending" ? "notice" : "positive";
+  node.textContent = message;
+  if (status !== "pending") dashboard.event({type: "ui_command", status, reason: message});
 }
 
 async function runAction(action, body = {}) {
-  const response = await fetch(`/api/run/${action}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    pushEvent("自主任务", `${action} 失败：${await response.text()}`, "error");
-  } else {
+  if (runCommandPending) return;
+  runCommandPending = true;
+  updateRunControls(lastRunStatus);
+  runFeedback("pending", "正在等待 Core 确认操作…");
+  try {
+    const response = await fetch("/api/run/" + action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "HTTP " + response.status);
     const data = await response.json();
-    pushEvent("自主任务", `${action} 已提交（${data.stage || "最近任务"}）`);
+    const messages = {
+      start: "阶段请求已提交" + (data.stage ? " · " + data.stage : ""),
+      "survival/start": "连续生存请求已被 Core 接收",
+      resume: "续跑请求已提交，正在核对检查点",
+      stop: data.goal_status === "paused_by_user" || data.goal?.status === "paused_by_user"
+        ? "自主任务已暂停，检查点保留"
+        : "Core 已处理暂停请求，请查看最新任务状态",
+    };
+    runFeedback("success", messages[action]);
+  } catch (error) {
+    runFeedback("error", "操作未获确认 · " + error.message);
+  } finally {
+    runCommandPending = false;
+    if (runStatusPending) await runStatusPending;
+    await loadRunStatus();
   }
-  await loadRunStatus();
 }
 
 async function micAction(action) {
@@ -553,11 +628,11 @@ async function micAction(action) {
   if (!response.ok) {
     pushEvent("麦克风", `${action} 失败：HTTP ${response.status}`, "error");
   }
-  loadMic();
+  refreshMic();
 }
 
 async function loadServices() {
-  const response = await fetch("/api/services");
+  const response = await fetch("/api/services", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   const box = $("services");
   const names = Object.keys(data);
@@ -595,7 +670,7 @@ async function serviceAction(name, action) {
   } else {
     pushEvent("服务", `${name} 已执行 ${action}`);
   }
-  loadServices();
+  refreshServices();
 }
 
 async function testLlm() {
@@ -610,7 +685,7 @@ async function testLlm() {
 }
 
 async function loadLogs() {
-  const response = await fetch("/api/logs?lines=60");
+  const response = await fetch("/api/logs?lines=60", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   $("logs").textContent = data.lines.join("\n");
 }
@@ -628,19 +703,42 @@ $("micStop").addEventListener("click", () => micAction("stop"));
 $("runStart").addEventListener("click", () =>
   runAction("start", { stage: $("runStage").value, budget_mode: $("runBudgetMode").value }),
 );
+$("runSurvival").addEventListener("click", () => runAction("survival/start"));
 $("runResume").addEventListener("click", () => runAction("resume"));
 $("runStop").addEventListener("click", () => runAction("stop"));
 
+function recoverableRead(load, elementId) {
+  const panel = $(elementId);
+  let reading = false;
+  return async () => {
+    if (reading) return;
+    reading = true;
+    try {
+      await load();
+      panel.removeAttribute("data-stale");
+      panel.removeAttribute("title");
+    } catch {
+      panel.dataset.stale = "true";
+      panel.title = "暂时无法刷新，正在重试";
+    } finally {
+      reading = false;
+    }
+  };
+}
+
+const refreshStatus = recoverableRead(loadStatus, "pills");
+const refreshMetrics = recoverableRead(loadMetrics, "latencyTable");
+const refreshLogs = recoverableRead(loadLogs, "logs");
+const refreshServices = recoverableRead(loadServices, "services");
+const refreshMic = recoverableRead(loadMic, "micState");
+
 connect();
 persona.load().catch(error => pushEvent('角色表现', error.message, 'error'));
-loadStatus();
-loadMetrics();
-loadLogs();
-loadServices();
-loadMic();
-loadRunStatus();
-setInterval(loadStatus, 3000);
-setInterval(loadServices, 4000);
-setInterval(loadMic, 2500);
-setInterval(loadRunStatus, 1500);
-setInterval(loadLogs, 5000);
+for (const [read, period] of [
+  [refreshStatus, 3000], [refreshServices, 4000], [refreshMic, 2500], [refreshLogs, 5000],
+  [loadRunStatus, 1500], [dashboard.fetchWorld, 3000],
+]) {
+  read();
+  setInterval(read, period);
+}
+refreshMetrics();
