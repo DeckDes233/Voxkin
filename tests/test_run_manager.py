@@ -94,6 +94,49 @@ async def test_resume_preserves_budget_after_shutdown_at_start(tmp_path, manual_
     assert finished["goal"]["progress_watchdog"]["action_limit"] == finished["action_budget"]["limit"]
 
 
+@pytest.mark.asyncio
+async def test_explicit_resume_persists_active_task_before_core_restart(tmp_path):
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    store.initialize()
+    task = store.create_task("S0", "S0", initial_goal_state={"status": "paused_by_user"})
+    store.set_status(task.id, "cancelled")
+    world = modern_state()
+
+    async def dispatch(tool, arguments, timeout_s=0, **kwargs):
+        if tool == "mine_collect":
+            world["inventory"]["oak_log"] = 4
+        elif tool == "craft":
+            world["inventory"][arguments["item"]] = int(arguments.get("count", 1))
+        world["revision"] += 1
+        return "ok"
+
+    def manager(task_store):
+        return RunManager(dispatch, lambda: world, lambda text: asyncio.sleep(0), task_store,
+                          runs_dir=tmp_path / "runs")
+
+    first = manager(store)
+    assert not first.on_state_update(world)
+    await first.resume(task.id)
+    snapshot = tmp_path / "restarted.db"
+    # 复制尚未正常关闭时的持久状态，模拟进程突然退出。
+    with sqlite3.connect(path) as source, sqlite3.connect(snapshot) as target:
+        source.backup(target)
+    await first.close()
+    store.close()
+
+    reopened = TaskStore(snapshot)
+    reopened.initialize()
+    restarted = manager(reopened)
+    assert reopened.get_task(task.id).status == "active"
+    assert restarted.on_state_update(world)
+    result = await asyncio.wait_for(restarted.wait(), 8)
+    assert result["task_id"] == task.id and result["stage_complete"]
+    assert world["inventory"]["crafting_table"] == 1
+    await restarted.close()
+    reopened.close()
+
+
 def test_status_reports_absolute_adaptive_limit_after_extensions(tmp_path):
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()
