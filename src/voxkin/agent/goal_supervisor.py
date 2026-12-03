@@ -298,6 +298,8 @@ class GoalSupervisor:
         checkpoint.update(candidate=chosen, method_key=key, source=source, goal=self.goal.goal_id, context=plan.context,
                           position=plan.facts["position"], dimension=plan.facts["dimension"], food=plan.facts["food"],
                           goal_resource=plan.goal_resource, event_key=plan.key, request_id=request_id, **links)
+        if "survey_receipt" in plan.facts:
+            checkpoint["selection_inventory"] = plan.inventory
         handled = self.state.setdefault("cognitive_handled", [])
         handled.append(plan.event)
         del handled[:-32]
@@ -330,10 +332,12 @@ class GoalSupervisor:
                     checkpoint[name] = previous[name]
         if not options:
             return await self._select_recovery_diagnosis(plan, step, method_key, world, checkpoint)
-        self._save()
         chosen = next((r["candidate"] for r in latest.values() if r["outcome"] == "success" and r["candidate"] in options), None)
         source = "experience" if chosen else "local"
         self._fortress_decision = "survey_receipt" in plan.facts
+        if self._fortress_decision:
+            checkpoint["original_step"] = asdict(step)
+        self._save()
         self._deciding = True
         try:
             request_id = None
@@ -932,8 +936,10 @@ class GoalSupervisor:
                 limit = budget["max_actions"]
                 recovery_step = None
                 monitor = self.state.get("autonomy")
-                wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None else None
-                local_repair = wood_probe or (self._flint_surface_before_review(state, monitor) if monitor is not None else None)
+                admission_retry = self._retry_fortress_admission(state) if monitor is not None else None
+                wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None and not admission_retry else None
+                local_repair = admission_retry or wood_probe or (
+                    self._flint_surface_before_review(state, monitor) if monitor is not None else None)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None:
@@ -1385,7 +1391,7 @@ class GoalSupervisor:
                         step = replace(step, arguments={"block_flow": True})
                         method_key += ":upstream"
                     step_index = None
-                if monitor is not None:
+                if monitor is not None and not admission_retry:
                     method_key = site_method(monitor, step, method_key, state)
                 if not local_repair and step.verify.get("site") != _S5_FLINT_SURFACE and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
@@ -1633,6 +1639,8 @@ class GoalSupervisor:
         if monitor and admission.get("source") == "core" and pending.get("receipt_confirmed") is False:
             # 本地拦截发生在 WebSocket 发送之前，保留未启动回执，但不占用传输次数。
             monitor["dispatches"] = max(0, monitor["dispatches"] - 1)
+        if not safety and retry_count < MAX_ADMISSION_RETRIES:
+            self._hold_fortress_admission(pending, data)
 
         recovery = self.state.setdefault("recovery", {})
         recovery.update(
@@ -1689,6 +1697,69 @@ class GoalSupervisor:
         self.state["block_reason"] = ""
         self._save()
         return "retry"
+
+    def _hold_fortress_admission(self, pending: dict, data: dict) -> None:
+        tag = pending.get("cognitive_recovery") or {}
+        facts = tag.get("facts") or {}
+        monitor = self.state.get("autonomy") or {}
+        admission = data["admission"]
+        if (pending.get("receipt_confirmed") is not True or admission.get("source") not in (None, "bridge")
+                or admission["reason"] != "stale_observation" or admission["started"] is not False
+                or pending.get("budget_phase") != "ESCALATING" or monitor.get("phase") != "ESCALATING"
+                or not tag.get("original_step") or "selection_inventory" not in tag or "survey_receipt" not in facts):
+            return
+        observed = _fresh_terminal_observation(pending, data) or {}
+        foot = (facts.get("observations") or {}).get("nether_footing")
+        if (foot is None or fortress_survey_site(observed) != [pending["session_id"], *foot]
+                or observed.get("inventory") != tag["selection_inventory"]):
+            return
+        # 准入拒绝没有执行动作。保留这次已经记账的升级，下一份可用观察仍需核验原候选。
+        self.state["cognitive_admission_retry"] = {
+            "action_id": pending["action_id"], "session_id": pending["session_id"], "revision": observed["revision"],
+            "foot": list(foot), "event_key": tag["event_key"], "method_key": pending["method_key"],
+            "escalations": monitor["escalations"], "progress": monitor["verified_progress"],
+            "expires_at": min(time.time() + MAX_READY_WAIT_S, self.state["deadline_at"], absolute_deadline(self.state)),
+            "tool": pending["tool"], "arguments": pending["arguments"], "verify": pending["expected_condition"],
+        }
+
+    def _retry_fortress_admission(self, world: dict) -> tuple[StepSpec, str] | None:
+        retry = self.state.pop("cognitive_admission_retry", None)
+        if not retry:
+            return None
+        checkpoint = self.state.get("cognitive_checkpoint") or {}
+        facts = checkpoint.get("facts") or {}
+        monitor = self.state["autonomy"]
+        budget = self.state["budget"]
+        step = None
+        matching = (checkpoint.get("event_key") == retry["event_key"] and checkpoint.get("original_goal") == self.goal.goal_id
+                    and monitor["phase"] == "ESCALATING" and monitor["escalations"] == retry["escalations"]
+                    and monitor["verified_progress"] == retry["progress"] and not monitor.get("review_reason")
+                    and max(monitor["dispatches"], self.state["counters"]["actions"]) < budget["hard_actions"]
+                    and time.time() < min(retry["expires_at"], self.state["deadline_at"], absolute_deadline(self.state))
+                    and self._state_usable(world)[0] and diagnosis_ready(world, self.state)
+                    and fortress_survey_site(world) == [retry["session_id"], *retry["foot"]]
+                    and type(world.get("revision")) is int and world["revision"] >= retry["revision"]
+                    and world.get("inventory") == checkpoint.get("selection_inventory")
+                    and self._method_failure_count(retry["method_key"]) < budget["max_attempts_per_method"])
+        if matching:
+            original = StepSpec(**checkpoint["original_step"])
+            plan = interrupt_plan(self.goal.stage, world, {**self.state, "cognitive_signal": facts["interrupt"]},
+                                  original, checkpoint["original_method"])
+            if plan and plan.key == retry["event_key"]:
+                choice = plan.options.get(checkpoint.get("candidate"))
+                if choice is not None:
+                    effective = batch_resource_step(self.goal.stage, choice, world)
+                    if (effective.tool == retry["tool"] and effective.arguments == retry["arguments"]
+                            and effective.verify == retry["verify"]):
+                        step = choice
+        payload = {**self._cognitive_payload(checkpoint.get("fault"), retry["event_key"], facts,
+                                             request_id=checkpoint.get("request_id")),
+                   "action_id": retry["action_id"], "revision": world.get("revision"), "session_id": world.get("session_id")}
+        if step is None:
+            self.store.log_event(self.task_id, "cognitive_recovery_invalidated", {**payload, "reason": "admission_context_changed"})
+            return None
+        self.store.log_event(self.task_id, "cognitive_recovery_admission_retried", {**payload, "candidate": checkpoint["candidate"]})
+        return step, retry["method_key"]
 
     def _restore_admission_streaks(self) -> None:
         # 老存档把安全让行记进了连续拒绝。只撤销可核实的那几次，保留累计尝试和真正的 stale。

@@ -8,11 +8,13 @@ from aiohttp import web
 
 from voxkin.agent.cognitive_recovery import (
     EXPERIENCE_VERSION, fortress_move_verified, interrupt_plan, record_fortress_routes, record_original_attempt,
-    remember_outcome,
+    remember_outcome, terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.goal_supervisor import GoalSupervisor
-from voxkin.agent.goals import GOALS
+from voxkin.agent.goals import GOALS, goal_for_stage
+from voxkin.agent.progress_budget import observe_progress
+from voxkin.agent.progress_monitor import initialize_monitor, review
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult
@@ -645,4 +647,103 @@ async def test_diagnosis_preserves_safety_when_scout_confirms_current_fire_line(
         assert supervisor.state["cognitive_checkpoint"]["original_goal"] == GOALS["S5"].goal_id
     finally:
         await brain.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "hostile", "footing", "inventory", "session", "goal", "hard_limit"])
+async def test_recheck_paid_fortress_recovery_after_confirmed_stale_admission(tmp_path, change):
+    # 重演 _26 保存的 rev21 → rev23 准入拒绝，两个 Bridge 回执均由替身产生。
+    foot = {"x": 259, "y": 55, "z": 253}
+    spawner = {"x": 252, "y": 59, "z": 251}
+    state = {**world(), "revision": 21, "dimension": "the_nether", "food": 20, "on_fire": False,
+             "position": {"x": 259.5059944121607, "y": 55, "z": 253.5}, "nether_footing": foot,
+             "nether_mining_hostiles": [], "inventory": {"iron_sword": 1, "shield": 1}, "off_hand": "shield"}
+    actions = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        assert tool == "collect_blaze_rods" and args["camp_spawner"] == spawner
+        actions.append(action_id)
+        if len(actions) == 1:
+            state["revision"] = 23
+            return ActionResult(action_id, False, status="blocked", data={
+                "admission": {"started": False, "retryable": True, "reason": "stale_observation"},
+                "observation": deepcopy(state),
+            })
+        # 同一次升级重新准入后，复现已真实执行过的守候无进展回执。
+        state.update(revision=31, position={"x": 259.3972914566813, "y": 56, "z": 253.5}, nether_footing=None)
+        return ActionResult(action_id, False, status="partial", data={
+            "reason": "fortress_approach_required", "observation": deepcopy(state),
+        })
+
+    store = TaskStore(tmp_path / "admission-26.db")
+    store.initialize()
+    goal = goal_for_stage("S5", budget_mode="adaptive")
+    try:
+        supervisor = GoalSupervisor(goal, store, dispatch, lambda: deepcopy(state))
+        supervisor.task_id = store.create_task("烈焰棒", "S5").id
+        supervisor.state = supervisor._new_state()
+        ledger = supervisor.state
+        initialize_monitor(ledger)
+        observe_progress(ledger, state, ledger["created_at"])
+        monitor = ledger["autonomy"]
+        monitor.update(phase="ESCALATING", reason="REPEATED_SEQUENCE", escalations=1, incident_open=True)
+        record_fortress_routes(ledger, {
+            "tool": "raid_fortress", "receipt_confirmed": True, "status": "succeeded",
+            "action_id": "b641e613fd41", "session_id": "paper", "revision": 20,
+        }, {"observation": deepcopy(state), "fortress_recovery": {"origin": foot, "spawner": spawner, "targets": []}})
+        failure = terminal_failure("S5", {
+            "tool": "collect_blaze_rods", "action_id": "18dfca90a6f1", "session_id": "paper", "revision": 17,
+            "status": "partial", "receipt_confirmed": True, "method_key": "rods",
+            "result_data": {"reason": "fortress_approach_required", "observation": deepcopy(state)},
+        })
+        assert failure is not None
+        ledger["cognitive_failures"] = [failure]
+        supervisor.request_cognitive_interrupt("REPEATED_SEQUENCE")
+        survey = StepSpec("侦察", "raid_fortress", {}, {"type": "result_event", "event": "fortress_route_found"})
+        camp, camp_key, cursor = await supervisor._select_strategy(survey, "scout", None, deepcopy(state))
+        saved_key = ledger["cognitive_checkpoint"]["event_key"]
+        assert await supervisor._execute_step(camp, camp_key, cursor) == "retry"
+        assert ledger["autonomy"]["escalations"] == 1 and ledger["counters"]["actions"] == 0
+        assert ledger["counters"]["admission_retries"][camp_key] == 1
+        assert ledger["counters"]["method_failures"] == {}
+        assert ledger["action_history"][-1]["status"] == "rejected_before_start"
+
+        # 从 SQLite 加载已付升级。重新准入前仍检查当前现场与预算。
+        supervisor.state = ledger = store.load_goal_state(supervisor.task_id)
+        state["revision"] += 1
+        if change == "hostile":
+            state["nether_mining_hostiles"] = [{"name": "blaze"}]
+        elif change == "footing":
+            state.update(position={**foot, "x": 260}, nether_footing={**foot, "x": 260})
+        elif change == "inventory":
+            state["inventory"]["blaze_rod"] = 1
+        elif change == "session":
+            state["session_id"] = "new-paper-session"
+        elif change == "goal":
+            ledger["cognitive_checkpoint"]["original_goal"] = "stage:s6"
+        elif change == "hard_limit":
+            ledger["autonomy"]["dispatches"] = ledger["budget"]["hard_actions"]
+        retry = supervisor._retry_fortress_admission(deepcopy(state))
+        assert "cognitive_admission_retry" not in ledger
+        if change is not None:
+            assert retry is None and len(actions) == 1
+            invalid = next(event["payload"] for event in store.events(supervisor.task_id)
+                           if event["kind"] == "cognitive_recovery_invalidated")
+            assert invalid["event_key"] == saved_key and invalid["reason"] == "admission_context_changed"
+            return
+
+        assert retry == (camp, camp_key)
+        await supervisor._execute_step(*retry, None)
+        assert len(actions) == 2 and actions[0] != actions[1]
+        assert ledger["autonomy"]["escalations"] == 1 and ledger["autonomy"]["dispatches"] == 2
+        assert ledger["counters"]["actions"] == 1 and ledger["counters"]["method_failures"][camp_key] == 1
+        proven = store.events(supervisor.task_id, limit=30)
+        readmission = next(event["payload"] for event in proven if event["kind"] == "cognitive_recovery_admission_retried")
+        assert readmission["event_key"] == saved_key and readmission["action_id"] == actions[0]
+        assert len([event for event in proven if event["kind"] == "cognitive_recovery_selected"]) == 1
+        assert store.cognitive_usage(supervisor.task_id)["calls"] == 0
+        disposition, _ = review(ledger, state, ledger["created_at"] + 1)
+        assert disposition == "interrupt" and ledger["autonomy"]["escalations"] == 2
+    finally:
         store.close()
