@@ -390,7 +390,7 @@ class RunManager:
             goal_state["block_reason"] = ""
             goal_state.setdefault("recovery", {})["needs_reconcile"] = True
             goal_state["recovery"]["reason"] = "explicit_resume"
-            self._store.save_goal_state(task.id, goal_state)
+            self._store.save_goal_state(task.id, goal_state, task_status="active")
             self._stage = task.stage
             return await self._launch_goal(goal, task.id, resume=True)
         if steps is None:
