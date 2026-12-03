@@ -1,4 +1,4 @@
-import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape } from './water_escape.js';
+import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape, requiresDryWorksite, touchesWater, waterRecoveryCanRelease } from './water_escape.js';
 import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followDryGroundCells, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
 import { IdleWanderHistory } from './idle_wander.js';
 import {returnToObsidianFooting} from './obsidian_return.js';
@@ -517,13 +517,15 @@ function enqueueAction(message) {
     reply(message, false, '正在封洞避险，等洞口安全后再继续', 'blocked');
     return;
   }
+  const allowWaterEscape = allowedDuringWaterEscape(message.tool);
   const validation = validateActionState(message, {
     sessionId,
     revision: stateRevision,
-    safetyBlocked: executor.safetyActive || closeThreatWatch.blocked,
+    safetyBlocked: executor.safetyActive || closeThreatWatch.blocked ||
+      (waterEscapeRequired && !allowWaterEscape),
     miningHostiles: () => String(bot?.game?.dimension).endsWith('overworld') ? nearbyHostiles(MINE_HOSTILE_RADIUS, 1) : [],
     readLatest: Boolean(read),
-    ready: ordinaryActionReady(allowedDuringWaterEscape(message.tool)),
+    ready: ordinaryActionReady(allowWaterEscape),
     reason: !botReady || !bot?.entity
       ? 'Minecraft 世界尚未完成生命周期确认'
       : executor.safetyActive
@@ -532,6 +534,16 @@ function enqueueAction(message) {
   });
   if (validation) {
     reply(message, false, validation.detail, validation.status, validation.data);
+    return;
+  }
+  if (requiresDryWorksite(message.tool) && touchesWater(bot)) {
+    // Core 的观察可能还在岸上，桥接以执行时的身体位置保护工作台动作。
+    waterEscapeRequired = true;
+    reportReflexEvent('low_oxygen', { oxygen: bot.oxygenLevel, health: bot.health, food: bot.food,
+      reason: 'worksite_in_water' });
+    reply(message, false, '工作点仍在水里，先恢复呼吸并找到可站立的干地', 'blocked', {
+      admission: { started: false, retryable: true, reason: 'safety_active' },
+    });
     return;
   }
   if (read) {
@@ -684,7 +696,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     resolvePlayer,
     isNearDanger,
     escapeEnvironment,
-    blockIsWater,
+    blockIsWater: waterLike,
     swimToShore: (reason, timeoutMs, radius, connected) => swimToShore(reason, token, timeoutMs, radius, connected),
     describeEntity,
     runSkill,
@@ -3274,10 +3286,6 @@ async function escapeEnvironment() {
   }
 }
 
-function blockIsWater(block) {
-  return waterLike(block);
-}
-
 let waterEscapeBusy = false;
 let waterEscapeRequired = false;
 async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12, connected = false) {
@@ -3307,17 +3315,16 @@ async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12,
 
 function waterTick() {
   if (!bot || !bot.entity) return;
-  const feet = bot.blockAt(bot.entity.position);
-  const head = bot.blockAt(bot.entity.position.offset(0, 1, 0));
-  const eye = bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0));
+  if (!touchesWater(bot)) {
+    if (waterEscapeRequired && waterRecoveryCanRelease(bot)) waterEscapeRequired = false;
+    return;
+  }
   const oxygen = bot.oxygenLevel;
-  if (breathable(eye) && eye.name !== 'bubble_column' && Number.isFinite(oxygen) && oxygen >= 19) waterEscapeRequired = false;
-  const inWater = blockIsWater(feet) || blockIsWater(head) || blockIsWater(eye);
-  if (!inWater) return;
-  const stationWork = ['craft', 'smelt', 'smelt_batch'].includes(executor.active?.tool);
-  if (Number.isFinite(oxygen) && (oxygen <= 8 || waterEscapeRequired || (stationWork && waterLike(eye) && oxygen < 19))) {
+  const stationWork = requiresDryWorksite(executor.active?.tool);
+  if (waterEscapeRequired || stationWork || (Number.isFinite(oxygen) && oxygen <= 8)) {
     waterEscapeRequired = true;
-    reportReflexEvent('low_oxygen', { oxygen, health: bot.health, food: bot.food });
+    reportReflexEvent('low_oxygen', { oxygen, health: bot.health, food: bot.food,
+      ...(stationWork ? { reason: 'worksite_in_water' } : {}) });
   }
 }
 
@@ -4550,7 +4557,7 @@ function buildStateObservation() {
     sessionId,
     revision: stateRevision,
     ready: ordinaryActionReady(),
-    executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() },
+    executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() || waterEscapeRequired },
     navigation: navigationSnapshot(bot),
     nearbyOwnedCraftingTable: Boolean(ownedTableNearby(bot, temporaryCraftingTable)),
     nearbyOwnedFurnace: Boolean(nearbyOwnedFurnace(bot) && furnaceWorkSafe(bot)),

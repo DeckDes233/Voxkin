@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Vec3 } from 'vec3';
 import { besideDrop, leaveMagmaBlock, netherRouteExclusion } from '../dry_footing.js';
-import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape, shallowSurfaceExit, shaftFlowBarrier, shoreHeadroomBlock, surfaceSkyLight, waterLanding } from '../water_escape.js';
+import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape, shallowSurfaceExit, shaftFlowBarrier, shoreHeadroomBlock, surfaceSkyLight, waterLanding, requiresDryWorksite, touchesWater, waterRecoveryCanRelease } from '../water_escape.js';
 
 const block = (name, box = 'empty', props = {}) => ({ name, boundingBox: box, getProperties: () => props });
 const water = block('water'), air = block('air'), stone = block('iron_ore', 'block');
@@ -234,6 +234,29 @@ test('执行器抢占原动作并完成共享低氧自救', async () => {
   assert.equal(f.controls.jump,false);
 });
 
+test('井内眼睛已呼吸仍要确认站上干地才放行工位动作', () => {
+  const bot = {
+    entity: { position: new Vec3(0.7, 58.92, 98.3), onGround: false, eyeHeight: 1.62 },
+    oxygenLevel: 20,
+    blockAt(p) {
+      const y = Math.floor(p.y), z = Math.floor(p.z);
+      if (z === 98 && y <= 58) return { name: 'water', boundingBox: 'empty' };
+      if (z === 99 && y === 59) return { name: 'stone', boundingBox: 'block' };
+      return { name: 'air', boundingBox: 'empty' };
+    },
+  };
+  assert.equal(touchesWater(bot), true);
+  assert.equal(waterRecoveryCanRelease(bot), false);
+  for (const name of ['craft', 'smelt', 'smelt_batch']) assert.equal(requiresDryWorksite(name), true);
+  assert.equal(requiresDryWorksite('swim_out'), false);
+
+  bot.entity.position = new Vec3(0.5, 60, 99.5);
+  assert.equal(touchesWater(bot), false);
+  assert.equal(waterRecoveryCanRelease(bot), false);
+  bot.entity.onGround = true;
+  assert.equal(waterRecoveryCanRelease(bot), true);
+});
+
 test('低氧未恢复时只允许观察、停止和自救动作', () => {
   for (const tool of ['stop','chat','inventory','observe','locate_block','locate_entity','swim_escape','swim_out']) assert.equal(allowedDuringWaterEscape(tool),true,tool);
   for (const tool of ['safe_travel','leave_shelter','sleep_safe','mine_collect','goto']) assert.equal(allowedDuringWaterEscape(tool),false,tool);
@@ -278,6 +301,38 @@ test('气穴旁没有天然岸边时在完整岩壁开一级台阶', async () =>
   });
   assert.equal(await reachShore(f.bot, f.options), true);
   assert.deepEqual(dug, ['22,58,63','22,57,63']);
+});
+
+test('水穴按水面找低台，浮起时跳过高岸并允许安全的慢速挖掘', async () => {
+  const dug = new Set();
+  const f = fixture((x, y, z) => {
+    if (x === 0 && z === 98 && y < 62) return y <= 58 ? water : air;
+    if (dug.has(`${x},${y},${z}`)) return air;
+    if (x === 0 && z === 99 && y >= 60) return air;
+    return { ...block('stone', 'block'), position: new Vec3(x, y, z) };
+  }, (bot, controls, looks) => {
+    if (!controls.forward || !looks.length) return;
+    // 只按发送的真实目标模拟走到刚开出的东侧平台。
+    if (looks.at(-1).x > bot.entity.position.x) {
+      bot.entity.position = new Vec3(1.468, 59, 98.489);
+      bot.entity.onGround = true;
+    }
+  });
+  Object.assign(f.bot, {
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0.7, 59.35, 98.3), eyeHeight: 1.62, onGround: false },
+    pathfinder: { bestHarvestTool: () => null },
+    canDigBlock: () => true,
+    digTime: () => 4800,
+    async dig(b) {
+      await f.options.sleep(4800);
+      dug.add(b.position.toString().replace(/[() ]/g, ''));
+    },
+  });
+  assert.equal(await reachShore(f.bot, { ...f.options, timeoutMs: 15000 }), true);
+  assert.deepEqual([...dug], ['1,60,98', '1,59,98']);
+  assert.equal(f.bot.entity.onGround, true);
+  assert.equal(waterRecoveryCanRelease(f.bot), true);
 });
 
 test('低顶气穴旁已有干岸时先清出自己起跳所需的净空', async () => {
