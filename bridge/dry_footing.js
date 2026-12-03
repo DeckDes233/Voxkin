@@ -332,6 +332,7 @@ function netherLevelRun(bot, route, next, start) {
   const direction = route[next].minus(start);
   if (direction.y !== 0 || Math.abs(direction.x) + Math.abs(direction.z) !== 1 ||
       bot.entity.onGround !== true || !dryFootCell(bot, bot.entity.position).equals(start) ||
+      ![bot.entity.yaw, bot.entity.pitch].every(Number.isFinite) ||
       Math.abs(bot.entity.position.y - start.y) > 0.02 || !fullDryNetherCell(bot, start)) return [];
   const lateral = direction.x * (bot.entity.position.z - start.z - 0.5)
     - direction.z * (bot.entity.position.x - start.x - 0.5);
