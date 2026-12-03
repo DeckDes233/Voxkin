@@ -420,6 +420,51 @@ test('东侧洞口连续走不动时同一次撤离举盾，格挡回执不算�
   assert.equal(controls.forward, false);
 });
 
+test('Mineflayer 收到格挡状态清空本地标志后，按服务端副手状态继续同一次持盾', async () => {
+  const {ctx, bot, shield, spider} = easternSpiderPocket();
+  bot.registry = minecraftData('1.21.1');
+  bot.entity.metadata = [];
+  const flags = bot.registry.entitiesByName.player.metadataKeys.indexOf('living_entity_flags');
+  const block = {entityId: bot.entity.id, entityStatus: 29};
+  const logs = [];
+  let ticks = 0;
+  let onlySpider = true;
+  ctx.log = label => logs.push(label);
+  ctx.sleep = async () => {
+    ticks++;
+    if (ticks === 1) bot.entity.metadata[flags] = 3;
+    if (ticks === 2) {
+      bot.usingHeldItem = false;
+      bot._client.emit('entity_status', block);
+    }
+    if (ticks === 3) bot._client.emit('entity_status', block);
+    if (ticks === 4) onlySpider = false;
+  };
+  await holdShieldAgainstSpider(ctx, spider, Date.now() + 1000, () => onlySpider);
+  assert.equal(ticks, 4);
+  assert.equal(shield.up, 1);
+  assert.equal(shield.down, 1);
+  assert.equal(logs.filter(label => label === '服务端确认副手盾格挡').length, 2);
+  assert.equal(bot._client.listenerCount('entity_status'), 0);
+});
+
+test('服务器已经收起副手物品时退出持盾，即使客户端仍标记正在使用', async () => {
+  const {ctx, bot, shield, spider} = easternSpiderPocket();
+  bot.registry = minecraftData('1.21.1');
+  bot.entity.metadata = [];
+  const flags = bot.registry.entitiesByName.player.metadataKeys.indexOf('living_entity_flags');
+  let ticks = 0;
+  ctx.sleep = async () => {
+    ticks++;
+    bot.entity.metadata[flags] = ticks === 1 ? 3 : 0;
+    if (ticks === 3) ctx.interrupted = true;
+  };
+  await holdShieldAgainstSpider(ctx, spider, Date.now() + 250, () => true);
+  assert.equal(ticks, 2);
+  assert.equal(shield.up, 1);
+  assert.equal(shield.down, 1);
+});
+
 test('脚位不稳、副手盾未知或多威胁时不开始停步防守', async () => {
   for (const problem of ['footing', 'shield', 'crowd']) {
     const {ctx, bot, shield, spider} = easternSpiderPocket();
