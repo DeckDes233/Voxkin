@@ -429,6 +429,7 @@ def summarize_stage_runs(kind, report_path, summary):
             "trial": f"{name}#{index}" if len(records) > 1 else evidence.get("trial_id") or name,
             "cohort": kind, "source": report_path.as_posix(),
             "world_seed": summary.get("world_seed"),
+            "world_start": summary.get("world_start"),
             "budget_mode": summary.get("budget_mode"),
             "run_evidence": evidence or None,
             "initial_observation": record.get("initial_observation"),

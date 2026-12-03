@@ -1314,3 +1314,32 @@ def test_natural_chain_stops_if_stage_result_lacks_acceptance(tmp_path, monkeypa
     assert len(calls) == 1 and calls[0][1] == {"stage": "S0"}
     assert result["stages"][0]["stage_complete"] is False
     assert result["stages_not_started"] == ["S1", "S2", "S3", "S4", "S5", "S6"]
+
+
+def test_saved_world_fixture_copies_dimensions_without_reusing_the_task_ledger(natural_resume, monkeypatch):
+    source, source_database, _ = natural_resume
+    monkeypatch.setattr(run_stage, "read_natural_seed", lambda *_: "20261022")
+    args = run_stage.build_parser().parse_args([
+        "--saved-world-fixture", "--stage", "S5", "--isolate-from", str(source),
+        "--isolate-target", "work/mc/s5_fixture",
+    ])
+    original = source_database.read_bytes()
+    (source / "world/session.lock").write_bytes(b"closed session")
+    run_stage.prepare_isolated(args)
+    target = Path(args.server_dir)
+    assert args.natural_seed == "20261022"
+    assert run_stage.stages_for(args) == ("S5",)
+    for name in ("world", "world_nether", "world_the_end"):
+        assert (target / name / "level.dat").read_bytes() == (source / name / "level.dat").read_bytes()
+    assert not (target / "world/session.lock").exists()
+    assert not (target / ".voxkin-studio/data/tasks.db").exists()
+    assert source_database.read_bytes() == original
+
+
+def test_saved_world_fixture_rejects_continuous_natural_acceptance(monkeypatch):
+    args = run_stage.build_parser().parse_args([
+        "--saved-world-fixture", "--chain-s0-s6", "--isolate-from", "source", "--isolate-target", "target",
+    ])
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", lambda _self: args)
+    with pytest.raises(SystemExit, match="只能运行单个阶段"):
+        run_stage.main()
