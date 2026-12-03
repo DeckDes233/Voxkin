@@ -9,6 +9,7 @@ import itemFactory from 'prismarine-item';
 import { Vec3 } from 'vec3';
 import WorldSync from 'prismarine-world/src/worldsync.js';
 import { dryMiningFooting, findNetherGroundRoute, followDryGround, followDryGroundCells, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
+import {ironApproaches} from '../iron_approach.js';
 import {blockInReach} from '../pathfinder_control.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as explorationSkills } from '../skills/exploration.js';
@@ -928,6 +929,57 @@ test('局部钻矿用短干通道采到一颗，隔绝钻矿簇不重复全局�
   });
   assert.ok(opened.at(-1).position.equals(near));
   assert.ok(opened.slice(0, -1).length <= 4 && opened.slice(0, -1).every(block => block.name === 'granite'));
+});
+
+test('局部采钻换过三处干地后不会再走回已试过的同一矿面脚格', async () => {
+  // 主种 20261022 的三处矿和落脚格。测试用碰撞通道连接它们，不复刻整块地图。
+  const targets = [new Vec3(87, 6, 67), new Vec3(70, 0, 69), new Vec3(65, 3, 59)];
+  const stands = new Map();
+  for (let x = 69; x <= 82; x++) {
+    stands.set(`${x},64`, x < 73 ? 3 : x < 77 ? 4 : x < 80 ? 5 : 6);
+  }
+  for (let z = 65; z <= 67; z++) stands.set(`70,${z}`, 3);
+  const {ctx, bot, opened} = oreWorld(80, targets, p => {
+    const stand = stands.get(`${p.x},${p.z}`);
+    return stand <= p.y && p.y <= stand + 3 ? 'air' : 'obsidian';
+  }, {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe'});
+  bot.entity.position = new Vec3(72.5, 3, 64.5);
+  ctx.exploreResource = () => assert.fail('已知干地耗尽后应交还阶段规划');
+
+  const approaches = new Map();
+  ctx.log = (message, target, _label, stand) => {
+    if (!message.startsWith('沿已检查的干地靠近')) return;
+    const cell = stand.match(/-?\d+(?:\.\d+)?/g).map(value => Math.floor(Number(value))).join(',');
+    const tried = approaches.get(target) ?? new Set();
+    assert.ok(!tried.has(cell), `重复前往 ${target} 的 ${cell}`);
+    tried.add(cell);
+    approaches.set(target, tried);
+  };
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+    assert.equal(error.data?.resource_search?.local_routes_exhausted, true, error.message);
+    assert.equal(error.data.resource_search.inventory_count, 0);
+    return true;
+  });
+  assert.ok(approaches.get('(87, 6, 67)').has('82,6,64'));
+  assert.ok(approaches.get('(70, 0, 69)').has('70,3,67'));
+  assert.ok(approaches.get('(65, 3, 59)').has('69,3,64'));
+  assert.ok([...approaches.values()].some(tried => tried.size > 1));
+  assert.deepEqual(opened, []);
+});
+
+test('短钻矿路线的原落脚格仍可用于后来实际露出的矿面', async () => {
+  let covered = true;
+  const ore = new Vec3(2, 61, 0);
+  const {ctx, bot} = oreWorld(80, [ore], p =>
+    p.z === 0 && (p.x === 0 || p.x === 1 && !covered) && p.y >= 61 && p.y <= 62 ? 'air' : 'obsidian',
+  {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe'});
+  const routes = ironApproaches(ctx, 8);
+  const failedStands = new Set([bot.entity.position.floored().toString()]);
+  assert.equal(await routes.pathTo(ore, {keepSupport: true, failedStands}), null);
+  covered = false;
+  routes.terrainChanged();
+  assert.deepEqual(await routes.pathTo(ore, {keepSupport: true, failedStands}), []);
+  assert.deepEqual((await routes.visiblePath([ore])).path, []);
 });
 
 test('局部钻矿保留砂砾下的挡岩，无已加载矿也回报局部耗尽', async () => {

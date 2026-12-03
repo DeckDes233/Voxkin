@@ -2296,6 +2296,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     ? ironApproaches(ctx, range) : null;
   const failedIron = [];
   const failedDryOre = [];
+  const failedDiamondStands = new Map();
   const visibleOrePaths = new WeakMap();
   const family = blockName === 'wood_log' ? OVERWORLD_LOGS
     : ['iron_ore', 'coal_ore', 'diamond_ore'].includes(oreBase) ? [oreBase, `deepslate_${oreBase}`]
@@ -2529,9 +2530,13 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       if (withinReach()) continue;
       let outcome;
       if (dryOreRoutes) {
+        const oreKey = dryDiamond ? position.toString() : null;
+        const failedStands = oreKey ? failedDiamondStands.get(oreKey) : undefined;
         // 近处矿面被挡时，从已站稳的当前位置开短口，避免走到几何距离更近却被隔住的一侧。
-        const shortFromHere = dryDiamond && distance <= MINE_REACH && !supportsMiningFooting(bot, position);
-        const path = visibleOrePaths.get(position) ?? (shortFromHere ? [] : await dryOreRoutes.pathTo(position, {keepSupport: true}));
+        const shortFromHere = dryDiamond && distance <= MINE_REACH && !supportsMiningFooting(bot, position) &&
+          !failedStands?.has(dryFootCell(bot, bot.entity.position).toString());
+        const path = visibleOrePaths.get(position) ??
+          (shortFromHere ? [] : await dryOreRoutes.pathTo(position, {keepSupport: true, failedStands}));
         outcome = 'unreachable';
         if (path) {
           ctx.log?.(`沿已检查的干地靠近${blockLabel}`, formatPosition(position), '脚位', formatPosition(path.at(-1) || bot.entity.position));
@@ -2539,7 +2544,15 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
             const walked = await walkOreApproach(ctx, path, position);
             if (walked !== 'reached') return walked;
             if (seeOre(position)) return 'reached';
-            return approachNearbyOre(ctx, position, shortOpening);
+            const stand = dryDiamond && hasDryFooting() ? dryFootCell(bot, bot.entity.position).toString() : null;
+            const result = await approachNearbyOre(ctx, position, shortOpening);
+            if (stand && result === 'unreachable') {
+              // 从别处重算时仍要记住已实际试过的短口。新落脚格或重新可见的矿面照常检查。
+              const triedStands = failedStands ?? new Set();
+              triedStands.add(stand);
+              failedDiamondStands.set(oreKey, triedStands);
+            }
+            return result;
           }, {surfaceOnly: true});
           dryOreRoutes.terrainChanged();
         }
