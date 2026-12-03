@@ -286,16 +286,13 @@ test('圆石最低数量达标后连续三次落空才停止，期间实际入�
   assert.equal(removed.length, 12);
 });
 
-function coalTunnel(remaining) {
+function coalWorld(remaining, positions, terrain) {
   const registry = minecraftData('1.21.1');
-  const cluster = [new Vec3(2, 61, 0), new Vec3(3, 61, 0)], alternate = new Vec3(9, 61, 0);
-  const rocks = [new Vec3(1, 61, 0), new Vec3(1, 62, 0)];
   const opened = [];
   const {ctx, bot} = stairWorld(p => {
     if (opened.some(block => block.position.equals(p))) return 'air';
-    if ([...cluster, alternate].some(q => q.equals(p))) return 'coal_ore';
-    if (rocks.some(q => q.equals(p))) return 'granite';
-    return p.y <= 60 || p.y >= 64 || p.z !== 0 || p.x < 0 || (p.x >= 4 && p.x < 8) ? 'stone' : 'air';
+    if (positions.some(q => q.equals(p))) return 'coal_ore';
+    return terrain(p);
   });
   const pick = {name: 'stone_pickaxe', slot: 36, type: registry.itemsByName.stone_pickaxe.id, maxDurability: 131,
     durabilityUsed: 131 - remaining};
@@ -303,7 +300,7 @@ function coalTunnel(remaining) {
   bot.inventory = {slots: [], items: () => pick.durabilityUsed < pick.maxDurability ? [pick] : []};
   bot.world = {getBlock: bot.blockAt, raycast: WorldSync.prototype.raycast};
   bot.pathfinder = {movements: {canDig: true}};
-  bot.findBlocks = ({useExtraInfo}) => [...cluster, alternate].filter(p => !useExtraInfo || useExtraInfo(bot.blockAt(p)));
+  bot.findBlocks = ({useExtraInfo}) => positions.filter(p => !useExtraInfo || useExtraInfo(bot.blockAt(p)));
   bot.equip = async item => { bot.heldItem = item; };
   bot.dig = async block => {
     assert.ok(bot.inventory.items().includes(bot.heldItem));
@@ -318,7 +315,17 @@ function coalTunnel(remaining) {
   };
   ctx.walkOnce = () => assert.fail('已检查的煤矿干地应使用实体脚步');
   ctx.travelToBlock = () => assert.fail('普通煤矿不应逐格执行会挖路的全局寻路');
-  return {ctx, bot, pick, opened, cluster, alternate};
+  return {ctx, bot, pick, opened};
+}
+
+function coalTunnel(remaining) {
+  const cluster = [new Vec3(2, 61, 0), new Vec3(3, 61, 0)], alternate = new Vec3(9, 61, 0);
+  const rocks = [new Vec3(1, 61, 0), new Vec3(1, 62, 0)];
+  const world = coalWorld(remaining, [...cluster, alternate], p => {
+    if (rocks.some(q => q.equals(p))) return 'granite';
+    return p.y <= 60 || p.y >= 64 || p.z !== 0 || p.x < 0 || (p.x >= 4 && p.x < 8) ? 'stone' : 'air';
+  });
+  return {...world, cluster, alternate};
 }
 
 test('近处煤矿短通道只用足够耐久的镐，并实收入包后才成功', async () => {
@@ -358,6 +365,35 @@ test('没有能产出煤炭的镐时回报真实工具缺口，不启动路线',
   await assert.rejects(skills.mine_collect.handler({block: 'coal_ore', count: 16, minimum_count: 1, range: 48}, ctx),
     error => error.data?.reason === 'coal_pickaxe_missing' && error.data.collected === 0);
   assert.equal(opened.length, 0);
+});
+
+test('准星够得到脚下煤块时保留承重，沿干地移开后再采', async () => {
+  const target = new Vec3(0, 60, 0);
+  const {ctx, bot, opened} = coalWorld(2, [target], p => p.y <= 60 ? 'stone' : 'air');
+  const start = bot.entity.position.clone();
+  assert.ok(blockInReach(bot, bot.blockAt(target)));
+  await assert.rejects(skills.mine_collect.handler({block: 'coal_ore', count: 1, within_reach: true}, ctx));
+  assert.ok(bot.entity.position.equals(start));
+  assert.equal(opened.length, 0);
+
+  const result = await skills.mine_collect.handler({block: 'coal_ore', count: 1, range: 8}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(opened.length, 1);
+  assert.ok(bot.entity.position.floored().distanceTo(start.floored()) >= 1);
+});
+
+test('等换镐时被移到煤块上，开挖前重新核对承重', async () => {
+  const target = new Vec3(0, 60, 0);
+  const {ctx, bot, opened} = coalWorld(2, [target], p => p.y <= 60 ? 'stone' : 'air');
+  bot.entity.position = new Vec3(1.5, 61, 0.5);
+  const equip = bot.equip;
+  bot.equip = async item => {
+    bot.entity.position = new Vec3(0.5, 61, 0.5);
+    await equip(item);
+  };
+  await assert.rejects(skills.mine_collect.handler({block: 'coal_ore', count: 1, within_reach: true}, ctx), /落脚点/);
+  assert.equal(opened.length, 0);
+  assert.equal(ctx.countItem('coal'), 0);
 });
 
 function shallowRockPocket(openSurface = true) {
