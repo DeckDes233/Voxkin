@@ -52,6 +52,7 @@ import {
   chooseRetreatDestination,
   combatEquipment,
   creeperBehindRock,
+  currentZombifiedPiglinAttacker,
   witherSkeletonBehindRock,
   evaluateEncounterStep,
   HOSTILE_MOBS,
@@ -305,6 +306,7 @@ let sessionId = randomUUID();
 let stateRevision = 0;
 let rememberedShelter = null;
 const reflexSentAt = new Map();
+const directPiglinHits = new WeakMap();
 
 const executor = new ExecutionController({
   onChange: ({ reason } = {}) => {
@@ -3287,7 +3289,7 @@ function waterTick() {
   }
 }
 
-function reportReflexEvent(event, data, cooldownMs = 3000) {
+function reportReflexEvent(event, data, cooldownMs = 3000, damageSource) {
   if (bot?.entity?.position) data = { ...data, position: { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z } };
   const now = Date.now();
   const key = `${event}:${data?.source_id ?? data?.entity_id ?? ''}`;
@@ -3297,6 +3299,14 @@ function reportReflexEvent(event, data, cooldownMs = 3000) {
     for (const [entry, at] of reflexSentAt) {
       if (now - at > 30000) reflexSentAt.delete(entry);
     }
+  }
+  // 记住同一伤害包里的实体对象，供排队后的本地避险核验。
+  if (event === 'damage' && damageSource?.name === 'zombified_piglin' &&
+      Number.isInteger(damageSource.id) && bot.entities[damageSource.id] === damageSource) {
+    directPiglinHits.set(data, {
+      source: damageSource, player: bot.entity, sessionId, dimension: bot.game?.dimension,
+      position: data.position, at: now, expiresAt: now + cooldownMs,
+    });
   }
   const interruptedAction = executor.active;
   const safetyActionId = enqueueLocalSafety(event, data);
@@ -3647,7 +3657,19 @@ async function runLocalSafety(event, data, token) {
     if (Number(bot.food ?? 20) <= 8 && findFood()) await eatIfPossible();
     return;
   }
-  const source = Number.isInteger(data.source_id) ? bot.entities[String(data.source_id)] : null;
+  const piglinDamage = event === 'damage' && data.source_name === 'zombified_piglin';
+  if (piglinDamage) {
+    if (token.cancelled) return;
+    const attacker = currentZombifiedPiglinAttacker(bot, directPiglinHits.get(data), sessionId, Date.now());
+    if (attacker) {
+      log('僵尸猪灵近身造成伤害，先撤离', attacker.id);
+      const moved = await retreatFrom(attacker);
+      if (!token.cancelled && !moved) return { status: 'blocked', detail: '尚未确认撤离近身的僵尸猪灵' };
+      return;
+    }
+  }
+  const reportedSource = !piglinDamage && Number.isInteger(data.source_id) ? bot.entities[String(data.source_id)] : null;
+  const source = reportedSource?.name === 'zombified_piglin' ? null : reportedSource;
   if (source?.name === 'ender_dragon' && ['the_end', 'minecraft:the_end'].includes(bot.game.dimension)) {
     // 专项战斗负责瞄准飞龙；局部避险只在贴身时拉开距离。
     await evadeDragonHazard(source, token, () => source.isValid !== false && bot.entity.position.distanceTo(source.position) < 10);
@@ -3782,7 +3804,7 @@ function onDamaged(source) {
       y: bot.entity.position.y,
       z: bot.entity.position.z,
     },
-  }, 1000);
+  }, 1000, source);
 }
 
 function survivalTick() {

@@ -48,6 +48,21 @@ function metadataValue(entity, key, metadataKeys) {
   return index >= 0 ? metadata[index] : undefined;
 }
 
+export function currentZombifiedPiglinAttacker(bot, hit, sessionId, now) {
+  const source = hit?.source;
+  if (source?.name !== 'zombified_piglin' || source.isValid === false ||
+      bot.entities?.[source.id] !== source || hit.player !== bot.entity ||
+      hit.sessionId !== sessionId || hit.dimension !== bot.game?.dimension ||
+      now < hit.at || now >= hit.expiresAt) return null;
+  const metadataKeys = bot.registry?.entitiesByName?.zombified_piglin?.metadataKeys;
+  const health = metadataValue(source, 'health', metadataKeys);
+  if (Number.isFinite(health) && health <= 0) return null;
+  const position = bot.entity?.position;
+  if (distance3(position, hit.position) > MINE_HOSTILE_RADIUS ||
+      distance3(position, source.position) > MINE_HOSTILE_RADIUS) return null;
+  return source;
+}
+
 function flagIsSet(value) {
   return value === true || value === 1 || value === '1' || value === 'true';
 }
