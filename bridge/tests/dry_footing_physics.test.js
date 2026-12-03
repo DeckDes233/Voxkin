@@ -219,6 +219,64 @@ test('低血持续撤离越过北侧死巷岔口，选择向西连通的退路',
   assert.ok(west.feet.x < -12 && west.gap > 16);
 });
 
+function spiderAlcove({openRoute = true, closeSpider = false} = {}) {
+  // 使用已保存洞穴的关键干格，蜘蛛坐标按观测距离重建。
+  const floor = new Map([['91,133', -3], ['90,133', -3], ['91,132', -3], ['91,131', -3], ['85,131', -2]]);
+  if (openRoute) {
+    for (const [column, y] of [['91,130', -3], ['92,130', -3], ['92,129', -2], ['92,128', -2], ['92,127', -2],
+      ['92,126', -3], ['92,125', -3]]) floor.set(column, y);
+  }
+  const {ctx, bot, controls} = stairWorld(p => {
+    const feet = floor.get(`${p.x},${p.z}`);
+    return feet === undefined || p.y < feet || p.y > feet + 2 ? 'deepslate' : 'air';
+  });
+  bot.entity.position = new Vec3(91.459, -3, 133.684);
+  bot.health = 3.17;
+  bot.food = 16;
+  const spider = {name: 'spider', position: closeSpider ? new Vec3(90.5, -3, 132.64) : new Vec3(85.2, -2, 131.5)};
+  const threats = [{name: spider.name, entity: spider, distance: spider.position.distanceTo(bot.entity.position)}];
+  return {ctx, bot, controls, spider, threats};
+}
+
+test('深板岩凹位两步短绕弯后有足够远的干路才前进', async () => {
+  const {ctx, bot, spider, threats} = spiderAlcove();
+  const startGap = bot.entity.position.distanceTo(spider.position);
+  assert.ok([new Vec3(90.5, -3, 133.5), new Vec3(91.5, -3, 132.5)]
+    .every(foot => foot.distanceTo(spider.position) < startGap));
+  assert.equal(await takeSpiderDistance(ctx, spider, () => threats, {pursuing: true}), true);
+  assert.ok(bot.entity.onGround);
+  assert.ok(bot.entity.position.distanceTo(spider.position) >= startGap + 2);
+  assert.ok(bot.entity.position.z < 130);
+});
+
+test('绕弯不穿向近身蜘蛛，也不进入弯后无退路的凹位', async () => {
+  for (const options of [{closeSpider: true}, {openRoute: false}]) {
+    const {ctx, bot, spider, threats, controls} = spiderAlcove(options);
+    const start = bot.entity.position.clone();
+    if (options.closeSpider) assert.ok(Math.abs(start.distanceTo(spider.position) - 1.42) < 0.03);
+    assert.equal(await takeSpiderDistance(ctx, spider, () => threats, {pursuing: true}), false);
+    assert.ok(bot.entity.position.equals(start));
+    assert.equal(controls.forward, false);
+  }
+});
+
+test('绕弯途中出现新的威胁或原蜘蛛逼近时松开脚步', async () => {
+  for (const newThreat of [true, false]) {
+    const {ctx, bot, spider, threats, controls} = spiderAlcove();
+    const start = bot.entity.position.clone();
+    const tick = ctx.sleep;
+    ctx.sleep = async () => {
+      await tick();
+      if (!newThreat) spider.position = new Vec3(90.5, -3, 132.64);
+      else threats.push({name: 'zombie', entity: {position: new Vec3(91.5, -3, 131.5)}});
+    };
+    assert.equal(await takeSpiderDistance(ctx, spider, () => threats, {pursuing: true}), false);
+    assert.ok(bot.entity.position.distanceTo(start) < 0.5);
+    assert.equal(controls.forward, false);
+    assert.equal(controls.sprint, false);
+  }
+});
+
 for (const y of [61, 63]) {
   test(`蜘蛛逼近时保留对${y === 61 ? '落点' : '跨级头部空间'}内蜘蛛网的保护`, async () => {
     const {ctx, bot, spider, observeThreats} = spiderStairway(y);
