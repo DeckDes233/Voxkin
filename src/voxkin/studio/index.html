@@ -9,14 +9,174 @@
 <body>
 <header>
   <div class="brand">
-    <h1>沃心 Voxkin Studio</h1>
-    <span class="sub" id="uptime">本地控制终端</span>
+    <span class="brand-icon" aria-hidden="true">V</span>
+    <div><strong>Voxkin Studio</strong><span class="sub" id="uptime">本地控制终端</span></div>
   </div>
+  <nav class="studio-nav" aria-label="Studio 导航">
+    <a href="#flight">运行总览</a><a href="#conversation">对话</a><a href="#diagnostics">诊断</a>
+  </nav>
   <div class="pills" id="pills"></div>
 </header>
 
 <main>
-  <section class="panel wide">
+  <section class="ops-overview wide" aria-labelledby="opsTitle" id="flight">
+    <div class="ops-heading">
+      <div>
+        <h1 id="opsTitle">自主运行</h1>
+        <p id="opsGoal" class="ops-subtitle">正在读取任务与世界状态…</p>
+      </div>
+      <div class="ops-controls">
+        <label for="runStage" class="sr-only">阶段</label>
+        <select id="runStage">
+          <option value="S0">S0 · 木头与工作台</option>
+          <option value="S1">S1 · 石制工具与熔炉</option>
+          <option value="S2">S2 · 准备过夜</option>
+          <option value="S3">S3 · 铁器与盾</option>
+          <option value="S4">S4 · 钻石镐</option>
+          <option value="S5">S5 · 下界材料</option>
+          <option value="S6">S6 · 末地</option>
+        </select>
+        <label for="runBudgetMode" class="sr-only">单阶段运行方式</label>
+        <select id="runBudgetMode">
+          <option value="adaptive">自主预算</option>
+          <option value="acceptance">验收预算</option>
+        </select>
+        <button id="runStart" type="button" disabled>运行阶段</button>
+        <button id="runSurvival" type="button" class="primary" disabled>连续生存</button>
+        <button id="runResume" type="button" disabled>续跑</button>
+        <button id="runStop" type="button" disabled>暂停 / 接管</button>
+      </div>
+    </div>
+    <p id="runFeedback" class="run-feedback" role="status" hidden></p>
+    <div class="ops-vitals">
+      <div class="vital"><span>连接</span><strong id="bridgeConnection" data-tone="muted"><span aria-hidden="true">◌</span> 等待 Bridge</strong><small id="bridgeRevision">等待世界帧</small></div>
+      <div class="vital"><span>世界 · 维度</span><strong id="bridgeDimension">—</strong><small id="bridgeWorld">—</small></div>
+      <div class="vital"><span>坐标 XYZ</span><strong id="bridgePosition" class="mono">—</strong><small id="bridgeHeld">手持 —</small></div>
+      <div class="vital"><span>生命 · 饥饿</span><strong id="bridgeVitals" class="mono">— / —</strong><small id="bridgeTime">—</small></div>
+    </div>
+  </section>
+
+  <section class="panel wide ops-stages" aria-labelledby="opsStageTitle">
+    <div class="card-heading">
+      <h2 id="opsStageTitle">通关阶段</h2>
+      <span class="card-note" id="stageScope">本账本最近任务</span>
+    </div>
+    <ol class="stage-list" id="stageList" aria-label="S0 至 S6 阶段"></ol>
+    <div class="stage-body">
+      <div>
+        <strong id="stageTitle">阶段验收</strong>
+        <p id="stageRequirements" class="muted">正在读取验收条件…</p>
+      </div>
+      <div>
+        <strong id="stageResult">—</strong>
+        <p id="stageEvidenceSummary" class="muted">等待任务账本</p>
+      </div>
+      <details id="stageEvidence" class="json-detail" hidden>
+        <summary>验收证据 JSON</summary>
+        <pre id="stageEvidenceJson"></pre>
+      </details>
+    </div>
+  </section>
+
+  <section class="panel nav-panel" aria-labelledby="navTitle">
+    <div class="card-heading">
+      <div><h2 id="navTitle">寻路与视角</h2><p class="card-note" id="navStatus">等待世界帧</p></div>
+      <span class="status-tag" id="navMode" data-tone="muted">◌ 未采集</span>
+    </div>
+    <div class="route-viewport">
+      <canvas id="navMap" role="img" aria-label="横轴为 X，纵轴为 Z 的机器人轨迹"></canvas>
+      <div id="navEmpty" class="route-empty">收到世界坐标后绘制真实轨迹</div>
+      <div class="route-axis" aria-hidden="true">↑ −Z / 北　→ +X / 东</div>
+      <output id="navProbe" class="route-probe mono" hidden></output>
+    </div>
+    <div class="route-legend">
+      <label><input id="showTrack" type="checkbox" checked><span class="swatch track"></span> 实走采样</label>
+      <label><input id="showPlan" type="checkbox" checked><span class="swatch plan"></span> 计划路径</label>
+      <span><span class="swatch gaze"></span> 视线</span>
+      <span><span class="swatch travel"></span> 移动方向</span>
+      <span><span class="swatch revisit"></span> 重访格</span>
+    </div>
+    <dl class="metrics-grid nav-metrics">
+      <div><dt>目标 XYZ</dt><dd id="navTarget">—</dd></div>
+      <div><dt>视线 yaw / pitch</dt><dd id="navFacing">—</dd></div>
+      <div><dt>移动 yaw</dt><dd id="navTravel">—</dd></div>
+      <div><dt>计划节点 / 实走采样</dt><dd id="navNodes">—</dd></div>
+      <div><dt>重访 / 重规划 / 失败</dt><dd id="navCounts">—</dd></div>
+      <div><dt>走过 / 剩余</dt><dd id="navDistance">—</dd></div>
+    </dl>
+  </section>
+
+  <div class="ops-stack">
+    <section class="panel ops-card" aria-labelledby="activityTitle">
+      <div class="card-heading">
+        <h2 id="activityTitle">实时行为</h2>
+        <span class="status-tag" id="activityState" data-tone="muted">◌ 等待</span>
+      </div>
+      <p id="activityAction" class="activity-main">暂无已确认动作</p>
+      <progress id="activityProgress" max="1" aria-label="Bridge 当前动作进度" hidden></progress>
+      <dl class="metrics-grid">
+        <div><dt>开始 / 已用时</dt><dd id="activityTiming">—</dd></div>
+        <div><dt>目标</dt><dd id="activityTarget">—</dd></div>
+        <div><dt>最近动作回执</dt><dd id="activityResult">—</dd></div>
+        <div><dt>接管与续跑</dt><dd id="playerControl">—</dd></div>
+        <div><dt>下一步</dt><dd id="activityNext">—</dd></div>
+      </dl>
+      <details class="task-details"><summary>任务预算与恢复详情</summary><pre id="runStatus" class="aggregate">正在读取任务状态…</pre></details>
+    </section>
+
+    <section class="panel ops-card cognition" aria-labelledby="cognitionTitle">
+      <div class="card-heading">
+        <h2 id="cognitionTitle">认知运行</h2>
+        <span class="status-tag" id="cognitionPhase" data-tone="muted">◌ 监测中</span>
+      </div>
+      <p class="cognitive-main" id="cognitionFault">等待认知记录</p>
+      <dl class="metrics-grid">
+        <div><dt>当前层 / 中断</dt><dd id="cognitionLayer">—</dd></div>
+        <div><dt>模型请求</dt><dd id="cognitionModel">—</dd></div>
+        <div><dt>最近请求 / Token</dt><dd id="cognitionUsage">—</dd></div>
+        <div><dt>策略与验证</dt><dd id="cognitionOutcome">—</dd></div>
+      </dl>
+      <details id="cognitionEvidence" class="json-detail" hidden>
+        <summary>调用与恢复记录</summary>
+        <pre id="cognitionJson"></pre>
+      </details>
+    </section>
+  </div>
+
+  <section class="panel inventory-panel" aria-labelledby="inventoryTitle">
+    <div class="card-heading">
+      <h2 id="inventoryTitle">背包与资源</h2>
+      <span class="status-tag" id="inventorySlots" data-tone="muted">◌ 空槽缺测</span>
+    </div>
+    <div class="inventory-scroll">
+      <table class="inventory-table">
+        <thead><tr><th scope="col">物品</th><th scope="col">数量</th><th scope="col">最近变化</th><th scope="col">当前阶段需求</th></tr></thead>
+        <tbody id="inventoryRows"><tr><td colspan="4">等待有效的背包观察</td></tr></tbody>
+      </table>
+    </div>
+    <div class="inventory-activity">
+      <h3>制作 · 熔炼 · 丢弃</h3>
+      <p id="inventoryActiveWork" class="work-in-progress" hidden></p>
+      <ul id="inventoryWork" class="compact-list"><li>无已记录回执</li></ul>
+    </div>
+  </section>
+
+  <section class="panel ops-card feed-panel" aria-labelledby="activityFeedTitle">
+    <div class="card-heading"><h2 id="activityFeedTitle">运行时间线</h2><span id="feedCount" class="card-note">0 条</span></div>
+    <div class="feed-filters">
+      <label class="sr-only" for="feedFilter">事件类型</label>
+      <select id="feedFilter">
+        <option value="">全部事件</option><option value="action">动作和回执</option>
+        <option value="world">世界和寻路</option><option value="task">阶段和验收</option>
+        <option value="cognitive">认知和模型</option><option value="player">玩家和控制</option>
+      </select>
+      <label class="sr-only" for="feedSearch">搜索事件或回执</label>
+      <input id="feedSearch" type="search" placeholder="搜索技能、原因或任务编号">
+    </div>
+    <div class="feed-list" id="feedList"><p class="muted">等待运行事件</p></div>
+  </section>
+
+  <section class="panel wide secondary-panel" id="conversation">
     <h2>实时对话</h2>
     <div id="personaStage" class="persona-stage" hidden>
       <div class="persona-avatar" aria-hidden="true">•ᴗ•</div>
@@ -34,34 +194,7 @@
     <div id="events" class="events"></div>
   </section>
 
-  <section class="panel wide">
-    <h2>自主任务</h2>
-    <div class="row">
-      <label>阶段
-        <select id="runStage">
-          <option value="S0">S0 · 木镐</option>
-          <option value="S1">S1 · 石器与熔炉</option>
-          <option value="S2">S2 · 食物与床</option>
-          <option value="S3">S3 · 铁器</option>
-          <option value="S4">S4 · 钻石镐</option>
-          <option value="S5">S5 · 下界材料</option>
-          <option value="S6">S6 · 末影龙</option>
-        </select>
-      </label>
-      <label>运行方式
-        <select id="runBudgetMode">
-          <option value="adaptive">自主生存</option>
-          <option value="acceptance">阶段验收</option>
-        </select>
-      </label>
-      <button id="runStart" class="primary" disabled>启动阶段</button>
-      <button id="runResume" title="点击后才会显式续跑" disabled>续跑最近任务</button>
-      <button id="runStop" disabled>停止任务</button>
-    </div>
-    <pre id="runStatus" class="aggregate" aria-live="polite">正在读取任务状态…</pre>
-  </section>
-
-  <section class="panel">
+  <section class="panel" id="diagnostics">
     <h2>延迟分解</h2>
     <table id="latencyTable">
       <thead><tr><th>轮次</th><th>识别</th><th>首字</th><th>首句</th><th>首音频</th><th>首次可听</th><th title="模型表情双帧回执，含回传时间">模型表情</th><th title="本地确认双帧回执，含回传时间">本地确认</th></tr></thead>
