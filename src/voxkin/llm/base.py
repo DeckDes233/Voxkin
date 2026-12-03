@@ -10,6 +10,7 @@ class LLMDelta:
     text: str = ""
     tool_call: dict[str, Any] | None = None
     usage: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
 
 
 class LLMAdapter(Protocol):

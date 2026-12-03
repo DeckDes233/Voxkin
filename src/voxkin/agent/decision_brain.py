@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
@@ -14,7 +15,8 @@ from voxkin.llm.base import LLMAdapter
 
 _PROMPT = (
     '你为 Minecraft 生存角色选择下一项策略。根据当前目标、资源、风险和已失败的方法，'
-    '从 candidates 中选择一个 ID。facts 是游戏观察。只返回一个 JSON 对象，'
+    '从 candidates 中选择一个 ID。区分已观察到的 observations、推断 inferences 和未知 unknowns。'
+    '诊断时可以请求 candidates 里的补充观察或保留目标检查点。不得猜测地形、坐标或游戏技能。只返回一个 JSON 对象，'
     '如有 wood_failure，请按窄范围采木最终以该原因结束的场景选择。'
     '格式为 {"decision_id":"原样复制本次 ID","candidate_id":"候选 ID"}。'
 )
@@ -31,6 +33,9 @@ class _Decision:
     choice: str | None = None
     usable_until: float = 0.0
     usage: dict = field(default_factory=dict)
+    metadata: dict = field(default_factory=dict)
+    request_began: float | None = None
+    first_text_at: float | None = None
     outcome: str = ""
     admitted: bool = False
 
@@ -104,6 +109,16 @@ class DecisionBrain:
         current = self._decision
         return current is not None and current.key == key and not current.ready.is_set()
 
+    def attempt(self, key: str) -> tuple[str | None, str, bool]:
+        current = self._decision
+        if current is None or current.key != key:
+            return None, "", False
+        return current.decision_id, current.outcome, current.admitted
+
+    def request_identity(self) -> dict[str, str]:
+        identity = getattr(self._llm, "decision_identity", None)
+        return identity() if callable(identity) else {}
+
     def _start(self, decision: _Decision) -> None:
         self._running = decision
         self._task = asyncio.create_task(self._choose(decision))
@@ -124,11 +139,20 @@ class DecisionBrain:
         self._counts["requested"] += 1
         chunks: list[str] = []
         size = 0
-        request = getattr(self._llm, "stream_decision", self._llm.stream_chat) if self.config.fast_json else self._llm.stream_chat
-        stream = request([{"role": "system", "content": _PROMPT}, {"role": "user", "content": decision.prompt}])
+        messages = [{"role": "system", "content": _PROMPT}, {"role": "user", "content": decision.prompt}]
+        observed_request = getattr(self._llm, "stream_decision_observed", None)
+        decision.request_began = time.perf_counter()
+        if callable(observed_request):
+            stream = observed_request(messages, fast_json=self.config.fast_json)
+        else:
+            request = (getattr(self._llm, "stream_decision", self._llm.stream_chat)
+                       if self.config.fast_json else self._llm.stream_chat)
+            stream = request(messages)
         try:
             async for delta in stream:
                 if delta.kind == "text":
+                    if delta.text and decision.first_text_at is None:
+                        decision.first_text_at = time.perf_counter()
                     size += len(delta.text)
                     if size > 1024:
                         return None
@@ -137,6 +161,9 @@ class DecisionBrain:
                     return None
                 elif delta.kind == "usage" and isinstance(delta.usage, dict):
                     decision.usage = delta.usage
+                elif delta.kind == "metadata" and isinstance(delta.metadata, dict):
+                    decision.metadata.update({key: delta.metadata[key] for key in ("http_status", "model", "streaming")
+                                              if key in delta.metadata})
         finally:
             close = getattr(stream, "aclose", None)
             if close is not None:
@@ -168,11 +195,22 @@ class DecisionBrain:
         current = self._decision
         if finished:
             outcome = finished.outcome or outcome
+            started = finished.request_began
+            first = finished.first_text_at
             if finished.admitted and self._finish:
                 try:
-                    self._finish(finished.decision_id, outcome, finished.usage)
+                    self._finish(finished.decision_id, outcome, {
+                        **finished.usage,
+                        "model": finished.metadata.get("model"),
+                        "http_status": finished.metadata.get("http_status"),
+                        "ttft_ms": round((first - started) * 1000, 2)
+                        if started is not None and first is not None and finished.metadata.get("streaming") is True else None,
+                        "elapsed_ms": round((time.perf_counter() - started) * 1000, 2) if started is not None else None,
+                        "candidate_id": choice if outcome == "completed" else None,
+                    })
                 except sqlite3.Error:
                     choice, outcome = None, "accounting_unavailable"
+            finished.outcome = outcome
         if current is None or current.ready.is_set():
             return
         if asyncio.get_running_loop().time() >= current.deadline:

@@ -12,9 +12,10 @@ from typing import Any, Awaitable, Callable
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
 from voxkin.agent.blaze_progress import restore_combat_method_retries
 from voxkin.agent.cognitive_recovery import (
-    EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_RECOVERY_SURVEY, bind_original_attempt, fortress_move_verified,
-    fortress_recovery_survey_verified, fortress_survey_site, interrupt_plan, record_fortress_routes,
-    record_original_attempt, remember_outcome, safe_at_fortress, terminal_failure,
+    COGNITIVE_OBSERVATION, EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_RECOVERY_SURVEY, Interrupt,
+    bind_original_attempt, diagnosis_ready, fortress_move_verified, fortress_recovery_survey_verified,
+    fortress_survey_site, interrupt_plan, interrupt_suppression, record_fortress_routes, record_original_attempt, recovery_diagnoses,
+    remember_outcome, safe_at_fortress, terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
@@ -186,6 +187,7 @@ class GoalSupervisor:
             decision_brain.bind_accounting(self._admit_model, self.store.finish_cognitive_call)
         self._deciding = False
         self._fortress_decision = False
+        self._diagnosing_recovery = False
         self._wood_prefetch: WoodPrefetch | None = None
         self._decision_after: tuple[str, int | None] | None = None
         self.task_id: int | None = None
@@ -202,6 +204,7 @@ class GoalSupervisor:
 
     def invalidate_decision(self) -> None:
         self._fortress_decision = False
+        self._diagnosing_recovery = False
         self._wood_prefetch = None
         if self._deciding and self.decision_brain is not None:
             self.decision_brain.cancel()
@@ -211,15 +214,102 @@ class GoalSupervisor:
         if self.task_id is None:
             return "missing_task"
         layer, fault = ("L2", key.split(":")[1]) if key.startswith("L2:") else ("L3", key)
-        admission = self.store.admit_cognitive_call(self.task_id, request_id, layer, fault, key, self.decision_brain.config)
+        admission = self.store.admit_cognitive_call(self.task_id, request_id, layer, fault, key, self.decision_brain.config,
+                                                    identity=self.decision_brain.request_identity())
         if admission != "admitted":
-            self.store.log_event(self.task_id, "cognitive_call_skipped", {"layer": layer, "reason": admission, "fault": fault})
+            if layer == "L2":
+                checkpoint = self.state.get("cognitive_checkpoint") or {}
+                facts = checkpoint.get("facts") or {}
+                self._log_cognitive_skip(admission, fault, key, facts, request_id=request_id)
+            else:
+                self.store.log_event(self.task_id, "cognitive_call_skipped", {
+                    "layer": layer, "reason": admission, "fault": fault, "event_key": key, "request_id": request_id,
+                })
         return admission
 
     def request_cognitive_interrupt(self, reason: str) -> None:
         self.state["cognitive_signal"] = reason
 
-    async def _select_recovery(self, plan, step: StepSpec, method_key: str, world: dict):
+    @staticmethod
+    def _cognitive_payload(fault: str, key: str, facts: dict, *, request_id: str | None = None) -> dict:
+        return {"layer": "L2", "fault": fault, "event_key": key, "request_id": request_id,
+                "interrupt": facts.get("interrupt"), "session_id": facts.get("session_id"),
+                "revision": facts.get("revision"),
+                "action_id": facts.get("failed_action_id") or next(iter(reversed(facts.get("failed_actions") or [])), None)}
+
+    def _log_cognitive_skip(self, reason: str, fault: str, key: str, facts: dict, *, request_id: str | None = None) -> None:
+        if self.task_id is None:
+            return
+        signature = [key, reason]
+        if self.state.get("cognitive_last_skip") == signature:
+            return
+        self.state["cognitive_last_skip"] = signature
+        self.store.log_event(self.task_id, "cognitive_call_skipped",
+                             {**self._cognitive_payload(fault, key, facts, request_id=request_id), "reason": reason})
+
+    def _recovery_model_skip(self) -> str | None:
+        brain = self.decision_brain
+        if brain is None:
+            return "missing_brain"
+        if not brain.config.enabled:
+            return "brain_disabled"
+        if not brain.config.interrupts_enabled or not self.interrupts_enabled:
+            return "interrupts_disabled"
+        return None
+
+    async def _query_recovery_model(self, plan: Interrupt, choices: dict[str, str], *, diagnostic: bool = False
+                                    ) -> tuple[str | None, str | None, bool]:
+        brain = self.decision_brain
+        remaining = max(0.0, min(self.state["deadline_at"], absolute_deadline(self.state)) - time.time())
+        if remaining <= 0:
+            self._log_cognitive_skip("deadline", plan.fault, plan.key, plan.facts)
+            return None, None, True
+        facts = plan.facts
+        if diagnostic:
+            facts = {**facts, "decision_mode": "diagnosis", "selected_plan": None,
+                     "inferences": {**facts["inferences"], "recovery_gate": "NO_VALID_RECOVERY"}}
+        brain.select(plan.key, choices, facts)
+        answer = await brain.wait_ready(plan.key, remaining)
+        request_id, outcome, admitted = brain.attempt(plan.key)
+        if not admitted and outcome == "accounting_unavailable":
+            self._log_cognitive_skip(outcome, plan.fault, plan.key, facts, request_id=request_id)
+        elif not request_id and self._deciding:
+            self._log_cognitive_skip("invalid_context", plan.fault, plan.key, facts)
+        return answer, request_id if admitted else None, brain.pending_for(plan.key)
+
+    def _recheck_recovery(self, plan: Interrupt, fresh: dict, step: StepSpec, method_key: str, *, diagnostic: bool = False) -> bool:
+        if (not self._deciding or self._stop_requested or not self._state_usable(fresh)[0]
+                or time.time() >= self.state["deadline_at"] or time.time() >= absolute_deadline(self.state)):
+            return False
+        current = interrupt_plan(self.goal.stage, fresh, self.state, step, method_key)
+        equivalent_heartbeat = diagnostic or current is not None and "survey_receipt" in plan.facts and "survey_receipt" in current.facts
+        if current is not None and equivalent_heartbeat and current.facts["revision"] >= plan.facts["revision"]:
+            # 仅忽略同一上下文的状态版本递增，脚位、危险、库存和实测候选继续逐项比较。
+            current = replace(current, facts={**current.facts, "revision": plan.facts["revision"]})
+        return current == plan
+
+    def _select_recovery_step(self, plan: Interrupt, chosen: str, source: str, options: dict[str, StepSpec],
+                              request_id: str | None, *, diagnostic: bool = False) -> tuple[StepSpec, str, None]:
+        key = f"l2:{plan.fault}:{chosen}"
+        checkpoint = self.state["cognitive_checkpoint"]
+        probe = checkpoint.get("diagnosis_attempt") or {}
+        links = ({"diagnosis_request_id": probe.get("request_id"), "diagnosis_action_id": probe.get("observed_action_id")}
+                 if probe.get("verified") is True else {})
+        checkpoint.update(candidate=chosen, method_key=key, source=source, goal=self.goal.goal_id, context=plan.context,
+                          position=plan.facts["position"], dimension=plan.facts["dimension"], food=plan.facts["food"],
+                          goal_resource=plan.goal_resource, event_key=plan.key, request_id=request_id, **links)
+        handled = self.state.setdefault("cognitive_handled", [])
+        handled.append(plan.event)
+        del handled[:-32]
+        self.state.pop("cognitive_signal", None)
+        self.store.log_event(self.task_id, "cognitive_recovery_selected", {
+            **self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id),
+            "source": source, "candidate": chosen, "event": plan.event, "candidates": list(options), "snapshot": plan.facts,
+            "mode": "diagnosis" if diagnostic else "recovery", **links,
+        })
+        return options[chosen], key, None
+
+    async def _select_recovery(self, plan: Interrupt, step: StepSpec, method_key: str, world: dict):
         self.invalidate_decision()
         experiences = self.store.recovery_experiences(plan.context, EXPERIENCE_VERSION)
         latest = {}
@@ -234,60 +324,101 @@ class GoalSupervisor:
         checkpoint = self.state["cognitive_checkpoint"] = {"original_method": method_key, "original_goal": self.goal.goal_id,
                                                           "cursor": self.state.get("method_index", 0), "fault": plan.fault,
                                                           "event": plan.event, "facts": plan.facts}
-        if previous.get("fault") == plan.fault and previous.get("event") == plan.event and previous.get("footing_check"):
-            checkpoint["footing_check"] = previous["footing_check"]
+        if previous.get("fault") == plan.fault and previous.get("event") == plan.event:
+            for name in ("footing_check", "diagnosis_attempt"):
+                if name in previous:
+                    checkpoint[name] = previous[name]
         if not options:
-            terrain = plan.facts.get("fortress_recovery_status")
-            if terrain == "awaiting_footing":
-                if await self._resample_fortress_footing(checkpoint, world) or time.time() >= absolute_deadline(self.state):
-                    return None
-            reasons = {"awaiting_footing": "最新观察未确认角色踩在安全干地", "unsafe_state": "要塞当前不宜换位",
-                       "no_current_survey": "当前落脚点没有有效的掩体路线侦察", "no_safe_route": "实测路线没有可行的恢复动作"}
-            detail = reasons.get(terrain, "当前没有满足地形、资源和次数要求的恢复动作")
-            self._block("budget_recovery_exhausted", f"已暂停原目标，{plan.facts['interrupt']}：{detail}")
-            return None
+            return await self._select_recovery_diagnosis(plan, step, method_key, world, checkpoint)
         self._save()
         chosen = next((r["candidate"] for r in latest.values() if r["outcome"] == "success" and r["candidate"] in options), None)
         source = "experience" if chosen else "local"
         self._fortress_decision = "survey_receipt" in plan.facts
         self._deciding = True
         try:
-            brain = self.decision_brain
-            if chosen is None and len(options) > 1 and brain is not None and brain.config.interrupts_enabled:
+            request_id = None
+            if chosen is not None:
+                skip = "experience"
+            elif len(options) == 1:
+                skip = "single_candidate"
+            else:
+                skip = self._recovery_model_skip()
+            if skip:
+                self._log_cognitive_skip(skip, plan.fault, plan.key, plan.facts)
+            else:
                 choices = {k: v.description for k, v in options.items()}
-                brain.select(plan.key, choices, plan.facts)
-                remaining = max(0, self.state["deadline_at"] - time.time())
-                answer = await brain.wait_ready(plan.key, remaining)
-                if remaining <= brain.config.timeout_s and brain.pending_for(plan.key):
+                answer, request_id, pending = await self._query_recovery_model(plan, choices)
+                if pending:
                     return None
                 if answer in options:
                     chosen, source = answer, "llm"
             fresh = self.state_provider() or {}
-            if (not self._deciding or self._stop_requested or not self._state_usable(fresh)[0]
-                    or time.time() >= self.state["deadline_at"]):
+            if not self._recheck_recovery(plan, fresh, step, method_key):
+                if request_id is not None:
+                    self.store.log_event(self.task_id, "cognitive_recovery_invalidated", {
+                        **self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id), "reason": "observation_changed",
+                    })
                 return None
-            current = interrupt_plan(self.goal.stage, fresh, self.state, step, method_key)
-            if (current is not None and "survey_receipt" in plan.facts and "survey_receipt" in current.facts
-                    and current.facts["revision"] >= plan.facts["revision"]):
-                # 要塞的待选路由绑定同一真实侦察回执。无变化的心跳可复用，任何实况差异仍令答复失效。
-                current = replace(current, facts={**current.facts, "revision": plan.facts["revision"]})
-            if current != plan:
+            return self._select_recovery_step(plan, chosen or next(iter(options)), source, options, request_id)
+        finally:
+            self.invalidate_decision()
+
+    async def _select_recovery_diagnosis(self, plan: Interrupt, step: StepSpec, method_key: str, world: dict, checkpoint: dict):
+        terrain = plan.facts.get("fortress_recovery_status")
+        if terrain == "awaiting_footing":
+            self._log_cognitive_skip("observation_pending", plan.fault, plan.key, plan.facts)
+            if await self._resample_fortress_footing(checkpoint, world) or time.time() >= absolute_deadline(self.state):
                 return None
-            chosen = chosen or next(iter(options))
+        options = recovery_diagnoses(plan, world, self.state)
+        if not options:
+            skip = "unsafe_context"
+        elif checkpoint.get("diagnosis_attempt"):
+            skip = "diagnosis_already_tried"
+        else:
+            skip = self._recovery_model_skip()
+        if skip:
+            self._log_cognitive_skip(skip, plan.fault, plan.key, plan.facts)
+            self._suspend_recovery(plan)
+            return None
+        self._save()
+        self._deciding = self._diagnosing_recovery = True
+        try:
+            choices = {**{key: value.description for key, value in options.items()},
+                       "suspend_goal": "没有可执行方案时保留原目标和检查点，等待条件变化"}
+            answer, request_id, pending = await self._query_recovery_model(plan, choices, diagnostic=True)
+            if pending:
+                return None
+            fresh = self.state_provider() or {}
+            if (not self._recheck_recovery(plan, fresh, step, method_key, diagnostic=True)
+                    or recovery_diagnoses(plan, fresh, self.state) != options):
+                if request_id is not None:
+                    self.store.log_event(self.task_id, "cognitive_recovery_invalidated", {
+                        **self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id), "reason": "observation_changed",
+                    })
+                return None
+            chosen = answer or ("survey_routes" if "survey_routes" in options else "observe_here")
+            source = "llm" if answer is not None else "local"
+            payload = {**self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id),
+                       "mode": "diagnosis", "source": source, "candidate": chosen, "candidates": list(choices),
+                       "reason": "NO_VALID_RECOVERY"}
+            self.store.log_event(self.task_id, "cognitive_diagnosis_selected", payload)
             key = f"l2:{plan.fault}:{chosen}"
-            self.state["cognitive_checkpoint"].update(candidate=chosen, method_key=key, source=source, goal=self.goal.goal_id,
-                                                      context=plan.context, position=plan.facts["position"],
-                                                      dimension=world["dimension"], food=world.get("food"),
-                                                      goal_resource=plan.goal_resource)
-            handled = self.state.setdefault("cognitive_handled", [])
-            handled.append(plan.event)
-            del handled[:-32]
-            self.state.pop("cognitive_signal", None)
-            self.store.log_event(self.task_id, "cognitive_recovery_selected", {"fault": plan.fault, "source": source,
-                                 "candidate": chosen, "event": plan.event, "candidates": list(options), "snapshot": plan.facts})
+            checkpoint["diagnosis_attempt"] = {**payload, "method_key": key}
+            self._save()
+            if chosen == "suspend_goal":
+                self._suspend_recovery(plan)
+                return None
+            if chosen == "replan_region":
+                return self._select_recovery_step(plan, chosen, source, options, request_id, diagnostic=True)
             return options[chosen], key, None
         finally:
             self.invalidate_decision()
+
+    def _suspend_recovery(self, plan: Interrupt) -> None:
+        reasons = {"awaiting_footing": "最新观察未确认角色踩在安全干地", "unsafe_state": "要塞当前不宜换位",
+                   "no_current_survey": "当前落脚点没有有效的掩体路线侦察", "no_safe_route": "实测路线没有可行的恢复动作"}
+        detail = reasons.get(plan.facts.get("fortress_recovery_status"), "当前没有满足地形、资源和次数要求的恢复动作")
+        self._block("budget_recovery_exhausted", f"已暂停原目标，{plan.facts['interrupt']}：{detail}")
 
     async def _resample_fortress_footing(self, checkpoint: dict, world: dict) -> bool:
         check = checkpoint.get("footing_check")
@@ -312,8 +443,12 @@ class GoalSupervisor:
         if not self._deciding:
             return
         prefetch = self._wood_prefetch
-        safe = (safe_at_fortress(world) if self._fortress_decision
-                else safe_to_deliberate(world, active_search=prefetch.action_id if prefetch else None))
+        if self._diagnosing_recovery:
+            safe = diagnosis_ready(world, self.state)
+        elif self._fortress_decision:
+            safe = safe_at_fortress(world)
+        else:
+            safe = safe_to_deliberate(world, active_search=prefetch.action_id if prefetch else None)
         if (not safe
                 or (prefetch is not None and not prefetch.matches_world(world))):
             self.invalidate_decision()
@@ -338,6 +473,13 @@ class GoalSupervisor:
             plan = interrupt_plan(self.goal.stage, world, self.state, step, method_key)
             if plan is not None:
                 return await self._select_recovery(plan, step, method_key, world)
+            if signal := self.state.get("cognitive_signal"):
+                # 安全技能仍由本地规则优先执行；信号留给安全后的新观察。
+                monitor = self.state.get("autonomy") or {}
+                suppression = interrupt_suppression(world, step) or "fault_mismatch"
+                self._log_cognitive_skip(suppression, signal, f"L2:{signal}:{method_key}",
+                                         {"interrupt": signal, "failed_action_id": monitor.get("failed_action_id"),
+                                          "session_id": world.get("session_id"), "revision": world.get("revision")})
         limit = self.goal.budget.max_attempts_per_method
         exhausted = self._method_failure_count(method_key) >= limit
         fork = major_fork(self.goal.stage, step, method_key, world, self.state, include_resolved=exhausted)
@@ -1661,6 +1803,11 @@ class GoalSupervisor:
                 return False, "上行或换岸后缺少主世界干地的新鲜回执"
             if condition.get("type") in {"min_height", "position"}:
                 return self._verify_method_condition(condition, observation)
+        if condition.get("type") == COGNITIVE_OBSERVATION:
+            observation = _fresh_terminal_observation(pending, data)
+            measured = (status == "succeeded" and pending.get("receipt_confirmed") is True and observation is not None
+                        and self._state_usable(observation)[0])
+            return measured, "已收到 Bridge 同会话的新鲜观察" if measured else "缺少 Bridge 同会话的新鲜观察"
         if condition.get("type") == FORTRESS_RECOVERY_SURVEY:
             measured = status == "succeeded" and fortress_recovery_survey_verified(condition, pending, data)
             return measured, "已确认当前脚位的要塞观察" if measured else "原地侦察缺少同一脚位的新鲜干地回执"
@@ -2271,6 +2418,8 @@ class GoalSupervisor:
             remember_outcome(self.store, self.task_id, item, data, success=False)
             if item.get("cognitive_recovery"):
                 self.request_cognitive_interrupt(item["cognitive_recovery"]["facts"]["interrupt"])
+        if item.get("cognitive_probe"):
+            self._record_diagnosis_observation(item, data, verified=False)
         record_original_attempt(self.store, self.task_id, self.state, item, data)
         record_action_progress(self.state, item, data, item["resolved_at"])
         self._record_s3_ore_outcome(pending, status, current, detail)
@@ -3036,9 +3185,26 @@ class GoalSupervisor:
             self.state["s3_recovered_wood"] = {"action_id": pending["action_id"], "session": end["session_id"],
                                                 "revision": end["revision"], "logs": gained}
 
+    def _record_diagnosis_observation(self, pending: dict, data: dict, *, verified: bool) -> None:
+        probe = pending.get("cognitive_probe")
+        if not probe or self.task_id is None or pending.get("receipt_confirmed") is not True:
+            return
+        sample = _fresh_terminal_observation(pending, data) or {}
+        attempt = (self.state.get("cognitive_checkpoint") or {}).get("diagnosis_attempt") or {}
+        if attempt.get("method_key") == probe["method_key"]:
+            attempt.update(observed_action_id=pending["action_id"], observed_revision=sample.get("revision"), verified=verified)
+        self.store.log_event(self.task_id, "cognitive_diagnosis_observed", {
+            "event_key": probe["event_key"], "request_id": probe.get("request_id"), "fault": probe["fault"],
+            "candidate": probe["candidate"], "action_id": pending["action_id"], "session_id": pending.get("session_id"),
+            "revision": sample.get("revision"), "status": pending.get("status"), "verified": verified,
+        })
+
     def _advance_after_success(self, pending: dict[str, Any], data: dict[str, Any]) -> None:
-        if (pending.get("expected_condition") or {}).get("type") == FORTRESS_RECOVERY_SURVEY:
-            record_fortress_routes(self.state, pending, data)
+        kind = (pending.get("expected_condition") or {}).get("type")
+        if kind in {FORTRESS_RECOVERY_SURVEY, COGNITIVE_OBSERVATION}:
+            if kind == FORTRESS_RECOVERY_SURVEY:
+                record_fortress_routes(self.state, pending, data)
+            self._record_diagnosis_observation(pending, data, verified=True)
             record_action_progress(self.state, pending, data, time.time(), verified=True)
             return
         if self.goal.stage == "S5":
@@ -3047,9 +3213,10 @@ class GoalSupervisor:
             record_fortress_routes(self.state, pending, data)
         action_verified = remember_outcome(self.store, self.task_id, pending, data, success=True, ledger=self.state)
         record_original_attempt(self.store, self.task_id, self.state, pending, data)
-        if pending.get("cognitive_recovery") and self.task_id is not None:
+        if (recovery := pending.get("cognitive_recovery")) and self.task_id is not None:
             self.store.log_event(self.task_id, "cognitive_resume_original", {"goal": self.goal.goal_id, "verified": action_verified,
-                                 "scope": "action",
+                                 "scope": "action", "event_key": recovery.get("event_key"), "request_id": recovery.get("request_id"),
+                                 "diagnosis_request_id": recovery.get("diagnosis_request_id"),
                                  "cursor": self.state.get("method_index", 0), "action_id": pending.get("action_id")})
             self.state.pop("cognitive_checkpoint", None)
         record_action_progress(self.state, pending, data, time.time(), verified=True)
@@ -4856,6 +5023,13 @@ class GoalSupervisor:
             return "blocked"
         action_id = uuid.uuid4().hex[:12]
         state_before = dict(self.state_provider() or {})
+        recovery = self.state.get("cognitive_checkpoint") or {}
+        diagnosis = recovery.get("diagnosis_attempt") or {}
+        is_probe = (method_key == diagnosis.get("method_key")
+                    and step.verify.get("type") in {COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY})
+        if is_probe and (state_before.get("session_id") != diagnosis["session_id"]
+                         or not diagnosis_ready(state_before, self.state)):
+            return "retry"
         survey_site = None
         if step.verify.get("type") == FORTRESS_RECOVERY_SURVEY:
             survey_site = fortress_survey_site(state_before)
@@ -4884,9 +5058,10 @@ class GoalSupervisor:
             "status": "running",
             "method_key": method_key,
         }
-        recovery = self.state.get("cognitive_checkpoint") or {}
         if method_key == recovery.get("method_key"):
             pending["cognitive_recovery"] = dict(recovery)
+        if is_probe:
+            pending["cognitive_probe"] = dict(diagnosis)
         bind_original_attempt(self.state, pending, state_before)
         if self.goal.stage == "S5" and step.tool == "collect_obsidian":
             pending["baseline_obsidian"] = inventory_count(state_before.get("inventory") or {}, "obsidian")
@@ -4958,7 +5133,12 @@ class GoalSupervisor:
             self._save()
         if goal_state_blocks_automatic_transition(self.state["status"]):
             return "cancelled" if self.state["status"] == "paused_by_user" else self.state["status"]
-        self.store.log_event(self.task_id, "goal_action_started", {key: pending[key] for key in ("action_id", "goal_id", "method_id", "method_key", "tool", "arguments", "session_id", "revision")})
+        action_event = {key: pending[key] for key in ("action_id", "goal_id", "method_id", "method_key", "tool", "arguments", "session_id", "revision")}
+        cognitive = pending.get("cognitive_recovery") or pending.get("cognitive_probe")
+        if cognitive:
+            action_event.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
+                                diagnosis_request_id=cognitive.get("diagnosis_request_id"))
+        self.store.log_event(self.task_id, "goal_action_started", action_event)
         try:
             outcome = await self._dispatch_step(step, action_id)
         except asyncio.CancelledError:
@@ -5192,8 +5372,11 @@ class GoalSupervisor:
             if _is_day(now) is True and now.get("alive") is True and math.isfinite(health) and health > 0:
                 self.state["guarded_night_confirmed"] = True
         self.state["block_reason"] = ""
-        self._save(action_outcome=("goal_action_finished", {"action_id": action_id, "tool": step.tool,
-                                                            "status": status, "condition": reason}))
+        finished = {"action_id": action_id, "tool": step.tool, "status": status, "condition": reason}
+        if cognitive:
+            finished.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
+                            diagnosis_request_id=cognitive.get("diagnosis_request_id"))
+        self._save(action_outcome=("goal_action_finished", finished))
         return "done"
 
     def _verify_method_condition(

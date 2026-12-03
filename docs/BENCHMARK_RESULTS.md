@@ -76,6 +76,16 @@ STT 单次识别使用文件。播放按声卡写入时标计。文字回合、W
 
 前两轮正常清理。截至此次读取，未查到批次开始之后的 Kernel-Power 41 或 WER 1001。回执快照位于 `work/sol_retest_20261129/honor_dec03_real5/`，包括 `summary.json`、`trial_1/result.json` 和 `trial_2/result.json`。
 
+## S5 空候选诊断的真实模型回放（2026-12-03）
+
+北京时间 22:52，复用 `local_dec03_live_cognitive_13` 的确认回执和相邻干地掩体。回放缺少已验收的走廊侦察，新建短时离线任务。`tools/bench_cognitive_fork.py --diagnostic` 向 OpenCode Go 的真实 `deepseek-v4.1-flash` 发出 **1** 次流式 JSON 请求。OpenCode 报告 HTTP 200 和模型 `deepseek-v4.1-flash`。模型选择 `survey_routes`，请求 Bridge 再测一次脚位附近可达的走廊。Core 接受该意图。
+
+| 首个可见正文 | 请求结束 | 输入 / 输出 / 合计 token | 报告余额扣款 | 游戏派发 |
+| ---: | ---: | ---: | ---: | ---: |
+| 2706.14 ms | 2754.37 ms | 558 / 20 / 578 | USD 0 | 0 |
+
+数据来自离线任务的 SQLite 调用账本。原任务存档只读。这次实测覆盖真实模型收到异常快照并选择补查。游戏派发为零，Paper 动作、资源入包和原目标恢复尚待独立复测。单次值仅描述该请求。脱敏账本在认知分支的 `work/cognitive-20261203/diagnostic-provider-fresh-replay.json`。 [OpenCode 计费字段](https://opencode.ai/docs/console/api/inference/#cost)
+
 ## S5 两种恢复策略的真实模型对照（2026-12-03）
 
 读取 Paper 存档 `local_dec03_live_cognitive_13` 的 S5 失败观察，在离线回放中将角色放在相邻的实测掩体 `(270,56,250)`。生产调度器从“先到连通要塞走廊巡查”和“守刷怪笼，确认新棒入包”中选择。三次分别使用同一真实模型 `deepseek-v4.1-flash`，每行一次 API 请求，游戏派发均为 0。耗时从进入调度器选择函数计到取得可执行候选，包括模型、传输、验证和回退。结果适用于此次回放。

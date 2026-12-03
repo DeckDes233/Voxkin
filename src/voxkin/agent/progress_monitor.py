@@ -3,7 +3,9 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 
-from voxkin.agent.cognitive_recovery import FORTRESS_RECOVERY_SURVEY, next_fortress_recovery_survey, unspent_fortress_recovery
+from voxkin.agent.cognitive_recovery import (
+    COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY, next_fortress_recovery_survey, unspent_fortress_recovery,
+)
 from voxkin.agent.goals import dimension_id
 from voxkin.agent.resource_policy import choose_supply_opportunity
 from voxkin.agent.runner import StepSpec
@@ -79,7 +81,7 @@ def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *
         return
     monitor["receipt_ids"].append(action_id)
     del monitor["receipt_ids"][:-32]
-    if (pending.get("expected_condition") or {}).get("type") == FORTRESS_RECOVERY_SURVEY:
+    if (pending.get("expected_condition") or {}).get("type") in {FORTRESS_RECOVERY_SURVEY, COGNITIVE_OBSERVATION}:
         # 原地观察按动作计数，但不会重写造成这次异常的工具，也不会增加探索进度。
         if not verified:
             monitor["ineffective_actions"] += 1
