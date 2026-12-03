@@ -1344,10 +1344,12 @@ class GoalSupervisor:
                     if (len(failures) >= self._method_failure_count(method_key) and not _hunt_closing(state)
                             and all(_hunt_closing(e.get("terminal_observation") or {}) for e in failures)):
                         method_key += ":daylight"
-                if (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and step.tool == "mine_collect"
-                        and step.arguments.get("block") == "wood_log" and not step.arguments.get("within_reach")):
+                early_stage = self.goal.stage in {"S0", "S1"}
+                if (self.goal.stage in {"S0", "S1", "S2", "S3", "S4", "S5", "S6"} and step.tool == "mine_collect"
+                        and step.arguments.get("block") == "wood_log" and not step.arguments.get("within_reach")
+                        and (not early_stage or self._method_failure_count(method_key))):
                     step = replace(step, arguments={**step.arguments, "surface_wood": True})
-                    if self.goal.stage in {"S2", "S5", "S6"}:
+                    if early_stage or self.goal.stage in {"S2", "S5", "S6"}:
                         method_key += f":{_s3_wood_search_context(state) or 'unknown'}"
                         step_index = None
                     access = state.get("surface_access") or {}
@@ -1362,6 +1364,8 @@ class GoalSupervisor:
                         step = StepSpec("先到已观察的见天出口，再找地表原木", "goto", dict(exit_point),
                                         {"type": "position", "target": dict(exit_point), "radius": 2},
                                         retries=1, timeout_s=90, effect_class="replan")
+                    elif early_stage and self._finite_position(position):
+                        step, method_key = self._expand_wood_search(step, state, method_key)
                     elif self._finite_position(position):
                         step, method_key = self._plan_surface_wood_search(step, state, method_key)
                 if self._method_stage in {"S3", "S4"} and step.tool == "goto" and self._method_failure_count(method_key):
@@ -1384,7 +1388,7 @@ class GoalSupervisor:
                                         {"type": "min_height", "y": water_y}, retries=1, timeout_s=55, effect_class="replan")
                         method_key += ":shore"
                 water_station = step.tool in {"craft", "smelt", "smelt_batch"}
-                water_route = (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"}
+                water_route = (self.goal.stage in {"S1", "S2", "S3", "S4", "S5", "S6"}
                                and step.tool in {"strip_mine", "goto", "mine_collect", "explore_mining_site", "collect_obsidian", "safe_descend"})
                 water_shelter = self.goal.stage == "S2" and step.tool in {"hunt_material", "hunt_animal", "shear_sheep", "make_shelter"}
                 if ((state.get("surface_access") or {}).get("in_water") is True
