@@ -140,6 +140,10 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 02:10:35.580，真实蜘蛛距角色 1.348 格，生命值 6.83。低血反射沿经核验的两级干地撤至 (94.5116,-15,106.2830)，02:10:36.201 真实间距 3.386 格、生命值 8。Bridge 报告已拉开，随后释放执行权。同一蜘蛛紧接着追到 1.433 格并再次咬中。此后多次伤害关联该蜘蛛，另一次回执没有来源。02:10:44 Paper 记角色死于蜘蛛，临死实际生命值 0.33。重生后，原 S5 task 1 又收到 `6f3505df3614 hunt_animal` 的真实成功回执。该轮在专项外窗 212.0 秒停止，S5 未验收。Paper 退出 0、保存三界，源玩家文件哈希一致。首段低血退避已经实机触发，持续脱离和活着继续原任务的条件未满足。本机数据在 `doorway-c64-live/work/acceptance/agent3_20261204_s5_spider_low_health_04/`。
 
+`agent3_20261204_s5_spider_low_health_05` 使用 `6fbfe6e72ef0b01bea87bae225ffd2d99a494b8d`，从相同来源按同一夹具流程复验。Paper 与 Bridge 都在入洞前确认生命值 6；Paper 回读实际召出的普通蜘蛛。角色在真实活体追击下沿干地爬升，到 revision 54 的 (89.509,-1.580,123.700) 时与蜘蛛距离 7.653 格。revision 56 附近敌情列表短暂没有上报蜘蛛，无脱险回执。到 revision 57 的 (91.459,-3,133.684) 时，蜘蛛实距 6.718 格，生命值 3.17。此后角色约两秒停留在相同落脚范围。`hostile_nearby`、`low_health`、`damage` 交替接手，交还执行权一直未确认。Bridge 多次报告实际继续撤离干地，最后的伤害仍来自 `spider#222`。revision 70 敌距 1.419 格、生命值 1.17。02:35:08，Paper 确认角色死于蜘蛛。
+
+重生后原 S5 task 1 恢复并实际派发 `2ec4d587b2ff hunt_animal`，真实回执 `partial`。211.0 秒观察窗结束时，原任务仍在等安全的户外补给，S5 未验收。Paper 退出 0、保存三界，源玩家文件哈希一致。本机证据为 `spider-safety-live-v6/work/acceptance/agent3_20261204_s5_spider_low_health_05/`。本次已实测更长的干地撤退，持续脱险仍失败。 [Minecraft Java 普通蜘蛛机制](https://minecraft.wiki/w/Spider)
+
 ## 玩家空闲与接管
 
 试验 `idle_proof_v1` 运行 GitHub `develop` 基线 `40b0a69`，使用独立 Paper Java 1.21.1 世界（种子 20261022）、真实机器人和第二个 Mineflayer 玩家。真实时标观察到空闲 600.8 秒后启动 S0。玩家拒绝接管后，S0 task 1 继续运行。玩家确认后，task 1 暂停为 `paused_by_user/player_interaction`。
