@@ -225,8 +225,10 @@ def create_isolated_studio_config(
     studio_dir: Path, studio_port: int, runtime_dir: Path | None = None, *, natural: bool = False
 ) -> Path:
     source = ROOT / "config/voxkin.yaml"
+    if natural and not source.is_file():
+        source = ROOT / "config/voxkin.example.yaml"
     if not source.is_file():
-        raise SystemExit("找不到 config/voxkin.yaml，无法准备隔离 Studio")
+        raise SystemExit("找不到隔离 Studio 的基础配置")
     config = copy.deepcopy(yaml.safe_load(source.read_text(encoding="utf-8")) or {})
     if not isinstance(config, dict):
         raise SystemExit("config/voxkin.yaml 格式无效")
@@ -493,6 +495,7 @@ def prepare_isolated(args: argparse.Namespace) -> None:
 def studio_launch_command(python: Path, config_path: Path) -> list[str]:
     bootstrap = (
         "import runpy,sys; from pathlib import Path; "
+        "sys.path.insert(0,str(Path(sys.argv[2]).resolve().parent.parent/'src')); "
         "runpy.run_path(sys.argv[2])['serve_isolated_studio'](Path(sys.argv[1]))"
     )
     return [str(python), "-c", bootstrap, str(config_path), str(Path(__file__).resolve())]
@@ -825,10 +828,10 @@ def ensure_studio(args: argparse.Namespace) -> subprocess.Popen[bytes] | None:
             return None
         except (urllib.error.URLError, OSError, json.JSONDecodeError):
             pass
-    python = ROOT / ".venv/Scripts/python.exe"
+    isolated = getattr(args, "isolated_mode", False)
+    python = Path(sys.executable) if isolated else ROOT / ".venv/Scripts/python.exe"
     if not python.exists():
         raise SystemExit(f"找不到 {python}，先安装依赖")
-    isolated = getattr(args, "isolated_mode", False)
     env = (
         isolated_studio_environment(os.environ, getattr(args, "brain_config", None))
         if isolated
@@ -1130,6 +1133,19 @@ def bridge_state(studio: str) -> dict:
         return {}
 
 
+def natural_observation(studio: str) -> dict | None:
+    frame = bridge_state(studio)
+    age = frame.get("age_s")
+    state = frame.get("state") or {}
+    if (frame.get("connected") is not True or frame.get("ready") is not True
+            or state.get("ready") is not True or not state.get("session_id")
+            or not isinstance(age, (int, float)) or not 0 <= age < 15):
+        return None
+    fields = ("session_id", "revision", "alive", "position", "dimension", "health",
+              "food", "inventory", "time", "is_day")
+    return {**{field: state.get(field) for field in fields}, "captured_at": time.time(), "age_s": age}
+
+
 GOAL_RECOVERABLE_STATUSES = {
     "active", "waiting", "recovering", "dead", "disconnected", "unknown", "preempted",
 }
@@ -1421,6 +1437,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
         }
     stages = stages_for(args)
     stage_records = []
+    initial_observation = natural_observation(args.studio) if natural else None
     total_started = time.time()
     night = 0
     for stage in stages:
@@ -1443,10 +1460,14 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
         result, recovery_history, final_status = wait_for_stage_result(args, stage, outer_timeout)
         finished = time.time()
         final_goal = final_status.get("goal") if isinstance(final_status.get("goal"), dict) else {}
+        accepted = bool(result.get("ok")) and (not natural or final_status.get("stage_complete") is True)
+        detail = result.get("detail")
+        if natural and result.get("ok") and not accepted:
+            detail = "运行结果缺少阶段验收确认"
         stage_records.append({
             "stage": stage_label,
-            **({"outer_timeout_s": outer_timeout} if natural else {}),
-            "ok": bool(result.get("ok")) and (not natural_resume or not resume_id or final_status.get("task_id") == resume_id),
+            **({"outer_timeout_s": outer_timeout, "final_observation": natural_observation(args.studio)} if natural else {}),
+            "ok": accepted and (not natural_resume or not resume_id or final_status.get("task_id") == resume_id),
             "duration_s": round(finished - started, 1),
             "stage_started_at": started,
             "stage_finished_at": finished,
@@ -1454,7 +1475,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
             "status": result.get("status"),
             "steps_done": result.get("steps_done", result.get("method_index", result.get("cursor"))),
             "steps_total": result.get("steps_total"),
-            "detail": result.get("detail"),
+            "detail": detail,
             "goal_id": final_goal.get("goal_id"),
             "goal_status": final_goal.get("status"),
             "goal_method_index": final_goal.get("method_index"),
@@ -1491,6 +1512,10 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
         "steps_total": result.get("steps_total"),
         "detail": result.get("detail"),
         "stages": stage_records,
+        **({
+            "initial_observation": initial_observation,
+            "stages_not_started": list(stages[len(stage_records):]),
+        } if natural else {}),
     }
     print(
         f"[{time.strftime('%H:%M:%S')}] [{index}/{args.runs}] "
@@ -1667,7 +1692,64 @@ def main() -> int:
     return run_configured_stages(args)
 
 
+def checkout_snapshot() -> dict:
+    def git(*args: str) -> str | None:
+        try:
+            line = subprocess.run(
+                ["git", *args], cwd=ROOT, capture_output=True, text=True, check=True, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return None
+        return line.stdout.strip()
+
+    commit = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain") if commit else None
+    return {"commit": commit, "worktree_clean": status == "" if status is not None else None}
+
+
+def package_version(manifest: Path) -> str | None:
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    version = payload.get("version") if isinstance(payload, dict) else None
+    return version if isinstance(version, str) else None
+
+
+def natural_trial_evidence(args: argparse.Namespace, started_at: float, before: dict) -> dict:
+    server = Path(args.server_dir)
+    log = server / "logs/run_stage_console.log"
+    try:
+        contents = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        contents = ""
+    version_line = re.search(r"\[bootstrap\] Loading Paper (\S+) .*?for Minecraft (\S+)", contents)
+    build, version = version_line.groups() if version_line else (None, None)
+    process = getattr(args, "_isolated_server_process", None)
+    return {
+        "trial_id": server.name,
+        "started_at": started_at,
+        "finished_at": time.time(),
+        **before,
+        "checkout_after": checkout_snapshot(),
+        "standard_bridge_entry": not bool(getattr(args, "bridge_entry", None)),
+        "paper_build": build,
+        "minecraft_version": version,
+        "paper_ready_from_log": bool(re.search(r"Done \([0-9.]+s\)! For help", contents)),
+        "paper_exit_code": process.poll() if process is not None else None,
+        "paper_saved_all_dimensions": paper_saved_all_dimensions(server),
+        "bridge_version": package_version(ROOT / "bridge/package.json"),
+        "mineflayer_version": package_version(ROOT / "bridge/node_modules/mineflayer/package.json"),
+        "brain_configured": bool(getattr(args, "brain_config", None)),
+        "planned_stages": list(stages_for(args)),
+    }
+
+
 def run_configured_stages(args: argparse.Namespace) -> int:
+    natural = bool(getattr(args, "natural_start", False) or getattr(args, "natural_resume", None))
+    started_at = time.time()
+    before = checkout_snapshot() if natural else {}
     if args.isolate_from or args.isolate_target:
         prepare_isolated(args)
         configure_isolated_run(args)
@@ -1750,6 +1832,7 @@ def run_configured_stages(args: argparse.Namespace) -> int:
         "min_s": durations[0] if durations else None,
         "max_s": durations[-1] if durations else None,
         "records": records,
+        **({"evidence": natural_trial_evidence(args, started_at, before)} if natural else {}),
     }
     natural_resume = getattr(args, "natural_resume", None)
     resume_id = natural_resume or getattr(args, "continue_task", None)
