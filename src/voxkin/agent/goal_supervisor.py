@@ -1640,7 +1640,7 @@ class GoalSupervisor:
         if (self.goal.stage == "S5" and pending.get("tool") == "raid_fortress"
                 and arguments.get("scout_only") is True and not arguments.get("recovery_survey_only")
                 and pending.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")
-                and admission["reason"] == "stale_observation"):
+                and admission["reason"] in {"stale_observation", "safety_active"}):
             observed = _fresh_terminal_observation(pending, data) or {}
             threats = observed.get("nether_mining_hostiles")
             if (canonical_s5_portal_dimension(observed.get("dimension")) == "minecraft:the_nether"
