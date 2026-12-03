@@ -14,7 +14,7 @@ import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
 import { deferBlazeMelee } from '../blaze_doorway.js';
-import {evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, takeArcherCover, takeSpiderDistance} from '../local_reflex.js';
+import {evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, takeArcherCover, takeCreeperDistance, takeSpiderDistance} from '../local_reflex.js';
 import {planOldPillarStairs, returnToObsidianFooting} from '../obsidian_return.js';
 
 function stairWorld(blockAt) {
@@ -91,6 +91,83 @@ test('实走连通地形时沿两个一级台阶下坡，不另规划直落两�
     (from, to, status) => { if (status === 'reached') arrivals.push(to.toString()); }), 'reached');
   assert.deepEqual(arrivals, ['(0, 62, 1)', '(1, 61, 1)', '(1, 61, 0)']);
   assert.ok(bot.entity.onGround);
+});
+
+function creeperSpiderFork(hasSideRoute = true) {
+  const {ctx, bot, controls} = stairWorld(p => {
+    const corridor = p.z === 0 || (hasSideRoute && p.x === 0 && p.z >= 0);
+    return p.y <= 60 || !corridor ? 'stone' : 'air';
+  });
+  const creeper = {name: 'creeper', position: new Vec3(-7.5, 61, 0.5)};
+  const spider = {name: 'spider', position: new Vec3(4.75, 61, 0.5)};
+  bot.health = 6;
+  bot.food = 20;
+  bot.entities = {1: creeper, 2: spider};
+  return {ctx, bot, controls, creeper, spider, options: {isSpiderThreat: entity => entity === spider}};
+}
+
+test('低血避苦力怕时，优先走同样能避爆且避开蜘蛛跳扑的干地', async () => {
+  const {ctx, bot, controls, creeper, spider, options} = creeperSpiderFork();
+  const tick = ctx.sleep, observedGaps = [];
+  ctx.sleep = async () => {
+    await tick();
+    observedGaps.push(spider.position.distanceTo(bot.entity.position));
+  };
+  assert.equal(await takeCreeperDistance(ctx, creeper, options), true);
+  const feet = bot.entity.position;
+  assert.ok(Math.abs(feet.x - 0.5) < 0.05);
+  assert.ok(feet.z > 6.5 && feet.distanceTo(creeper.position) >= 10 && feet.distanceTo(spider.position) > 7);
+  assert.ok(observedGaps.length > 0 && observedGaps.every(gap => gap >= 4));
+  assert.equal(controls.forward, false);
+  assert.equal(controls.sprint, false);
+});
+
+test('没有兼顾蜘蛛的干路或苦力怕正在引爆时保留原避爆路线', async () => {
+  for (const [sideRoute, fusing] of [[false, false], [true, true]]) {
+    const {ctx, bot, creeper, spider, options} = creeperSpiderFork(sideRoute);
+    creeper.isIgnited = fusing;
+    assert.equal(await takeCreeperDistance(ctx, creeper, options), true);
+    const feet = bot.entity.position;
+    assert.ok(feet.x > 2.2 && Math.abs(feet.z - 0.5) < 0.05);
+    assert.ok(feet.distanceTo(creeper.position) > 9.7 && feet.distanceTo(spider.position) < 4);
+  }
+});
+
+test('蜘蛛移动到选中的侧路后停止走该路并从真实脚位重新避爆', async () => {
+  const {ctx, bot, controls, creeper, spider, options} = creeperSpiderFork();
+  const tick = ctx.sleep, logs = [];
+  ctx.log = (...details) => logs.push(details);
+  let movedSpider = false, sideMaximum = 0.5;
+  ctx.sleep = async () => {
+    await tick();
+    sideMaximum = Math.max(sideMaximum, bot.entity.position.z);
+    if (!movedSpider && bot.entity.position.z > 0.55) {
+      spider.position = new Vec3(0.5, 61, 2.5);
+      movedSpider = true;
+    }
+  };
+  assert.equal(await takeCreeperDistance(ctx, creeper, options), true,
+    JSON.stringify({movedSpider, sideMaximum, feet: bot.entity.position, logs}));
+  assert.ok(movedSpider && sideMaximum < 1 && bot.entity.position.x > 2.2);
+  assert.equal(controls.forward, false);
+  assert.equal(controls.sprint, false);
+});
+
+test('双怪撤离到达同一反射时限后收键，停止继续避爆', async t => {
+  const {ctx, bot, controls, creeper, options} = creeperSpiderFork();
+  t.mock.timers.enable({apis: ['Date'], now: 1000});
+  const tick = ctx.sleep;
+  let ticks = 0;
+  ctx.sleep = async ms => {
+    await tick();
+    ticks++;
+    t.mock.timers.tick(ms);
+  };
+  assert.equal(await takeCreeperDistance(ctx, creeper, {...options, deadline: 1050}), false);
+  assert.equal(ticks, 1);
+  assert.equal(bot.entity.position.x, 0.5);
+  assert.equal(controls.forward, false);
+  assert.equal(controls.sprint, false);
 });
 
 function spiderStairway(webHeight = null) {
