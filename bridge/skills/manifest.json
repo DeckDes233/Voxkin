@@ -2399,6 +2399,33 @@
           "required": false,
           "default": 10,
           "description": "血量不高于此值时停止猎取。"
+        },
+        {
+          "name": "surveyed_positions",
+          "type": "array",
+          "required": false,
+          "default": [],
+          "description": "本任务已实地检查羊毛来源的脚位，优先走向还未观察的连通干地。",
+          "items": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "z"
+            ],
+            "additionalProperties": false
+          }
         }
       ],
       "preconditions": "桥接已连接且 bot 已进入世界。",

@@ -31,6 +31,7 @@ from voxkin.agent.recovery_evidence import (
     _fresh_terminal_observation,
     dry_overworld_surface,
     failure_reason,
+    s2_wool_survey_positions,
     surface_wood_evidence,
 )
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
@@ -921,6 +922,10 @@ class GoalSupervisor:
                                     step = replace(step, arguments={**step.arguments, "min_distance": 10},
                                                    verify={"type": "s2_wool_relocation", "min_distance": 10})
                                     method_key += ":short"
+                        if step.tool == "hunt_material":
+                            surveyed = s2_wool_survey_positions(self.state.get("action_history") or [], state)
+                            if surveyed:
+                                step = replace(step, arguments={**step.arguments, "surveyed_positions": surveyed})
                     step_index: int | None = None
                 elif self.goal.stage == "S3":
                     relocation_required = bool(self.state.get("s3_low_oxygen_relocation_required"))

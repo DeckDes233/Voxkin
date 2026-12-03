@@ -4179,6 +4179,45 @@ async def test_s2_exhausted_sheep_search_relocates_before_new_region_retry(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("valid_receipt", [True, False])
+async def test_s2_reuses_only_live_empty_wool_survey_positions_in_next_hunt(tmp_path, valid_receipt):
+    store = TaskStore(tmp_path / "wool-coverage.db")
+    store.initialize()
+    task = store.create_task("S2", "S2")
+    start = {"x": -90.34, "y": 71, "z": -48.5}
+    stop = {"x": -72.487, "y": 68, "z": -3.5}
+    state = modern_state(food=20, position=start, surface_access={"sky_light": 15, "dry_footing": True},
+                         nearby_food_animal=True, inventory={})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            state["position"] = stop
+            observed = dict(state)
+            if not valid_receipt:
+                observed["session_id"] = "old-bridge-session"
+            raise ActionError("还差三块羊毛", status="partial", action_id=action_id, receipt_confirmed=True, data={
+                "observation": observed,
+                "resource_search": {"resource": "wool", "no_eligible_sheep": True, "inventory_count": 0,
+                                    "surveyed_positions": [start, stop]},
+            })
+        raise ActionError("测试停止", status="unknown", action_id=action_id)
+
+    goal = replace(GOALS["S2"], budget=GoalBudget(max_actions=2, max_elapsed_s=60, max_attempts_per_method=3))
+    try:
+        await GoalSupervisor(goal, store, dispatch, lambda: state).run(task.id)
+        assert [tool for tool, _ in calls] == ["hunt_material", "hunt_material"]
+        original = calls[0][1]
+        assert original == {"item": "wool", "count": 3, "radius": 64, "min_health": 10}
+        assert calls[1][1] == ({**original, "surveyed_positions": [start, stop]} if valid_receipt else original)
+        assert state["inventory"] == {}
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_s2_reaches_observed_surface_before_searching_for_sheep(tmp_path):
     store = TaskStore(tmp_path / "s2-surface.db")
     store.initialize()

@@ -8,7 +8,8 @@ import {
   blazeMeleeAim, currentBlazeGallery, galleryGhastFireball, ghastBehindGalleryCover, skeletonBehindGalleryCover,
 } from '../blaze_gallery.js';
 import { behindBlazeScreen, blazeDoorway, blazeMeleeDeferred, blazeScreen, completeBlazeDoorway, deferBlazeMelee, insideBlazeShieldAngle, shelteredBlazeApproach, tuckBehindBlazeScreen, turnBlazeCorner } from '../blaze_doorway.js';
-import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followNetherPath, netherRouteExclusion, reachableNetherGround, supportedInwardDescent, walkDryCell, withDryGroundMovement } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followDryGroundCells, followNetherPath, netherRouteExclusion, reachableDryGround, reachableNetherGround, supportedInwardDescent, walkDryCell, withDryGroundMovement } from '../dry_footing.js';
+import { surfaceSkyLight } from '../water_escape.js';
 //
 // 约束（见 docs/plans/SKILL_MODULE_CONTRACT.md）：
 // - 只用 ctx 提供的能力，不 import 任何运行时依赖；bot 从 ctx.bot 取。
@@ -1471,10 +1472,65 @@ async function huntMaterial(args, ctx) {
   return huntForMaterial(args, ctx);
 }
 
+const woolSurveyChunk = p => `${Math.floor(p.x / 16)},${Math.floor(p.z / 16)}`;
+
+function dryWoolSurveyFooting(bot) {
+  return ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) && bot.entity.onGround === true
+    && typeof bot.entity.position?.floored === 'function' && dryMiningFooting(bot, bot.entity.position)
+    && surfaceSkyLight(bot, bot.entity.position) >= 12;
+}
+
+async function moveToUnsurveyedWoolSite(ctx, surveyed, state, radius, minHealth, deadline) {
+  const bot = ctx.bot;
+  if (!dryWoolSurveyFooting(bot) || typeof ctx.sleep !== 'function' ||
+      typeof bot.setControlState !== 'function' || typeof bot.look !== 'function') return null;
+  const check = () => assertCombatSearchSafe(ctx, minHealth, '收集羊毛');
+  const walkUntil = Math.min(deadline, Date.now() + HUNT_SEARCH_STEP_TIMEOUT_MS);
+  check();
+  const origin = bot.entity.position.clone();
+  const seen = new Set(surveyed.map(woolSurveyChunk));
+  const ground = await reachableDryGround(ctx, 850, Math.min(radius, 18), false, true);
+  check();
+  if (Date.now() >= walkUntil) return null;
+  let target, separation = 8;
+  for (const candidate of ground.points) {
+    const center = candidate.offset(0.5, 0, 0.5);
+    if (seen.has(woolSurveyChunk(center)) || besideDrop(bot, candidate)
+        || Math.hypot(origin.x - center.x, origin.z - center.z) < 8) continue;
+    const nearest = Math.min(...surveyed.map(site => Math.hypot(site.x - center.x, site.z - center.z)));
+    if (nearest > separation) {
+      target = candidate;
+      separation = nearest;
+    }
+  }
+  if (!target) return null;
+  state.steps += 1;
+  const mayProceed = () => { check(); return Date.now() < walkUntil; };
+  const outcome = await followDryGroundCells(ctx, ground.parents, target, check, null, mayProceed);
+  const actual = bot.entity.position;
+  if (Math.hypot(actual.x - origin.x, actual.z - origin.z) >= 1) {
+    state.routeHeading = Math.atan2(actual.z - origin.z, actual.x - origin.x);
+    state.visited.add(`${Math.floor(actual.x)},${Math.floor(actual.z)}`);
+  }
+  if (outcome === 'reached') ctx.log?.('已沿连通干地到新找羊脚位', {x: actual.x, y: actual.y, z: actual.z});
+  return outcome;
+}
+
 async function huntForMaterial(args, ctx) {
   throwIfInterrupted(ctx, '收集战斗材料');
   let itemName = String(args.item || '').trim().toLowerCase();
   const wool = itemName === 'wool';
+  const surveyed = wool && Array.isArray(args.surveyed_positions) ? args.surveyed_positions.slice(-64) : [];
+  if (surveyed.some(position => !position || !['x', 'y', 'z'].every(axis => Number.isFinite(position[axis])))) {
+    throw new Error('已搜索脚位必须是有效坐标列表');
+  }
+  const checked = new Map();
+  const sheepMetadata = ctx.registry?.entitiesByName?.sheep?.metadataKeys;
+  const canSurveyWool = wool && ctx.bot.entities && Array.isArray(sheepMetadata)
+    && sheepMetadata.includes('wool') && sheepMetadata.includes('baby');
+  const woolStock = () => Math.max(...SHEEP_COLORS.map(color => ctx.countItem(`${color}_wool`)));
+  const startingWool = wool ? woolStock() : 0;
+  let sawSheep = false;
   let woolColor = '';
   const species = wool ? 'sheep' : COMBAT_MATERIAL_SOURCES[itemName];
   if (!species) throw new Error(`不支持收集 ${itemName || '未知物品'}；可收集 wool、string 或 feather`);
@@ -1483,7 +1539,9 @@ async function huntForMaterial(args, ctx) {
   const radius = clamp(args.radius, 4, 64, 48);
   const minHealth = clamp(args.min_health, 4, 20, 10);
   if (wool) {
-    woolColor = pickSheepColor(ctx, sheepCandidates(ctx, radius, '', new Set()), 'auto', wanted);
+    const candidates = sheepCandidates(ctx, radius, '', new Set());
+    sawSheep = candidates.length > 0;
+    woolColor = pickSheepColor(ctx, candidates, 'auto', wanted);
     itemName = woolColor ? `${woolColor}_wool` : 'wool';
   }
   const initial = ctx.countItem(itemName);
@@ -1509,6 +1567,11 @@ async function huntForMaterial(args, ctx) {
     let target;
     if (wool) {
       const candidates = sheepCandidates(ctx, radius, '', unreachable);
+      sawSheep ||= candidates.length > 0;
+      if (canSurveyWool && !sawSheep && dryWoolSurveyFooting(ctx.bot)) {
+        const p = ctx.bot.entity.position;
+        checked.set(p.floored().toString(), {x: p.x, y: p.y, z: p.z});
+      }
       if (!woolColor || (!ctx.countItem(`${woolColor}_wool`) && !candidates.some(candidate => candidate.color === woolColor))) {
         woolColor = pickSheepColor(ctx, candidates, 'auto', wanted);
       }
@@ -1526,7 +1589,9 @@ async function huntForMaterial(args, ctx) {
     }
     if (!target) {
       if (args.nearby_only === true) break;
-      const moved = await moveCombatSearchWaypoint(
+      const changedSite = surveyed.length && searchState.steps === 0
+        ? await moveToUnsurveyedWoolSite(ctx, surveyed, searchState, radius, minHealth, deadline) : null;
+      const moved = changedSite ?? await moveCombatSearchWaypoint(
         ctx,
         searchState,
         radius,
@@ -1577,7 +1642,12 @@ async function huntForMaterial(args, ctx) {
       status: 'succeeded',
     };
   }
-  throw new Error(`还差 ${wanted - total} 个${ctx.itemLabel(itemName)}，目前 ${total} 个；猎到 ${kills} 只${mobLabel(ctx, species)}`);
+  const error = new Error(`还差 ${wanted - total} 个${ctx.itemLabel(itemName)}，目前 ${total} 个；猎到 ${kills} 只${mobLabel(ctx, species)}`);
+  if (wool && !sawSheep && checked.size && woolStock() === startingWool) {
+    error.data = {resource_search: {resource: 'wool', no_eligible_sheep: true, inventory_count: startingWool,
+      surveyed_positions: [...checked.values()]}};
+  }
+  throw error;
 }
 
 // 这些生肉分别对应哪种熟肉，提示下一步要熔炼什么。
@@ -3231,6 +3301,8 @@ export const skills = {
       { name: 'count', type: 'number', required: false, default: 1, description: '需要的材料数量，范围 1-32。' },
       { name: 'radius', type: 'number', required: false, default: 48, description: '目标生物搜索半径，范围 4-64 格。' },
       { name: 'min_health', type: 'number', required: false, default: 10, description: '血量不高于此值时停止猎取。' },
+      { name: 'surveyed_positions', type: 'array', required: false, default: [], description: '本任务已实地检查羊毛来源的脚位，优先走向还未观察的连通干地。',
+        items: {type: 'object', properties: {x: {type: 'number'}, y: {type: 'number'}, z: {type: 'number'}}, required: ['x', 'y', 'z'], additionalProperties: false} },
     ],
     handler: huntMaterial,
   },
