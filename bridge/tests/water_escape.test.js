@@ -303,12 +303,12 @@ test('气穴旁没有天然岸边时在完整岩壁开一级台阶', async () =>
   assert.deepEqual(dug, ['22,58,63','22,57,63']);
 });
 
-test('闭服水穴形状的替身：开挖后使用已确认的低台', async () => {
+test('水穴按水面找低台，浮起时跳过高岸并允许安全的慢速挖掘', async () => {
   const dug = new Set();
   const f = fixture((x, y, z) => {
-    if (x === 0 && z === 98) return y <= 58 ? water : air;
+    if (x === 0 && z === 98 && y < 62) return y <= 58 ? water : air;
     if (dug.has(`${x},${y},${z}`)) return air;
-    if (x === 0 && z === 99 && y >= 60 && dug.size === 2) return air;
+    if (x === 0 && z === 99 && y >= 60) return air;
     return { ...block('stone', 'block'), position: new Vec3(x, y, z) };
   }, (bot, controls, looks) => {
     if (!controls.forward || !looks.length) return;
@@ -320,13 +320,16 @@ test('闭服水穴形状的替身：开挖后使用已确认的低台', async ()
   });
   Object.assign(f.bot, {
     oxygenLevel: 20,
-    entity: { position: new Vec3(0.7, 58.92014, 98.3), eyeHeight: 1.62, onGround: false },
+    entity: { position: new Vec3(0.7, 59.35, 98.3), eyeHeight: 1.62, onGround: false },
     pathfinder: { bestHarvestTool: () => null },
     canDigBlock: () => true,
-    digTime: () => 250,
-    async dig(b) { dug.add(b.position.toString().replace(/[() ]/g, '')); },
+    digTime: () => 4800,
+    async dig(b) {
+      await f.options.sleep(4800);
+      dug.add(b.position.toString().replace(/[() ]/g, ''));
+    },
   });
-  assert.equal(await reachShore(f.bot, f.options), true, JSON.stringify({dug: [...dug], looks: f.looks, pos: f.bot.entity.position}));
+  assert.equal(await reachShore(f.bot, { ...f.options, timeoutMs: 15000 }), true);
   assert.deepEqual([...dug], ['1,60,98', '1,59,98']);
   assert.equal(f.bot.entity.onGround, true);
   assert.equal(waterRecoveryCanRelease(f.bot), true);
