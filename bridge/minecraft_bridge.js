@@ -304,7 +304,6 @@ let wanderActionId = '';
 let armorTimer = null;
 let sessionId = randomUUID();
 let stateRevision = 0;
-let lastStateSentAt = 0;
 let rememberedShelter = null;
 const reflexSentAt = new Map();
 
@@ -4355,12 +4354,17 @@ function createBot() {
     }
     bot.pathfinder.setMovements(movements);
     if (!armorTimer) armorTimer = setInterval(queueArmorMaintenance, 15000);
-    const stateTimer = setInterval(() => {
-      if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 64 * 1024) return;
-      const minimumInterval = navigationActive(bot) ? 1000 : 5000;
-      if (Date.now() - lastStateSentAt >= minimumInterval) sendState();
+    const stateTimer = setInterval(sendState, 5000);
+    let navigationWasActive = false;
+    const navigationTimer = setInterval(() => {
+      const active = navigationActive(bot);
+      if ((active || navigationWasActive) && !sendNavigation()) return;
+      navigationWasActive = active;
     }, 1000);
-    bot.once('end', () => clearInterval(stateTimer));
+    bot.once('end', () => {
+      clearInterval(stateTimer);
+      clearInterval(navigationTimer);
+    });
     startTerrainReadinessCheck('spawn');
     sendState();
   });
@@ -4621,9 +4625,17 @@ function sendState() {
   const observation = buildStateObservation();
   if (observation && socket?.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: 'state', data: observation }));
-    lastStateSentAt = Date.now();
   }
   return observation;
+}
+
+function sendNavigation() {
+  if (!botReady || !terrainReady || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 64 * 1024) return false;
+  const data = navigationSnapshot(bot);
+  if (!data) return false;
+  // 轨迹只供显示，不能推进动作准入所用的 world state revision。
+  socket.send(JSON.stringify({type: 'navigation', session_id: sessionId, dimension: String(bot.game?.dimension || ''), data}));
+  return true;
 }
 
 function rememberRequestedShelter(shelter) {
