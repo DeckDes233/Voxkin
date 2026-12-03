@@ -25,7 +25,7 @@ import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEnd
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
-import { CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance } from './local_reflex.js';
+import { CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
@@ -2748,55 +2748,53 @@ async function approach(target) {
 async function retreatFrom(target) {
   if (!target || !target.position || retreatActive) return false;
   retreatActive = true;
-  const position = bot.entity.position;
-  const origin = { x: position.x, y: position.y, z: position.z };
-  const encounter = assessCombatEncounter({
-    entities: bot.entities,
-    origin,
-    registry: bot.registry,
-    health: bot.health,
-    radius: 24,
-    currentTarget: target,
-    equipment: combatEquipment(bot),
-  });
-  const threats = [...encounter.threats];
-  if (!threats.some((entry) => entry.entity === target)) {
-    threats.push({
-      entity: target,
-      name: String(target.name || '').toLowerCase(),
-      distance: position.distanceTo(target.position),
-      closing_speed: 0,
-      fusing: false,
-      score: 0,
-    });
-  }
-  const destination = chooseRetreatDestination(origin, threats, { stepDistance: 12 });
-  const failureScope = {
-    dimension: String(bot.game.dimension),
-    danger: threats.map(({entity, name, fusing}) => {
-      const pos = entity?.position;
-      return pos ? `${entity.id ?? name}:${Math.floor(pos.x / 2)},${Math.floor(pos.y)},${Math.floor(pos.z / 2)}:${Boolean(fusing)}` : name;
-    }).sort().join('|'),
-  };
-  const safetyBefore = retreatSafetyScore(origin, threats);
   let movedAway = false;
   const movements = bot.pathfinder.movements;
-  const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game.dimension);
-  const coast = ['overworld', 'minecraft:overworld'].includes(bot.game.dimension)
-    && (dryMiningFooting(bot, position) || ['drowned', 'creeper'].includes(target.name));
-  const previous = (nether || coast) && movements && { allowParkour: movements.allowParkour, canDig: movements.canDig,
-    allowSprinting: movements.allowSprinting,
-    infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
-    maxDropDown: movements.maxDropDown, exclusionAreasStep: movements.exclusionAreasStep };
+  let previous;
   try {
+    const ctx = buildSkillContext(null, executor.active?.token);
+    const equipment = combatEquipment(bot);
+    const readThreats = () => {
+      const position = bot.entity.position;
+      const {threats} = assessCombatEncounter({entities: bot.entities, origin: position, registry: bot.registry,
+        health: bot.health, radius: 24, currentTarget: target, equipment});
+      if (target.isValid !== false && target.position && !threats.some(entry => entry.entity === target)) {
+        threats.push({entity: target, name: String(target.name || '').toLowerCase(), distance: position.distanceTo(target.position),
+          closing_speed: 0, fusing: false, score: 0});
+      }
+      return threats;
+    };
+    const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game.dimension);
+    const overworld = ['overworld', 'minecraft:overworld'].includes(bot.game.dimension);
     const archer = exposedOverworldArcher(bot);
-    if (archer && coast && await takeArcherCover(buildSkillContext(null, executor.active?.token), archer)) {
+    if (archer && (dryMiningFooting(bot, bot.entity.position) || ['drowned', 'creeper'].includes(target.name)) &&
+        await takeArcherCover(ctx, archer)) {
       log('沿干地避开了骷髅射线');
       return true;
     }
-    if (nether && target.name === 'blaze') return await retreatFromBlaze(buildSkillContext(null, executor.active?.token), target);
+    if (overworld && !archer && ['spider', 'cave_spider'].includes(target.name) && await takeSpiderDistance(ctx, target, readThreats)) {
+      log('已沿干地与蜘蛛拉开距离');
+      return true;
+    }
+    if (ctx.interrupted || !bot?.entity) return false;
+    const position = bot.entity.position;
+    const origin = {x: position.x, y: position.y, z: position.z};
+    const threats = readThreats();
+    const safetyBefore = retreatSafetyScore(origin, threats);
+    const destination = chooseRetreatDestination(origin, threats, {stepDistance: 12});
+    const failureScope = {
+      dimension: String(bot.game.dimension),
+      danger: threats.map(({entity, name, fusing}) => {
+        const pos = entity?.position;
+        return pos ? `${entity.id ?? name}:${Math.floor(pos.x / 2)},${Math.floor(pos.y)},${Math.floor(pos.z / 2)}:${Boolean(fusing)}` : name;
+      }).sort().join('|'),
+    };
+    const coast = overworld && (dryMiningFooting(bot, position) || ['drowned', 'creeper'].includes(target.name));
+    previous = (nether || coast) && movements && {allowParkour: movements.allowParkour, canDig: movements.canDig,
+      allowSprinting: movements.allowSprinting, infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
+      maxDropDown: movements.maxDropDown, exclusionAreasStep: movements.exclusionAreasStep};
+    if (nether && target.name === 'blaze') return await retreatFromBlaze(ctx, target);
     if (nether && ['wither_skeleton', 'magma_cube'].includes(target.name)) {
-      const ctx = buildSkillContext(null, executor.active?.token);
       const {here, points, parents} = await reachableNetherGround(ctx, 140, 10, undefined, target.name === 'magma_cube');
       const score = point => retreatSafetyScore(point, threats);
       const blazes = threats.filter(entry => entry.name === 'blaze' && entry.distance <= 14);

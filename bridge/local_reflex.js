@@ -1,5 +1,5 @@
 import {besideDrop, dryFootCell, dryMiningFooting, miningRouteExclusion, reachableDryGround, walkDryCell} from './dry_footing.js';
-import {HOSTILE_MOBS} from './combat_encounter.js';
+import {HOSTILE_MOBS, retreatSafetyScore} from './combat_encounter.js';
 
 const archers = new Set(['skeleton', 'stray', 'bogged']);
 
@@ -147,6 +147,54 @@ export async function takeCreeperDistance(ctx, creeper) {
   } finally {
     bot.setControlState('sprint', false);
   }
+}
+
+export async function takeSpiderDistance(ctx, spider, observeThreats) {
+  const {bot} = ctx;
+  const start = bot.entity.position.clone(), usefulGap = 3;
+  if (!spider?.position || spider.isValid === false || !bot.entity.onGround ||
+      !dryMiningFooting(bot, start) || spider.position.distanceTo(start) > 6) return false;
+  const center = p => p.offset(0.5, 0, 0.5);
+  const clear = p => {
+    const block = bot.blockAt(p, false);
+    return block?.boundingBox === 'empty' && !['cobweb', 'nether_portal'].includes(block.name);
+  };
+  const safeStep = (from, to) => {
+    if (besideDrop(bot, to) || miningRouteExclusion(bot, {position: to}) || exposedOverworldArcher(bot, center(to)) ||
+        !clear(to) || !clear(to.offset(0, 1, 0))) return false;
+    if (from.y === to.y) return true;
+    const stepHead = (from.y < to.y ? from : to).offset(0, 2, 0);
+    return clear(stepHead) && !miningRouteExclusion(bot, {position: stepHead});
+  };
+  const keepsDistance = (from, to, threats) => threats.length > 0 &&
+    retreatSafetyScore(to, threats) >= retreatSafetyScore(from, threats) && threats.every(entry => {
+      const at = entry.entity.position;
+      const limit = entry.name === 'creeper' ? (entry.fusing ? 12 : 7) : usefulGap;
+      return at.distanceTo(to) >= Math.min(at.distanceTo(from), limit);
+    });
+  const provedSafer = (at, threats) => threats.length > 0 && at.distanceTo(start) > 0.5 &&
+    retreatSafetyScore(at, threats) > retreatSafetyScore(start, threats) + 0.5 &&
+    threats.every(entry => entry.entity.position.distanceTo(at) >= usefulGap);
+
+  const threats = observeThreats();
+  const origin = dryFootCell(bot, start);
+  const {points, parents} = await reachableDryGround(ctx, 72, 5, false, false, -Infinity, false, start, true,
+    {allowStep: (from, to) => safeStep(from, to) && keepsDistance(from.equals(origin) ? start : center(from), center(to), threats)});
+  const target = points.find(p => provedSafer(center(p), threats));
+  if (!target || !dryFootCell(bot, bot.entity.position).equals(origin)) return false;
+  const steps = [];
+  for (let p = target; parents.has(p.toString()); p = parents.get(p.toString())) steps.unshift(p);
+  for (const step of steps) {
+    const from = bot.entity.position.clone();
+    const previous = dryFootCell(bot, from);
+    const mayProceed = () => safeStep(previous, step) && keepsDistance(from, center(step), observeThreats());
+    if (ctx.interrupted || !bot.entity.onGround || !mayProceed() ||
+        await walkDryCell(ctx, step, 'overworld', true, null, mayProceed) !== 'reached') return false;
+    if (ctx.interrupted) return false;
+    const at = bot.entity.position;
+    if (bot.entity.onGround && dryMiningFooting(bot, at) && !exposedOverworldArcher(bot, at) && provedSafer(at, observeThreats())) return true;
+  }
+  return false;
 }
 
 const PIT_SOIL = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium']);
