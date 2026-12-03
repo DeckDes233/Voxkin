@@ -266,6 +266,22 @@ def test_s4_uses_last_two_sticks_underground_for_a_replacement_iron_pickaxe():
     assert step.tool == "craft" and step.arguments["item"] == "iron_pickaxe"
 
 
+def test_s4_does_not_admit_food_while_low_health_and_a_mining_hostile_is_nearby():
+    state = s4_state(y=-13, health=8, food=16, inventory={"iron_pickaxe": 1, "cooked_porkchop": 2},
+                     overworld_mining_hostiles=[{"name": "蜘蛛", "distance": 3.4}])
+    ledger = {"s4_threat_position": state["position"]}
+    assert choose_s4_preflight_action(state, ledger) == (False, None)
+    assert "本地安全控制" in ledger["s4_preflight_wait_reason"]
+
+    state["shelter"] = {"inside": True, "sealed": True}
+    _, eat = choose_s4_preflight_action(state, ledger)
+    assert eat.tool == "eat_if_hungry"
+
+    state.update(shelter={"inside": False}, overworld_mining_hostiles=[])
+    _, eat = choose_s4_preflight_action(state, ledger)
+    assert eat.tool == "eat_if_hungry"
+
+
 def test_s4_waits_when_the_hunting_window_is_closed_but_the_sky_is_still_light():
     state = s4_state(y=65, time=12342, is_day=True, inventory={"mutton": 1, "iron_pickaxe": 1}, shelter={"inside": False})
     ledger = {}
