@@ -238,7 +238,14 @@ function handleEvent(payload) {
       pushEvent("行动", `${payload.tool} ${JSON.stringify(payload.arguments || {})}`);
       break;
     case "action_finished":
-      pushEvent("行动完成", payload.tool);
+      pushEvent("行动回执", [payload.tool, payload.detail].filter(Boolean).join(" · "));
+      break;
+    case "action_failed":
+    case "action_skipped":
+      pushEvent("行动未完成", [payload.tool, payload.error || payload.reason].filter(Boolean).join(" · "), "error");
+      break;
+    case "action_cancelled":
+      pushEvent("行动已取消", payload.tool);
       break;
     case "player_death":
       pushEvent("死亡恢复", `角色死亡，已暂停当前步骤${payload.interrupted_actions?.length ? `，中断动作 ${payload.interrupted_actions.join("、")}` : ""}`, "error");

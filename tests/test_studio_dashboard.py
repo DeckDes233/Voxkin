@@ -105,7 +105,7 @@ async def test_studio_dashboard_in_browser(studio):
     if not channel:
         pytest.skip("设 VOXKIN_STUDIO_BROWSER_CHANNEL=msedge 或 chromium 运行 Edge/Chromium 浏览器检查")
     playwright_api = pytest.importorskip("playwright.async_api")
-    runtime, client, _ = studio
+    runtime, client, task_id = studio
     async with playwright_api.async_playwright() as playwright:
         browser = await playwright.chromium.launch(channel=channel, headless=True)
         try:
@@ -155,11 +155,32 @@ async def test_studio_dashboard_in_browser(studio):
                 await expect(page.locator("#feedList details")).to_have_count(1)
                 await page.locator("#feedList summary").click()
                 await expect(page.locator("#feedList pre")).to_contain_text("NAV_LIVELOCK")
+                stage_ledger = TaskStore(Path("data/tasks.db"))
+                try:
+                    stage_ledger.log_event(task_id, "cognitive_call_skipped", {
+                        "layer": "L2", "fault": "PATH_UNREACHABLE", "reason": "single_candidate",
+                        "event_key": "older-incident",
+                    })
+                finally:
+                    stage_ledger.close()
+                await expect(page.locator("#cognitionModel")).to_contain_text("selected · 未再次调用")
                 await page.locator("#feedFilter").select_option("")
                 await page.locator("#feedSearch").fill("")
                 for index in range(165):
                     await runtime.hub.publish({"type": "reflex_event", "event": "damage", "detail": f"browser sample {index}"})
                 await expect(page.locator("#feedList details")).to_have_count(140)
+
+                await runtime.hub.publish({"type": "action_started", "tool": "come_to_player", "request_id": "takeover-test"})
+                await expect(page.locator("#takeoverFeedback")).to_contain_text("正在请求")
+                await bridge.send_json({"type": "action_result", "action_id": "takeover-evidence",
+                                        "skill_id": "come_to_player", "status": "blocked", "ok": False,
+                                        "detail": "动作基于过期的 Bridge state revision，动作未启动",
+                                        "data": {"admission": {"started": False, "retryable": True,
+                                                                "reason": "stale_observation"}}})
+                await expect(page.locator("#takeoverFeedback")).to_contain_text("游戏位置刷新后可重发")
+                await runtime.hub.publish({"type": "action_failed", "tool": "come_to_player",
+                                           "request_id": "takeover-test", "error": "Bridge rejected"})
+                await expect(page.locator("#takeoverFeedback")).to_contain_text("前往玩家未启动")
 
                 await page.locator("#runSurvival").click()
                 await expect(page.locator("#runFeedback")).to_contain_text("Core 接收")
