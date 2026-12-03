@@ -3735,7 +3735,10 @@ async function runLocalSafety(event, data, token) {
         const guardWhenStalled = lowHealthSpider ? (target, deadline) => holdShieldAgainstSpider(ctx, target, deadline,
           () => threat() === target && !findHostile(SPIDER_PURSUIT_RANGE, target.id) && !exposedOverworldArcher(bot)) : undefined;
         const outcome = await evadeOverworldPursuit(ctx, threat, async (target, deadline) => {
-          if (target.name === 'creeper' && await takeCreeperDistance(ctx, target)) return;
+          if (target.name === 'creeper') {
+            const options = bot.health <= 10 ? {isSpiderThreat: spiderThreat, deadline} : undefined;
+            if (await takeCreeperDistance(ctx, target, options) || (options && Date.now() >= deadline)) return;
+          }
           const spiderPursuit = lowHealthSpider && target.name === 'spider';
           await retreatFrom(target, {spiderPursuit, deadline: spiderPursuit ? deadline : undefined});
         }, () => playerOverworld && sealPursuitShelter(ctx), {guardWhenStalled});

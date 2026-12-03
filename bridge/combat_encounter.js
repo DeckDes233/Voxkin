@@ -124,7 +124,7 @@ export function combatEquipment(bot) {
   };
 }
 
-function creeperIsFusing(entity, registry) {
+export function creeperIsFusing(entity, registry) {
   const metadataKeys = registry && registry.entitiesByName && registry.entitiesByName.creeper
     ? registry.entitiesByName.creeper.metadataKeys
     : null;

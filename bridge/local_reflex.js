@@ -1,8 +1,9 @@
 import {besideDrop, dryFootCell, dryMiningFooting, miningRouteExclusion, reachableDryGround, walkDryCell} from './dry_footing.js';
-import {HOSTILE_MOBS, retreatSafetyScore} from './combat_encounter.js';
+import {HOSTILE_MOBS, creeperIsFusing, retreatSafetyScore} from './combat_encounter.js';
 
 const archers = new Set(['skeleton', 'stray', 'bogged']);
 export const SPIDER_PURSUIT_RANGE = 16;
+const SPIDER_LEAP_RANGE = 4;
 const SPIDER_DETOUR_GAP = 5;
 const SPIDER_DETOUR_LOSS = 1.25;
 const SPIDER_DETOUR_STEPS = 2;
@@ -127,16 +128,93 @@ export function creeperHasLineOfSight(bot, creeper, feet = bot.entity.position) 
   });
 }
 
-export async function takeCreeperDistance(ctx, creeper) {
-  const bot = ctx.bot;
-  const start = bot.entity.position.clone();
-  if (!bot.entity.onGround || !dryMiningFooting(bot, dryFootCell(bot, start))) return false;
+function nearbyCreepers(bot, creeper, start) {
   const threats = Object.values(bot.entities).filter(entity => entity?.name === 'creeper' &&
     entity.isValid !== false && entity.position?.distanceTo(start) <= 12);
   if (!threats.includes(creeper)) threats.push(creeper);
-  const distance = point => Math.min(...threats.map(entity => entity.position.distanceTo(point)));
-  const safe = point => threats.every(entity => entity.isValid === false ||
-    entity.position.distanceTo(point) >= 10 || !creeperHasLineOfSight(bot, entity, point));
+  return threats;
+}
+
+function creeperGap(threats, point) {
+  return Math.min(...threats.map(entity => entity.position.distanceTo(point)));
+}
+
+function clearOfCreepers(bot, threats, point, margin = 0) {
+  return threats.every(entity => entity.isValid === false || entity.position.distanceTo(point) >= 10 + margin ||
+    !creeperHasLineOfSight(bot, entity, point));
+}
+
+function avoidsSpiderLunge(spider, from, to) {
+  const segment = to.minus(from), offset = spider.position.minus(from);
+  const length = segment.dot(segment);
+  if (!length) return true;
+  const fraction = Math.max(0, Math.min(1, offset.dot(segment) / length));
+  return offset.minus(segment.scaled(fraction)).norm() >= Math.min(SPIDER_LEAP_RANGE, offset.norm()) - 1e-6;
+}
+
+async function takeCreeperDistancePastSpiders(ctx, creeper, isSpiderThreat, stopped) {
+  const {bot} = ctx;
+  const start = bot.entity.position.clone();
+  const center = point => point.offset(0.5, 0, 0.5);
+  const spidersAt = feet => Object.values(bot.entities).filter(entity => entity?.name === 'spider' &&
+    entity.isValid !== false && entity.position?.distanceTo(feet) <= SPIDER_PURSUIT_RANGE && isSpiderThreat(entity));
+  const canPrefer = (feet, threats) => !stopped() && threats.every(entity => entity.isValid === false ||
+    (feet.distanceTo(entity.position) > 5 && !creeperIsFusing(entity, bot.registry)));
+  const threats = nearbyCreepers(bot, creeper, start), spiders = spidersAt(start);
+  if (!spiders.length || !canPrefer(start, threats)) return false;
+  const before = creeperGap(threats, start), origin = dryFootCell(bot, start);
+  // 候选终点留出落点误差。真到位仍要从实际脚位重新检查两种威胁。
+  const margin = 0.28;
+  const {points, parents} = await reachableDryGround(ctx, 96, 7, false, false, -Infinity, false, start, true, {
+    allowStep(from, to) {
+      if (!canPrefer(bot.entity.position, threats) || besideDrop(bot, to)) return false;
+      const previous = from.equals(origin) ? start : center(from), next = center(to);
+      const gap = creeperGap(threats, next);
+      return gap >= before - 0.25 && gap >= creeperGap(threats, previous) - 0.5 &&
+        spiders.every(spider => avoidsSpiderLunge(spider, previous, next));
+    },
+  });
+  const target = points.find(point => clearOfCreepers(bot, threats, center(point), margin) &&
+    spiders.every(spider => spider.position.distanceTo(center(point)) >= SPIDER_LEAP_RANGE + margin));
+  if (!target || stopped() || !dryFootCell(bot, bot.entity.position).equals(origin)) return false;
+  const destination = center(target);
+  bot.setControlState('sprint', bot.food > 6);
+  try {
+    for (const step of retreatSteps(target, parents)) {
+      const next = center(step);
+      const mayProceed = () => {
+        if (stopped()) return false;
+        const feet = bot.entity.position, current = nearbyCreepers(bot, creeper, feet);
+        return canPrefer(feet, current) && !besideDrop(bot, step) &&
+          creeperGap(current, next) >= creeperGap(current, feet) - 0.5 &&
+          clearOfCreepers(bot, current, destination, margin) && spidersAt(feet).every(spider =>
+            spider.position.distanceTo(destination) >= SPIDER_LEAP_RANGE + margin && avoidsSpiderLunge(spider, feet, next));
+      };
+      if (!mayProceed() || await walkDryCell(ctx, step, 'overworld', true, null, mayProceed) !== 'reached' || stopped()) return false;
+      const feet = bot.entity.position;
+      if (clearOfCreepers(bot, nearbyCreepers(bot, creeper, feet), feet) &&
+          spidersAt(feet).every(spider => spider.position.distanceTo(feet) >= SPIDER_LEAP_RANGE)) {
+        ctx.log?.('已落在避爆干地，复查未见四格内的普通蜘蛛', {position: feet});
+        return true;
+      }
+    }
+    return false;
+  } finally {
+    bot.setControlState('sprint', false);
+  }
+}
+
+export async function takeCreeperDistance(ctx, creeper, {isSpiderThreat, deadline = Infinity} = {}) {
+  const {bot} = ctx;
+  const stopped = () => ctx.interrupted || !bot.entity || bot.health <= 0 || Date.now() >= deadline;
+  const hasFooting = () => !stopped() && dryMiningFooting(bot, bot.entity.position);
+  if (!hasFooting() || !bot.entity.onGround) return false;
+  if (isSpiderThreat && await takeCreeperDistancePastSpiders(ctx, creeper, isSpiderThreat, stopped)) return true;
+  // 改路可能发生在步态中间。继续使用当前已验证支撑，抵达每步时仍由物理确认着地。
+  if (!hasFooting()) return false;
+  const start = bot.entity.position.clone(), threats = nearbyCreepers(bot, creeper, start);
+  const distance = point => creeperGap(threats, point);
+  const safe = point => clearOfCreepers(bot, threats, point);
   const before = distance(start);
   const {here, points, parents} = await reachableDryGround(ctx, 96, 7);
   const allowed = new Set([here.toString()]);
@@ -151,24 +229,22 @@ export async function takeCreeperDistance(ctx, creeper) {
     if (safe(center)) { target = point; break; }
     if (gap > best) { target = point; best = gap; }
   }
-  if (!target) return false;
-  const steps = [];
-  for (let point = target; parents.has(point.toString()); point = parents.get(point.toString())) steps.unshift(point);
+  if (!target || stopped()) return false;
   ctx.log?.('苦力怕接近，沿相连干地撤离', `距离 ${before.toFixed(1)} 格`);
   bot.setControlState('sprint', bot.food > 6);
   try {
-    for (const step of steps) {
-      if (ctx.interrupted || distance(step.offset(0.5, 0, 0.5)) < distance(bot.entity.position) - 0.5) break;
-      if (await walkDryCell(ctx, step, 'overworld', true) !== 'reached') break;
+    for (const step of retreatSteps(target, parents)) {
+      if (stopped() || distance(step.offset(0.5, 0, 0.5)) < distance(bot.entity.position) - 0.5) break;
+      if (await walkDryCell(ctx, step, 'overworld', true, null, () => !stopped()) !== 'reached' || stopped()) break;
       if (safe(bot.entity.position)) return true;
     }
-    return !ctx.interrupted && bot.entity.position.distanceTo(start) > 0.5 && distance(bot.entity.position) > before + 0.5;
+    return !stopped() && bot.entity.position.distanceTo(start) > 0.5 && distance(bot.entity.position) > before + 0.5;
   } finally {
     bot.setControlState('sprint', false);
   }
 }
 
-function spiderRetreatSteps(target, parents) {
+function retreatSteps(target, parents) {
   const steps = [];
   for (let p = target; parents.has(p.toString()); p = parents.get(p.toString())) steps.unshift(p);
   return steps;
@@ -184,7 +260,7 @@ async function findSpiderDetour(ctx, start, spiderPosition, safeStep, remaining)
     false, start, true, {allowStep: (from, to) => safeStep(from, to) && gap(to) >= minimumGap});
   for (const point of points) {
     if (gap(point) < startGap + 2) continue;
-    const steps = spiderRetreatSteps(point, parents);
+    const steps = retreatSteps(point, parents);
     let lastDecrease = 0;
     let previousGap = startGap;
     for (const [index, step] of steps.entries()) {
@@ -262,7 +338,7 @@ export async function takeSpiderDistance(ctx, spider, observeThreats, {pursuing 
   if (stopped() || !dryFootCell(bot, bot.entity.position).equals(origin)) return false;
   const detour = !target && pursuing && onlyThisSpider(observeThreats())
     ? await findSpiderDetour(ctx, start, spider.position.clone(), safeStep, searchLimit - points.length - 1) : null;
-  const steps = detour?.steps ?? (target ? spiderRetreatSteps(target, parents) : []);
+  const steps = detour?.steps ?? (target ? retreatSteps(target, parents) : []);
   if (!steps.length || stopped() || !dryFootCell(bot, bot.entity.position).equals(origin)) return false;
   if (pursuing) bot.setControlState('sprint', bot.food > 6);
   try {
