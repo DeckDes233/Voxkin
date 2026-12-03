@@ -1641,7 +1641,8 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
             avoid = [*(goal_state.get("s4_surface_stops") or []), failure["position"]]
             arguments = {"min_distance": 12, "avoid_positions": avoid[-12:]}
             if ((state.get("surface_access") or {}).get("connected_land") is True
-                    and any(c.get("reason") in {"up_stair_support", "unstable_opening"} for c in failure.get("candidates", []))):
+                    and any(c.get("reason") in {"up_stair_support", "return_headroom", "unstable_opening"}
+                            for c in failure.get("candidates", []))):
                 arguments.update(connected_route=True, prefer_higher_ground=True)
             return _s3_action(relocation_reason, "explore_mining_site",
                               arguments,
@@ -1801,7 +1802,7 @@ def _s4_stair_relocation_reason(data: dict) -> str | None:
     if (any(c.get("reason") == "unsupported" for c in candidates)
             and all(c.get("reason") in {"unsupported", "up_stair_support"} for c in candidates)):
         return "离开缺少阶梯支撑的矿点，再从干地开矿"
-    if all(c.get("reason") in {"up_stair_support", "unstable_opening", "unsupported"} for c in candidates):
+    if all(c.get("reason") in {"up_stair_support", "return_headroom", "unstable_opening", "unsupported"} for c in candidates):
         return "保留返程阶梯和不稳定地层，到新的干地再下探"
     return None
 
