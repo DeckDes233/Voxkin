@@ -2062,13 +2062,35 @@ async function approachSurfaceLog(target, ctx, path) {
 }
 
 // 近处矿脉从可见的岩面逐格开短通道。仅清普通岩石，保留脚下支撑和挡水顶板。
-async function approachNearbyOre(ctx, target) {
+async function approachNearbyOre(ctx, target, coalExposure = false) {
   const bot = ctx.bot;
+  let opened = 0;
   const ordinary = new Set(['stone', 'deepslate', 'diorite', 'granite', 'andesite', 'tuff', 'dirt', 'cobblestone', 'cobbled_deepslate']);
   const safe = p => {
     const block = bot.blockAt(p);
     return block && !waterLike(block) && !isHazardBlock(block) &&
       (isPassableBlock(block) || ordinary.has(block.name) && safeStairOpening(bot, p));
+  };
+  const open = async p => {
+    let tool;
+    let expectName;
+    let routeCheck;
+    if (coalExposure) {
+      if (opened >= 4) return false;
+      const cover = bot.blockAt(p, false);
+      expectName = cover?.name;
+      tool = coalPick(bot, cover, 1);
+      if (!tool) return false;
+      routeCheck = () => {
+        const under = bot.blockAt(p.offset(0, -1, 0), false);
+        const current = bot.blockAt(p, false);
+        return under && !waterLike(under) && !isHazardBlock(under) && current?.name === expectName &&
+          current?.shapes?.length && blockInReach(bot, current) && safeStairOpening(bot, p);
+      };
+    }
+    const result = await digAt(ctx, p, {expectName, tool, routeCheck});
+    if (result.ok) opened++;
+    return result.ok;
   };
   const center = target.offset(0.5, 0.5, 0.5);
   for (let step = 0; step < 18; step++) {
@@ -2082,7 +2104,7 @@ async function approachNearbyOre(ctx, target) {
       const face = bot.world.raycast(eye, ray.scaled(1 / length), length + 0.1);
       if (face?.position.equals(target)) return 'reached';
       if (face && !face.position.equals(feet.offset(0, -1, 0)) && ordinary.has(face.name) && safe(face.position)) {
-        if (!(await digAt(ctx, face.position)).ok) return 'unreachable';
+        if (!await open(face.position)) return 'unreachable';
         continue;
       }
     }
@@ -2104,12 +2126,50 @@ async function approachNearbyOre(ctx, target) {
     if (!route) return 'unreachable';
     for (const p of route.cells) {
       if (!safe(p)) return 'unreachable';
-      if (!isPassableBlock(bot.blockAt(p)) && !(await digAt(ctx, p)).ok) return 'unreachable';
+      if (!isPassableBlock(bot.blockAt(p)) && !await open(p)) return 'unreachable';
     }
     if (!dryMiningFooting(bot, route.next) || await stepForward(ctx, route.next, true) !== 'reached'
       || !bot.entity.position.floored().equals(route.next)) return 'unreachable';
   }
   return 'unreachable';
+}
+
+function coalPick(bot, block = null, keepDurability = 0) {
+  return bot.inventory.items().find(item => {
+    if (!item.name?.endsWith('_pickaxe') || item.enchants?.some(({name}) => /^(?:minecraft:)?silk_touch$/.test(name)) ||
+        (block?.canHarvest && !block.canHarvest(item.type))) return false;
+    const durability = item.maxDurability - item.durabilityUsed;
+    return Number.isFinite(durability) ? durability > keepDurability : keepDurability === 0;
+  });
+}
+
+function observedCoalCluster(bot, target) {
+  const positions = [target], seen = new Set([target.toString()]);
+  const names = new Set(['coal_ore', 'deepslate_coal_ore']);
+  const neighbors = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  for (let i = 0; i < positions.length && positions.length < 64; i++) {
+    for (const delta of neighbors) {
+      if (positions.length >= 64) break;
+      const p = positions[i].offset(...delta);
+      const key = p.toString();
+      if (seen.has(key) || !names.has(bot.blockAt(p, false)?.name)) continue;
+      positions.push(p);
+      seen.add(key);
+    }
+  }
+  return seen;
+}
+
+async function walkOreApproach(ctx, path) {
+  for (const stand of path) {
+    checkInterrupted(ctx);
+    checkHealth(ctx);
+    checkNearbyHostiles(ctx);
+    if (!dryMiningFooting(ctx.bot, stand)) return 'unreachable';
+    const walked = await stepForward(ctx, stand, true);
+    if (walked !== 'reached') return walked;
+  }
+  return 'reached';
 }
 
 async function withDryMiningMovement(ctx, action, { surfaceOnly = false } = {}) {
@@ -2160,7 +2220,11 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   const oreBase = blockName.replace(/^deepslate_/, '');
   const ironRoutes = oreBase === 'iron_ore' && bot.world?.raycast && typeof ctx.walkOnce === 'function' &&
     String(bot.game?.dimension).replace(/^minecraft:/,'') === 'overworld' ? ironApproaches(ctx, range) : null;
+  const coalRoutes = oreBase === 'coal_ore' && overworldOrePickup(bot) && bot.world?.raycast &&
+    typeof ctx.walkOnce === 'function' && bot.inventory?.items && bot.equip ? ironApproaches(ctx, range) : null;
   const failedIron = [];
+  const failedCoal = [];
+  const coalVisiblePaths = new WeakMap();
   const family = blockName === 'wood_log' ? OVERWORLD_LOGS
     : ['iron_ore', 'coal_ore', 'diamond_ore'].includes(oreBase) ? [oreBase, `deepslate_${oreBase}`]
     : [blockName];
@@ -2201,6 +2265,12 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     && bot.world?.raycast && bot.setControlState && bot.look;
   const {x, y: startY, z} = bot.entity.position;
   const searchOrigin = {x, y: startY, z};
+  const missingCoalPick = () => {
+    const error = new Error('没有能产出煤炭的可用镐，停止寻找煤矿');
+    error.data = {phase: 'safe_stop', reason: 'coal_pickaxe_missing', collected: countOwned() - owned};
+    return error;
+  };
+  if (coalRoutes && !coalPick(bot) && !reserveOnly()) throw missingCoalPick();
   const failedTrunks = new Set();
   const blockedLogSpans = new Map();
   let failedApproaches = [];
@@ -2215,6 +2285,16 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     CARDINAL_HEADINGS.some(({ x, z }) =>
       surfaceSkyLight(bot, position.offset(x, 0, z)) > 0);
   const allowedSite = p => !avoided.some(danger => Math.hypot(p.x - danger.x, p.z - danger.z) < 8);
+  const seeCoal = p => {
+    const block = blockAtPos(bot, p);
+    return block?.shapes?.length && blockInReach(bot, block);
+  };
+  const allowedCoal = p => {
+    const here = bot.entity.position;
+    const sameApproach = failedCoal.some(({anchor, cluster}) => cluster.has(p.toString()) &&
+      Math.abs(here.y - anchor.y) <= 1 && Math.hypot(here.x - anchor.x, here.z - anchor.z) <= 2);
+    return !sameApproach || seeCoal(p);
+  };
   const allowedLog = p => {
     const approaches = blockedLogSpans.get(`${p.x},${p.z}`);
     const sameApproach = approaches?.some(({bottom, top, feet}) => p.y >= bottom && p.y <= top &&
@@ -2223,6 +2303,12 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   };
   const scan = async (excludedCount, excluded) => {
     const nearby = withinReach();
+    for (const failure of failedCoal) {
+      if (failure.reconsidered || !allowedCoal(failure.position)) continue;
+      const {x, y, z} = failure.position;
+      excluded.delete(`${x},${y},${z}`);
+      failure.reconsidered = true;
+    }
     // 同一立足点只扫描一批树干。地形可能发生变化，使用前仍检查实际方块和天空光。
     const origin = bot.entity.position;
     const batchOrigin = surfaceWood && !nearby ? origin.floored() : null;
@@ -2233,7 +2319,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     const reuseMiningBatch = !surfaceWood && !nearby;
     if (reuseMiningBatch && miningBatch && distanceBetween(origin, miningBatch.origin) < 4) {
       const remaining = miningBatch.positions.filter(p =>
-        !excluded.has(`${p.x},${p.y},${p.z}`) && distanceBetween(origin, p) <= range && allowedLog(p) &&
+        !excluded.has(`${p.x},${p.y},${p.z}`) && distanceBetween(origin, p) <= range && allowedLog(p) && allowedCoal(p) &&
         acceptedBlockNames.has(blockAtPos(bot, p)?.name));
       if (remaining.length) return remaining;
     }
@@ -2245,10 +2331,11 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
         p => !excluded.has(`${p.x},${p.y},${p.z}`) && allowedSite(p))
       : bot.findBlocks({ matching: ids, maxDistance: nearby ? Math.ceil(MINE_REACH) : range, count,
         ...(surfaceWood ? { useExtraInfo: block => allowedSite(block.position) && surfaceLog(block.position) }
-          : blockedLogSpans.size ? { useExtraInfo: block => allowedLog(block.position) } : {}) });
+          : blockedLogSpans.size ? { useExtraInfo: block => allowedLog(block.position) }
+            : failedCoal.length ? { useExtraInfo: block => allowedCoal(block.position) } : {}) });
     const positions = matches
-      .filter(p => !nearby || (surfaceWood ? woodReach(bot, p) : distanceBetween(bot.entity.position, p)) <= MINE_REACH)
-      .filter(p => allowedSite(p) && allowedLog(p));
+      .filter(p => !nearby || (coalRoutes ? seeCoal(p) : (surfaceWood ? woodReach(bot, p) : distanceBetween(bot.entity.position, p)) <= MINE_REACH))
+      .filter(p => allowedSite(p) && allowedLog(p) && allowedCoal(p));
     if (blockName.endsWith('_log') || blockName.endsWith('_stem')) {
       positions.sort((a, b) => Math.hypot(a.x - origin.x, a.z - origin.z) - Math.hypot(b.x - origin.x, b.z - origin.z) || a.y - b.y);
     }
@@ -2256,7 +2343,14 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     if (reuseMiningBatch) miningBatch = {origin: origin.clone(), positions};
     return positions;
   };
-  const chooseCandidate = (positions) => {
+  const chooseCandidate = async (positions) => {
+    if (coalRoutes && !withinReach()) {
+      const visible = await coalRoutes.visiblePath(positions);
+      if (visible) {
+        coalVisiblePaths.set(visible.position, visible.path);
+        return visible.position;
+      }
+    }
     if (surfaceWood) {
       const visible = positions.find(p => reachableWood(bot, p));
       if (visible) return visible;
@@ -2285,10 +2379,14 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   // 地表补木由阶段规划扩大搜索半径并核对换区。空扫描时保留原点，让下一轮复用已加载地形。
   for await (const position of resourceCandidates(ctx, ids, range, Math.max(need * 4, 8), scan, chooseCandidate,
     () => localVein || knownBlocksOnly || netherForaging || surfaceWood || withinReach() || (ironRoutes && failedIron.length > 0))) {
-    if (countOwned() - owned >= need) break;
+    if (countOwned() - owned >= need || (coalRoutes && tried >= 512)) break;
     requireConnected(ctx);
     checkHealth(ctx, netherForaging ? 2 : LOW_HEALTH);
     checkNearbyHostiles(ctx);
+    if (coalRoutes && !coalPick(bot)) {
+      if (reserveOnly()) break;
+      throw missingCoalPick();
+    }
     tried += 1;
     const block = blockAtPos(bot, position);
     if (!block || !acceptedBlockNames.has(block.name)) {
@@ -2315,25 +2413,32 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     }
     const distance = surfaceWood ? woodReach(bot, position) : distanceBetween(bot.entity.position, position);
     const dryWoodApproach = canWalkToWood && !availableLogFace(bot, block);
+    const outOfReach = coalRoutes ? !seeCoal(position) : distance > MINE_REACH;
     const shortMine = (localVein || /(?:iron|diamond)_ore$/.test(block.name)) && distance <= 16 && !withinReach()
       && bot.world?.raycast && typeof ctx.walkOnce === 'function' && dryMiningFooting(bot, bot.entity.position);
     if (localVein && !shortMine && !withinReach()) continue;
-    if (shortMine || distance > MINE_REACH || dryWoodApproach) {
+    if (shortMine || outOfReach || dryWoodApproach) {
       if (withinReach()) continue;
       let outcome;
-      if (ironRoutes && !localVein) {
+      if (coalRoutes) {
+        const path = coalVisiblePaths.get(position) ?? await coalRoutes.pathTo(position);
+        outcome = 'unreachable';
+        if (path) {
+          ctx.log?.('沿已检查的干地靠近煤矿', formatPosition(position), '脚位', formatPosition(path.at(-1) || bot.entity.position));
+          outcome = await withDryMiningMovement(ctx, async () => {
+            const walked = await walkOreApproach(ctx, path);
+            if (walked !== 'reached') return walked;
+            if (seeCoal(position)) return 'reached';
+            return approachNearbyOre(ctx, position, true);
+          }, {surfaceOnly: true});
+        }
+      } else if (ironRoutes && !localVein) {
         const path = ironFaceInReach(bot,position) ? [] : await ironRoutes.pathTo(position);
         outcome = 'unreachable';
         if (path) {
           outcome = await withDryMiningMovement(ctx, async () => {
-            for (const stand of path) {
-              checkInterrupted(ctx);
-              checkHealth(ctx);
-              checkNearbyHostiles(ctx);
-              if (!dryMiningFooting(bot, stand)) return 'unreachable';
-              const walked = await stepForward(ctx, stand, true);
-              if (walked !== 'reached') return walked;
-            }
+            const walked = await walkOreApproach(ctx, path);
+            if (walked !== 'reached') return walked;
             const approach = await approachNearbyOre(ctx, position);
             if (approach === 'unreachable') ironRoutes.blockedFace(position);
             return approach;
@@ -2367,6 +2472,14 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       if (outcome !== 'reached') {
         failures.push(`${formatPosition(position)} 距离 ${distance.toFixed(1)} 格，太远走不过去`);
         if (ironRoutes) failedIron.push({x:position.x,y:position.y,z:position.z});
+        if (coalRoutes) {
+          const anchor = bot.entity.position.clone();
+          const cluster = observedCoalCluster(bot, position);
+          failedCoal.push({anchor, cluster, position});
+          coalRoutes.terrainChanged();
+          ctx.log?.('当前站位煤矿路线未验实，继续查找其他候选',
+            {target: floorPos(position), position: anchor, known_ore_blocks: cluster.size});
+        }
         if (ordinaryWood) {
           const key = `${position.x},${position.z}`;
           const approaches = blockedLogSpans.get(key) ?? [];
@@ -2411,7 +2524,14 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
         continue;
       }
     }
-    const dug = await digAt(ctx, position, { expectName: block.name });
+    const tool = coalRoutes ? coalPick(bot, block) : undefined;
+    if (coalRoutes && !tool) {
+      if (reserveOnly()) break;
+      throw missingCoalPick();
+    }
+    const dug = await digAt(ctx, position, {expectName: block.name, tool, routeCheck: coalRoutes
+      ? () => blockAtPos(bot, position)?.name === block.name && seeCoal(position) && safeStairOpening(bot, position)
+      : undefined});
     checkInterrupted(ctx);
     if (!dug.ok) {
       failures.push(`${formatPosition(position)} ${dug.message}`);
@@ -2420,9 +2540,11 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     }
     mined += 1;
     ironRoutes?.terrainChanged();
+    coalRoutes?.terrainChanged();
     lastMinedPosition = { x: position.x, y: position.y, z: position.z };
     const pickup = reserveAnchor ? reserveStonePickup(ctx, position, reserveAnchor) : undefined;
-    const dropped = await collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name), pickup);
+    const collect = () => collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name), pickup);
+    const dropped = coalRoutes ? await withDryMiningMovement(ctx, collect, {surfaceOnly: true}) : await collect();
     checkInterrupted(ctx);
     const previouslyCollected = collected;
     collected = countOwned() - owned;
@@ -2451,10 +2573,10 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   }
   const searchFailure = (reason, detail) => {
     const error = new Error(detail);
-    if (ironRoutes && failedIron.length) {
+    if ((ironRoutes && failedIron.length) || (coalRoutes && failedCoal.length)) {
       error.data = {reason:'ore_route_stalled', collected:countOwned()-owned,
-        resource_search:{resource:blockName,origin:searchOrigin,range,attempted:tried,route_scans:ironRoutes.scans,
-          failed_positions:failedIron.slice(0,32),inventory_count:countOwned()}};
+        resource_search:{resource:blockName,origin:searchOrigin,range,attempted:tried,route_scans:(ironRoutes || coalRoutes).scans,
+          failed_positions:(ironRoutes ? failedIron : failedCoal.map(site => floorPos(site.position))).slice(0,32),inventory_count:countOwned()}};
     }
     if (surfaceWood) {
       error.data = {reason, resource_search: {resource: blockName, origin: searchOrigin,

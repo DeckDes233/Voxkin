@@ -286,6 +286,80 @@ test('圆石最低数量达标后连续三次落空才停止，期间实际入�
   assert.equal(removed.length, 12);
 });
 
+function coalTunnel(remaining) {
+  const registry = minecraftData('1.21.1');
+  const cluster = [new Vec3(2, 61, 0), new Vec3(3, 61, 0)], alternate = new Vec3(9, 61, 0);
+  const rocks = [new Vec3(1, 61, 0), new Vec3(1, 62, 0)];
+  const opened = [];
+  const {ctx, bot} = stairWorld(p => {
+    if (opened.some(block => block.position.equals(p))) return 'air';
+    if ([...cluster, alternate].some(q => q.equals(p))) return 'coal_ore';
+    if (rocks.some(q => q.equals(p))) return 'granite';
+    return p.y <= 60 || p.y >= 64 || p.z !== 0 || p.x < 0 || (p.x >= 4 && p.x < 8) ? 'stone' : 'air';
+  });
+  const pick = {name: 'stone_pickaxe', slot: 36, type: registry.itemsByName.stone_pickaxe.id, maxDurability: 131,
+    durabilityUsed: 131 - remaining};
+  bot.registry = registry;
+  bot.inventory = {slots: [], items: () => pick.durabilityUsed < pick.maxDurability ? [pick] : []};
+  bot.world = {getBlock: bot.blockAt, raycast: WorldSync.prototype.raycast};
+  bot.pathfinder = {movements: {canDig: true}};
+  bot.findBlocks = ({useExtraInfo}) => [...cluster, alternate].filter(p => !useExtraInfo || useExtraInfo(bot.blockAt(p)));
+  bot.equip = async item => { bot.heldItem = item; };
+  bot.dig = async block => {
+    assert.ok(bot.inventory.items().includes(bot.heldItem));
+    opened.push(block);
+    pick.durabilityUsed++;
+  };
+  let coal = 0;
+  ctx.countItem = name => name === 'coal' ? coal : 0;
+  ctx.collectDrops = async (_radius, name) => {
+    assert.equal(bot.pathfinder.movements.canDig, false);
+    if (name === 'coal') coal++;
+  };
+  ctx.walkOnce = () => assert.fail('已检查的煤矿干地应使用实体脚步');
+  ctx.travelToBlock = () => assert.fail('普通煤矿不应逐格执行会挖路的全局寻路');
+  return {ctx, bot, pick, opened, cluster, alternate};
+}
+
+test('近处煤矿短通道只用足够耐久的镐，并实收入包后才成功', async () => {
+  const {ctx, bot, pick, opened} = coalTunnel(3);
+  const result = await skills.mine_collect.handler({block: 'coal_ore', count: 16, minimum_count: 1, range: 48}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 1);
+  assert.equal(opened.at(-1).name, 'coal_ore');
+  assert.ok(opened.slice(0, -1).every(block => block.name === 'granite'));
+  assert.ok(pick.durabilityUsed <= pick.maxDurability);
+  assert.equal(bot.pathfinder.movements.canDig, true);
+});
+
+test('同一煤簇路线失败后换片干地，保留最后一点镐耐久直接采新矿面', async () => {
+  const {ctx, bot, opened, cluster, alternate} = coalTunnel(1);
+  const failed = [];
+  ctx.log = (reason, data) => {
+    if (reason.includes('路线未验实')) failed.push(data);
+  };
+  let relocations = 0;
+  ctx.exploreResource = async () => {
+    relocations++;
+    bot.entity.position = new Vec3(8.5, 61, 0.5);
+    return 'reached';
+  };
+  const result = await skills.mine_collect.handler({block: 'coal_ore', count: 16, minimum_count: 1, range: 48}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 1);
+  assert.equal(relocations, 1);
+  assert.deepEqual(opened.map(block => block.position), [alternate]);
+  assert.equal(failed.filter(entry => entry.target.x === cluster[0].x || entry.target.x === cluster[1].x).length, 1);
+});
+
+test('没有能产出煤炭的镐时回报真实工具缺口，不启动路线', async () => {
+  const {ctx, bot, opened} = coalTunnel(0);
+  bot.findBlocks = () => assert.fail('缺镐时不启动搜索');
+  await assert.rejects(skills.mine_collect.handler({block: 'coal_ore', count: 16, minimum_count: 1, range: 48}, ctx),
+    error => error.data?.reason === 'coal_pickaxe_missing' && error.data.collected === 0);
+  assert.equal(opened.length, 0);
+});
+
 function shallowRockPocket(openSurface = true) {
   const dug = [];
   const removed = new Set();

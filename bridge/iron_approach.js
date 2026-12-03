@@ -1,6 +1,7 @@
 import {dryMiningFooting, reachableDryGround} from './dry_footing.js';
 import {scanLoadedBlockStates} from './loaded_block_scan.js';
 import {setImmediate as yieldToGame} from 'node:timers/promises';
+import {blockInReach} from './pathfinder_control.js';
 
 export async function scanIron(ctx, entries, radius, count, accept) {
   const search = scanLoadedBlockStates(ctx.bot, entries, radius, count, -Infinity, Infinity, accept);
@@ -27,6 +28,12 @@ export function ironApproaches(ctx, range) {
   const failedFaces = new Map();
   let scans = 0;
 
+  function pathFrom(map, stand) {
+    const path = [];
+    for (let p = stand; map.parents.has(p.toString()); p = map.parents.get(p.toString())) path.push(p);
+    return path.reverse();
+  }
+
   function bestStand(map, target) {
     const ore = target.offset(.5,.5,.5);
     let best = null, score = Infinity;
@@ -40,13 +47,10 @@ export function ironApproaches(ctx, range) {
       const cost = (inSight ? 0 : 20 + reach * 2) + stand.distanceTo(map.here) / 8;
       if (cost < score) { score = cost; best = stand; }
     }
-    if (!best) return null;
-    const path = [];
-    for (let p=best; map.parents.has(p.toString()); p=map.parents.get(p.toString())) path.push(p);
-    return path.reverse();
+    return best ? pathFrom(map, best) : null;
   }
 
-  async function pathTo(target) {
+  async function observedGround() {
     const actual = bot.entity.position;
     if (!dryMiningFooting(bot, actual)) return null;
     if (!ground || !actual.floored().equals(ground.here)) {
@@ -54,7 +58,33 @@ export function ironApproaches(ctx, range) {
       ground = await reachableDryGround(ctx, 900, range);
       extra.length = 0;
     }
-    let path = bestStand(ground, target);
+    return ground;
+  }
+
+  async function visiblePath(positions) {
+    const map = await observedGround();
+    if (!map) return null;
+    const faces = positions.map(position => ({position, block: bot.blockAt(position, false)}))
+      .filter(face => face.block?.shapes?.length);
+    const stands = [map.here, ...map.points];
+    for (const [index, stand] of stands.entries()) {
+      if (index % 32 === 0) {
+        await yieldToGame();
+        if (ctx.interrupted) throw new Error('查找干地采矿站位时收到取消');
+      }
+      if (!dryMiningFooting(bot, stand)) continue;
+      const feet = index ? stand.offset(0.5, 0, 0.5) : bot.entity.position;
+      const floor = stand.offset(0, -1, 0);
+      const face = faces.find(({block}) => !floor.equals(block.position) && blockInReach(bot, block, feet));
+      if (face) return {position: face.position, path: pathFrom(map, stand)};
+    }
+    return null;
+  }
+
+  async function pathTo(target) {
+    const map = await observedGround();
+    if (!map) return null;
+    let path = bestStand(map, target);
     if (path || ground.points.length < 899) return path;
     // 空旷地形中近邻展开可能先用完预算。保留朝远矿脉搜索过的真实落点，
     // 相邻矿块换面也逐个验视线，不因一块矿不可采就宣判整脉不可用。
@@ -70,7 +100,7 @@ export function ironApproaches(ctx, range) {
     return path;
   }
   return {
-    pathTo,
+    pathTo, visiblePath,
     blockedFace(target) {
       const key = bot.entity.position.floored().toString();
       const ores = failedFaces.get(key) || [];
