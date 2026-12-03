@@ -1226,11 +1226,14 @@ class GoalSupervisor:
                         step = StepSpec("从已观察的浅水出口上浮并靠岸", "swim_out", {"shallow_exit": True},
                                         {"type": "min_height", "y": water_y}, retries=1, timeout_s=55, effect_class="replan")
                         method_key += ":shore"
-                if (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and (state.get("surface_access") or {}).get("in_water") is True
-                        and (step.tool in {"strip_mine", "goto", "mine_collect", "explore_mining_site", "collect_obsidian", "safe_descend"}
-                             or self.goal.stage == "S2" and step.tool in {"hunt_material", "hunt_animal", "shear_sheep", "make_shelter"})):
+                water_station = step.tool in {"craft", "smelt", "smelt_batch"}
+                water_route = (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"}
+                               and step.tool in {"strip_mine", "goto", "mine_collect", "explore_mining_site", "collect_obsidian", "safe_descend"})
+                water_shelter = self.goal.stage == "S2" and step.tool in {"hunt_material", "hunt_animal", "shear_sheep", "make_shelter"}
+                if ((state.get("surface_access") or {}).get("in_water") is True
+                        and (water_station or water_route or water_shelter)):
                     open_water = state["surface_access"].get("open_water") is True
-                    step = StepSpec("先游到干地，再继续补给或采矿", "swim_out", {"shallow_exit": open_water},
+                    step = StepSpec("先游到干地，再继续当前目标", "swim_out", {"shallow_exit": open_water},
                                     {"type": "result_event", "event": "connected_bank_reached" if open_water else "dry_bank_reached"},
                                     retries=1, timeout_s=55, effect_class="replan")
                     method_key = f"{self.goal.stage.lower()}:swim_to_bank:{_s3_wood_search_context(state)}"
