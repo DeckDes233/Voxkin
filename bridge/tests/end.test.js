@@ -643,6 +643,31 @@ test('an unloaded central column cannot establish that the return portal was abs
   });
 });
 
+test('fight_dragon records an elapsed window only while the same living dragon is observed', async () => {
+  for (const replacement of [false, true]) {
+    const {bot, ctx, dragonEntity} = makeContext();
+    dragonEntity.health = 12.56573486328125;
+    ctx.attackEntity = async () => {
+      if (replacement) {
+        delete bot.entities[dragonEntity.id];
+        bot.entities[48] = {...dragonEntity, id: 48};
+      }
+    };
+    await withFakeClock(async ({sleep}) => {
+      ctx.sleep = sleep;
+      await assert.rejects(skills.fight_dragon.handler({timeout_s: 30}, ctx), error => {
+        assert.equal(error.data?.events, undefined);
+        assert.equal(error.data?.dragon_progress, undefined);
+        assert.deepEqual(error.data?.dragon_window, replacement ? undefined : {
+          outcome: 'combat_window_elapsed', entity_id: dragonEntity.id, duration_s: 30,
+          started_health: 12.56573486328125, remaining_health: 12.56573486328125,
+        });
+        return true;
+      });
+    });
+  }
+});
+
 test('fight_dragon does not emit a kill event for a pre-existing return portal with no visible dragon', async () => {
   const { ctx } = makeContext({ dragon: false, portal: true });
 

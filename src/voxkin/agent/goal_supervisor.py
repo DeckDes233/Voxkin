@@ -30,10 +30,11 @@ from voxkin.agent.progress_budget import observe_progress, record_action_progres
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, review, site_method
 from voxkin.agent.recovery_evidence import SurfaceWoodEvidence, _fresh_terminal_observation, failure_reason, surface_wood_evidence
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
-from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption
+from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption, confirmed_dragon_combat_window
 from voxkin.agent.goals import (
     GOAL_IMMUTABLE_STATES,
     GoalSpec,
+    dimension_id,
     evaluate_condition,
     goal_for_stage,
     goal_state_blocks_automatic_transition,
@@ -2408,6 +2409,85 @@ class GoalSupervisor:
             return "crystal_progress_observed"
         return ""
 
+    def _recover_dragon_combat_window(self, action: dict, current: dict, recovery: str) -> str:
+        terminal = confirmed_dragon_combat_window(action)
+        if terminal is None:
+            return recovery
+        dragon = terminal["end_dragon"]
+        current_dragon = (current.get("end_dragon") or {}).get("entity_id")
+        if (terminal["session_id"] != current.get("session_id") or dimension_id(current.get("dimension")) != "minecraft:the_end"
+                or current.get("alive") is not True or (type(current_dragon) is int and current_dragon != dragon["entity_id"])):
+            return ""
+        previous = self.state.get("s6_dragon_window") or {}
+        health = dragon["health"]
+        same_dragon = (previous.get("session_id") == terminal["session_id"]
+                       and previous.get("entity_id") == dragon["entity_id"])
+        if recovery == "dragon_damage_observed":
+            if not previous:
+                return recovery
+            if not same_dragon or current_dragon != dragon["entity_id"]:
+                return ""
+            if health < previous["health"]:
+                self.state.pop("s6_dragon_window")
+                return recovery
+            if previous["used"]:
+                previous.update(waiting=False, exhausted=True)
+                self._record_observation(current, save=False)
+                return "dragon_window_no_progress"
+            return recovery
+        evidence = action["result_data"]["dragon_window"]
+        if recovery or evidence["started_health"] != health:
+            return recovery
+        # 先把已确认终态的物资与位置入账，再等待或结束本地续战。
+        latest = current if type(current.get("revision")) is int and current["revision"] >= terminal["revision"] else terminal
+        self._record_observation(latest, save=False)
+        if previous and (not same_dragon or previous["used"]):
+            previous.update(waiting=False, exhausted=True)
+            return "dragon_window_no_progress"
+
+        phase = dragon["phase"]
+        self.state["s6_dragon_window"] = {
+            "action_id": action["action_id"], "session_id": terminal["session_id"], "entity_id": dragon["entity_id"],
+            "revision": terminal["revision"], "health": health, "phase": phase, "footing": terminal["end_footing"],
+            "saw_flight": phase not in range(5, 8), "waiting": True, "used": False,
+            "expires_at": min(time.time() + evidence["duration_s"], self.state["deadline_at"], absolute_deadline(self.state)),
+        }
+        return "dragon_window_waiting"
+
+    def _new_safe_dragon_opportunity(self, world: dict, window: dict) -> bool:
+        dragon = world.get("end_dragon") or {}
+        phase = dragon.get("phase")
+        footing = world.get("end_footing")
+        position = world.get("position") or {}
+        if (time.time() >= min(window["expires_at"], absolute_deadline(self.state))
+                or world.get("session_id") != window["session_id"]
+                or dimension_id(world.get("dimension")) != "minecraft:the_end"
+                or dragon.get("entity_id") != window["entity_id"] or type(phase) is not int or not 0 <= phase <= 8
+                or type(world.get("revision")) is not int or world["revision"] <= window["revision"]
+                or not self._state_usable(world)[0] or world.get("on_fire") is not False
+                or world.get("end_dragon_hazard") is not False or _danger_now(world)
+                or not self._finite_number(world.get("health")) or not 18 <= world["health"] <= 20
+                or not self._finite_number(dragon.get("health")) or not 0 < dragon["health"] <= window["health"]
+                or not isinstance(footing, dict) or any(type(footing.get(axis)) is not int for axis in "xyz")
+                or not self._finite_position(position) or any(footing[axis] != math.floor(position[axis]) for axis in "xz")
+                or abs(footing["y"] - position["y"]) >= 1 or not self._finite_position(dragon.get("position"))):
+            return False
+
+        perched = phase in range(5, 8)
+        if not perched and not window["saw_flight"]:
+            window["saw_flight"] = True
+            self._save()
+        moved = footing != window["footing"]
+        inventory = world.get("inventory") or {}
+        arrows = inventory.get("arrow", 0)
+        ranged = arrows > 0 and any(inventory.get(item, 0) > 0 for item in ("bow", "crossbow"))
+        distance = math.dist([position[axis] for axis in "xyz"], [dragon["position"][axis] for axis in "xyz"])
+        if ranged and not perched:
+            return 5 < distance <= 34 and (moved or phase != window["phase"])
+        sword = any(str(item).endswith("_sword") and count > 0 for item, count in inventory.items())
+        return (sword and perched and distance <= 16 and (moved or window["saw_flight"])
+                and (not ranged or arrows < 4))
+
     def _portal_insertion_reconciled(self, action: dict, current: dict) -> bool:
         if (self.goal.stage != "S6" or action.get("tool") != "activate_end_portal"
                 or action.get("status") != "preempted" or action.get("receipt_confirmed") is not True
@@ -2935,7 +3015,16 @@ class GoalSupervisor:
         wait_s = MAX_READY_WAIT_S
         adaptive_wait = (self.state.get("budget") or {}).get("mode") == "adaptive" and not self.state.get("pending_action")
         fortress_wait = bool(self.state.get("s5_fortress_safety_wait"))
-        if adaptive_wait or fortress_wait:
+        dragon_window = self.state.get("s6_dragon_window") or {}
+        if self._stop_requested:
+            return None
+        if dragon_window.get("exhausted"):
+            self._block("dragon_window_no_progress", "同一条龙在续战窗口未出现更低血线，保留原目标")
+            return None
+        dragon_wait = dragon_window.get("waiting") is True
+        if dragon_wait:
+            wait_s = max(0.0, dragon_window["expires_at"] - time.time())
+        if adaptive_wait or fortress_wait or dragon_wait:
             wait_s = min(wait_s, max(0.0, absolute_deadline(self.state) - time.time()))
         original_retry = self.state.get("s5_original_blaze_admission_retry")
         if original_retry:
@@ -2950,7 +3039,13 @@ class GoalSupervisor:
             latest = dict(self.state_provider() or {})
             usable, reason = self._state_usable(latest, after=after)
             if usable and fortress_safety_wait_ready(latest, self.state):
-                return latest
+                if not dragon_wait or self._new_safe_dragon_opportunity(latest, dragon_window):
+                    return latest
+                entity = (latest.get("end_dragon") or {}).get("entity_id")
+                if (latest.get("session_id") != dragon_window["session_id"]
+                        or type(entity) is int and entity != dragon_window["entity_id"]):
+                    self._block("dragon_window_context_changed", "末地会话或末影龙已变化，结束原战斗续接")
+                    return None
             if latest.get("alive") is False:
                 self.state.setdefault("pending_respawn", {key: latest.get(key) for key in ("session_id", "revision")})
                 self.state["status"] = "dead"
@@ -2960,18 +3055,23 @@ class GoalSupervisor:
                 return None
             if fortress_wait:
                 reason = FORTRESS_SAFETY_WAIT_REASON
+            elif dragon_wait and usable:
+                reason = "等待同一条末影龙的新安全战斗窗口"
             if self.state.get("status") != "waiting" or self.state.get("block_reason") != reason:
                 self.state.update(status="waiting", block_reason=reason)
                 self._save()
             await self._wait_for_observation(timeout=deadline - time.monotonic())
         if self._stop_requested:
             return None
-        if (adaptive_wait or fortress_wait) and time.time() >= absolute_deadline(self.state):
+        if (adaptive_wait or fortress_wait or dragon_wait) and time.time() >= absolute_deadline(self.state):
             self._block_elapsed()
             return None
         if original_retry:
             self.state.pop("s5_original_blaze_admission_retry", None)
             self._block("budget_admission_retries", "未及时收到可重新准入原采棒动作的新观察")
+            return None
+        if dragon_wait:
+            self._block("dragon_window_opportunity_unverified", "未在本次观察期限内确认新战斗机会")
             return None
         if fortress_wait:
             # 保持检查点等待，后续推送仍可恢复同一任务。
@@ -3058,7 +3158,8 @@ class GoalSupervisor:
         deadline = time.monotonic() + MAX_ACTION_RECONCILE_S
         local_data = pending.get("result_data") or {}
         saved_blaze_preemption = confirmed_blaze_safety_preemption(pending)
-        if saved_blaze_preemption is not None or (
+        saved_dragon_window = confirmed_dragon_combat_window(pending)
+        if saved_blaze_preemption is not None or saved_dragon_window is not None or (
                 pending.get("cognitive_terminal_saved") is True and pending.get("receipt_confirmed") is True
                 and pending.get("status") in {"succeeded", "partial", "blocked", "failed"}
                 and _fresh_terminal_observation(pending, local_data)):
@@ -3079,10 +3180,11 @@ class GoalSupervisor:
             self._mark_reconciliation_active()
             return False
         if result.status in {"succeeded", "partial", "failed", "blocked", "cancelled", "preempted", "dead", "disconnected"}:
-            if result.status == "preempted" and saved_blaze_preemption is None:
+            if result.status in {"preempted", "partial"} and saved_blaze_preemption is None and saved_dragon_window is None:
                 confirmed = {**pending, "status": result.status, "receipt_confirmed": True,
                              "result_detail": result.detail, "result_data": result.data}
-                if confirmed_blaze_safety_preemption(confirmed) is not None:
+                if (confirmed_blaze_safety_preemption(confirmed) is not None
+                        or confirmed_dragon_combat_window(confirmed) is not None):
                     pending.update(confirmed)
                     self._save()
             current = dict(self.state_provider() or state)
@@ -3173,7 +3275,9 @@ class GoalSupervisor:
                 if self._restore_s6_corridor_progress(pending, state, result.data):
                     return True
                 return self._resolve_interrupted_action(pending, "cancelled", state, result.data)
-            if result.status == "partial" and self._method_stage == "S4" and pending.get("tool") == "strip_mine":
+            if result.status == "partial" and (
+                    self._method_stage == "S4" and pending.get("tool") == "strip_mine"
+                    or confirmed_dragon_combat_window(pending) is not None):
                 current = dict(self.state_provider() or state)
                 return self._resolve_interrupted_action(pending, "partial", current, result.data)
             if result.status in {"failed", "blocked"}:
@@ -5129,6 +5233,8 @@ class GoalSupervisor:
         recovery = self.state.setdefault("recovery", {})
 
         observed_recovery = self._late_action_recovery(history_item, current)
+        if not verified:
+            observed_recovery = self._recover_dragon_combat_window(history_item, current, observed_recovery)
         waiting_for_cover = self._hold_blaze_preemption(history_item, current)
         resolved_status = "waiting" if waiting_for_cover else "active"
         resolved_reason = FORTRESS_SAFETY_WAIT_REASON if waiting_for_cover else ""
@@ -5151,6 +5257,12 @@ class GoalSupervisor:
                 evidence["recovery_reason"] = observed_recovery
                 recovery.update(needs_reconcile=False, reason=observed_recovery)
                 event = "goal_action_recovered"
+            if observed_recovery == "dragon_window_waiting":
+                resolved_status, resolved_reason = "waiting", "等待同一条末影龙的新安全战斗窗口"
+            elif observed_recovery == "dragon_window_no_progress":
+                self._save(action_outcome=(event, evidence))
+                self._block("dragon_window_no_progress", "同一条龙在续战窗口未出现更低血线，保留原目标")
+                return False
             self.state.update(status=resolved_status, block_reason=resolved_reason)
             self._save(action_outcome=(event, evidence))
             if verified and self.task_id is not None:
@@ -5262,6 +5374,10 @@ class GoalSupervisor:
             return "blocked"
         action_id = uuid.uuid4().hex[:12]
         state_before = dict(self.state_provider() or {})
+        dragon_window = self.state.get("s6_dragon_window") or {}
+        dragon_retry = step.tool == "fight_dragon" and dragon_window.get("waiting") is True
+        if dragon_retry and not self._new_safe_dragon_opportunity(state_before, dragon_window):
+            return "retry"
         recovery = self.state.get("cognitive_checkpoint") or {}
         diagnosis = recovery.get("diagnosis_attempt") or {}
         is_probe = (method_key == diagnosis.get("method_key")
@@ -5345,6 +5461,8 @@ class GoalSupervisor:
         self.state["pending_action"] = pending
         self.state["status"] = "active"
         self.state["block_reason"] = ""
+        if dragon_retry:
+            dragon_window.update(waiting=False, used=True)
         if monitor := self.state.get("autonomy"):
             remaining = monitor["hard_deadline_at"] - time.time()
             if remaining < 5 or max(counters["actions"], monitor["dispatches"]) >= self.state["budget"]["hard_actions"]:

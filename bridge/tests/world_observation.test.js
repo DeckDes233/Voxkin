@@ -83,6 +83,21 @@ test('主世界取土威胁区分现场敌怪、确认安全和未观察', () =>
   assert.equal(createObservation(bot, {executor: {}}).overworld_mining_hostiles, undefined);
 });
 
+test('End observation attributes health and phase to the same observed dragon and keeps unknown hazards unknown', () => {
+  const {bot} = makeWorld();
+  bot.game.dimension = 'the_end';
+  bot.registry.entitiesByName = {ender_dragon: {metadataKeys: ['health', 'phase']}};
+  bot.entities = {48: {id: 48, name: 'ender_dragon', metadata: [12.56573486328125, 6], position: new Vec3(1, 66, 0)}};
+  const clear = createObservation(bot, {executor: {}, endDragonHazard: false});
+  assert.deepEqual(clear.end_dragon, {entity_id: 48, phase: 6, health: 12.56573486328125,
+    position: {x: 1, y: 66, z: 0}});
+  assert.equal(clear.end_dragon_hazard, false);
+  delete bot.entities[48];
+  const unavailable = createObservation(bot, {executor: {}});
+  assert.equal(unavailable.end_dragon, null);
+  assert.equal(unavailable.end_dragon_hazard, undefined);
+});
+
 test('observation carries session revision and actual executor state', () => {
   const world = makeWorld();
   const state = createObservation(world.bot, {
