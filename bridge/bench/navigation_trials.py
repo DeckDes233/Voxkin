@@ -157,6 +157,19 @@ def prepare_fixture_server(args: argparse.Namespace) -> None:
     paper.configure_server_properties(target, args.port, args.rcon_port, args.rcon_password, natural_seed=args.natural_seed)
 
 
+def wait_for_paper(args: argparse.Namespace, process: subprocess.Popen) -> str:
+    deadline = time.monotonic() + args.server_timeout
+    while time.monotonic() < deadline and process.poll() is None:
+        try:
+            version = paper.rcon(HOST, args.rcon_port, args.rcon_password, "version", timeout=2)
+        except OSError:
+            time.sleep(0.5)
+            continue
+        if version:
+            return version
+    raise RuntimeError("Paper 游戏端口已开放，但没有收到 RCON 版本回执")
+
+
 def traces(path: Path) -> list[dict]:
     with path.open(encoding="utf-8", errors="replace") as lines:
         return [json.loads(line.split(" NAV_TRACE ", 1)[1]) for line in lines if " NAV_TRACE " in line]
@@ -370,9 +383,9 @@ def main() -> None:
     with paper.natural_launch_claim(args):
         prepare_fixture_server(args)
         try:
-            paper.start_server(args)
-            version = paper.rcon(HOST, args.rcon_port, args.rcon_password, "version")
-            if "Paper" not in version or not re.search(r"\b1\.21\.1\b(?!\.)", version):
+            process = paper.start_server(args)
+            version = wait_for_paper(args, process)
+            if "Paper" not in version or not re.search(r"\b1\.21\.1(?:\b|[-_])(?!(?:\.\d))", version):
                 raise RuntimeError(f"需要 Paper Java 1.21.1：{version}")
             args.difficulty = "peaceful"
             paper.apply_world_rules(args)
