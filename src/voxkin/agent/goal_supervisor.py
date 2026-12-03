@@ -13,7 +13,7 @@ from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
 from voxkin.agent.blaze_progress import restore_combat_method_retries
 from voxkin.agent.cognitive_recovery import (
     COGNITIVE_OBSERVATION, EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_PASSAGE, FORTRESS_RECOVERY_SURVEY,
-    FORTRESS_SAFETY_WAIT_REASON, Interrupt,
+    FOLLOWUP_TTL_S, FORTRESS_SAFETY_WAIT_REASON, Interrupt,
     bind_original_attempt, diagnosis_ready, fortress_move_verified, fortress_recovery_survey_verified,
     fortress_safety_wait_ready, fortress_survey_site, interrupt_plan, interrupt_suppression, record_fortress_routes,
     record_original_attempt, recovery_diagnoses,
@@ -906,8 +906,11 @@ class GoalSupervisor:
                     return await self._finish_at_deadline()
                 monitor = self.state.get("autonomy") or {}
                 resample = monitor.get("resample_after")
+                original_retry = self.state.get("s5_original_blaze_admission_retry")
                 baseline = (resample["session"], resample["revision"]) if resample else self._decision_after
-                if self._decision_after and (not resample or self._decision_after[0] != baseline[0]
+                if original_retry:
+                    baseline = (original_retry["site"][0], original_retry["revision"] - 1)
+                if self._decision_after and (not baseline or self._decision_after[0] != baseline[0]
                         or (self._decision_after[1] or 0) > (baseline[1] or 0)):
                     baseline = self._decision_after
                 state = await self._wait_for_usable_state(after=baseline)
@@ -952,7 +955,12 @@ class GoalSupervisor:
                 limit = budget["max_actions"]
                 recovery_step = None
                 monitor = self.state.get("autonomy")
-                admission_retry = self._retry_fortress_admission(state) if monitor is not None else None
+                if original_retry:
+                    admission_retry = self._retry_original_blaze_admission(state)
+                    if admission_retry is None:
+                        return self._saved_terminal_result()
+                else:
+                    admission_retry = self._retry_fortress_admission(state) if monitor is not None else None
                 wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None and not admission_retry else None
                 local_repair = admission_retry or wood_probe or (
                     self._flint_surface_before_review(state, monitor) if monitor is not None else None)
@@ -1700,6 +1708,9 @@ class GoalSupervisor:
             self.state.update(status="waiting", block_reason=FORTRESS_SAFETY_WAIT_REASON)
             self._save()
             return "retry"
+        if (pending.get("blaze_followup_admission") and not safety and admission["reason"] == "stale_observation"
+                and pending.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")):
+            return self._hold_original_blaze_admission(pending, data)
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
             if monitor := self.state.get("autonomy"):
                 local = not monitor["incident_open"] and monitor["local_recoveries"] < self.state["budget"]["max_local_recoveries"]
@@ -1734,6 +1745,59 @@ class GoalSupervisor:
         self.state["block_reason"] = ""
         self._save()
         return "retry"
+
+    def _same_blaze_admission_context(self, world: dict, context: dict) -> bool:
+        return (self._state_usable(world)[0] and diagnosis_ready(world, self.state)
+                and fortress_survey_site(world) == context["site"]
+                and world.get("inventory") == context["inventory"]
+                and world["health"] >= context["health"]
+                and (world.get("executor") or {}).get("epoch") == context["epoch"])
+
+    def _hold_original_blaze_admission(self, pending: dict, data: dict) -> str:
+        context = pending["blaze_followup_admission"]
+        followup = self.state.get("cognitive_followup") or {}
+        observed = _fresh_terminal_observation(pending, data) or {}
+        requested, expected = data.get("requested_revision"), data.get("expected_revision")
+        if followup.get("blaze_admission_retry_used"):
+            self._block("budget_admission_retries", "原采棒动作重新准入仍被拒绝，保留目标等待现场变化")
+            return "blocked"
+        if (not followup or followup["action_id"] != pending["cognitive_followup"]["action_id"]
+                or type(requested) is not int or requested != pending["revision"]
+                or type(expected) is not int or expected <= requested
+                or not self._same_blaze_admission_context(observed, context) or observed["revision"] < expected):
+            self._block("blaze_admission_context_changed", "原采棒动作未启动，现场条件已变化")
+            return "blocked"
+
+        # 同一次已验证走位只给原动作一次技术重验。每次真实派发仍计入总上限。
+        followup["blaze_admission_retry_used"] = True
+        self.state["s5_original_blaze_admission_retry"] = {
+            **context, "health": observed["health"], "revision": observed["revision"],
+            "recovery_action_id": followup["action_id"], "candidate": followup["candidate"],
+            "method_key": pending["method_key"],
+            "expires_at": min(time.time() + MAX_READY_WAIT_S, followup["verified_at"] + FOLLOWUP_TTL_S,
+                              self.state["deadline_at"], absolute_deadline(self.state)),
+        }
+        self.state.update(status="waiting", block_reason="等待当前安全脚位的新观察，重新准入原采棒动作")
+        self._save()
+        return "retry"
+
+    def _retry_original_blaze_admission(self, world: dict) -> tuple[StepSpec, str] | None:
+        retry = self.state.pop("s5_original_blaze_admission_retry")
+        followup = self.state.get("cognitive_followup") or {}
+        monitor = self.state["autonomy"]
+        if self._stop_requested:
+            self.stop()
+            return None
+        if (max(monitor["dispatches"], self.state["counters"]["actions"]) >= self.state["budget"]["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            self._block("budget_hard_limit", "达到任务硬上限")
+            return None
+        if (followup.get("action_id") != retry["recovery_action_id"] or followup.get("candidate") != retry["candidate"]
+                or time.time() >= retry["expires_at"]
+                or not self._same_blaze_admission_context(world, retry) or world["revision"] < retry["revision"]):
+            self._block("blaze_admission_context_changed", "原采棒动作未启动，现场条件已变化或重验已过期")
+            return None
+        return StepSpec(**retry["step"]), retry["method_key"]
 
     def _release_unstarted_fortress_survey(self, pending: dict, data: dict) -> None:
         reserved = pending.get("fortress_survey_reservation")
@@ -2871,6 +2935,9 @@ class GoalSupervisor:
         fortress_wait = bool(self.state.get("s5_fortress_safety_wait"))
         if adaptive_wait or fortress_wait:
             wait_s = min(wait_s, max(0.0, absolute_deadline(self.state) - time.time()))
+        original_retry = self.state.get("s5_original_blaze_admission_retry")
+        if original_retry:
+            wait_s = min(wait_s, max(0.0, original_retry["expires_at"] - time.time()))
         deadline = time.monotonic() + wait_s
         latest: dict[str, Any] = {}
         while time.monotonic() < deadline:
@@ -2899,6 +2966,10 @@ class GoalSupervisor:
             return None
         if (adaptive_wait or fortress_wait) and time.time() >= absolute_deadline(self.state):
             self._block_elapsed()
+            return None
+        if original_retry:
+            self.state.pop("s5_original_blaze_admission_retry", None)
+            self._block("budget_admission_retries", "未及时收到可重新准入原采棒动作的新观察")
             return None
         if fortress_wait:
             # 保持检查点等待，后续推送仍可恢复同一任务。
@@ -5197,6 +5268,17 @@ class GoalSupervisor:
         if is_probe:
             pending["cognitive_probe"] = dict(diagnosis)
         bind_original_attempt(self.state, pending, state_before)
+        followup = (pending.get("cognitive_followup") or {}).get("evidence") or {}
+        epoch = (state_before.get("executor") or {}).get("epoch")
+        if (self.goal.stage == "S5" and self.state.get("autonomy") and step.tool == "collect_blaze_rods"
+                and method_key == followup.get("original_method")
+                and (followup.get("accepted_condition") or {}).get("type") == "cognitive_fortress_move"
+                and type(epoch) is int and isinstance(state_before.get("inventory"), dict)
+                and (site := fortress_survey_site(state_before))):
+            pending["blaze_followup_admission"] = {
+                "site": site, "inventory": dict(state_before["inventory"]), "epoch": epoch,
+                "health": state_before["health"], "step": asdict(step),
+            }
         if self.goal.stage == "S5" and step.tool == "collect_obsidian":
             pending["baseline_obsidian"] = inventory_count(state_before.get("inventory") or {}, "obsidian")
         if self.goal.stage == "S5" and method_key.startswith("s5:water_surface:"):
