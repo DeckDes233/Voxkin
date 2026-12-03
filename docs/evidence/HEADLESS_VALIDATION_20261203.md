@@ -172,6 +172,14 @@ S3 自行走出庇护所，`89eef4d1178b` 取得木料，随后 `2b7bf3a60e0b` �
 
 S3 task 1 在 364.8 秒通过。终态 revision 132 在 (-84.527,46,218.5)，角色生命值 20，铁镐、盾、桶及原铁 4 在包。Paper 05:12:56 正常保存三界并退出 0。第一条找铁已取得实物，其后沿同一任务继续采铁与制备装备，没有派发带 `allow_supported_drop` 的地表换位。本轮证实在该封存地形上 S3 复验通过，地表下降换区仍待实机覆盖。本机证据在 `s3-iron-drop-live-v11/work/acceptance/agent3_20261204_s3_iron_drop_saved_01/`。
 
+### c5f5932 两格下落的真实 Bridge 组件对照
+
+`qa_s3_native_supported_drop_01` 在同一精确提交的隔离 Paper 载入原 S3 停点区块。在两次独立真实 `explore_mining_site` 动作之前将测试角色放到同一出生脚位 (-72.314,74,217.486)，动作期没有传送或地形注入。Paper 先核实原上沿地面和 y72 的落脚空气、下方原生草方块。关闭两格下落选项的对照 `nav-native-drop-1-d75aa3` 没有完成换位，干地图范围 6.814 格，服务器脚位保持。
+
+开启 `allow_supported_drop` 的 `nav-native-drop-2-df4792` 实际从 y74 降至 (-73.7,72,217.500)，同动作到新矿区并返回成功。Paper 最终存盘脚位 (-89.5313,72,217.5006)，水平净移 17.217 格，仍站在支持面，生命值 20、死亡统计不变。实测下方草方块保留。该专项验收 Bridge 的两格下落与换位，涵盖场景指定参数，没有继续 S3 或采铁。
+
+两场真实回执已写入 `agent-4/work/navigation/qa_s3_native_supported_drop_01/receipts.jsonl`，Paper 于 05:22:14 正常保存三界。汇总包装器写完原始回执后遇到字段名错误。字段已修正，`agent3_qa_component_recheck.json` 以原始回执及实际服务端位置独立复算，并读取成功动作的 36 条原始导航帧。 [Minecraft Java 下落伤害机制](https://minecraft.wiki/w/Fall_damage)
+
 ### 从同一个水穴复测 S1
 
 `agent3_20261203_recovery_s1_water_01` 用 `6e7487b825b48746e36febefffbb82ac9119d96d` 从上轮关闭的世界复制三界和玩家，单开原预算的 S1。23:36:40 从 (0.7, 58.9201, 98.3) 原位登入。两次 `swim_out` 都被低氧避险抢占，Bridge 两次报告恢复呼吸但没到安全岸。中间还在 revision 28 派发了 `fe6a1547fe47` 合成，终态 revision 32 仍为水中，3053 次查询得 0 个支撑、0 次放置。派发事件未保存完整 revision 28 地形；危险状态确证来自同一动作终态。
