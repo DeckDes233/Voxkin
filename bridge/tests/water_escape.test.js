@@ -153,6 +153,21 @@ test('补给靠岸跳过河中单独一块干地', async () => {
   assert.equal(await reachShore(f.bot, {...f.options, connected: true}), true);
   assert.ok(f.bot.entity.position.x >= 24);
 });
+test('开阔水域搜索能找到十二格外仍然连通的干岸', async () => {
+  const f = fixture((x, y) => {
+    if (x >= 13 && y === 55) return stone;
+    return y >= 57 || (x >= 13 && y === 56) ? {...air, skyLight: 15} : water;
+  }, (bot, controls) => {
+    if (controls.forward) bot.entity.position.x += 1;
+    bot.entity.onGround = bot.entity.position.x >= 13;
+  });
+  f.bot.entity.position = new Vec3(0.5, 56.2, 0.5);
+  f.bot.oxygenLevel = 20;
+  assert.equal(await reachShore(f.bot, {...f.options, connected: true}), false);
+  assert.equal(f.bot.entity.position.x, 0.5);
+  assert.equal(await reachShore(f.bot, {...f.options, connected: true, radius: 16}), true);
+  assert.equal(f.bot.entity.onGround, true);
+});
 test('水面可呼吸但附近没有干地时不能宣称已经靠岸', async () => {
   const f = fixture((x,y,z) => y >= 57 ? air : water, () => {});
   f.bot.oxygenLevel = 20;

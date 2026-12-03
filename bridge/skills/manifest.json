@@ -3589,14 +3589,14 @@
           "type": "boolean",
           "required": false,
           "default": false,
-          "description": "在干洞中复核浅水深度和近岸后，打开一格顶板上浮。"
+          "description": "开阔水域要求连通干岸。干洞中先复核浅水深度和近岸，再打开一格顶板上浮。"
         },
         {
           "name": "radius",
           "type": "number",
           "required": false,
           "default": 12,
-          "description": "局部出口搜索半径，最多搜索 8 格。"
+          "description": "靠岸搜索半径，普通脱困最多 12 格，连通干岸最多 16 格。"
         },
         {
           "name": "timeout",

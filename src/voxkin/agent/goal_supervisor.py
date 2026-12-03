@@ -1248,7 +1248,8 @@ class GoalSupervisor:
                 if ((state.get("surface_access") or {}).get("in_water") is True
                         and (water_station or water_route or water_shelter)):
                     open_water = state["surface_access"].get("open_water") is True
-                    step = StepSpec("先游到干地，再继续当前目标", "swim_out", {"shallow_exit": open_water},
+                    swim_args = {"shallow_exit": True, "radius": 16, "timeout": 35} if open_water else {"shallow_exit": False}
+                    step = StepSpec("先游到干地，再继续当前目标", "swim_out", swim_args,
                                     {"type": "result_event", "event": "connected_bank_reached" if open_water else "dry_bank_reached"},
                                     retries=1, timeout_s=55, effect_class="replan")
                     method_key = f"{self.goal.stage.lower()}:swim_to_bank:{_s3_wood_search_context(state)}"
