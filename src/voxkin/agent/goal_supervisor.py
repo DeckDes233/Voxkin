@@ -1225,6 +1225,15 @@ class GoalSupervisor:
                             and str(state.get("dimension")).removeprefix("minecraft:") == "overworld"
                             and not _s3_relocation_emergency(state)):
                         step, method_key = self._surface_ascent(state, method_key, exit_point)
+                    elif (self.goal.stage == "S3" and method_key == "s3:surface_route:shelter_anchor"
+                          and exit_point is None and self._finite_position(position) and self._finite_position(step.arguments)
+                          and step.arguments["y"] - position["y"] >= 6
+                          and (state.get("surface_access") or {}).get("covered_footing") is True
+                          and self._can_climb_for_supply(state)
+                          and self._s3_anchor_unreachable_here(state, step.verify.get("target"))):
+                        step, method_key = self._surface_ascent(state, method_key)
+                        if step.tool == "strip_mine" and not step.arguments.get("fill_gaps"):
+                            step = replace(step, arguments={**step.arguments, "prefer_connected_surface": True})
                 if (self._method_stage in {"S3", "S4"} and step.tool == "strip_mine" and step.arguments.get("rise")
                         and self._method_failure_count(method_key) and self._can_climb_for_supply(state)):
                     water_y = (state.get("surface_access") or {}).get("shallow_exit_y")
@@ -3281,6 +3290,22 @@ class GoalSupervisor:
             method_failures = counters.get("method_failures")
             if not isinstance(method_failures, dict):
                 counters["method_failures"] = {}
+
+    def _s3_anchor_unreachable_here(self, state: dict, target: dict | None) -> bool:
+        if not self._finite_position(target):
+            return False
+        position = state["position"]
+        for row in reversed(self.state.get("action_history", [])):
+            if (row.get("method_key") != "s3:surface_route:shelter_anchor" or row.get("tool") != "goto"
+                    or row.get("status") not in {"failed", "blocked"} or failure_reason(row) != "coordinate_unreachable"
+                    or (row.get("expected_condition") or {}).get("target") != target):
+                continue
+            terminal = _fresh_terminal_observation(row, row.get("result_data") or {}) or {}
+            end = terminal.get("position")
+            if (terminal.get("session_id") == state.get("session_id") and self._finite_position(end)
+                    and math.dist([end[a] for a in "xyz"], [position[a] for a in "xyz"]) < 8):
+                return True
+        return False
 
     @staticmethod
     def _can_climb_for_supply(state: dict, *, require_daylight: bool = True) -> bool:

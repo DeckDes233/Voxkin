@@ -4742,6 +4742,38 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_s3_unreachable_surface_anchor_uses_connected_stairs_from_the_cave(tmp_path):
+    store = TaskStore(tmp_path / "cave.db")
+    store.initialize()
+    task = store.create_task("S3", "S3")
+    state = modern_state(is_day=True, food=20, position={"x": -55.475, "y": 42, "z": -2.5},
+                         surface_access={"sky_light": 0, "exit": None, "covered_footing": True},
+                         shelter={"position": {"x": 2, "y": 66, "z": 104}, "size": 4, "inside": False},
+                         inventory={"iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "raw_iron": 11,
+                                    "furnace": 1, "porkchop": 4, "crafting_table": 1})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        if len(calls) == 1:
+            state["revision"] += 1
+            raise ActionError("已知锚点不可达", action_id=action_id, receipt_confirmed=True,
+                              data={"observation": dict(state), "reason": "coordinate_unreachable"})
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S3"], store, dispatch, lambda: state)
+    saved = supervisor._new_state()
+    saved["s3_coal_search_attempted"] = True
+    store.save_goal_state(task.id, saved)
+    store.set_status(task.id, "active")
+
+    result = await asyncio.wait_for(supervisor.run(task.id, resume=True), 8)
+    assert result["status"] == "unknown", result
+    assert calls == [("goto", {"x": 2, "y": 67, "z": 104}), ("strip_mine", {"rise": 6, "prefer_connected_surface": True})]
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_s3_surface_recovery_stale_admission_does_not_consume_route(tmp_path):
     store = TaskStore(tmp_path / "stale_surface.db")
     store.initialize()
