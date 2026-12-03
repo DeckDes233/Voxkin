@@ -474,6 +474,16 @@ export function createDashboard() {
       : modelSelection ? 'Runtime 已选用，等待同请求回执' : '等待 Runtime 确认';
     text('cognitionSuggestion', modelCandidate || modelInvalidation
       ? [modelCandidate, modelDecision].filter(Boolean).join(' · ') : unknown);
+    const resourceOutcomes = cognition.original_resource_outcomes || [];
+    const resourceOutcome = modelResume && resourceOutcomes.find((row) => row.action_id === modelResume.payload.action_id
+      && row.evidence.request_id === latest.request_id && row.evidence.event_key === modelResume.payload.event_key);
+    $('cognitionResourceRow').hidden = !resourceOutcome;
+    if (resourceOutcome) {
+      const evidence = resourceOutcome.evidence;
+      const result = resourceOutcome.outcome === 'success' ? '资源增加' : '未取得资源进展';
+      text('cognitionOriginalResource', item(evidence.resource) + ' ' + n(evidence.stock_before, 0)
+        + ' → ' + n(evidence.stock_after, 0) + ' · ' + result);
+    }
 
     const candidate = lastChoice?.payload.candidate || checkpoint.candidate;
     const source = lastChoice?.payload.source || checkpoint.source;
@@ -491,7 +501,7 @@ export function createDashboard() {
       validated].filter(Boolean).join(' · ') : unknown);
     $('cognitionEvidence').hidden = !history.length && !latest;
     text('cognitionJson', history.length || latest ? JSON.stringify({calls: cognition.calls,
-      latest_request_events: requestEvents, events: history}, null, 2) : null);
+      latest_request_events: requestEvents, original_resource_outcomes: resourceOutcomes, events: history}, null, 2) : null);
   }
 
   function navigationReadout() {

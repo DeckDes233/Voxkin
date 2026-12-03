@@ -274,6 +274,7 @@ async def test_studio_dashboard_in_browser(studio):
                     stage_ledger.close()
                 await expect(page.locator("#cognitionSuggestion")).to_have_text("suspend_goal · Runtime 已采纳，原目标已挂起")
                 await expect(page.locator("#cognitionOutcome")).to_have_text("suspend_goal · 采纳模型建议 · 已挂起，未派发动作")
+                await expect(page.locator("#cognitionResourceRow")).to_be_hidden()
                 dashboard = (await (await client.get("/api/run/status?view=dashboard")).json())["dashboard"]["cognitive"]
                 assert dashboard["diagnosis_attempt"] == {
                     "event_key": suspend_event, "request_id": suspend_request, "candidate": "suspend_goal", "source": "llm",
@@ -303,6 +304,14 @@ async def test_studio_dashboard_in_browser(studio):
                     stage_ledger.log_event(task_id, "goal_action_finished", {
                         **trace, "action_id": route_action, "tool": "goto", "status": "succeeded",
                     })
+                    resource = {
+                        **trace, "scope": "original_resource", "resource": "blaze_rod", "original_action_id": "collect-after-route",
+                        "original_status": "partial", "stock_before": 0, "stock_after": 0, "terminal_revision": 64,
+                    }
+                    stage_ledger.record_experience(task_id, route_action, "failure", 2, "route", "survey_corridor",
+                                                   resource, 60, terminal=True)
+                    stage_ledger.record_experience(task_id, "unrelated-goto", "success", 2, "route", "survey_corridor",
+                                                   {**resource, "stock_after": 4}, 60, terminal=True)
                     stage_ledger.log_event(task_id, "cognitive_call_skipped", {
                         "request_id": None, "event_key": "local-followup", "reason": "single_candidate",
                     })
@@ -314,8 +323,12 @@ async def test_studio_dashboard_in_browser(studio):
                 await expect(page.locator("#cognitionModel")).to_contain_text("completed · 后续事件未调用")
                 await expect(page.locator("#cognitionSuggestion")).to_have_text(
                     "survey_corridor · goto 目标 (276, 57, 247) 已核验，随后续跑原目标")
+                await expect(page.locator("#cognitionOriginalResource")).to_have_text("烈焰棒 0 → 0 · 未取得资源进展")
                 await expect(page.locator("#cognitionOutcome")).to_have_text("survey_corridor · 本地选择 · 等待可核对结果")
                 record = await (await client.get("/api/run/status?view=dashboard")).json()
+                assert {"action_id": route_action, "outcome": "failure", "evidence": resource} in (
+                    record["dashboard"]["cognitive"]["original_resource_outcomes"]
+                )
                 assert record["goal"]["status"] == "blocked"
                 await expect(page.locator("#stageList button[data-stage=S3]")).to_contain_text("Ⅱ 已挂起")
 

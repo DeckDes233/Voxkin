@@ -116,6 +116,10 @@ def task_dashboard(store: TaskStore, task_id: int | None, goal: dict | None) -> 
         store.dashboard_events(task_id, limit=16, request_id=calls[0]["request_id"])
         if task_id is not None and calls else []
     )
+    resource_outcomes = (
+        store.dashboard_resource_outcomes(task_id, calls[0]["request_id"])
+        if task_id is not None and calls else []
+    )
     return {
         "stages": _stage_rows(store, task_id),
         "action": pending or None,
@@ -129,6 +133,13 @@ def task_dashboard(store: TaskStore, task_id: int | None, goal: dict | None) -> 
             "usage": store.cognitive_usage(task_id) if task_id is not None else None,
             "events": [_event(row) for row in cognitive_events],
             "latest_request_events": [_event(row) for row in latest_request_events],
+            "original_resource_outcomes": [
+                {**fields(row, "action_id", "outcome"),
+                 "evidence": fields(row["evidence"], "scope", "request_id", "event_key", "resource",
+                                    "original_action_id", "original_status", "stock_before", "stock_after",
+                                    "terminal_revision")}
+                for row in resource_outcomes
+            ],
             "checkpoint": fields(checkpoint, "event", "event_key", "fault",
                                  "candidate", "source", "mode", "request_id", "original_goal"),
             "diagnosis_attempt": fields(diagnosis_attempt, "event_key", "request_id", "candidate", "source"),

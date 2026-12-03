@@ -649,5 +649,15 @@ class TaskStore:
                 "ttft_ms", "elapsed_ms", "candidate_id")
         return [{key: row.get(key) for key in keys} for row in map(dict, rows)]
 
+    def dashboard_resource_outcomes(self, task_id: int, request_id: str, limit: int = 8) -> list[dict]:
+        rows = self._connection.execute(
+            "select action_id, outcome, evidence from recovery_experiences where task_id=? "
+            "and outcome in ('success','failure') "
+            "and json_extract(evidence, '$.scope')='original_resource' "
+            "and json_extract(evidence, '$.request_id')=? order by recorded desc limit ?",
+            (task_id, request_id, limit),
+        ).fetchall()
+        return [{**dict(row), "evidence": json.loads(row["evidence"])} for row in rows]
+
     def close(self) -> None:
         self._connection.close()
