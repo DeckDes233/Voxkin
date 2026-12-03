@@ -1344,12 +1344,12 @@ class GoalSupervisor:
                     if (len(failures) >= self._method_failure_count(method_key) and not _hunt_closing(state)
                             and all(_hunt_closing(e.get("terminal_observation") or {}) for e in failures)):
                         method_key += ":daylight"
-                early_stage = self.goal.stage in {"S0", "S1"}
-                if (self.goal.stage in {"S0", "S1", "S2", "S3", "S4", "S5", "S6"} and step.tool == "mine_collect"
+                s1_wood_recovery = self.goal.stage == "S1"
+                if (self.goal.stage in {"S1", "S2", "S3", "S4", "S5", "S6"} and step.tool == "mine_collect"
                         and step.arguments.get("block") == "wood_log" and not step.arguments.get("within_reach")
-                        and (not early_stage or self._method_failure_count(method_key))):
+                        and (not s1_wood_recovery or self._method_failure_count(method_key))):
                     step = replace(step, arguments={**step.arguments, "surface_wood": True})
-                    if early_stage or self.goal.stage in {"S2", "S5", "S6"}:
+                    if self.goal.stage in {"S1", "S2", "S5", "S6"}:
                         method_key += f":{_s3_wood_search_context(state) or 'unknown'}"
                         step_index = None
                     access = state.get("surface_access") or {}
@@ -1364,7 +1364,7 @@ class GoalSupervisor:
                         step = StepSpec("先到已观察的见天出口，再找地表原木", "goto", dict(exit_point),
                                         {"type": "position", "target": dict(exit_point), "radius": 2},
                                         retries=1, timeout_s=90, effect_class="replan")
-                    elif early_stage and self._finite_position(position):
+                    elif s1_wood_recovery and self._finite_position(position):
                         step, method_key = self._expand_wood_search(step, state, method_key)
                     elif self._finite_position(position):
                         step, method_key = self._plan_surface_wood_search(step, state, method_key)
