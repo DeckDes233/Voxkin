@@ -433,10 +433,23 @@ class RunManager:
             self._goal_supervisor.interrupt_decision(payload)
         self._death_context = dict(payload)
         task_id = self._task_id if self.running else None
+        goal_state = self._store.load_goal_state(self._task_id) if self._task_id is not None else None
+        if (task_id is None and self._task_id is not None and self._stage == "S5"
+                and goal_state and goal_state.get("status") == "waiting"):
+            # Bridge 接管会结束本轮 supervisor。当前目标仍拥有同一会话中的死亡事件。
+            observed = goal_state.get("last_observation") or {}
+            recovery = goal_state.get("recovery") or {}
+            session, revision = payload.get("session_id"), payload.get("revision")
+            baseline = recovery.get("baseline_revision") if recovery.get("baseline_session_id") == session else None
+            last_revision = observed.get("revision")
+            if (lifecycle_id and session and session == observed.get("session_id")
+                    and type(revision) is int and type(last_revision) is int and revision >= last_revision
+                    and (type(baseline) is not int or revision >= baseline)
+                    and self._store.get_task(self._task_id).status == "active"):
+                task_id = self._task_id
         self._pending_death_task_id = task_id
         if task_id is not None:
             self._store.log_event(task_id, "player_death", payload)
-            goal_state = self._store.load_goal_state(task_id)
             goal_status = str((goal_state or {}).get("status") or "")
             if goal_status == "done":
                 task = self._store.get_task(task_id)
