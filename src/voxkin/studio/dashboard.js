@@ -20,6 +20,10 @@ const groupLabels = {
   action_progress: ['action', 'Bridge 执行'],
   action_started: ['action', '对话动作'],
   action_finished: ['action', '对话动作回执'],
+  action_failed: ['action', '对话动作失败'],
+  action_cancelled: ['player', '对话动作已取消'],
+  action_skipped: ['action', '对话动作未启动'],
+  actions_cancelled: ['player', '玩家已中断动作'],
   player_death: ['world', '死亡观察'],
   player_respawn: ['world', '重生观察'],
   bridge_world_unavailable: ['world', '世界连接中断'],
@@ -35,6 +39,8 @@ const groupLabels = {
   cognitive_call_skipped: ['cognitive', '未发起模型'],
   cognitive_recovery_selected: ['cognitive', '选定恢复策略'],
   cognitive_diagnosis_selected: ['cognitive', '选定诊断'],
+  cognitive_diagnosis_observed: ['cognitive', '诊断观察回执'],
+  cognitive_recovery_invalidated: ['cognitive', '恢复策略已作废'],
   cognitive_resume_original: ['cognitive', '恢复原目标'],
   cognitive_call: ['cognitive', '模型账本'],
   llm_delta: ['cognitive', '对话模型开始返回'],
@@ -170,6 +176,7 @@ export function createDashboard() {
   let lastNavAt = 0;
   let actionProgress = null;
   let lastBridgeReceipt = null;
+  let latestTakeover = null;
   let selectedStage = null;
   let currentStage = null;
   let stageSignature = null;
@@ -356,8 +363,36 @@ export function createDashboard() {
     }
     const idle = run.player_control;
     const reason = run.goal?.block_reason;
-    text('playerControl', reason === 'player_interaction' ? '玩家接管，保留自主检查点'
+    text('playerControl', reason === 'player_interaction' ? '玩家已接管，自主任务暂停，检查点保留'
       : idle?.enabled ? controlLabels[idle.phase] || idle.phase : '连续生存入口未启用');
+    $('takeoverFeedback').hidden = !latestTakeover;
+    if (latestTakeover) badge('takeoverFeedback', latestTakeover.label, latestTakeover.tone);
+  }
+
+  function reportTakeover(kind, payload) {
+    if (typeof payload.tool !== 'string' || payload.tool.split(':').at(-1) !== 'come_to_player') return;
+    const status = payload.status;
+    let note;
+    if (kind === 'action_started') note = ['正在请求前往玩家位置', 'notice'];
+    else if (kind === 'bridge_action_result') {
+      const admission = payload.data?.admission;
+      if (status === 'succeeded') note = ['已到达玩家位置', 'positive'];
+      else if (status === 'partial') note = ['前往玩家位置只完成了一部分', 'warning'];
+      else if (admission?.started === false && admission.reason === 'stale_observation') {
+        note = ['前往玩家未启动 · 等待游戏位置刷新后可重发指令', 'warning'];
+      } else if (admission?.started === false && admission.retryable === true) {
+        note = ['前往玩家未启动 · 游戏条件恢复后可重发指令', 'warning'];
+      } else if (status === 'cancelled') note = ['前往玩家已取消', 'warning'];
+      else note = ['未确认到达玩家位置', 'negative'];
+    } else if (latestTakeover?.bridge) return;
+    else if (kind === 'action_cancelled') note = ['前往玩家已取消', 'warning'];
+    else if (kind === 'action_failed' || kind === 'action_skipped') {
+      note = ['前往玩家未完成 · 可查看运行时间线', 'negative'];
+    } else if (kind === 'action_finished') note = ['已收到动作结果，抵达状态待核对', 'notice'];
+    if (note) {
+      latestTakeover = {label: note[0], tone: note[1], bridge: kind === 'bridge_action_result'};
+      renderAction();
+    }
   }
 
   function cognitiveReadout() {
@@ -379,25 +414,34 @@ export function createDashboard() {
     const lastFault = checkpoint.fault || lastChoice?.payload.fault || latest?.fault || lastSkip?.payload.fault;
     const prefix = signal ? '当前异常 ' + signal : monitor.reason || (lastFault ? '最近异常 ' + lastFault : '当前无异常记录');
     text('cognitionFault', lastFault && signal && lastFault !== signal ? prefix + ' · ' + lastFault : prefix);
-    const activeLayer = phase === 'RECOVERING' ? 'L1 · 局部恢复' : latest?.outcome === 'started' ? latest.layer
-      : phase === 'ESCALATING' ? checkpoint.mode === 'diagnosis' ? 'L3 · 诊断' : '升级中' : run.running ? 'L0 · 监测' : null;
+    const activeLayer = latest?.outcome === 'started' ? latest.layer : phase === 'RECOVERING' ? 'L1 · 局部恢复'
+      : phase === 'ESCALATING' ? checkpoint.mode === 'diagnosis' ? 'L2 · 诊断' : '升级中' : run.running ? 'L0 · 监测' : null;
     text('cognitionLayer', [activeLayer, (signal || checkpoint.fault) ? '有中断证据' : null].filter(Boolean).join(' · '));
     let modelStatus = unknown;
-    if (skipIsLatest) modelStatus = '本次未调用 · ' + (noCallReasons[lastSkip.payload.reason] || lastSkip.payload.reason || '原因缺测');
-    else if (!latest && cognition.usage) modelStatus = signal || checkpoint.fault ? '未记录请求 · 原因缺测' : '本任务尚无请求';
-    else if (latest?.outcome === 'started') modelStatus = '已准入 · 等待模型回执';
+    if (latest?.outcome === 'started') modelStatus = '已准入 · 等待模型回执';
     else if (latest) modelStatus = [latest.provider, latest.model || (latest.requested_model && '请求 ' + latest.requested_model),
       finite(latest.http_status) ? 'HTTP ' + latest.http_status : null, latest.outcome].filter(Boolean).join(' · ');
+    else if (cognition.usage) modelStatus = signal || checkpoint.fault ? '未记录请求 · 原因缺测' : '本任务尚无请求';
+    if (skipIsLatest) {
+      const reason = noCallReasons[lastSkip.payload.reason] || lastSkip.payload.reason || '原因缺测';
+      modelStatus = sameOccurrence ? modelStatus + ' · 未再次调用 · ' + reason : '本次未调用 · ' + reason;
+    }
     text('cognitionModel', modelStatus);
     text('cognitionUsage', latest ? '总 ' + ms(latest.elapsed_ms) + ' / 首字 ' + ms(latest.ttft_ms)
       + ' · 入 ' + n(latest.input_tokens, 0) + ' / 出 ' + n(latest.output_tokens, 0) : unknown);
     const candidate = lastChoice?.payload.candidate || checkpoint.candidate || latest?.candidate_id;
     const source = lastChoice?.payload.source || checkpoint.source;
-    const hasCloseMatch = recovery && (!lastChoice || recovery.created_at >= lastChoice.created_at)
-      && (!lastChoice?.payload.event_key || !recovery.payload.event_key || lastChoice.payload.event_key === recovery.payload.event_key);
+    const relatedToChoice = (row) => row && (!lastChoice || (row.created_at >= lastChoice.created_at
+      && (!lastChoice.payload.event_key || row.payload.event_key === lastChoice.payload.event_key)));
+    const observed = history.findLast((row) => row.kind === 'cognitive_diagnosis_observed' && relatedToChoice(row));
+    const invalidated = history.findLast((row) => row.kind === 'cognitive_recovery_invalidated' && relatedToChoice(row));
+    const validated = relatedToChoice(recovery)
+      ? (recovery.payload.verified === true ? '动作回执已验证，原目标续跑' : '恢复效果未确认')
+      : invalidated ? '世界观察已变化，方案作废'
+      : observed ? (observed.payload.verified === true ? '诊断观察已确认，等待后续动作' : '诊断观察未通过')
+      : '等待可核对结果';
     text('cognitionOutcome', candidate ? [candidate, source === 'llm' ? '模型选定' : source === 'experience' ? '已验证经验' : source,
-      lastChoice ? 'Runtime 已选用' : null, hasCloseMatch ? (recovery.payload.verified === true ? '动作回执已验证，原目标续跑' : '恢复效果未确认') : '等待可核对结果']
-      .filter(Boolean).join(' · ') : unknown);
+      lastChoice ? 'Runtime 已选用' : null, validated].filter(Boolean).join(' · ') : unknown);
     $('cognitionEvidence').hidden = !history.length && !latest;
     text('cognitionJson', history.length || latest ? JSON.stringify({calls: cognition.calls, events: history}, null, 2) : null);
   }
@@ -622,6 +666,7 @@ export function createDashboard() {
       if (mark === progressMark) return;
       progressMark = mark;
     }
+    reportTakeover(kind, payload);
     if (kind === 'bridge_action_result') {
       lastBridgeReceipt = {...payload, receivedAt: received};
       if (actionProgress?.action_id === payload.action_id) actionProgress = null;
@@ -632,8 +677,8 @@ export function createDashboard() {
       return;
     }
     if (groupLabels[kind]) {
-      const {data, text: messageText, tool, request_id, action_id, status, phase, reason, detail, event, skill_id} = payload;
-      insertEvent('ws:' + seq, kind, {data, tool, request_id, action_id, status, phase, reason, detail, event, skill_id,
+      const {data, text: messageText, tool, request_id, action_id, status, phase, reason, detail, error, event, skill_id} = payload;
+      insertEvent('ws:' + seq, kind, {data, tool, request_id, action_id, status, phase, reason, detail: detail || error, event, skill_id,
         message: kind === 'ui_command' ? messageText : undefined}, received);
     }
   }
