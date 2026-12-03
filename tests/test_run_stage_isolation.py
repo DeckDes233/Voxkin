@@ -1119,6 +1119,7 @@ def test_natural_resume_copies_exact_ledger_and_reaches_s6_without_world_changes
     calls = []
     monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_a, **_k: True)
     monkeypatch.setattr(run_stage, "http_json", lambda url, payload, **_k: calls.append((url.rsplit("/", 1)[-1], payload)))
+    monkeypatch.setattr(run_stage, "natural_observation", lambda *_a: None)
     monkeypatch.setattr(run_stage, "wait_for_stage_result", lambda *_a: (
         {"ok": True}, [], {"stage_complete": True, "task_id": 3 + len(calls)}))
     assert run_stage.main() == 0
@@ -1290,3 +1291,26 @@ def test_continuation_detects_copy_or_source_change(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="不一致"):
         run_stage.prepare_isolated(args)
     assert not (tmp_path / "work/mc/continue").exists()
+
+
+def test_natural_chain_stops_if_stage_result_lacks_acceptance(tmp_path, monkeypatch):
+    calls = []
+    for name in ("ensure_studio", "ensure_bridge", "stop_server", "start_server"):
+        monkeypatch.setattr(run_stage, name, lambda *_: None)
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_a, **_k: True)
+    monkeypatch.setattr(run_stage, "natural_observation", lambda *_: {"inventory": {}, "alive": True})
+    monkeypatch.setattr(run_stage, "http_json", lambda url, payload, **_k: calls.append((url, payload)))
+    monkeypatch.setattr(run_stage, "wait_for_stage_result", lambda *_: (
+        {"ok": True, "status": "done"}, [], {"task_id": 1, "stage_complete": False},
+    ))
+    args = argparse.Namespace(
+        natural_start=True, studio="http://127.0.0.1:8899", isolated_mode=True,
+        server_dir=str(tmp_path), chain_s0_s6=True, stage="S0", stage_timeout=90,
+        difficulty="normal", runs=1,
+    )
+    result = run_stage.run_once(args, 1)
+    assert result["ok"] is False
+    assert len(calls) == 1 and calls[0][1] == {"stage": "S0"}
+    assert result["stages"][0]["stage_complete"] is False
+    assert result["stages_not_started"] == ["S1", "S2", "S3", "S4", "S5", "S6"]

@@ -52,6 +52,22 @@
 
 原始任务账本在副本的 `.voxkin-studio/data/tasks.db`。Paper 控制台在 `logs/run_stage_console.log`，Bridge 和 Studio 日志在 `.voxkin-studio/logs/`，汇总默认在 `.voxkin-studio/runs/registry/`，也可通过 `--output` 指定路径。
 
+### 复核一轮自然运行
+
+在独立 Git 工作区可用已安装依赖的同一 Python 启动评测。隔离 Studio 使用这次运行的解释器和本工作区的代码。没有本地配置时，自然运行读取仓库的示例配置。Bridge 仍需要本区可解析的 npm 依赖。跨工作区启动前同时核对主项目的活动标记、本次工作区的活动标记和测试端口。
+
+关服后从结果文件复算本轮账本。归档时连同 SQLite 文件、Paper 控制台和回执日志保存，勿修改原件。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\report_runtime_trials.py --run paper_headless=work/acceptance/TRIAL_ID/stage_summary.json
+```
+
+新汇总保留试验编号、实际 Paper 和 Minecraft 版本、运行前后 commit 与工作区状态、开局观察、逐关正式验收与背包、未启动阶段和结束保存结果。收集统计按有验收回执的动作汇总其已记录的采集进度，完整的物品持有以每关世界观察和阶段验收快照为准。动作次数按账本中的派发 ID 去重。
+
+认知调用行按同轮任务时间窗口读取。可用的请求标识、模型、HTTP 状态、时长及 token 原样保留。历史账本没有的字段保持为空。认知决策是否变成有效的游戏行动，需继续核对动作回执和原目标的恢复记录。
+
+`natural_chain_evidence.complete_evidence` 只核对一轮 S0–S6 的证据是否齐备。它需要同一个自然新世界、空背包开局、七个顺序阶段的验收和持久化证据、受检工作区身份及正常存档。该字段供 Agent 3 独立复核。模拟和离线回放的结果应独立出具。
+
 ### 从正常关服的自然世界续跑到 S6
 
 下面以源世界最后一个任务为 4 举例。等 Paper 正常存盘退出、Studio 停止并完成数据库检查点后，再使用同一个启动锁和活动标记启动新副本。
