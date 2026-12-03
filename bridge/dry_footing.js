@@ -229,14 +229,15 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
   const queue = [here], seen = new Set([here.toString()]);
   const parents = new Map();
   const scores = [], depths = [];
+  const guided = Boolean(guide?.destination && guide.accept);
   let target = null;
-  if (guide) { scores.push(0); depths.push(0); }
+  if (guided) { scores.push(0); depths.push(0); }
   for (let i = 0; i < queue.length && i < limit; i++) {
     if (i % 24 === 0) {
       if (ctx.interrupted) throw new Error('干地步行搜索被打断');
       await new Promise(resolve => setImmediate(resolve));
     }
-    if (guide) {
+    if (guided) {
       let best = i;
       for (let j=i+1; j<scores.length; j++) if (scores[j] < scores[best]) best = j;
       if (best !== i) {
@@ -246,7 +247,7 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
       }
     }
     const from = queue[i];
-    if (guide && guide.accept(from) && dryMiningFooting(bot, from)) { target = from; break; }
+    if (guided && guide.accept(from) && dryMiningFooting(bot, from)) { target = from; break; }
     for (const [dx, dz] of [[1,0], [0,1], [-1,0], [0,-1]]) {
       for (const dy of [0, 1, -1]) {
         const p = from.offset(dx, dy, dz);
@@ -271,7 +272,7 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
           continue;
         }
         queue.push(p);
-        if (guide) {
+        if (guided) {
           const depth = depths[i] + 1;
           depths.push(depth);
           scores.push(depth + 1.5 * p.distanceTo(guide.destination));
@@ -281,7 +282,7 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
       }
     }
   }
-  return {here, points: queue.slice(1), parents, ...(guide ? {target} : {})};
+  return {here, points: queue.slice(1), parents, ...(guided ? {target} : {})};
 }
 
 // 仅改变已验证相邻格的展开顺序。有完整连通路径且终点满足调用方的物理验收，才返回 target。
@@ -294,15 +295,19 @@ export function reachableNetherGround(ctx, limit = 320, radius = 24, minimumY = 
   return reachableDryGround(ctx, limit, radius, true, false, minimumY, retreating);
 }
 
-export async function followDryGround(ctx, parents, target, check, atWaypoint) {
+function dryGroundPath(parents, target) {
   const path = [];
   let start = target;
   while (parents.has(start.toString())) {
     path.push(start);
     start = parents.get(start.toString());
   }
+  return {start, path: path.reverse()};
+}
+
+export async function followDryGround(ctx, parents, target, check, atWaypoint) {
+  const {start, path} = dryGroundPath(parents, target);
   if (!dryFootCell(ctx.bot, ctx.bot.entity.position).equals(start)) return 'unreachable';
-  path.reverse();
   for (let first = 0; first < path.length;) {
     check();
     const previous = first === 0 ? start : path[first - 1];
@@ -317,6 +322,24 @@ export async function followDryGround(ctx, parents, target, check, atWaypoint) {
     if (outcome !== 'reached') return outcome;
     if (atWaypoint) await atWaypoint();
     first = end + 1;
+  }
+  return 'reached';
+}
+
+// 高差路沿用已检查的每个相邻脚位，避免子目标的 A* 另选一条跨落差的路径。
+export async function followDryGroundCells(ctx, parents, target, check, onStep) {
+  const {bot} = ctx;
+  const {start, path} = dryGroundPath(parents, target);
+  if (!dryFootCell(bot, bot.entity.position).equals(start)) return 'unreachable';
+  const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+  let from = start;
+  for (const to of path) {
+    check();
+    const status = await walkDryCell(ctx, to, dimension);
+    check();
+    onStep?.(from, to, status);
+    if (status !== 'reached') return status;
+    from = to;
   }
   return 'reached';
 }
