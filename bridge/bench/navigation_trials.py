@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from aiohttp import WSMsgType, web
 
@@ -172,6 +173,24 @@ def wait_for_paper(args: argparse.Namespace, process: subprocess.Popen) -> str:
     raise RuntimeError("Paper 游戏端口已开放，但未同时收到启动版本和 RCON 回执")
 
 
+def paper_ore_inventory(args: argparse.Namespace) -> dict:
+    # 用服务器存盘的背包验收，避免 RCON 文字渲染的引号和格式差异。
+    identity = UUID(bytes=hashlib.md5(f"OfflinePlayer:{ACTOR}".encode()).digest(), version=3)
+    path = (Path(args.server_dir) / "world/playerdata" / f"{identity}.dat").resolve()
+    script = (
+        "const fs=require('node:fs'),nbt=require('prismarine-nbt');"
+        "nbt.parse(fs.readFileSync(process.argv[1])).then(r=>{"
+        "const ore={diamond:0,raw_iron:0};"
+        "for(const slot of nbt.simplify(r.parsed).Inventory??[]){"
+        "const item=slot.id?.replace(/^minecraft:/,'');"
+        "if(Object.hasOwn(ore,item))ore[item]+=slot.count??slot.Count;"
+        "}process.stdout.write(JSON.stringify(ore));"
+        "}).catch(error=>{console.error(error.message);process.exitCode=1});"
+    )
+    raw = subprocess.check_output([args.node, "-e", script, str(path)], cwd=args.checkout / "bridge", text=True, timeout=15)
+    return json.loads(raw)
+
+
 def traces(path: Path) -> list[dict]:
     with path.open(encoding="utf-8", errors="replace") as lines:
         return [json.loads(line.split(" NAV_TRACE ", 1)[1]) for line in lines if " NAV_TRACE " in line]
@@ -196,6 +215,8 @@ def metrics(frames: list[dict], before: list[float], after: list[float], start: 
         "source": "Bridge physics frames", "samples": len(frames), "elapsed_s": elapsed,
         "yaw_circular_variance": max(0, 1 - resultant) if resultant is not None else None,
         "yaw_sweep_deg": math.degrees(sum(abs(math.remainder(b - a, math.tau)) for a, b in zip(angles, angles[1:]))),
+        "yaw_largest_step_deg": math.degrees(max(
+            (abs(math.remainder(b - a, math.tau)) for a, b in zip(angles, angles[1:])), default=0)),
         "movement_continuity": 1 - stationary / (len(frames) - 1),
         "sampled_idle_s": stationary * elapsed / (len(frames) - 1),
         "effective_speed_blocks_s": math.dist(before, after) / elapsed if elapsed else None,
@@ -264,8 +285,6 @@ async def visit(harness: Bridge, args: argparse.Namespace, scene: Scene, trial: 
     elif scene.event == "ore":
         receipt = await harness.action(action_id, "explore_mining_site", {"connected_route": True, "min_distance": 8})
         marker["ore_pickup"] = (receipt.get("data") or {}).get("ore_pickup")
-        held = await world(f"data get entity {ACTOR} Inventory")
-        marker["paper_ore_inventory"] = sorted(item for item in ("raw_iron", "diamond") if f'"minecraft:{item}"' in held)
     else:
         x, y, z = scene.goal
         task = asyncio.create_task(harness.action(action_id, "goto", {
@@ -286,8 +305,8 @@ async def visit(harness: Bridge, args: argparse.Namespace, scene: Scene, trial: 
     if scene.event in {"follow", "alternate"}:
         passed = status == "succeeded" and "target_x" in marker and math.dist(after, (marker["target_x"], Y, 0.5)) <= 2.85
     elif scene.event == "ore":
-        passed = status == "succeeded" and math.hypot(after[0] - before[0], after[2] - before[2]) >= 8 \
-            and marker["paper_ore_inventory"] == ["diamond", "raw_iron"]
+        marker["relocation_verified"] = status == "succeeded" and math.hypot(after[0] - before[0], after[2] - before[2]) >= 8
+        passed = None
     elif scene.blocked:
         passed = status in {"failed", "blocked"} and math.dist(after, scene.goal) > 2.75
     else:
@@ -410,8 +429,6 @@ def main() -> None:
             report = {"trial_id": args.id, "test_type": "paper_bridge_injected_navigation",
                       "model": None, "commit": revision, "minecraft": version, "seed": args.natural_seed,
                       "scenes": asyncio.run(benchmark(args, folder, revision, scenes))}
-            (folder / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            print(folder / "summary.json", flush=True)
         finally:
             if getattr(args, "_isolated_server_process", None) is not None:
                 try:
@@ -420,6 +437,13 @@ def main() -> None:
                 except (OSError, SystemExit, subprocess.TimeoutExpired):
                     args._cleanup_errors = ["Paper 尚未退出"]
                     raise
+        for scene in report["scenes"]:
+            if scene["scene"] == "relocate_pickup" and "relocation_verified" in scene:
+                scene["paper_ore_inventory"] = paper_ore_inventory(args)
+                scene["accepted"] = scene["relocation_verified"] and all(scene["paper_ore_inventory"].values())
+                print(f"relocate_pickup saved inventory: {scene['paper_ore_inventory']}, accepted={scene['accepted']}", flush=True)
+        (folder / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(folder / "summary.json", flush=True)
 
 
 if __name__ == "__main__":
