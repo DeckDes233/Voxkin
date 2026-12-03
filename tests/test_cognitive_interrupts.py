@@ -2,12 +2,13 @@ import asyncio
 import json
 import sqlite3
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 from aiohttp import web
 
 from voxkin.agent.cognitive_recovery import (
-    EXPERIENCE_VERSION, fortress_move_verified, interrupt_plan, next_fortress_recovery_survey, record_fortress_routes,
+    EXPERIENCE_VERSION, FORTRESS_PASSAGE, fortress_move_verified, interrupt_plan, next_fortress_recovery_survey, record_fortress_routes,
     record_original_attempt, remember_outcome, terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
@@ -910,3 +911,43 @@ async def test_unstarted_fortress_survey_releases_only_its_own_site_until_admiss
                                              "session_id": "paper", "nether_mining_hostiles": []}, confirmed) is None
     finally:
         store.close()
+
+
+def test_fortress_passage_keeps_same_site_survey_and_rod_goal_from_paper_branch_fixture():
+    # 使用受控 _06 的 rev75、三个实测终点和已确认足迹。只重演 Core 选择。
+    foot = {"x": 271, "y": 57, "z": 244}
+    west = {"x": 268, "y": 57, "z": 247}
+    east = {"x": 274, "y": 57, "z": 247}
+    south = {"x": 271, "y": 57, "z": 250}
+    position = {"x": 271.49385437434694, "y": 57, "z": 244.49589738962166}
+    nether = {**world(), "dimension": "the_nether", "position": position, "nether_footing": foot, "revision": 75, "food": 20,
+              "nether_mining_hostiles": [], "inventory": {"iron_sword": 1, "shield": 1, "diamond_pickaxe": 1}}
+    ledger = {"cognitive_signal": "STAGNATION", "goal_id": "stage:s5", "s5_fortress_footsteps": [east, west, south, foot]}
+    record_fortress_routes(ledger, {"tool": "raid_fortress", "status": "succeeded", "revision": 71,
+                           "session_id": nether["session_id"], "action_id": "c133a0cbf125", "receipt_confirmed": True},
+                           {"observation": nether, "fortress_recovery": {"origin": foot, "spawner": {"x": 252, "y": 59, "z": 251},
+                            "targets": [{"position": target, "fortress_floor": True} for target in [south, east, west]]}})
+    failure = terminal_failure("S5", {"tool": "collect_blaze_rods", "status": "partial", "revision": 61,
+                               "receipt_confirmed": True, "action_id": "ff08154725a1", "session_id": nether["session_id"],
+                               "method_key": "rods", "result_data": {"reason": "fortress_approach_required",
+                                                                    "observation": {**nether, "revision": 65}}})
+    assert failure is not None
+    ledger["cognitive_failures"] = [failure]
+    key = "s5:raid_fortress:default:chunk:16:15:passage:271:57:244:east"
+    mine = StepSpec("开巷", "strip_mine", {"direction": "east", "length": 12},
+                    {"type": "position", "target": {"x": 283.5, "y": 57, "z": 244.5},
+                     "radius": 2, "dimension": "the_nether"}, effect_class="replan")
+    unrelated = interrupt_plan("S5", nether, ledger, mine, key)
+    assert unrelated is not None and unrelated.facts["fortress_recovery_status"] == "unrelated_action"
+    assert unrelated.goal_resource is None and not unrelated.options
+
+    passage = replace(mine, verify={**mine.verify, "site": FORTRESS_PASSAGE})
+    plan = interrupt_plan("S5", nether, ledger, passage, key)
+    assert plan is not None and plan.goal_resource == "blaze_rod" and plan.event == "ff08154725a1"
+    assert plan.facts["survey_receipt"] == "c133a0cbf125"
+    # 靠近已有刷怪笼可以用旧落点，三个已踩落点都不能当作新的走廊。
+    assert set(plan.options) == {"approach_spawner"}
+    assert plan.options["approach_spawner"].verify["target"] == west
+
+    changed = interrupt_plan("S5", {**nether, "nether_mining_hostiles": [{"name": "blaze"}]}, ledger, passage, key)
+    assert changed.facts["fortress_recovery_status"] == "unsafe_state" and not changed.options
