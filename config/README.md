@@ -39,6 +39,8 @@
 
 `interaction.deepseek_non_thinking` 默认关闭。将它设为 `true` 后，兼容的 DeepSeek Flash 线路在普通对话请求中携带 `thinking.type=disabled`。支持 DeepSeek 官方 `deepseek-flash` 和 `deepseek-v4-flash`，以及已验证的 OpenCode Go `deepseek-v4.1-flash`。能由本地规则识别的游戏指令继续走原路，自主决策由 `brain` 独立配置。改回 `false` 即恢复模型默认模式。[实测记录](../docs/BENCHMARK_RESULTS.md) · [DeepSeek 说明](https://api-docs.deepseek.com/guides/thinking_mode/)
 
+`tts.parallel_infer` 将推理模式传给 GPT-SoVITS。示例为单句使用 `false`，本机 v2pro 的四组短句对照中首个 PCM 块更早到达，每组的音频数据完全一致。已有配置省略该项或设置 `null` 时采用服务端默认值。[实测对照](../docs/BENCHMARK_RESULTS.md#gpt-sovits-单句推理模式2026-12-03)
+
 ## 自主任务
 
 在 Studio 的“自主任务”面板选择阶段和运行方式。通过 HTTP 调用时，向 `POST /api/run/start` 发送 `{"stage":"S4","budget_mode":"adaptive"}` 即可启动相同任务。
