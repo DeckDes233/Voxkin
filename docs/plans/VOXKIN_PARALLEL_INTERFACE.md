@@ -17,7 +17,7 @@ WebSocket 重连后重新拉取当前快照。时序按 Bridge 会话内 `revisi
 
 ## 导航观察
 
-Bridge 可在世界观察里提供 `state.navigation`。老 Bridge 可省略该字段。该投影只用于观察、展示和测试统计。
+Bridge 通过既有 `/ws/bridge` 发送独立的 `{type: "navigation", session_id, dimension, data}` 帧。Core 在 `/ws` 上发布 `bridge_navigation`。状态查询仅把同一 Bridge 会话及维度、仍有效的导航样本投影到 `GET /api/bridge/state` 的 `state.navigation`。导航帧不推进世界观察的 `revision`，也不刷新世界观察的时效。老 Bridge 可以省略导航帧。该投影用于展示和验收统计。
 
 | 字段 | 语义 |
 | --- | --- |
