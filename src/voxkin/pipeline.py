@@ -6,10 +6,10 @@ import time
 import uuid
 from collections import deque
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from voxkin.agent.actions import ActionError
+from voxkin.agent.actions import ActionError, has_fresh_admission_state
 from voxkin.agent.arbiter import ActionController, ActionTicket
 from voxkin.agent.tools import MINECRAFT_TOOLS, TOOL_SYSTEM_HINT
 from voxkin.agent.skills import find_skill
@@ -1038,7 +1038,18 @@ class ConversationPipeline:
                 turn_id=turn.request_id,
                 origin=origin,
             )
-            result = await self._action_controller.submit(ticket)
+            original = None
+            if origin == "player" and ticket.tool == "come_to_player" and self._state_provider:
+                original = self._state_provider()
+            try:
+                result = await self._action_controller.submit(ticket)
+            except ActionError as error:
+                if not original or not self._turn_is_live(turn):
+                    raise
+                if not has_fresh_admission_state(error, original, self._state_provider() or {}):
+                    raise
+                turn.meta["takeover_admission_retried"] = True
+                result = await self._action_controller.submit(replace(ticket, action_id=""))
             if result.status == "partial":
                 return result.status, f"{result.detail}（只完成一部分）"
             return result.status, result.detail

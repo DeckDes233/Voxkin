@@ -53,6 +53,26 @@ class ActionError(RuntimeError):
         self.receipt_confirmed = receipt_confirmed
 
 
+def has_fresh_admission_state(error: ActionError, original: dict, latest: dict) -> bool:
+    # 只重试有 Bridge 回执证实从未启动、并且已拿到新世界观察的请求。
+    admission = error.data.get("admission")
+    requested = error.data.get("requested_revision")
+    expected = error.data.get("expected_revision")
+    revision = latest.get("revision")
+    return (
+        error.status == "blocked" and error.receipt_confirmed
+        and isinstance(admission, dict)
+        and admission.get("started") is False and admission.get("retryable") is True
+        and admission.get("reason") == "stale_observation"
+        and type(requested) is int and type(expected) is int and type(revision) is int
+        and revision > requested and revision >= expected
+        and bool(original.get("session_id")) and original["session_id"] == latest.get("session_id")
+        and bool(original.get("dimension")) and original["dimension"] == latest.get("dimension")
+        and latest.get("ready") is True and latest.get("alive") is True
+        and not safety_holds_executor(latest)
+    )
+
+
 Sender = Callable[[dict[str, Any]], Awaitable[None]]
 
 
