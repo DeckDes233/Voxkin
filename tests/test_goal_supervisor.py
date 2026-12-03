@@ -4094,6 +4094,40 @@ async def test_s1_recovery_does_not_craft_at_the_saved_underwater_site(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_s1_rechecks_wood_across_a_wider_surface_after_failed_local_search(tmp_path):
+    store = TaskStore(tmp_path / "sparse-wood.db")
+    store.initialize()
+    task = store.create_task("S1", "S1")
+    state = modern_state(inventory={"crafting_table": 1}, position={"x": 30, "y": 71, "z": 140},
+                         surface_access={"connected_land": True, "sky_light": 15})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            return ActionResult(action_id, False, status="blocked", data={
+                "reason": "resource_not_found", "observation": dict(state),
+            })
+        if tool == "mine_collect":
+            state["inventory"]["oak_log"] = 1
+        else:
+            state["inventory"]["oak_planks"] = 4
+        return ActionResult(action_id, True, status="succeeded", data={"observation": dict(state)})
+
+    goal = replace(GOALS["S1"], budget=GoalBudget(max_actions=3, max_elapsed_s=60, max_attempts_per_method=3))
+    try:
+        await GoalSupervisor(goal, store, dispatch, lambda: state).run(task.id)
+        assert [tool for tool, _ in calls] == ["mine_collect", "mine_collect", "craft"]
+        first, widened = (action for _, action in calls[:2])
+        assert first["range"] == 64 and not first.get("surface_wood")
+        assert widened == {**first, "range": 128, "surface_wood": True}
+        assert calls[-1][1]["item"] == "oak_planks"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("in_water", [False, True])
 async def test_s2_exhausted_sheep_search_relocates_before_new_region_retry(tmp_path, in_water):
     store = TaskStore(tmp_path / "sheep-relocation.db")
