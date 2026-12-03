@@ -23,6 +23,7 @@ from voxkin.intent import is_stop
 from voxkin.logging_setup import tail_log
 from voxkin.runtime import Runtime
 from voxkin.services import ServiceError
+from voxkin.studio_dashboard import action_data, navigation_data
 
 STATIC_DIR = Path(__file__).with_name("studio")
 logger = logging.getLogger("voxkin")
@@ -90,6 +91,7 @@ class StudioServer:
         self.config_path = config_path
         self.started_at = time.time()
         self._turn_task: asyncio.Task | None = None
+        self._navigation: tuple[str, str, float, dict] | None = None
 
     def _start_turn(self, text: str, request_id: str | None = None, *, player: str = "") -> asyncio.Task:
         task = asyncio.create_task(self.runtime.pipeline.respond(text, request_id, player=player))
@@ -164,17 +166,53 @@ class StudioServer:
         payload["mic"] = self.runtime.mic_status()
         return web.json_response(payload)
 
+    def _studio_world(self, state: dict) -> dict:
+        cached = self._navigation
+        if cached is None:
+            return state
+        session, dimension, received, data = cached
+        inline = state.get("navigation") or {}
+        inline_stamp = inline.get("sampled_at_ms") if isinstance(inline, dict) else None
+        if (state.get("session_id") == session and state.get("dimension") == dimension
+                and state.get("alive") is not False and state.get("ready") is True
+                and time.monotonic() - received < 4
+                and (not isinstance(inline_stamp, (float, int)) or data["sampled_at_ms"] > inline_stamp)):
+            return {**state, "navigation": data}
+        return state
+
+    async def _publish_navigation(self, envelope: dict) -> None:
+        world = self.runtime.dispatcher.state_snapshot(max_age_s=15)
+        session, dimension = envelope.get("session_id"), envelope.get("dimension")
+        if (not isinstance(session, str) or not session or session != world.get("session_id")
+                or not isinstance(dimension, str) or not dimension or dimension != world.get("dimension")
+                or world.get("ready") is not True or world.get("alive") is False):
+            return
+        data = navigation_data(envelope.get("data"))
+        if data is None:
+            return
+        previous = self._navigation
+        if (previous is not None and previous[:2] == (session, dimension)
+                and data["sampled_at_ms"] <= previous[3]["sampled_at_ms"]):
+            return
+        # 仅 Studio 消费高频寻路帧，调度器仍以原有 world state 进行动作准入和验收。
+        self._navigation = session, dimension, time.monotonic(), data
+        await self.runtime.hub.publish({
+            "type": "bridge_navigation", "session_id": session, "dimension": dimension, "data": data,
+        })
+
     async def bridge_state(self, request: web.Request) -> web.Response:
         """桥接最近一帧世界状态；用来判断 bot 是否已经进世界。"""
         dispatcher = self.runtime.dispatcher
         state = dispatcher.state_snapshot()
+        age = dispatcher.state_age_s()
         return web.json_response(
             {
                 "connected": dispatcher.connected,
                 "ready": bool(state.get("position")),
-                "age_s": dispatcher.state_age_s(),
-                "state": state,
-            }
+                "age_s": age if math.isfinite(age) else None,
+                "state": self._studio_world(state),
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     async def say(self, request: web.Request) -> web.Response:
@@ -266,7 +304,20 @@ class StudioServer:
         manager = self.runtime.run_manager
         if manager is None:
             return web.json_response({"running": False})
-        if request.query.get("view") == "studio":
+        view = request.query.get("view")
+        if view == "dashboard":
+            payload = manager.status(studio=True, dashboard=True)
+            idle = getattr(self.runtime, "player_idle", None)
+            payload["player_control"] = idle.status() if idle is not None else None
+            arbiter = getattr(self.runtime, "arbiter", None)
+            if arbiter is not None:
+                executor = arbiter.status()
+                active = executor.get("current")
+                payload["bridge_action"] = next(
+                    (action for action in executor.get("actions", []) if action["action_id"] == active), None
+                )
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+        if view == "studio":
             return web.json_response(manager.status(studio=True))
         return web.json_response(manager.status())
 
@@ -563,7 +614,14 @@ class StudioServer:
                         greeting = asyncio.create_task(self.runtime.pipeline.announce("你好，我是沃心。我先在附近看看。"))
                         greeting.add_done_callback(self._log_turn_error)
                 elif kind == "action_result":
-                    self.runtime.dispatcher.resolve(ActionResult.from_message(data))
+                    result = ActionResult.from_message(data)
+                    self.runtime.dispatcher.resolve(result)
+                    # 这是 Bridge 的回执，阶段验收仍以调度器入账为准。
+                    await self.runtime.hub.publish({
+                        "type": "bridge_action_result", "action_id": result.action_id,
+                        "tool": result.skill_id, "status": result.status, "detail": result.detail[:240],
+                        "data": action_data(result.data),
+                    })
                     manager = getattr(self.runtime, "run_manager", None)
                     if manager is not None:
                         manager.on_state_update(self.runtime.dispatcher.state_snapshot())
@@ -683,6 +741,8 @@ class StudioServer:
                 elif kind == "hello":
                     self.runtime.dispatcher.bridge_name = str(data.get("bridge", name))
                     await send({"type": "welcome", "name": self.runtime.dispatcher.bridge_name})
+                elif kind == "navigation":
+                    await self._publish_navigation(data)
                 elif kind == "state":
                     incoming_state = data.get("data", {})
                     if not isinstance(incoming_state, dict):
@@ -814,7 +874,7 @@ class StudioServer:
                         on_state_update(state)
                     await send_survival_activity()
                     await self.runtime.hub.publish(
-                        {"type": "bridge_state", "data": state}
+                        {"type": "bridge_state", "data": self._studio_world(state)}
                     )
         except Exception:
             logger.exception("Minecraft 桥接 WebSocket 处理失败: %s", name)
@@ -835,6 +895,8 @@ class StudioServer:
             if arbiter is not None:
                 await arbiter.cancel_all("Minecraft bridge disconnected")
             self.runtime.dispatcher.detach(send)
+            self._navigation = None
+            await self.runtime.hub.publish({"type": "bridge_disconnected"})
         return ws
 
     async def websocket(self, request: web.Request) -> web.StreamResponse:
@@ -907,14 +969,18 @@ class StudioServer:
                         "basis": "studio_visible_double_raf_ack",
                     })
 
-        forward = asyncio.create_task(forward_events())
-        reading = asyncio.create_task(read_commands())
-        done, pending = await asyncio.wait(
-            {forward, reading}, return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in pending:
-            task.cancel()
-        for task in done:
-            task.result()
-        self.runtime.hub.unsubscribe(queue)
+        tasks = {asyncio.create_task(forward_events()), asyncio.create_task(read_commands())}
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except ConnectionError:
+            # 浏览器关闭时，仍在转发的 WebSocket 可以先收到连接重置。
+            pass
+        finally:
+            self.runtime.hub.unsubscribe(queue)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         return ws
