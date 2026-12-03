@@ -159,15 +159,20 @@ def prepare_fixture_server(args: argparse.Namespace) -> None:
 
 def wait_for_paper(args: argparse.Namespace, process: subprocess.Popen) -> str:
     deadline = time.monotonic() + args.server_timeout
+    console = Path(args.server_dir) / "logs/run_stage_console.log"
+    prefix = "This server is running Paper version "
     while time.monotonic() < deadline and process.poll() is None:
         try:
-            version = paper.rcon(HOST, args.rcon_port, args.rcon_password, "version", timeout=2)
+            response = paper.rcon(HOST, args.rcon_port, args.rcon_password, "list", timeout=2)
+            banner = next((line.split(prefix, 1)[1] for line in console.read_text(
+                encoding="utf-8", errors="replace").splitlines() if prefix in line), None)
         except OSError:
             time.sleep(0.5)
             continue
-        if version:
-            return version
-    raise RuntimeError("Paper 游戏端口已开放，但没有收到 RCON 版本回执")
+        if response and banner:
+            return "Paper " + banner
+        time.sleep(0.5)
+    raise RuntimeError("Paper 游戏端口已开放，但未同时收到启动版本和 RCON 回执")
 
 
 def traces(path: Path) -> list[dict]:
