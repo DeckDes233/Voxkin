@@ -108,7 +108,8 @@ export function walkNetherCell(ctx, p, retreating = false, shieldAim = null) {
   return walkDryCell(ctx, p, 'the_nether', retreating, shieldAim);
 }
 
-export async function walkDryCell(ctx, p, dimension, retreating = false, shieldAim = null) {
+export async function walkDryCell(ctx, p, dimension, retreating = false, shieldAim = null, mayProceed = null,
+  {arrivalRadius = 0.28} = {}) {
   const bot = ctx.bot, start = dryFootCell(bot, bot.entity.position);
   const nether = dimension === 'the_nether', health = bot.health;
   if (!nether && (dimension !== 'overworld' || !dryMiningFooting(bot, start))) return 'unreachable';
@@ -134,7 +135,7 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         return 'unreachable';
       }
       const dx = p.x + 0.5 - pos.x, dz = p.z + 0.5 - pos.z, distance = Math.hypot(dx, dz);
-      if (distance <= 0.28 && Math.abs(pos.y - p.y) <= 0.25 && bot.entity.onGround) return 'reached';
+      if (distance <= arrivalRadius && Math.abs(pos.y - p.y) <= 0.25 && bot.entity.onGround) return 'reached';
       if (distance > 2.4) return 'unreachable';
       let forward = distance > 0.18;
       if (shieldAim) {
@@ -177,6 +178,7 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         }
       }
       if (ctx.interrupted) return 'cancelled';
+      if (mayProceed && !mayProceed()) return 'unreachable';
       if (ledge) bot.setControlState('sneak', !descending);
       bot.setControlState('jump', p.y > pos.y + 0.25 && bot.entity.onGround);
       bot.setControlState('forward', forward);
