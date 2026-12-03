@@ -97,6 +97,8 @@ def task_dashboard(store: TaskStore, task_id: int | None, goal: dict | None) -> 
     pending = fields(goal.get("pending_action"), "action_id", "tool", "status", "started_at", "arguments",
                      "budget_phase", "expected_condition")
     history = goal.get("action_history") or []
+    checkpoint = goal.get("cognitive_checkpoint")
+    diagnosis_attempt = fields(checkpoint, "diagnosis_attempt").get("diagnosis_attempt")
     def receipt(row: dict) -> dict:
         return {
             **fields(row, "action_id", "tool", "status", "started_at", "resolved_at",
@@ -127,7 +129,8 @@ def task_dashboard(store: TaskStore, task_id: int | None, goal: dict | None) -> 
             "usage": store.cognitive_usage(task_id) if task_id is not None else None,
             "events": [_event(row) for row in cognitive_events],
             "latest_request_events": [_event(row) for row in latest_request_events],
-            "checkpoint": fields(goal.get("cognitive_checkpoint"), "event", "event_key", "fault",
+            "checkpoint": fields(checkpoint, "event", "event_key", "fault",
                                  "candidate", "source", "mode", "request_id", "original_goal"),
+            "diagnosis_attempt": fields(diagnosis_attempt, "event_key", "request_id", "candidate", "source"),
         },
     }

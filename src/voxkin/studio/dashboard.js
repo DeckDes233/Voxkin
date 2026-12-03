@@ -415,7 +415,14 @@ export function createDashboard() {
     const recovery = history.findLast((row) => row.kind === 'cognitive_resume_original' && matchesRuntime(row));
     const signal = cognition.signal || cognition.review_reason;
     const checkpoint = cognition.checkpoint || {};
-    const phase = ['PROGRESSING', 'MONITORING'].includes(monitor.phase) && recovery?.payload.verified === true
+    const diagnosis = cognition.diagnosis_attempt;
+    const suspendedByDecision = run.goal?.status === 'blocked' && run.goal?.block_reason === 'budget_recovery_exhausted'
+      && lastChoice?.kind === 'cognitive_diagnosis_selected' && lastChoice.payload.candidate === 'suspend_goal'
+      && diagnosis?.candidate === 'suspend_goal' && Boolean(diagnosis.event_key)
+      && lastChoice.payload.event_key === diagnosis.event_key && lastChoice.payload.request_id === diagnosis.request_id
+      && lastChoice.payload.source === diagnosis.source;
+    const phase = suspendedByDecision ? 'SUSPENDED'
+      : ['PROGRESSING', 'MONITORING'].includes(monitor.phase) && recovery?.payload.verified === true
       && Date.now() - (epoch(recovery.created_at) || 0) < 15_000 ? 'RESUMED' : monitor.phase || 'MONITORING';
     badge('cognitionPhase', ...(phaseLabels[phase] || [phase, 'muted']));
     const latest = cognition.calls?.[0];
@@ -446,9 +453,12 @@ export function createDashboard() {
     const modelInvalidation = requestEvents.findLast((row) => row.kind === 'cognitive_recovery_invalidated');
     const modelCandidate = latest?.candidate_id || modelSelection?.payload.candidate;
     const invalidationReason = modelInvalidation?.payload.reason;
+    const modelSuspended = suspendedByDecision && latest?.request_id === diagnosis.request_id
+      && modelSelection?.id === lastChoice.id;
     const modelDecision = invalidationReason === 'observation_changed' ? '观察变化，方案作废，未派发'
       : invalidationReason === 'admission_context_changed' ? '准入条件变化，已取消重试'
-      : modelInvalidation ? '方案作废' : modelSelection ? 'Runtime 已选用，执行结果见下方' : '等待 Runtime 确认';
+      : modelInvalidation ? '方案作废' : modelSuspended ? 'Runtime 已采纳，原目标已挂起'
+      : modelSelection ? 'Runtime 已选用，执行结果见下方' : '等待 Runtime 确认';
     text('cognitionSuggestion', modelCandidate || modelInvalidation
       ? [modelCandidate, modelDecision].filter(Boolean).join(' · ') : unknown);
 
@@ -456,7 +466,7 @@ export function createDashboard() {
     const source = lastChoice?.payload.source || checkpoint.source;
     const observed = history.findLast((row) => row.kind === 'cognitive_diagnosis_observed' && matchesRuntime(row));
     const invalidated = history.findLast((row) => row.kind === 'cognitive_recovery_invalidated' && matchesRuntime(row));
-    const validated = recovery
+    const validated = suspendedByDecision ? '已挂起，未派发动作' : recovery
       ? (recovery.payload.verified === true ? '动作回执已验证，原目标续跑' : '恢复效果未确认')
       : invalidated ? '策略已作废'
       : observed ? (observed.payload.verified === true
