@@ -677,6 +677,10 @@ Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次
 
 两次供应商费用均列 USD 0。第二次动作有对应原资源复核，库存维持 0，结果为失败。
 
+### 4a2425a 要塞准入拒绝后的真实模型请求
+
+在 Paper Java 1.21.1 实机试验 `agent3_20261204_s5_fortress_safety_wait_01` 中，OpenCode Go 的 `deepseek-v4.1-flash` 实际请求 `656d02f160e6` 返回 HTTP 200。SQLite `cognitive_calls` 记录首 token 1494.90 ms、总时长 1608.86 ms、输入 909 token、输出 22 token、供应商账本 USD 0。模型选择 `suspend_goal`，账本以此挂起。该请求发生在标记烈焰人已清理、侦察恢复和后续真实采棒失败之后。该轮没有模型派发的物理动作，也没有烈焰棒增加。 [独立实机证据](evidence/HEADLESS_VALIDATION_20261203.md#4a2425a-延迟旧要塞侦察触发真实安全拒绝)
+
 ### 6fbfe6e 两侧原生出口的模型重验
 
 真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
