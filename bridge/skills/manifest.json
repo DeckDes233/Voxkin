@@ -2700,6 +2700,13 @@
           "description": "只沿干燥、有支撑的短通道接近已加载的煤、铁或钻石矿，最远 16 格。"
         },
         {
+          "name": "dry_ore_approach",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "主世界钻矿仅用已经确认的干地和短通道，局部耗尽时回报真实库存。"
+        },
+        {
           "name": "surface_wood",
           "type": "boolean",
           "required": false,
