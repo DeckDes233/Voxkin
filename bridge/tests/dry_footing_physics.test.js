@@ -982,6 +982,55 @@ test('短钻矿路线的原落脚格仍可用于后来实际露出的矿面', as
   assert.deepEqual((await routes.visiblePath([ore])).path, []);
 });
 
+test('短钻矿缺普通镐时不会在两处已试过的原生站位之间反复来回', async () => {
+  // 主种 _03 的两处矿、脚格和挡岩，使用碰撞替身复现同一种工具缺口。
+  const ores = [new Vec3(-26, -6, 22), new Vec3(-27, -16, 8)];
+  const a = new Vec3(-18, -2, 16), b = new Vec3(-17, -8, 8);
+  const covers = [new Vec3(-19, -2, 16), new Vec3(-18, -7, 8)];
+  const {ctx, bot, pick, opened} = oreWorld(3, ores, p => {
+    if (covers.some(cover => p.equals(cover))) return 'deepslate';
+    if (p.equals(covers[0].offset(0, 1, 0)) || p.equals(covers[1].offset(0, -1, 0))) return 'air';
+    const floor = p.x === a.x && p.z === a.z ? a.y :
+      p.x === b.x && p.z >= b.z && p.z <= a.z ? b.y + Math.min(6, p.z - b.z) : Infinity;
+    return p.y >= floor && p.y <= floor + 2 ? 'air' : 'obsidian';
+  }, {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe'});
+  bot.entity.position = a.offset(0.5, 0, 0.5);
+  const attempted = new Set();
+  ctx.log = (message, ore, _label, stand) => {
+    if (!message.startsWith('沿已检查的干地靠近')) return;
+    const key = ore + stand.match(/-?\d+(?:\.\d+)?/g).map(n => Math.floor(Number(n))).join(',');
+    assert.ok(!attempted.has(key), `工具未变化，重复前往 ${ore} 的 ${stand}`);
+    attempted.add(key);
+  };
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+    assert.equal(error.data?.reason, 'diamond_pickaxe_needs_durability', error.message);
+    assert.equal(error.data?.inventory_count, 0);
+    assert.equal(error.data?.resource_search?.local_routes_exhausted, undefined);
+    return true;
+  });
+  assert.ok(attempted.has('(-26, -6, 22)-18,-2,16'));
+  assert.ok(attempted.has('(-27, -16, 8)-17,-8,8'));
+  assert.equal(pick.maxDurability - pick.durabilityUsed, 3);
+  assert.deepEqual(opened, []);
+});
+
+test('同次采钻拿到普通镐后允许重新尝试原来缺工具的脚格', async () => {
+  const {ctx, bot, opened, near} = diamondPocket(1, {owned: 0});
+  const stone = {name: 'stone_pickaxe', slot: 37, type: bot.registry.itemsByName.stone_pickaxe.id,
+    maxDurability: 131, durabilityUsed: 0};
+  const items = bot.inventory.items;
+  let toolAvailable = false;
+  bot.inventory.items = () => toolAvailable ? [...items(), stone] : items();
+  ctx.log = message => {
+    if (message.includes('路线未验实')) toolAvailable = true;
+  };
+  const result = await skills.mine_collect.handler({...dryDiamondArgs, count: 1, minimum_count: 1}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(ctx.countItem('diamond'), 1);
+  assert.ok(toolAvailable && stone.durabilityUsed > 0);
+  assert.ok(opened.at(-1).position.equals(near));
+});
+
 test('局部钻矿保留砂砾下的挡岩，无已加载矿也回报局部耗尽', async () => {
   for (const settings of [{gravel: true}, {loadNear: false}]) {
     const {ctx, opened} = diamondPocket(6, settings);
