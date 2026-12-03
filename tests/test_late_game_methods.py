@@ -111,7 +111,7 @@ def test_s5_flint_reaches_for_an_observed_crossing_after_an_empty_dry_relocation
     # 确实找不到可见对岸后，改查实际可挖、可支撑的上行路线。
     attempted["status"] = "blocked"
     ascent, _ = prepare_late_action(flint, 1, state, ledger)
-    assert ascent.tool == "strip_mine" and ascent.arguments == {"rise": 1, "fill_gaps": True}
+    assert ascent.tool == "strip_mine" and ascent.arguments == {"rise": 1, "fill_gaps": True, "prefer_connected_surface": True}
     assert ascent.verify["type"] == "min_height" and ascent.verify["y"] == 62
 
     # 两条物理方法都证实未位移，保留目标并等待新地形。

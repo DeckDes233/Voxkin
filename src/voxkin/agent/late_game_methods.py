@@ -192,7 +192,7 @@ def _s5_flint_bank_recovery(state: dict, ledger: dict) -> StepSpec | None:
             if rise < 1 or not any(inventory_count(inventory, pick) for pick in S3_MINING_PICKAXES):
                 ledger["late_game_wait_reason"] = "当前没有确认能到的对岸，等待安全上行所需的工具或新地形"
                 return None
-            args = {"rise": rise}
+            args = {"rise": rise, "prefer_connected_surface": True}
             if any(inventory_count(inventory, material) for material in ("cobblestone", "cobbled_deepslate")):
                 args["fill_gaps"] = True
             return StepSpec("水面无法连到安全岸边，从凹口开一段有支撑的上行台阶", "strip_mine", args,
