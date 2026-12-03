@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import Any
 
 from voxkin.agent.goals import inventory_count
-from voxkin.agent.recovery_evidence import _fresh_terminal_observation
+from voxkin.agent.recovery_evidence import _fresh_terminal_observation, s4_surface_iron_avoid_positions
 from voxkin.agent.runner import StepSpec
 
 
@@ -1943,10 +1943,14 @@ def _s4_ensure_mining_pickaxe(
     if raw_iron < raw_target:
         if not can_mine_iron:
             return None
+        arguments = {"block": "iron_ore", "count": raw_target, "range": 64}
+        avoid = s4_surface_iron_avoid_positions(goal_state.get("action_history") or [], state)
+        if avoid:
+            arguments["avoid_positions"] = avoid
         return _s3_action(
             "采集用于恢复铁镐的铁矿",
             "mine_collect",
-            {"block": "iron_ore", "count": raw_target, "range": 64},
+            arguments,
             {"type": "inventory", "items": {"raw_iron": raw_target}},
             250.0,
         )
