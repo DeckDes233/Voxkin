@@ -25,7 +25,7 @@ import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEnd
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
-import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
+import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, isOverworldSpiderThreat, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
@@ -302,6 +302,7 @@ let lastHealth = null;
 let escapeBusy = false;
 let lastCreeperWarnAt = 0;
 const closeThreatWatch = new CloseThreatWatch();
+const engagedSpiders = new Set();
 let wanderActionId = '';
 let armorTimer = null;
 let sessionId = randomUUID();
@@ -2451,10 +2452,19 @@ function hostileBehindCover(entity, emergencyHunt = executor.active?.token?.seek
     || (emergencyHunt && zombieBehindFloor(bot, entity));
 }
 
+function spiderThreat(entity) {
+  const engaged = engagedSpiders.has(entity) || executor.active?.token?.pursuingSpider === entity;
+  return isOverworldSpiderThreat(bot, entity, engaged);
+}
+
+function automaticThreatScreened(entity) {
+  return !spiderThreat(entity) || hostileBehindCover(entity);
+}
+
 function nearbyHostiles(radius, limit = 4) {
   return assessCombatEncounter({
     entities: bot.entities,
-    behindFloor: hostileBehindCover,
+    behindFloor: automaticThreatScreened,
     origin: bot.entity.position,
     registry: bot.registry,
     health: bot.health,
@@ -2759,7 +2769,7 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
     const readThreats = () => {
       const position = bot.entity.position;
       const {threats} = assessCombatEncounter({entities: bot.entities, origin: position, registry: bot.registry,
-        health: bot.health, radius: 24, currentTarget: target, equipment});
+        health: bot.health, radius: 24, currentTarget: target, equipment, behindFloor: entity => !spiderThreat(entity)});
       if (target.isValid !== false && target.position && !threats.some(entry => entry.entity === target)) {
         threats.push({entity: target, name: String(target.name || '').toLowerCase(), distance: position.distanceTo(target.position),
           closing_speed: 0, fusing: false, score: 0});
@@ -3702,7 +3712,7 @@ async function runLocalSafety(event, data, token) {
     return;
   }
   const observed = source || (event === 'hostile_nearby' && Number.isInteger(data.entity_id) ? bot.entities[String(data.entity_id)] : null);
-  const hostile = observed?.position && observed.isValid !== false &&
+  const hostile = observed?.position && observed.isValid !== false && spiderThreat(observed) &&
       (observed.type === 'mob' || observed.type === 'hostile' || HOSTILE_MOBS.has(observed.name))
     ? observed
     : findHostile(event === 'hostile_nearby' ? 12 : 8) || exposedOverworldArcher(bot) || exposedBlaze(bot);
@@ -3714,6 +3724,7 @@ async function runLocalSafety(event, data, token) {
       !combatEquipment(bot).combat_ready || nearbyHostiles(8, 2).length >= 2;
     if ((playerOverworld || lowHealthSpider) && hostile.name !== 'phantom' && needsPursuitEscape) {
       token.evadingOverworldPursuit = true;
+      if (lowHealthSpider) token.pursuingSpider = hostile;
       const ctx = buildSkillContext(null, token);
       try {
         const threat = lowHealthSpider ? () => findHostile(SPIDER_PURSUIT_RANGE) || exposedOverworldArcher(bot) : pursueThreat;
@@ -3731,6 +3742,7 @@ async function runLocalSafety(event, data, token) {
         return;
       } finally {
         delete token.evadingOverworldPursuit;
+        delete token.pursuingSpider;
       }
     }
     if (hostile.name === 'phantom' && await shelterFromPhantom(token)) {
@@ -3908,7 +3920,8 @@ function detectCloseThreat(previous) {
     (range === 7 || feet.distanceTo(entity.position) <= 7 || creeperHasLineOfSight(bot, entity, feet)));
   if (!target && dimension === 'overworld' && (bot.health <= 10 || previous?.name === 'spider')) {
     target = bot.nearestEntity(entity => entity.name === 'spider' && entity.isValid !== false &&
-      (bot.health <= 10 || entity === previous) && entity.position && feet.distanceTo(entity.position) <= SPIDER_PURSUIT_RANGE);
+      (bot.health <= 10 || entity === previous) && entity.position && feet.distanceTo(entity.position) <= SPIDER_PURSUIT_RANGE &&
+      spiderThreat(entity));
   }
   if (!target && !INDEPENDENT && dimension === 'overworld' && !insideEmergencyPit() &&
       !combatEquipment(bot).combat_ready) target = findHostile(8);
@@ -3976,7 +3989,7 @@ function resolvePlayer(name) {
 function findHostile(range, exceptId = null) {
   const encounter = assessCombatEncounter({
     entities: bot.entities,
-    behindFloor: hostileBehindCover,
+    behindFloor: automaticThreatScreened,
     origin: bot.entity.position,
     registry: bot.registry,
     health: bot.health,
@@ -4285,6 +4298,7 @@ function createBot() {
   applyProtocol767ItemFormat();
   retreatTrail.clear();
   retreatFailures.clear();
+  engagedSpiders.clear();
   if (INDEPENDENT) {
     log('独立模式已启用：不向玩家索要坐标，不跟随玩家');
   }
@@ -4318,6 +4332,10 @@ function createBot() {
   let knockedUpInEnd = false;
   let nextLandingCheck = 0;
   bot.on('physicsTick', () => {
+    for (const spider of engagedSpiders) {
+      if (!bot.entity || spider.isValid === false || bot.entities[spider.id] !== spider ||
+          !spider.position || bot.entity.position.distanceTo(spider.position) > SPIDER_PURSUIT_RANGE) engagedSpiders.delete(spider);
+    }
     if (!isEndDimension(bot.game?.dimension) || bot.entity.onGround) knockedUpInEnd = false;
     else if (isEndKnockback(bot.entity)) knockedUpInEnd = true;
     const now = Date.now();
@@ -4450,7 +4468,10 @@ function createBot() {
   });
 
   bot.on('entityHurt', (entity, source) => {
-    if (!bot.entity || !entity || entity.id !== bot.entity.id) return;
+    if (!bot.entity || !entity) return;
+    if (entity.name === 'spider' && source === bot.entity) engagedSpiders.add(entity);
+    if (entity.id !== bot.entity.id) return;
+    if (source?.name === 'spider') engagedSpiders.add(source);
     onDamaged(source);
   });
 

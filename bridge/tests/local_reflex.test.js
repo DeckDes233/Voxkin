@@ -4,7 +4,7 @@ import {EventEmitter} from 'node:events';
 import {Vec3} from 'vec3';
 
 import { ExecutionController } from '../execution_controller.js';
-import { CloseThreatWatch, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, digEmergencyPit, evadeOverworldPursuit, LocalReflexScheduler, shouldInterruptForHunger } from '../local_reflex.js';
+import { CloseThreatWatch, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, digEmergencyPit, evadeOverworldPursuit, isOverworldSpiderThreat, LocalReflexScheduler, shouldInterruptForHunger } from '../local_reflex.js';
 import { validateActionState } from '../action_response.js';
 
 test('持续可见的苦力怕在三次反射结束后仍持有执行权，下一次确实脱险才交还', async () => {
@@ -35,6 +35,48 @@ test('持续可见的苦力怕在三次反射结束后仍持有执行权，下�
   const current = {sessionId: 'world', revision: 604, ready: !watch.blocked, safetyBlocked: watch.blocked};
   assert.equal(validateActionState({session_id: 'world', state_revision: 600}, current).data.admission.reason, 'stale_observation');
   assert.equal(validateActionState({session_id: 'world', state_revision: 604}, current), null);
+});
+
+test('普通蜘蛛只在确认蛛眼位于亮处且没有交战时放行', () => {
+  const spider = {name: 'spider', position: new Vec3(5.5, 70.5, -2.5)};
+  let light = {skyLight: 15, light: 0};
+  const bot = {game: {dimension: 'overworld'}, time: {isDay: true, timeOfDay: 6000},
+    isRaining: false, rainState: 0, thunderState: 0,
+    blockAt: (point, extra) => {
+      assert.ok(point.floored().equals(new Vec3(5, 71, -3)));
+      assert.equal(extra, false);
+      return light;
+    }};
+  assert.equal(isOverworldSpiderThreat(bot, spider, false), false);
+  assert.equal(isOverworldSpiderThreat(bot, spider, true), true);
+  bot.isRaining = true;
+  assert.equal(isOverworldSpiderThreat(bot, spider, false), true);
+  bot.isRaining = false;
+  bot.time = {isDay: false, timeOfDay: 18000};
+  assert.equal(isOverworldSpiderThreat(bot, spider, false), true);
+  light = {skyLight: 0, light: 12};
+  assert.equal(isOverworldSpiderThreat(bot, spider, false), false);
+  assert.equal(isOverworldSpiderThreat(bot, spider, true), true);
+  assert.equal(isOverworldSpiderThreat(bot, {...spider, name: 'cave_spider'}, false), true);
+  light = null;
+  assert.equal(isOverworldSpiderThreat(bot, spider, false), true);
+});
+
+test('已抢占的追击在亮处继续受控，放行只接受清楚的一次新观察', () => {
+  const watch = new CloseThreatWatch();
+  const spider = {name: 'spider', position: new Vec3(2.5, 62, 0.5)};
+  const bot = {game: {dimension: 'overworld'}, blockAt: () => ({light: 12})};
+  let engaged = true, releases = 0;
+  const poll = now => watch.poll(now, () => isOverworldSpiderThreat(bot, spider, engaged) ? spider : null,
+    () => {}, () => releases++);
+  poll(0);
+  assert.equal(watch.blocked, true);
+  poll(150);
+  assert.equal(releases, 0);
+  engaged = false;
+  poll(300);
+  assert.equal(watch.blocked, false);
+  assert.equal(releases, 1);
 });
 
 test('一次走到撤退点后仍有追兵时继续移动，重新观察确认脱险', async () => {
