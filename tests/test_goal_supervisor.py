@@ -4372,6 +4372,41 @@ def test_wood_search_climbs_out_of_a_dark_failed_relocation(tmp_path):
     assert supervisor._expand_wood_search(request, state, key)[0].tool == "explore_mining_site"
 
 
+def test_s4_wood_rescans_after_a_short_verified_dry_relocation(tmp_path):
+    position = {"x": -7.522, "y": 73, "z": 73.5}
+    state = modern_state(position=position, inventory={}, revision=937, is_day=True,
+                         surface_access={"sky_light": 15, "dry_footing": True})
+    key = "s4:wood_search:overworld:-1:9:2:surface:wood_log"
+    connected = key + ":relocate:connected"
+    result = {
+        "method_key": connected, "status": "blocked", "receipt_confirmed": True,
+        "revision": 936, "session_id": state["session_id"],
+        "result_data": {"observation": dict(state), "relocation": {
+            "origin": position, "attempted_positions": [], "dry_ground_extent": 16.0533667227,
+        }},
+    }
+    supervisor = GoalSupervisor(GOALS["S4"], TaskStore(tmp_path / "tasks.db"), None, lambda: state)
+    supervisor.state = {"counters": {"method_failures": {key: 1, key + ":wide": 1, key + ":relocate": 1, connected: 1}},
+                        "action_history": [result]}
+    request = StepSpec("采木", "mine_collect", {"block": "wood_log", "range": 64}, {})
+    step, method = supervisor._plan_surface_wood_search(request, state, key)
+    assert step.tool == "explore_mining_site" and step.arguments["connected_route"] is True
+    assert step.arguments["min_distance"] == step.verify["min_distance"] == 12
+    assert method == connected + ":short"
+
+    state["revision"] += 1
+    state["position"] = {"x": -20.522, "y": 73, "z": 73.5}
+    pending = {"action_id": "short-route", "revision": 937, "receipt_confirmed": True,
+               "session_id": state["session_id"], "expected_condition": step.verify, "arguments": step.arguments,
+               "baseline_position": position, "tool": step.tool, "method_key": method}
+    data = {"observation": dict(state), "relocation": {"origin": position, "destination": state["position"]}}
+    assert supervisor._verify_pending_method_condition(step.verify, state, pending, "succeeded", data)[0]
+    supervisor._advance_after_success(pending, data)
+    step, method = supervisor._plan_surface_wood_search(request, state, key)
+    assert step.tool == "mine_collect" and step.arguments["range"] == 64
+    assert method == key + ":after_move:short-route"
+
+
 def test_wood_relocation_uses_only_a_fresh_observed_outer_trunk(tmp_path):
     position = {"x": 24.68, "y": 68, "z": 124.5}
     state = modern_state(position=position, inventory={}, day=1, revision=12,
