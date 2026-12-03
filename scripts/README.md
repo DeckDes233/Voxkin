@@ -76,7 +76,7 @@
 .\.venv\Scripts\python.exe scripts\run_stage.py --saved-world-fixture --stage S5 --budget-mode adaptive --isolate-from work/mc/closed_fortress --isolate-target work/mc/fortress_repro --output work/acceptance/fortress_repro/stage_summary.json
 ```
 
-来源端口必须已释放，Paper 日志必须记录正常停服和三界保存。复现只跑一个阶段，汇总以 `world_start: saved_world_fixture` 区分复制地形的试验。原存档及原任务账本留在原处。需要验证真实 DeepSeek 时，再明确指定准备好的私有 `--brain-config`。操作者如需用额外指令布置受控地形，将其与结果一起记录。
+来源端口必须已释放，Paper 日志必须记录正常停服和三界保存。复现只跑一个阶段，汇总以 `world_start: saved_world_fixture` 区分复制地形的试验。原存档及原任务账本留在原处。需要验证真实 DeepSeek 时，再明确指定准备好的私有 `--brain-config`。受控布景可以重复传 `--fixture-command`。只有本次运行拥有的隔离副本接收命令，每条命令在启动阶段前执行一次。Paper 的原始回执和时间保存在 `fixture_setup` 中。这些试验仍归类为存档故障复现。自然通关入口拒绝此参数。
 
 ### 从正常关服的自然世界续跑到 S6
 
