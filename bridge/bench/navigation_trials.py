@@ -6,6 +6,8 @@ import json
 import math
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -131,6 +133,28 @@ def stamp() -> int:
 
 def position(value: dict) -> tuple[float, ...]:
     return tuple(value[axis] for axis in "xyz")
+
+
+def prepare_fixture_server(args: argparse.Namespace) -> None:
+    paper.validate_isolated_ports(args.isolate_port, args.isolate_rcon_port, args.isolate_studio_port)
+    source, target = paper.validate_isolated_paths(args.isolate_from, args.isolate_target)
+    if not all((source / name).is_file() for name in ("paper.jar", "eula.txt", "server.properties")):
+        raise SystemExit("隔离模板缺少已同意 EULA 的 Paper 安装")
+    args.natural_seed = paper.read_natural_seed(source, args.node)
+    target.mkdir(parents=True)
+    for name in ("paper.jar", "eula.txt", "cache", "libraries", "versions"):
+        entry = source / name
+        if entry.is_dir():
+            shutil.copytree(entry, target / name)
+        elif entry.is_file():
+            shutil.copy2(entry, target / name)
+    (target / "server.properties").touch()
+    args.rcon_password = secrets.token_urlsafe(24)
+    args.server_dir = str(target)
+    args.port = args.isolate_port
+    args.rcon_port = args.isolate_rcon_port
+    args.isolated_mode = True
+    paper.configure_server_properties(target, args.port, args.rcon_port, args.rcon_password, natural_seed=args.natural_seed)
 
 
 def traces(path: Path) -> list[dict]:
@@ -339,13 +363,12 @@ def main() -> None:
     args.host = HOST
     args.natural_start = True
     args.isolate_target = ROOT / "work/mc" / f"navigation-{args.id}"
-    args.rcon_password = "voxkin"
     args.server_timeout = 75
     folder = ROOT / "work" / "navigation" / args.id
     folder.mkdir(parents=True, exist_ok=False)
     scenes = [scene for scene in SCENES if not args.scene or scene.name in args.scene]
     with paper.natural_launch_claim(args):
-        paper.prepare_isolated(args)
+        prepare_fixture_server(args)
         try:
             paper.start_server(args)
             version = paper.rcon(HOST, args.rcon_port, args.rcon_password, "version")
