@@ -627,3 +627,17 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 原始记录在 `work/quickstart_player/playable_dec03/`，包括 `bridge.out.log`、`data/tasks.db`、`continuous_survival_river_route_receipt.json`、`survival_handoff_active_live.json` 和 `user_paused_for_revision_receipt.json`。炉窗回放细节见 [回归证据](evidence/COGNITIVE_RUNTIME_TESTS.md)。
 
 机制核对见 [步行](https://minecraft.wiki/w/Walking)、[交互距离](https://minecraft.wiki/w/Interaction_range)、[掉落物](https://minecraft.wiki/w/Item_%28entity%29)、[腐肉](https://minecraft.wiki/w/Rotten_Flesh)、[树苗](https://minecraft.wiki/w/Sapling)、[烧炼](https://minecraft.wiki/w/Smelting)、[铁矿石](https://minecraft.wiki/w/Iron_Ore)、[钻石矿石](https://minecraft.wiki/w/Diamond_Ore)、[燧石](https://minecraft.wiki/w/Flint)、[砂砾](https://minecraft.wiki/w/Gravel) 和 [河流](https://minecraft.wiki/w/River)。
+
+## GPT-SoVITS 单句推理模式（2026-12-03）
+
+12 月 3 日 22:44（北京时间），使用本机运行的 GPT-SoVITS v2pro 20250604、生产 HTTP WAV 适配器及相同的参考音频。两种 `parallel_infer` 各热身一次后，交错发出四对固定短句（两条各两对），每对固定随机种子、流式 WAV、`cut5`、批大小 1。直接用固定测试文本，无 LLM 或 STT 请求。首块时间从发起合成测到适配器拿到第一块 PCM，同一块含达到阈值的非静音采样；未测扬声器首写和声学首音。
+
+| 试验 | 并行首块 ms | 串行首块 ms | 每对 PCM SHA-256 |
+| --- | ---: | ---: | --- |
+| 7 字短句 1 | 1208.42 | 790.17 | 相同 |
+| 24 字短句 1 | 1373.78 | 1027.45 | 相同 |
+| 24 字短句 2 | 1102.09 | 1037.67 | 相同 |
+| 7 字短句 2 | 1070.09 | 936.29 | 相同 |
+| **中位数** | **1155.26** | **981.87** | 相同 4/4 |
+
+这组本机样本首块中位数提前约 173 ms。只覆盖该引擎版本、单句和当前参考音频。原始逐轮时标和 PCM 哈希保存在本机试验目录 `work/tts_dec03_pilot/result.json`。已有部署可在 `tts.parallel_infer` 显式选择 `false`，字段省略时沿用已安装服务的默认值。
