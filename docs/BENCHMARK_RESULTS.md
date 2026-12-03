@@ -665,3 +665,14 @@ Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次
 `agent3_20261204_cognition_dynamic_pre_scout_08` 用真实 Paper Java 1.21.1 和配置的真实 OpenCode Go DeepSeek V4.1 Flash，共 1 个请求。`cbc4fd7ed402` 返回 HTTP 200，选择 `survey_corridor`。首 token 为 2429.32 ms，模型回合用时 2626.75 ms，输入／输出 845／22 token，供应商记录 USD 0。
 
 同请求的 Bridge 动作 `67b7a8368379` 用时 1.554 秒，真走约 4.92 格，按动作范围核验。后续同一 S5 重新采集烈焰棒时没有物资增加，阶段未通过。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#fcba5c3-实际模型选择路线并走到目标)
+
+### fcba5c3 两处原生出口的模型复验
+
+`agent3_20261204_cognition_native_exits_09` 使用真实 Paper Java 1.21.1 和真实 OpenCode Go DeepSeek V4.1 Flash。SQLite 的两次真实请求均返回 HTTP 200。下表的游戏动作根据同一请求键和真实 Bridge 回执关联。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#fcba5c3-两侧原生出口的实机复验)
+
+| 请求 | 首 token | 总时长 | 输入／输出 token | 同请求游戏动作 |
+| --- | ---: | ---: | ---: | --- |
+| `8e87d7f20d15` | 3052.82 ms | 3213.35 ms | 835／24 | `ef1b2aa18008`，2.476 s，位移核验通过 |
+| `2e268bcf9fb5` | 2131.16 ms | 2321.05 ms | 826／23 | `a66a653d7751`，2.501 s，位移核验通过 |
+
+两次供应商费用均列 USD 0。第二次动作有对应原资源复核，库存维持 0，结果为失败。

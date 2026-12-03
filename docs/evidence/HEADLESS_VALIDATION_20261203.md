@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 最高 | G1 连续 S0–S6 | 阻塞。基线在 S5 结束。`ebc8d3b` 已在保存点确认上岸和制作，但新自然世界在采石后溺死，续回原 S1 后搜木耗尽。解除条件包括同一新自然世界完成七阶段。 |
 | 高 | DeepSeek 实际执行恢复策略 | `fcba5c3` 已凭同一真实模型请求验证走位及续回原 S5，随后实际采棒仍为 0。解除条件还包括真实库存增加或相关阶段验收。 |
-| 高 | Studio 实时证据 | 已实测阶段、下界、轨迹、真实请求以及挂起结果。仍需核对恢复策略经过实际游戏动作后，同一页面如何显示新进展。 |
+| 高 | Studio 实时证据 | 已实测阶段、下界、轨迹、真模型请求、两次确认走位和回到原任务采集。`_09` 实时浏览器仍显示烈焰棒为 0。 |
 | 高 | 导航反复折返和避险 | 固定地图的基础移动与顺路拾取已通过。单目标折返和自然敌情退避需要可复核的同场实机证据。 |
 | 已通过专项 | G2 玩家拒绝、确认接近及续跑 | `6a6c9a2` 在真实聊天中验证拒绝、接近、同任务恢复及新实物。600 秒自然起跑证据来自旧基线，发布候选需保留相同行为。 |
 
@@ -172,11 +172,19 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 
 真实 OpenCode DeepSeek 请求 `cbc4fd7ed402` 返回 HTTP 200，选择向东的 `survey_corridor`。同一请求和事件键经安全复核后派发 `67b7a8368379 goto`，Bridge 确认从 (271.5,57,247.5) 到 (276.4210,57,247.5016)，终态 revision 37。账本记录 `cognitive_resume_original` 的 `verified=true`，证据范围 `scope=action`。原 S5 之后真派 `c4b5b90978e5` 继续采棒，回执 `partial` 且未得烈焰棒。该轮 71.2 秒、12 个计费动作、2 次升级，最后耗尽恢复尝试。Paper 关闭保存三界，原玩家文件哈希不变。证据在 `cognitive-fcba-live/work/acceptance/agent3_20261204_cognition_dynamic_pre_scout_08/` 和同轮任务账本。 [真实 API 时间](../BENCHMARK_RESULTS.md#fcba5c3-预先开门的真实模型复验)
 
+### fcba5c3 两侧原生出口的实机复验
+
+`agent3_20261204_cognition_native_exits_09` 使用同一冻结 `fcba5c325caee7203f56e63867efb2bdd70b71d3`。只打开试验壳体的 (266,57–58,248) 和 (276,57–58,248)，分别与原有的下界干地接通。中央两门在真实失败后按先前规则打开。保留原刷怪与玩家背包。Paper 命令和回执均在本轮证据中。
+
+第一次真模型请求 `8e87d7f20d15` 的候选为 `approach_spawner` 和 `survey_corridor`。它选后一项，动作 `ef1b2aa18008` 将角色从 (271.5,57,247.5) 带到西侧原生干地 (266.5098,56,250.2300)（revision 36）。第二次真实请求 `2e268bcf9fb5` 取得 `survey_corridor` 和 `camp_spawner` 两项，选前一项。动作 `a66a653d7751` 真走到 (272.2715,57,247.5001)（revision 49）。两次在各自的请求键下均有 `action_verified` 和原任务重开回执。
+
+原 S5 后续 `8c769a977397` 真实收棒回执为 `partial`，最终仍为 0。第二次移动对应的 `scope=original_resource` 结果为 `failure`，库存 0→0。S5 69.2 秒结束于恢复尝试耗尽，16 个计费动作与 2 次认知升级。Paper 退出 0、三界保存、源玩家哈希不变。原始数据在 `cognitive-fcba-live/work/acceptance/agent3_20261204_cognition_native_exits_09/`。 [实际 API 与移动时间](../BENCHMARK_RESULTS.md#fcba5c3-两处原生出口的模型复验)
+
 ## 固定导航与浏览器
 
 独立复核 Agent 4 的 Paper 导航对照原始物理帧和结果。对照报告在导航分支 `d6d3c19` 的 `docs/evidence/NAVIGATION_NATURAL_MOTION_20261203.md`。旧 `e1e6c8b` 与新 `256dba9` 各有 13 个标准场景符合场景期望，包括封闭目标应失败。下界同高直走按最短角差复算的相邻物理帧最大转向由约 90° 降至 15°，两轮都实走到目标。该场新轮耗时 4.791 秒，旧轮 3.936 秒。交替跟随两轮都折返 8 次，新轮减少采样停顿但累计转向增加。固定单目标活锁和自然受敌撤退尚未通过真实回归。另用 `3af28d6` 单场复测顺路挖矿，真实换点约 8.8 格，本轮服务端存盘确认原铁、钻石各 1，Bridge 回执一致。
 
-Agent 2 在真实 Paper 数据下截图核对 `7610737` 的阶段、下界、实时位移轨迹、视线与移动方向。后续实机 `agent3_20261204_cognition_branch_options_06` 的只读浏览器通过 :8933 取得真实请求 `fe9e75e507dc` 的等待、HTTP 200 与挂起状态，页面使用 `71fe9b9` 的本地静态看板。图为 `agent-2/work/screenshots/agent3_20261204_cognition_branch_options_06/fe9e75e507dc-03-disposition.png`。后续仍需核对随实际恢复回执更新的页面状态。
+Agent 2 在真实 Paper 数据下截图核对 `7610737` 的阶段、下界、实时位移轨迹、视线与移动方向。后续实机 `agent3_20261204_cognition_branch_options_06` 的只读浏览器通过 :8933 取得真实请求 `fe9e75e507dc` 的等待、HTTP 200 与挂起状态，页面使用 `71fe9b9` 的本地静态看板。图为 `agent-2/work/screenshots/agent3_20261204_cognition_branch_options_06/fe9e75e507dc-03-disposition.png`。再次打开两侧原生出口的真实运行中，Agent 2 以 `63c1afc` 浏览器静态看板实时核对 `8e87d7f20d15`、`2e268bcf9fb5` 与各自实际走位。第二张实际结果截图也显示原 S5 正在收棒，18 个独立库存样本均为 0。图在 `agent-2/work/screenshots/agent3_20261204_cognition_native_exits_09/` 的 `8e87d7f20d15-04-result.png`、`2e268bcf9fb5-04-result.png`。
 
 ## 复现与证据类型
 
