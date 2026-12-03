@@ -9,6 +9,7 @@ import {
   chooseRetreatDestination,
   combatEquipment,
   creeperBehindRock,
+  currentZombifiedPiglinAttacker,
   evaluateEncounterStep,
   isAutomaticCombatTarget,
   retreatSafetyScore,
@@ -286,6 +287,73 @@ test('calm Endermen are excluded from pressure and automatic target selection', 
   });
   assert.equal(aggressive.threats.length, 1);
   assert.equal(isAutomaticCombatTarget(enderman, registry), true);
+});
+
+function piglinHitFixture() {
+  const attacker = makeEntity(128, 'zombified_piglin', 253.2004);
+  attacker.position = new Vec3(253.2004, 59, 250.3580);
+  attacker.metadata = [];
+  const metadataKeys = Array(9).fill(null).concat('health');
+  attacker.metadata[9] = 20;
+  const bystander = makeEntity(129, 'zombified_piglin', 253);
+  bystander.position = new Vec3(253, 59, 251);
+  const blaze = makeEntity(127, 'blaze', 252);
+  blaze.position = new Vec3(252, 60, 250);
+  const bot = {
+    entity: { position: new Vec3(253.5, 59, 252) },
+    entities: { 127: blaze, 128: attacker, 129: bystander },
+    game: { dimension: 'the_nether' },
+    registry: { entitiesByName: { zombified_piglin: { metadataKeys } } },
+  };
+  const hit = {
+    source: attacker, player: bot.entity, sessionId: 'nether-11', dimension: 'the_nether',
+    position: { x: 253.2, y: 59, z: 251.5 }, at: 1000, expiresAt: 2000,
+  };
+  return { bot, hit, attacker, bystander, blaze };
+}
+
+test('避险保持当前同次伤害的近身猪灵，普通遇敌选择仍只看见烈焰人', () => {
+  const { bot, hit, attacker, bystander, blaze } = piglinHitFixture();
+  assert.equal(currentZombifiedPiglinAttacker(bot, undefined, 'nether-11', 1050), null);
+  assert.equal(currentZombifiedPiglinAttacker(bot, hit, 'nether-11', 1050), attacker);
+  assert.equal(isAutomaticCombatTarget(bystander, bot.registry), false);
+  const encounter = assessCombatEncounter({
+    entities: bot.entities, origin: bot.entity.position, registry: bot.registry,
+    currentTarget: attacker, health: 12,
+  });
+  assert.deepEqual(encounter.threats.map(({ entity }) => entity), [blaze]);
+});
+
+test('旧时间、实体替换、无效或死亡猪灵、切换会话或实际远离都不能沿用伤源', () => {
+  const { bot, hit, attacker } = piglinHitFixture();
+  const current = (sessionId = 'nether-11', now = 1050) =>
+    currentZombifiedPiglinAttacker(bot, hit, sessionId, now);
+  assert.equal(current('nether-11', 999), null);
+  assert.equal(current('nether-11', 2000), null);
+  assert.equal(current('new-session'), null);
+  bot.game.dimension = 'overworld';
+  assert.equal(current(), null);
+  bot.game.dimension = 'the_nether';
+  bot.entity = { ...hit.player };
+  assert.equal(current(), null);
+  bot.entity = hit.player;
+
+  delete bot.entities[128];
+  assert.equal(current(), null);
+  bot.entities[128] = { ...attacker };
+  assert.equal(current(), null);
+  bot.entities[128] = attacker;
+  attacker.isValid = false;
+  assert.equal(current(), null);
+  attacker.isValid = true;
+  attacker.metadata[9] = 0;
+  assert.equal(current(), null);
+  attacker.metadata[9] = 20;
+
+  attacker.position = attacker.position.offset(9, 0, 0);
+  assert.equal(current(), null);
+  bot.entity.position = bot.entity.position.offset(9, 0, 0);
+  assert.equal(current(), null);
 });
 
 test('an explicitly engaged calm Enderman remains part of its encounter', () => {
