@@ -32,6 +32,12 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 
 本机证据位于 `followup/work/acceptance/agent3_20261203_followup_natural_01/`。原始回执位置在任务最终状态的 `action_history[].result_data.observation` 和 `placement_diagnostics`。关闭后地形来自该轮存档，不用来替代操作发生时的在线回执。
 
+### 5218b09 完整候选停在 S1
+
+`agent3_20261204_integrated_natural_01` 的 commit 为 `5218b0965f7c4e350c8ace988194e38157d29913`。同种子 20261022，新世界，空背包起跑，无模型或地形注入。S0 task 1 于 66.1 秒通过。S1 task 2 曾落到 (0.5001,51.9727,99.5) 水中。普通自救动作 `09c5cd1342cd` 被低氧反射接管。Bridge 随后记录 19 次已恢复呼吸但未找到安全岸边。人工观测窗结束前的 74 条独立湿帧均保持 (x,z)≈(0.5001,99.5)，生命值为 20。
+
+在 S1 持续 819.1 秒后，验收方从本轮 Studio 的正常停止入口结束观察。停止前 revision 286、实际位置 (0.5001,58.6855,99.5)，固定阶段计入 2／120 个动作、14400 秒期限未到。S1 未完成，S2–S6 未启动。Paper 退出 0，保存三界，源世界 `level.dat` 哈希前后一致。本机试验目录在 `natural-live-v3/work/acceptance/agent3_20261204_integrated_natural_01/`，其中 `observer_stop.json` 记录人工终止前的观察，`stage_summary.json` 保存阶段状态。
+
 ### 从同一个水穴复测 S1
 
 `agent3_20261203_recovery_s1_water_01` 用 `6e7487b825b48746e36febefffbb82ac9119d96d` 从上轮关闭的世界复制三界和玩家，单开原预算的 S1。23:36:40 从 (0.7, 58.9201, 98.3) 原位登入。两次 `swim_out` 都被低氧避险抢占，Bridge 两次报告恢复呼吸但没到安全岸。中间还在 revision 28 派发了 `fe6a1547fe47` 合成，终态 revision 32 仍为水中，3053 次查询得 0 个支撑、0 次放置。派发事件未保存完整 revision 28 地形；危险状态确证来自同一动作终态。
@@ -47,6 +53,16 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 | `653f879`／`agent3_20261204_recovery_s1_water_04` | 原动作 `ac4387cbbcc6` 被低氧接管。00:17:58，Bridge 本地自救确认靠岸。随后同会话 revision 36 在干燥石台 (1.7,59,98.7)，生命值和水中起步相同。动作 `40e927593b29` 确认石镐入包，随后制作石剑和炉，S1 于 94.2 秒通过。Paper 没有记录该角色死亡。 |
 
 三轮 Paper 均退出 0 并保存三界。原始 Paper 日志、任务账本与回执分别在 `s1-live-v2`、`s1-live-v3` 和 `s1-live-v4` 的对应试验目录。v4 的水下起点约 (0.7,56.96,98.3)，是原存档恢复后角色实际所在位置。v4 确认这一进场点的本地避险与干地合成。
+
+### 从 5218b09 水穴停点复验
+
+`agent3_20261204_natural_stop_s1_v5_01` 用 `5cfc7c3a9daa23afb3b76d2c60d6d8a6aba0435d` 从上轮关闭的三界和原玩家位置复制，单开 S1。11 次派发内两次因过期观察未启动。另九次 `swim_out` 都实际出发，均在约 25 秒确认恢复呼吸但未到安全岸，最终以 `budget_method_attempts` 在 236.3 秒结束。最后动作 `42307c211898` 的终态 revision 89，(0.5001,58.7906,99.5)，仍在非开阔水体、天光 0、生命值 20。85 条独立帧的水平坐标不变，未制作石镐，Paper 无死亡记录。Paper 保存三界，源玩家存档哈希一致。证据目录是 `s1-natural-recovery-v5/work/acceptance/agent3_20261204_natural_stop_s1_v5_01/`。
+
+复核关闭后的两次区块数据，未通过的自然世界与 v5 副本在这片水穴内方块一致。它们与先前通过 v4 的源地形有 24 处局部差异，水面旁的石壁和空气柱位置不同。在自然世界封存方块上，Prismarine 回放给模拟角色满氧或没有氧量字段，均能恢复呼吸，均未移动到干地。该回放定位了两个保存点的差异。真实 Bridge 没有在这些 WS 帧上报氧值，当前不能据此判定实际氧量元数据是否丢失。解除此阻塞需从当前封存脚位实机验证换位、干地及后续合成。 [Minecraft Java 1.21.1 水中机制](https://minecraft.wiki/w/Water)
+
+### S2 原庇护所阻塞点通过
+
+`agent3_20261204_shelter_red_tulip_01` 在 `d6aa38cc5891e8caa5b0762bd55ecf4804f84099` 用先前真实失败的 S2 保存点另开阶段。无地形、物品或玩家位置注入。角色重新采木并找工作点，`17150f2f0b2b` 从 revision 17 开始真实搭棚，回执 `succeeded`，在 (186,66,349) 新放 23 格泥土、复用 17 格。终态 revision 31 记录庇护所已封闭、角色在内、缺块 0、危险块 0，S2 于 51.1 秒完成。只读存盘区块确认旧坐标 (198,66,338) 的红郁金香仍在，新棚有白床。Paper 退出 0 保存三界，源玩家存档哈希一致。本机证据在 `s2-shelter-live/work/acceptance/agent3_20261204_shelter_red_tulip_01/`，本次只验 S2。
 
 ### S5 原燧石停点的局部通过
 
@@ -67,6 +83,10 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 `handoff_fresh_observation_02` 使用 `6e7487b825b48746e36febefffbb82ac9119d96d` 和真实游戏内聊天，主动开始 S0，单独验证接手。玩家拒绝时 task 1 继续。23:48:07，第一次接近派发 `e421493f74` 因旧 revision 未执行；同一次确认重新派发 `73b787ee52` 后，真实 Bridge 回执 `succeeded`，距离玩家 1.4 格。此次接近功能通过。
 
 23:53:08，确认后空闲时标到 301.6 秒，任务 1 恢复到 `recovering`，累计次数仍 1。观察到 23:54:53 清理为止，未取得续跑后的新成功动作回执，继续保持该项未验收。Paper 保存结束并退出 0。证据在 `handoff-live/work/acceptance/handoff_v2/observations.jsonl` 与同目录结果文件。
+
+### 跟进版本确认接近、续跑与库存增加
+
+`handoff_natural_navigation_03` 使用 `6a6c9a298056d5d1101c175787fe863d66bf3469`。真实 Paper、同种子独立世界、真实第二玩家游戏聊天，语音适配器使用 SilentTTS。此轮主动启动 S0。拒绝后原任务继续。同意后 `c99ef88669` 因过期观察未启动，同次确认重新派发 `679fe9092e`，实际到玩家 1.5 格。空闲 300.8 秒后恢复原 S0 task 1。新动作 `98a93a3ccdd8 mine_collect` 有真实成功回执，橡木入包 5 根，达到动作的 1 根最低验收，未达到 8 根储备目标。Paper 保存三界、退出 0，无清理报错。本机证据为 `handoff-live-v3/work/acceptance/handoff_v3/`。600 秒自启动仍引用基线独立试验。
 
 ## DeepSeek 存档故障复现
 
@@ -91,6 +111,13 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 同提交另跑 `agent3_20261203_cognition_branch_corridor_01`。Paper 副本的地形布景、初始烈焰人清除和刷新延时均有原始回执。新 S5 的普通候选耗尽后，真实 DeepSeek HTTP 200 返回 `observe_here`，只有这一次请求。它在回写时被 `observation_changed` 作废。新鲜观察下，本地选择同名补查，真实 Bridge `cda8cf39d162`、revision 181 确认执行成功。API、模型决策、本地补查分别有证据，模型物理派发和原目标恢复未验收。请求实测数字见 [基准记录](../BENCHMARK_RESULTS.md#s5-受控要塞真实模型诊断2026-12-04)。
 
 同一套十条 Paper 布景命令在 `11144c6a886b8db93acfc85889d9f8877f9b8170` 复跑 `agent3_20261204_cognition_branch_corridor_02`，用于检查允许健康上升的原地补查重验。365.4 秒后，真实 S5 累计 8 个计费动作、1 次 `REPEATED_FAILURE` 升级。Bridge 在最终门控前报告看到了烈焰人，任务记 `unsafe_context`（revision 117）。独立观察采到 revision 115 和 120，未取到 117 全帧。模型请求 0，烈焰棒增加 0，Paper 正常保存并退出。该轮没有达到补查重验的条件。证据在 `cognitive-fixture-v2/work/acceptance/agent3_20261204_cognition_branch_corridor_02/` 与对应账本。
+
+### 封闭安全点的模型请求复验
+
+`11144c6a886b8db93acfc85889d9f8877f9b8170` 用 Paper 布置两格封闭的下界驻足点并在启动前移动测试角色。剩余命令和 Paper 回执保存于 `fixture_setup`。两轮日志中清理均未找到近处的旧烈焰人或掉落物。选点距两个已知刷怪笼超过 16 格，保留原难度、刷怪规则和安全门。真正的重复路径失败由 Bridge 自己产生，布景未写任务账本。 [Minecraft Java 刷怪笼机制](https://minecraft.wiki/w/Monster_Spawner)
+
+- `agent3_20261204_cognition_closed_corridor_03` 在 `NAV_LIVELOCK` 后真测安全驻足点，回执 `254d9370e518`（revision 30）没有可走候选。真实请求 `59195608ce7e` 到窗未返回模型。随后本地 `observe_here` 以相同请求关联的动作 `630d5925272d` 在 revision 32 得到真 Bridge 核验，任务未恢复。
+- `agent3_20261204_cognition_closed_corridor_05` 保持相同夹具和时限。真实 DeepSeek 请求 `0975ce1816a4` 收到 HTTP 200。模型给出 `suspend_goal`，在 revision 31 经安全复核后以 `source=llm` 挂起原任务，未派发新的物理补查。两轮都没有烈焰棒增加。耗时和 token 记录见 [实际 API 基准](../BENCHMARK_RESULTS.md#16-受控要塞安全停点的真实模型请求2026-12-04)。本机数据在 `cognitive-fixture-v3/work/acceptance/` 的对应试验目录。
 
 ## 固定导航与浏览器
 
