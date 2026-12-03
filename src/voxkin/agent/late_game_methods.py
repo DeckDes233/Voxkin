@@ -424,6 +424,11 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             return detour, None
     if step is None:
         return None, index
+    if (ledger.get("stage") == "S5" and step.tool == "smelt_batch"
+            and str(state.get("dimension") or "").removeprefix("minecraft:") == "overworld"
+            and state.get("overworld_search_hostiles")):
+        ledger["late_game_wait_reason"] = "等开炉警戒区清空，再继续熔炼"
+        return None, None
     if (ledger.get("stage") == "S5" and state.get("on_fire") is True
             and str(state.get("dimension") or "").removeprefix("minecraft:") == "the_nether"
             and step.tool in {"collect_blaze_rods", "fight_blaze", "raid_fortress"}):
@@ -861,7 +866,8 @@ def sustenance(state: dict, *, reserve: int = 0, cook_for: int = 0) -> StepSpec 
     nether_cook = dimension == "the_nether" and state.get("nether_mining_hostiles") == []
     if (((overworld and reserve and safe_to_cook) or nether_cook) and food >= 14 and isinstance(health, (int, float)) and health > 10
             and not (overworld and cook_for and state.get("overworld_mining_hostiles"))
-            and not _danger_now(state) and not (state.get("surface_access") or {}).get("in_water")
+            and not _danger_now(state) and not state.get("overworld_search_hostiles")
+            and not (state.get("surface_access") or {}).get("in_water")
             and has_furnace(inventory, nearby_owned=nearby_furnace)):
         fuel = next((name for name in ("coal", "charcoal") if inventory_count(inventory, name) >= (1 if cook_for else 2)), None)
         meats = ("beef", "porkchop", "mutton", "chicken", "salmon", "cod")
@@ -1276,6 +1282,7 @@ def choose_s5_action(state: dict[str, Any], ledger: dict[str, Any]) -> tuple[Ste
         if (supply.tool == "hunt_animal" and _s3_needs_surface_route(state)
                 and state.get("is_day") is False and state.get("food", 0) >= 12
                 and isinstance(health, (int, float)) and health > 10 and not _danger_now(state)
+                and not state.get("overworld_search_hostiles")
                 and cursor < 6 and not rods and not inventory_count(inventory, "flint_and_steel")):
             dependency = ingot_dependency(inventory, 1, nearby_owned_furnace=state.get("nearby_owned_furnace"))
             if dependency and dependency.tool == "smelt_batch":

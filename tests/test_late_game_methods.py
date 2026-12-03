@@ -1188,6 +1188,26 @@ def test_s5_uses_the_night_underground_for_stationary_preparation_before_hunting
     assert choose_s5_action(state, {})[0].tool == "hunt_animal"
 
 
+def test_s5_furnace_and_provisioning_use_the_full_combat_search_radius():
+    state = world(raw_iron=5, furnace=1, oak_planks=1, diamond_pickaxe=1, water_bucket=1)
+    state.update(position={"x": 75.676, "y": -7, "z": 75.563}, is_day=False, food=18, health=20,
+                 surface_access={"sky_light": 0, "exit": None, "covered_footing": True},
+                 overworld_mining_hostiles=[], overworld_search_hostiles=[{"name": "skeleton", "distance": 11.735}])
+    ledger = {"stage": "S5"}
+    step, index = choose_s5_action(state, ledger)
+    assert step.tool == "hunt_animal"
+    smelt = ingot_dependency(state["inventory"], 1)
+    assert smelt.tool == "smelt_batch"
+    assert prepare_late_action(smelt, None, state, ledger) == (None, None)
+    assert ledger["late_game_wait_reason"] == "等开炉警戒区清空，再继续熔炼"
+    next_step, _ = prepare_late_action(step, index, state, ledger)
+    assert next_step is None or next_step.tool != "smelt_batch"
+
+    state["overworld_search_hostiles"] = []
+    assert choose_s5_action(state, ledger)[0] == smelt
+    assert prepare_late_action(smelt, None, state, ledger) == (smelt, None)
+
+
 def test_s5_replaces_worn_nether_pickaxe_with_carried_supplies():
     state = world("the_nether", cooked_beef=4, diamond=3, stick=3, crafting_table=1)
     step, index = choose_s5_action(state, {})
