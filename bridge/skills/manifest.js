@@ -2768,6 +2768,13 @@ module.exports = {
           default: false,
           description: "留在干燥掩护内，只使用可直接触及的熔炉。",
         },
+        {
+          name: 'recover_owned',
+          type: 'boolean',
+          required: false,
+          default: false,
+          description: "仅回收当前可安全打开的自用炉内材料，不另放炉或补投原料。",
+        },
       ],
       preconditions: "桥接已连接且 bot 已进入世界。",
       observations: "读取背包、位置、朝向、附近方块与实体状态。",

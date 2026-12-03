@@ -46,6 +46,21 @@ export function nearbyOwnedFurnace(bot) {
   return block?.name === 'furnace' && bot.canSeeBlock?.(block) ? block : null;
 }
 
+export function recordOwnedFurnaceWork(bot, block, furnace, item, product) {
+  if (!ownsFurnace(bot, block)) return;
+  const input = furnace.inputItem(), output = furnace.outputItem();
+  const matching = (!input || input.name === item) && (!output || output.name === product);
+  const count = matching ? (input?.count || 0) + (output?.count || 0) : 0;
+  owned.get(bot).work = count > 0 ? {item, count} : null;
+}
+
+export function ownedFurnaceWork(bot, block) {
+  const work = ownsFurnace(bot, block) && owned.get(bot).work;
+  if (!work) return null;
+  const {x, y, z} = block.position;
+  return {...work, position: {x, y, z}};
+}
+
 export function safeFurnaceRecoveryFooting(bot, block) {
   const feet = bot.entity.position;
   const {x, y, z} = block.position;
@@ -77,7 +92,7 @@ export function furnaceHasContents(furnace) {
 }
 
 export async function smeltInWindow(bot, furnace, {
-  inputName, outputName, count, preferred, ownedStation, readHeat, verify, wait,
+  inputName, outputName, count, preferred, ownedStation, recoverOwned = false, readHeat, verify, wait,
 }) {
   verify();
   const input = furnace.inputItem(), output = furnace.outputItem(), queued = furnace.fuelItem();
@@ -88,6 +103,7 @@ export async function smeltInWindow(bot, furnace, {
   const items = bot.inventory.items();
   const cooking = Math.max(0, count - (output?.count || 0));
   const addInput = Math.max(0, cooking - (input?.count || 0));
+  if (recoverOwned && (!ownedStation || addInput > 0)) throw new Error('原熔炉已没有可回收的这批材料');
   const have = items.filter(item => item.name === inputName).reduce((sum, item) => sum + item.count, 0);
   if (have < addInput) throw new Error(`还差 ${addInput - have} 个 ${inputName}`);
   const heatTicks = readHeat();

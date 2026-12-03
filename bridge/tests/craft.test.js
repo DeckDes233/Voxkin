@@ -139,6 +139,26 @@ test('smelt_batch pins one furnace and a sufficient non-oak fuel preference thro
   assert.equal(opens, 1);
 });
 
+test('smelt_batch recovery requests only the owned furnace and verifies the acquired ingots', async () => {
+  let ingots = 0;
+  const station = {name: 'furnace'};
+  const results = await skills.smelt_batch.handler({item: 'raw_iron', count: 1, recover_owned: true}, {
+    countItem: name => name === 'iron_ingot' ? ingots : 0,
+    async prepareFurnace(check, recoverOwned) {
+      assert.equal(recoverOwned, true);
+      return station;
+    },
+    async smeltItem(args, chosen) {
+      assert.deepEqual(args, {item: 'raw_iron', count: 1, fuel: '', output: 'iron_ingot', recover_owned: true});
+      assert.equal(chosen, station);
+      ingots += 8;
+      return {detail: '已取出铁锭'};
+    },
+  });
+  assert.equal(results.status, 'succeeded');
+  assert.match(results.detail, /背包共 8 个/);
+});
+
 test('stationary smelt_batch uses one guarded furnace and confirms all output before finishing', async () => {
   const inventory = { raw_iron: 3, coal: 3, iron_ingot: 0 };
   const station = {name: 'furnace'};

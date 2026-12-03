@@ -791,6 +791,7 @@ export const skills = {
       },
       { name: 'fuel', type: 'string', required: false, description: '需要补燃料时优先指定物品；余火足够可直接使用。' },
       { name: 'stationary', type: 'boolean', required: false, default: false, description: '留在干燥掩护内，只使用可直接触及的熔炉。' },
+      { name: 'recover_owned', type: 'boolean', required: false, default: false, description: '仅回收当前可安全打开的自用炉内材料，不另放炉或补投原料。' },
     ],
     handler: async (args, ctx) => {
       const name = String(args.item || '').trim();
@@ -802,16 +803,19 @@ export const skills = {
       }
 
       const rounds = smeltRounds(count);
-      // 有足够背包燃料时优先统一燃料种类，具体补多少只看已打开熔炉的服务端读数。
-      const fuel = String(args.fuel || '') || pickFuel(ctx, rounds)?.name || '';
+      const recoverOwned = args.recover_owned === true;
+      // 有足够背包燃料时优先统一燃料种类。回收时优先延续本炉已有燃料。
+      const fuel = String(args.fuel || '') || (!recoverOwned && pickFuel(ctx, rounds)?.name) || '';
       const check = args.stationary === true ? ctx.stationaryGuard() : null;
-      const furnace = await ctx.prepareFurnace(check);
+      const furnace = recoverOwned ? await ctx.prepareFurnace(check, true) : await ctx.prepareFurnace(check);
       const receipts = [];
       const details = [];
       for (const size of rounds) {
         check?.();
         const before = countOf(ctx, output);
-        const {detail, ...receipt} = await ctx.smeltItem({item: name, count: size, fuel, output}, furnace, check);
+        const recipe = {item: name, count: size, fuel, output};
+        if (recoverOwned) recipe.recover_owned = true;
+        const {detail, ...receipt} = await ctx.smeltItem(recipe, furnace, check);
         if (countOf(ctx, output) - before < size && typeof ctx.syncInventory === 'function') await ctx.syncInventory();
         const gained = countOf(ctx, output) - before;
         if (gained < size) throw new Error(`熔炼 ${labelOf(ctx, name)} 后只取到 ${gained}/${size} 个${labelOf(ctx, output)}`);
