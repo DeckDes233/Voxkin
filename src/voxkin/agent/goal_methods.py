@@ -1090,6 +1090,20 @@ def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
     raw_iron = inventory_count(inventory, "raw_iron")
     iron_needed = _s3_iron_ingot_requirement(inventory)
     if ingots < iron_needed:
+        retained = state.get("nearby_owned_furnace_work")
+        station = retained.get("position") if isinstance(retained, dict) else None
+        if (state.get("nearby_owned_furnace") is True and not _danger_now(state)
+                and isinstance(station, dict) and all(type(station.get(axis)) is int for axis in "xyz")
+                and retained.get("item") == "raw_iron" and type(retained.get("count")) is int and retained["count"] > 0):
+            location = ",".join(str(station[a]) for a in "xyz")
+            recovery_key = f"s3:recover_furnace:{state.get('session_id', '')}:{location}:{retained['count']}:{ingots}"
+            if not (goal_state.get("counters", {}).get("attempts") or {}).get(recovery_key):
+                return _s3_action(
+                    "收取安全自用炉内的铁锭，再补缺少的材料", "smelt_batch",
+                    {"item": "raw_iron", "count": 1, "output": "iron_ingot", "recover_owned": True},
+                    {"type": "inventory", "items": {"iron_ingot": ingots + 1}, "furnace_recovery_method": recovery_key},
+                    120.0,
+                )
         raw_target = iron_needed - ingots
         if raw_iron < raw_target:
             position = state.get("position") or {}

@@ -34,6 +34,19 @@ def _s3_state(inventory: dict[str, int]) -> dict:
     }
 
 
+def test_s3_recovers_known_iron_from_its_safe_furnace_before_mining_more():
+    state = _s3_state({"raw_iron": 1, "stone_pickaxe": 1})
+    state.update(session_id="paper", nearby_owned_furnace=True, nearby_owned_furnace_work={
+        "item": "raw_iron", "count": 8, "position": {"x": -65, "y": 63, "z": 27},
+    })
+    step = choose_s3_resource_action(state, {})
+    assert step.tool == "smelt_batch" and step.arguments["recover_owned"] is True
+    assert step.verify["items"] == {"iron_ingot": 1}
+    method = step.verify["furnace_recovery_method"]
+    assert choose_s3_resource_action(state, {"counters": {"attempts": {method: 1}}}).tool == "mine_collect"
+    assert choose_s3_resource_action({**state, "nearby_owned_furnace": False}, {}).tool == "mine_collect"
+
+
 @pytest.mark.parametrize(
     ("planks", "logs", "missing"),
     [(2, 1, 4), (1, 2, 5)],

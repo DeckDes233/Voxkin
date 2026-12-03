@@ -4,7 +4,8 @@ import { IdleWanderHistory } from './idle_wander.js';
 import {returnToObsidianFooting} from './obsidian_return.js';
 import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, inHuntingReach, releaseBlazeGuard, retreatFromBlaze, shieldFromCreeper } from './skills/combat.js';
 import {
-  furnaceHasContents, nearbyOwnedFurnace, ownsFurnace, rememberOwnedFurnace, safeFurnaceRecoveryFooting,
+  furnaceHasContents, nearbyOwnedFurnace, ownedFurnaceWork, ownsFurnace, recordOwnedFurnaceWork,
+  rememberOwnedFurnace, safeFurnaceRecoveryFooting,
   shouldPackFurnace, smeltInWindow, withFurnaceWindow,
 } from './furnace_work.js';
 // 沃心 Minecraft 桥接进程：mineflayer 负责游戏内身份，WebSocket 负责与 Voxkin Core 通信。
@@ -664,7 +665,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     recipeRequirements,
     missingMaterials,
     craftItem: (args) => craftItem(args, token),
-    prepareFurnace: (check) => prepareFurnace(token, check),
+    prepareFurnace: (check, recoverOwned) => prepareFurnace(token, check, recoverOwned),
     smeltItem: (args, station, check) => smeltItem(args, token, station, check),
     findFoodForEating,
     findFood,
@@ -2170,13 +2171,14 @@ function assertFurnaceLease(actor, token) {
   }
 }
 
-async function prepareFurnace(token, check) {
+async function prepareFurnace(token, check, recoverOwned = false) {
   const actor = bot;
   assertFurnaceLease(actor, token);
   check?.();
   if (!furnaceWorkSafe(actor)) throw new Error('当前脚位或附近威胁不适合开炉');
   const retained = nearbyOwnedFurnace(actor);
   if (retained) return retained;
+  if (recoverOwned) throw new Error('当前没有可安全打开的自用熔炉');
 
   if (check) {
     const {station, placed} = await openStationSite(actor, 'furnace', check);
@@ -2260,11 +2262,13 @@ async function smeltItem(args, token, station, check = null) {
       check?.();
       if (actor.currentWindow !== furnace || !furnaceWorkSafe(actor)) throw new Error('熔炉窗口或周围安全状况已变化');
       pinnedStation(actor, furnaceBlock, 'furnace');
+      recordOwnedFurnaceWork(actor, furnaceBlock, furnace, name, outputName);
     };
     const result = await smeltInWindow(actor, furnace, {
       inputName: name, outputName, count, preferred: String(args.fuel || ''), ownedStation,
-      readHeat: burningTicks, verify, wait: token?.wait ?? sleep,
+      recoverOwned: args.recover_owned === true, readHeat: burningTicks, verify, wait: token?.wait ?? sleep,
     });
+    if (actor.currentWindow === furnace) recordOwnedFurnaceWork(actor, furnaceBlock, furnace, name, outputName);
     return {
       position: {x: furnaceBlock.position.x, y: furnaceBlock.position.y, z: furnaceBlock.position.z},
       owned: ownedStation,
@@ -4595,6 +4599,7 @@ function acknowledgeLifecycleEvent(message) {
 function buildStateObservation() {
   stateRevision += 1;
   const craftingTable = bot?.registry?.blocksByName?.crafting_table;
+  const furnace = furnaceWorkSafe(bot) ? nearbyOwnedFurnace(bot) : null;
   return createObservation(bot, {
     sessionId,
     revision: stateRevision,
@@ -4602,7 +4607,8 @@ function buildStateObservation() {
     executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() || waterEscapeRequired },
     navigation: navigationSnapshot(bot),
     nearbyOwnedCraftingTable: Boolean(ownedTableNearby(bot, temporaryCraftingTable)),
-    nearbyOwnedFurnace: Boolean(nearbyOwnedFurnace(bot) && furnaceWorkSafe(bot)),
+    nearbyOwnedFurnace: Boolean(furnace),
+    nearbyOwnedFurnaceWork: ownedFurnaceWork(bot, furnace),
     nearbyFoodAnimal: Boolean(terrainReady && nearbyFoodAnimal(bot)),
     nearbyCraftingTable: Boolean(bot?.entity && terrainReady && craftingTable &&
       findObservedBlocks(bot, [craftingTable], 4, 1).length),

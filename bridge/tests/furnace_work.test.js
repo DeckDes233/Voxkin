@@ -3,7 +3,7 @@ import {EventEmitter} from 'node:events';
 import test from 'node:test';
 import {Vec3} from 'vec3';
 import {
-  furnaceFuelPlan, furnaceHasContents, nearbyOwnedFurnace, ownsFurnace,
+  furnaceFuelPlan, furnaceHasContents, nearbyOwnedFurnace, ownedFurnaceWork, ownsFurnace, recordOwnedFurnaceWork,
   rememberOwnedFurnace, safeFurnaceRecoveryFooting, shouldPackFurnace, smeltInWindow, withFurnaceWindow,
 } from '../furnace_work.js';
 
@@ -116,6 +116,26 @@ test('an interrupted batch leaves its physical input and resumes without adding 
   assert.equal(stock.cooked_mutton, 4);
   assert.deepEqual(events, [['input', 'mutton', 4], ['fuel', 'coal', 1], ['output', 'cooked_mutton', 4]]);
   assert.equal(bot._client.listenerCount('craft_progress_bar'), 0);
+});
+
+test('recovering an interrupted iron batch consumes only the existing furnace contents', async () => {
+  const {bot, block, stock, events, run, wait} = fixture();
+  rememberOwnedFurnace(bot, block);
+  const observe = () => recordOwnedFurnaceWork(bot, block, bot.currentWindow, 'raw_iron', 'iron_ingot');
+  await assert.rejects(run('raw_iron', 1, {verify: observe, wait: async () => { throw new Error('中断'); }}), /中断/);
+  assert.equal(stock.raw_iron, 0);
+  assert.deepEqual(ownedFurnaceWork(bot, block), {item: 'raw_iron', count: 1, position: {x: 1, y: 64, z: 0}});
+  await wait(10000);
+  await run('raw_iron', 1, {recoverOwned: true, verify: observe});
+  await withFurnaceWindow(bot, block, observe);
+  assert.equal(ownedFurnaceWork(bot, block), null);
+  assert.equal(stock.iron_ingot, 1);
+  assert.deepEqual(events, [['input', 'raw_iron', 1], ['fuel', 'coal', 1], ['output', 'iron_ingot', 1]]);
+
+  stock.raw_iron = 1;
+  await assert.rejects(run('raw_iron', 1, {recoverOwned: true}), /没有可回收/);
+  assert.equal(stock.raw_iron, 1);
+  assert.equal(events.length, 3);
 });
 
 test('furnace ownership survives lit changes and unload but not a replacement, another world or a blocked view', () => {

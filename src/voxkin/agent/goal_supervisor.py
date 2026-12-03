@@ -964,6 +964,8 @@ class GoalSupervisor:
                         method_key = f"s3:{step.tool}:{resource}"
                     if step.arguments.get("stationary") and step.verify.get("stationary_method"):
                         method_key = step.verify["stationary_method"]
+                    elif step.arguments.get("recover_owned") and step.verify.get("furnace_recovery_method"):
+                        method_key = step.verify["furnace_recovery_method"]
                     if step.tool == "strip_mine" and step.verify.get("site") == "mining_exit":
                         p = state["position"]
                         method_key = f"s3:ore_relocate:climb:{math.floor(p['x']/8)}:{math.floor(p['y'])}:{math.floor(p['z']/8)}"
