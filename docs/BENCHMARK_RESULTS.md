@@ -627,3 +627,17 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 原始记录在 `work/quickstart_player/playable_dec03/`，包括 `bridge.out.log`、`data/tasks.db`、`continuous_survival_river_route_receipt.json`、`survival_handoff_active_live.json` 和 `user_paused_for_revision_receipt.json`。炉窗回放细节见 [回归证据](evidence/COGNITIVE_RUNTIME_TESTS.md)。
 
 机制核对见 [步行](https://minecraft.wiki/w/Walking)、[交互距离](https://minecraft.wiki/w/Interaction_range)、[掉落物](https://minecraft.wiki/w/Item_%28entity%29)、[腐肉](https://minecraft.wiki/w/Rotten_Flesh)、[树苗](https://minecraft.wiki/w/Sapling)、[烧炼](https://minecraft.wiki/w/Smelting)、[铁矿石](https://minecraft.wiki/w/Iron_Ore)、[钻石矿石](https://minecraft.wiki/w/Diamond_Ore)、[燧石](https://minecraft.wiki/w/Flint)、[砂砾](https://minecraft.wiki/w/Gravel) 和 [河流](https://minecraft.wiki/w/River)。
+
+## 16. Paper 固定导航场景（2026-12-03）
+
+同种子隔离 Paper Java 1.21.1-133 + 真实 Mineflayer Bridge，每种场景旧版 `e1e6c8b`、新版 `256dba9` 各一次。试验端通过实际 Bridge 动作协议派发，不调用 LLM。下表的角度和停顿取 Bridge 物理轨迹采样，抵达与采矿入包分别取 Paper 坐标或玩家存盘。角度变化采用圆统计，首尾截断与采样相位影响小差值。
+
+| 场景 | 到达或库存 | 轨迹与耗时（旧→新） |
+| --- | --- | --- |
+| 主世界平地直走 | 两版走到目标 2 格范围内，净位移 24 格 | 5.48 s → 5.41 s，单次差值不作为提速证据 |
+| 动态墙 | 两版各重规划 1 次，实际到达 | 6.27 s → 6.26 s |
+| 交替变向的玩家目标 | 两版到达终点跟随范围，均折返 8 次 | 抽样停顿 2.96 s → 1.83 s，累计转向 1440° → 1530°；未观察到固定目标活锁 |
+| 下界满格干地同高直段 | 两版进入目标格，净位移约 16.8 格 → 16.9 格 | 最大相邻帧转向 90° → 15°；总耗时 3.94 s → 4.79 s，抽样停顿 0.12 s → 0.86 s |
+| 朝新矿区移动时顺路采集 | 旧版移动未入包；新版移动后确认原铁 1、钻石 1 | 包含挖掘、拾取和返回落点，采样 2.04 s → 5.32 s |
+
+上下台阶、小障碍、窄矿道、绕水、绕大型建筑和多路径选择均通过目标脚位核对，封闭目标均报告未到达。每项只有固定场景单次样本。详见 [导航实现、完整矩阵与原始路径](evidence/NAVIGATION_NATURAL_MOTION_20261203.md)。
