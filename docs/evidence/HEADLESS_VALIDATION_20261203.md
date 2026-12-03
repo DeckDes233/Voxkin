@@ -75,6 +75,12 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 之后 `0acace6f7b77 hunt_animal` 在靠近夜晚时未找到可安全狩猎的动物。601.4 秒专项观察窗结束时，现场仍在等安全食物补给，Paper 存盘日相为 19774，尚未进入次日。终帧 revision 189，脚位 (-70.5,72,216.5)，生命与饥饿为 20 和 18。背包有 2 根剩余橡木与石镐，仍无铁镐，钻石仍为源档的 1 颗，S4 未通过。Paper 正常退出、保存三界，源玩家文件哈希一致。证据在 `s4-supply-live-v6/work/acceptance/agent3_20261204_s4_wood_saved_01/`。 [Minecraft Java 昼夜周期](https://minecraft.wiki/w/Daylight_cycle)
 
+### db42b54 自然 S3 熔炼窗口失败后的实际物资
+
+`agent3_20261204_integrated_natural_04` 在 `db42b5494fba2a45fd8709f4a781acc69eb04923` 的同种子新世界连续运行。S3 在 (-65,63,27) 放置熔炉。`de55fe13e6cc` 核验 revision 322，熔炉被遮挡，背包有 9 个原铁。`638164f0a59f` 核验 revision 337，窗口或周围安全状况变化，背包降至 1 个原铁、0 个铁锭。02:36:20 Paper 自动保存的同区块经只读 NBT 核验，该炉成品槽 2 有 8 个铁锭，原料槽和燃料槽已空。中断没有阻止炉内炼成这批铁锭，角色当时未取回。
+
+同任务后来用 `de8f86db9e09` 再次熔炼并取得制作所需物资，`3e4ded67dad3` 和 `d0e504a83ce1` 分别核验铁镐和盾入包。炉槽及回执的合并证据在 `natural-live-v6/work/acceptance/agent3_20261204_integrated_natural_04/agent3_furnace_read_only_snapshot.json`。
+
 ### 从同一个水穴复测 S1
 
 `agent3_20261203_recovery_s1_water_01` 用 `6e7487b825b48746e36febefffbb82ac9119d96d` 从上轮关闭的世界复制三界和玩家，单开原预算的 S1。23:36:40 从 (0.7, 58.9201, 98.3) 原位登入。两次 `swim_out` 都被低氧避险抢占，Bridge 两次报告恢复呼吸但没到安全岸。中间还在 revision 28 派发了 `fe6a1547fe47` 合成，终态 revision 32 仍为水中，3053 次查询得 0 个支撑、0 次放置。派发事件未保存完整 revision 28 地形；危险状态确证来自同一动作终态。
@@ -221,11 +227,19 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 以关服存盘的实体 UUID 关联前后区块，原烈焰人仍在，生命值从 14 降到 7。两条命中回执均无死亡、无烈焰棒掉落观察或拾取，库存 0→0。S5 80.8 秒，12 个计费动作、2 次升级后耗尽恢复尝试。角色存活，生命值 12。Paper 退出 0、三界保存，源玩家文件哈希一致。本机证据在 `doorway-c64-live/work/acceptance/agent3_20261204_blaze_doorway_saved_01/`。本轮验收真实门框走位与近战命中，原 S5 物资仍未验收。
 
+### 同门框续算剑距与实际收棒
+
+`agent3_20261204_blaze_doorway_saved_02` 使用 `6fbfe6e72ef0b01bea87bae225ffd2d99a494b8d`，从 `_09` 相同的关服存档原位复制，单开 S5。无模型、传送、刷怪或补物资。`31ab346a5357` 在持盾到 (316,56,251) 后重新计算剑距路线，实走 (317,56,251)、(318,56,251) 一直到 (321,56,251)，对烈焰人 104 挥剑并确认命中 3 次。该动作最终退回掩体，烈焰人未死亡、烈焰棒未入包。
+
+同一 S5 后续独立动作 `dba60099c697` revision 71 对烈焰人 104 再命中 1 次并确认死亡。掉落实体 351 有一次目击和一条实际拾取回执，背包 0→1。Paper 关服存盘独立确认角色新增 1 次烈焰人击杀、1 次烈焰棒拾取，背包真实保留 1 根，角色存活。S5 在 144.0 秒后因 `REPEATED_SEQUENCE` 挂起，目标需 2 根，阶段未通过。Paper 退出 0、保存三界，源玩家文件哈希一致。本机证据在 `spider-safety-live-v6/work/acceptance/agent3_20261204_blaze_doorway_saved_02/`。 [Minecraft Java 烈焰人掉落规则](https://minecraft.wiki/w/Blaze)
+
 ## 固定导航与浏览器
 
 独立复核 Agent 4 的 Paper 导航对照原始物理帧和结果。对照报告在导航分支 `d6d3c19` 的 `docs/evidence/NAVIGATION_NATURAL_MOTION_20261203.md`。旧 `e1e6c8b` 与新 `256dba9` 各有 13 个标准场景符合场景期望，包括封闭目标应失败。下界同高直走按最短角差复算的相邻物理帧最大转向由约 90° 降至 15°，两轮都实走到目标。该场新轮耗时 4.791 秒，旧轮 3.936 秒。交替跟随两轮都折返 8 次，新轮减少采样停顿但累计转向增加。固定单目标活锁和自然受敌撤退尚未通过真实回归。另用 `3af28d6` 单场复测顺路挖矿，真实换点约 8.8 格，本轮服务端存盘确认原铁、钻石各 1，Bridge 回执一致。
 
 Agent 2 在真实 Paper 数据下截图核对 `7610737` 的阶段、下界、实时位移轨迹、视线与移动方向。后续实机 `agent3_20261204_cognition_branch_options_06` 的只读浏览器通过 :8933 取得真实请求 `fe9e75e507dc` 的等待、HTTP 200 与挂起状态，页面使用 `71fe9b9` 的本地静态看板。图为 `agent-2/work/screenshots/agent3_20261204_cognition_branch_options_06/fe9e75e507dc-03-disposition.png`。再次打开两侧原生出口的真实运行中，Agent 2 以 `63c1afc` 浏览器静态看板实时核对 `8e87d7f20d15`、`2e268bcf9fb5` 与各自实际走位。第二张实际结果截图也显示原 S5 正在收棒，18 个独立库存样本均为 0。图在 `agent-2/work/screenshots/agent3_20261204_cognition_native_exits_09/` 的 `8e87d7f20d15-04-result.png`、`2e268bcf9fb5-04-result.png`。
+
+`db42b54` 自然试验 `_04` 的官方 Studio 页面在 :8983 原样运行。截图 revision 105 显示 S0、S1 已完成，S2 task 3 正在实际狩猎，有当前坐标、轨迹与动作时间线。独立复核截图与同一世界账本一致，文件在 `agent-2/work/screenshots/agent3_20261204_integrated_natural_04/official-studio-stage-and-bridge.png`。
 
 ## 复现与证据类型
 
