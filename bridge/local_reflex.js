@@ -25,6 +25,19 @@ export class CloseThreatWatch {
   }
 }
 
+export function isOverworldSpiderThreat(bot, spider, engaged) {
+  if (engaged || spider?.name !== 'spider' || !spider.position ||
+      !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) return true;
+  const eye = spider.position.offset(0, spider.eyeHeight ?? 0.65, 0);
+  const block = bot.blockAt(eye, false);
+  // Java 按蛛眼位置的有效亮度决定是否主动索敌。亮度未知时仍保留警戒。
+  if (block?.light >= 12) return false;
+  const time = bot.time?.timeOfDay;
+  const clearDay = bot.time?.isDay === true && time >= 1000 && time <= 11000 && bot.isRaining === false &&
+    bot.rainState === 0 && bot.thunderState === 0;
+  return !(clearDay && block?.skyLight === 15);
+}
+
 export function exposedOverworldArcher(bot, feet = bot?.entity?.position) {
   if (!feet || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) return null;
   let nearest = null, range = 16;
