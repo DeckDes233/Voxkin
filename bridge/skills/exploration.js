@@ -1,7 +1,7 @@
 import { dryMiningFooting, followDryGround, miningRouteExclusion, reachableDryGround } from '../dry_footing.js';
 import { waterLike } from '../water_escape.js';
 import { besideOpenWater, crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
-import { leaveCoveredMiningSite } from './gather.js';
+import { gatherRouteOres, leaveCoveredMiningSite } from './gather.js';
 import { setImmediate as yieldToGame } from 'node:timers/promises';
 export { dryMiningFooting, miningRouteExclusion } from '../dry_footing.js';
 const horizontal = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -41,6 +41,8 @@ async function exploreMiningSite(args, ctx) {
   const connectedRoute = preferRiverbank || args.connected_route === true;
   const surfaceRoute = preferRiverbank || args.surface_route === true;
   const origin = bot.entity.position.clone(), attempted = [];
+  const oreWork = {mined: 0};
+  const oreReceipt = () => oreWork.orePickup ? {ore_pickup: oreWork.orePickup} : {};
   let extent;
   const relocation = () => ({origin: point(origin), min_distance: minimum, attempted_positions: attempted,
     ...(Number.isFinite(extent) ? {dry_ground_extent: extent} : {})});
@@ -53,6 +55,11 @@ async function exploreMiningSite(args, ctx) {
     const hostiles = ctx.nearbyHostiles?.(10);
     if (hostiles?.length) fail('附近有敌对生物，先处理生存恢复', {reason: 'nearby_hostiles', hostiles});
   };
+  const checkOres = !surfaceRoute && args.covered_escape !== true ? async () => {
+    check();
+    const at = bot.entity.position;
+    if (!avoid.some(a => horizontal(a, at) < 8)) await gatherRouteOres(ctx, oreWork);
+  } : null;
   // 近处敌人曾连续耗尽换区次数。先沿已验证的安全退路脱离，再检查能否开始探路。
   const threat = ctx.findHostile?.(10);
   if (threat && bot.health > 10 && !ctx.interrupted &&
@@ -88,6 +95,7 @@ async function exploreMiningSite(args, ctx) {
       movements.exclusionAreasStep = [...(movements.exclusionAreasStep || []), block => miningRouteExclusion(bot, block)];
       movements.infiniteLiquidDropdownDistance = false;
     }
+    if (checkOres) await checkOres();
     let candidates, parents;
     if (connectedRoute) {
       const ground = await reachableDryGround(ctx, 4000, Math.min(72, minimum + 32),
@@ -131,7 +139,7 @@ async function exploreMiningSite(args, ctx) {
           const actual = bot.entity.position;
           if (landed && horizontal(origin, actual) >= minimum && avoid.every(p => horizontal(p, actual) >= 8)) {
             return {status: 'succeeded', detail: '已从水面渡到可搜索的干岸',
-              data: {relocation: arrival(actual), crossing: {departure: point(route.shore), bank: point(route.bank)}}};
+              data: {relocation: arrival(actual), crossing: {departure: point(route.shore), bank: point(route.bank)}, ...oreReceipt()}};
           }
           if (!ctx.interrupted && !dryMiningFooting(bot, actual)) await ctx.swimToShore?.('渡水中止，恢复呼吸并靠岸', 25000, 8);
           fail('未确认抵达对岸，从实际位置重新规划');
@@ -151,17 +159,18 @@ async function exploreMiningSite(args, ctx) {
       let outcome;
       if (parents) {
         const start = bot.entity.position.floored();
-        outcome = await followDryGround(ctx, parents, target, check);
+        outcome = await followDryGround(ctx, parents, target, check, checkOres);
         if (outcome !== 'cancelled' && outcome !== 'reached' && !bot.entity.position.floored().equals(start)) {
           const actual = bot.entity.position;
           if (horizontal(actual, origin) >= minimum && dryMiningFooting(bot, actual) && avoid.every(p => horizontal(p, actual) >= 8)) {
             check();
-            return {status: 'succeeded', detail: '已实走到原矿区以外的干地', data: {relocation: arrival(actual)}};
+            return {status: 'succeeded', detail: '已实走到原矿区以外的干地', data: {relocation: arrival(actual), ...oreReceipt()}};
           }
           fail('沿干地移动后路线中断，从实际落脚点重新观察');
         }
       } else {
         outcome = await ctx.walkOnce(target.x, target.y, target.z, 0, 8000);
+        if (outcome === 'reached' && checkOres) await checkOres();
       }
       check();
       if (outcome === 'cancelled') fail('换矿区已取消');
@@ -171,12 +180,12 @@ async function exploreMiningSite(args, ctx) {
         const verified = arrival(actual);
         const destination = verified.riverbank ? '可见水边的干岸' : '新的干燥矿区';
         return { status: 'succeeded', detail: `已到${destination}，水平移动 ${horizontal(actual, origin).toFixed(1)} 格`,
-          data: { relocation: verified } };
+          data: { relocation: verified, ...oreReceipt() } };
       }
     }
     fail('当前候选没有完成安全换位，保留采矿目标和已尝试位置');
   } catch (error) {
-    error.data = { ...error.data, relocation: relocation() };
+    error.data = { ...error.data, relocation: relocation(), ...oreReceipt() };
     throw error;
   } finally {
     if (movements) Object.assign(movements, previous);
