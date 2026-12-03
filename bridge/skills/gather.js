@@ -273,12 +273,13 @@ export function classifyDropOutcome(state = {}) {
   if (typeof state.distance === 'number' && typeof state.reach === 'number' && state.distance > state.reach) {
     return `掉落物距离 ${state.distance.toFixed(1)} 格，太远没有捡到`;
   }
+  if (typeof state.distance === 'number') return '观察到了掉落物，未能拾取';
   if (state.toolBroken) return '挖掉了但没有掉落物，工具耐久已经耗尽';
   if (state.playerNearby) {
     const who = state.playerName ? `${state.playerName} ` : '';
     return `挖掉了但没有掉落物，可能被附近的${who}捡走了`;
   }
-  return '挖掉了但没有掉落物';
+  return '挖掉了但未观察到掉落物';
 }
 
 // 数量不足时的中文描述，必须带“还差”或“没有”，方便 Core 侧分类。
@@ -1195,10 +1196,18 @@ function reserveStoneFooting(bot, foot) {
   return dryMiningFooting(bot, foot) && !besideDrop(bot, foot) && fullDryMiningSupport(bot.blockAt(foot.offset(0, -1, 0), false));
 }
 
-function dryGroundDropPickup(ctx, position, safeCell, timeoutMs) {
+// Java 的拾取碰撞箱横向扩大一格。给玩家和物品碰撞箱留下少量误差。
+function reachesDrop(foot, item) {
+  const {x, y, z} = item.position;
+  return Math.abs(foot.x + 0.5 - x) <= 1.4 && Math.abs(foot.z + 0.5 - z) <= 1.4 &&
+    foot.y - 0.5 <= y && y <= foot.y + 2.25;
+}
+
+function dryGroundDropPickup(ctx, position, safeCell, {timeoutMs, opening} = {}) {
   const {bot} = ctx;
+  let openedPickupCell = false;
   const accept = item => item?.isValid !== false && item?.position &&
-    distanceBetween(item.position, position) <= 2 && safeCell(dryFootCell(bot, item.position));
+    distanceBetween(item.position, position) <= 2 && (Boolean(opening) || safeCell(dryFootCell(bot, item.position)));
   return {accept, timeoutMs, walkToDrop: async (item, done) => {
     const check = () => {
       checkInterrupted(ctx);
@@ -1206,12 +1215,40 @@ function dryGroundDropPickup(ctx, position, safeCell, timeoutMs) {
       checkNearbyHostiles(ctx);
     };
     if (done() || !bot.entity.onGround || !safeCell(dryFootCell(bot, bot.entity.position)) || !accept(item)) return 'unreachable';
-    const {here, parents} = await reachableDryGround(ctx, 100, 6, false, false, -Infinity, false, null, true,
+    const {here, points, parents} = await reachableDryGround(ctx, 100, 6, false, false, -Infinity, false, null, true,
       {allowStep: (_from, to) => safeCell(to)});
-    const destination = dryFootCell(bot, item.position);
-    if (!here.equals(destination) && !parents.has(destination.toString())) return 'unreachable';
-    const mayProceed = (_from, to) => !done() && accept(item) && safeCell(to);
-    return followDryGroundCells(ctx, parents, destination, check, null, mayProceed);
+    const dropFoot = dryFootCell(bot, item.position);
+    const canWalkTo = foot => !done() && accept(item) && safeCell(foot);
+    const mayProceed = (_from, to) => canWalkTo(to);
+    if (!opening) {
+      if (!here.equals(dropFoot) && !parents.has(dropFoot.toString())) return 'unreachable';
+      return followDryGroundCells(ctx, parents, dropFoot, check, null, mayProceed);
+    }
+
+    let destination = [here, ...points].find(foot => reachesDrop(foot, item));
+    if (destination) {
+      const outcome = await followDryGroundCells(ctx, parents, destination, check, null, mayProceed);
+      if (outcome !== 'reached' || done()) return outcome;
+    } else if (!openedPickupCell && bot.entity.onGround &&
+        dryFootCell(bot, bot.entity.position).equals(here)) {
+      // 物品能停在一格高的空洞。只尝试清掉紧邻脚位的一块普通岩石，保留底座和顶板。
+      const canOpen = foot => reachesDrop(foot, item) && PASSAGE_STONE.has(bot.blockAt(foot, false)?.name) &&
+        fullDryMiningSupport(bot.blockAt(foot.offset(0, -1, 0), false)) &&
+        isPassableBlock(bot.blockAt(foot.offset(0, 1, 0), false)) &&
+        safeDryOreOpening(bot, foot) && miningRouteExclusion(bot, {position: foot}) === 0;
+      destination = CARDINAL_HEADINGS.map(({x, z}) => here.offset(x, 0, z)).find(canOpen);
+      if (!destination || done() || !accept(item)) return 'unreachable';
+      check();
+      openedPickupCell = true;
+      const dug = await digDryOreOpening(ctx, destination, opening, () => !done() && accept(item) &&
+        dryFootCell(bot, bot.entity.position).equals(here) && canOpen(destination));
+      if (!dug.ok || !safeCell(destination)) return 'unreachable';
+    }
+    if (done()) return 'reached';
+    if (!destination || !reachesDrop(destination, item)) return 'unreachable';
+    const arrivalOffset = item.position.minus(destination.offset(0.5, 0, 0.5));
+    return walkDryCell(ctx, destination, 'overworld', false, null,
+      () => canWalkTo(destination) && reachesDrop(destination, item), {arrivalRadius: 0.2, arrivalOffset});
   }};
 }
 
@@ -2080,6 +2117,23 @@ function safeDryOreOpening(bot, position) {
   return under && !waterLike(under) && !isHazardBlock(under) && safeStairOpening(bot, position);
 }
 
+async function digDryOreOpening(ctx, position, opening, stillAllowed) {
+  const {bot} = ctx;
+  const block = bot.blockAt(position, false);
+  if (!block) return {ok: false, reason: 'missing'};
+  const tool = opening.pick(block);
+  if (!tool) return {ok: false, reason: 'tool_limited'};
+  return digAt(ctx, position, {
+    expectName: block.name, tool,
+    useTool: opening.useTool ? held => opening.useTool(held, block) : undefined,
+    routeCheck: () => {
+      const current = bot.blockAt(position, false);
+      return (!stillAllowed || stillAllowed()) && current?.name === block.name &&
+        canMineOreFromDryGround(bot, current) && safeDryOreOpening(bot, position);
+    },
+  });
+}
+
 // 近处矿脉从可见的岩面逐格开短通道。仅清普通岩石，保留脚下支撑和挡水顶板。
 async function approachNearbyOre(ctx, target, opening = null) {
   const bot = ctx.bot;
@@ -2092,27 +2146,8 @@ async function approachNearbyOre(ctx, target, opening = null) {
       (isPassableBlock(block) || ordinary.has(block.name) && safeStairOpening(bot, p));
   };
   const open = async p => {
-    let tool;
-    let expectName;
-    let routeCheck;
-    let useTool;
-    if (opening) {
-      if (opened >= 4) return false;
-      const cover = bot.blockAt(p, false);
-      if (!cover) return false;
-      expectName = cover.name;
-      tool = opening.pick(cover);
-      if (!tool) {
-        blocked = 'tool_limited';
-        return false;
-      }
-      if (opening.useTool) useTool = held => opening.useTool(held, cover);
-      routeCheck = () => {
-        const current = bot.blockAt(p, false);
-        return current?.name === expectName && canMineOreFromDryGround(bot, current) && safeDryOreOpening(bot, p);
-      };
-    }
-    const result = await digAt(ctx, p, {expectName, tool, routeCheck, useTool});
+    if (opening && opened >= 4) return false;
+    const result = opening ? await digDryOreOpening(ctx, p, opening) : await digAt(ctx, p);
     if (result.ok) opened++;
     else if (result.reason === 'tool_limited') blocked = result.reason;
     else if (opening && ['dig', 'tool'].includes(result.reason)) blocked = 'mining_unconfirmed';
@@ -2623,8 +2658,8 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     dryOreRoutes?.terrainChanged();
     lastMinedPosition = { x: position.x, y: position.y, z: position.z };
     const pickup = reserveAnchor
-      ? dryGroundDropPickup(ctx, position, foot => foot.y === reserveAnchor.y && reserveStoneFooting(bot, foot), 3000)
-      : dryDiamond ? dryGroundDropPickup(ctx, position, foot => dryMiningFooting(bot, foot)) : undefined;
+      ? dryGroundDropPickup(ctx, position, foot => foot.y === reserveAnchor.y && reserveStoneFooting(bot, foot), {timeoutMs: 3000})
+      : dryDiamond ? dryGroundDropPickup(ctx, position, foot => dryMiningFooting(bot, foot), {opening: shortOpening}) : undefined;
     const collect = () => collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name), pickup);
     const dropped = dryOreRoutes ? await withDryMiningMovement(ctx, collect, {surfaceOnly: true}) : await collect();
     checkInterrupted(ctx);
