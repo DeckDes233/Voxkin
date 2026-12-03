@@ -676,3 +676,9 @@ Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次
 | `2e268bcf9fb5` | 2131.16 ms | 2321.05 ms | 826／23 | `a66a653d7751`，2.501 s，位移核验通过 |
 
 两次供应商费用均列 USD 0。第二次动作有对应原资源复核，库存维持 0，结果为失败。
+
+### 6fbfe6e 两侧原生出口的模型重验
+
+真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
+
+同请求的旧观察在动作启动前被拒，重验后 `84631e6bdcd4` 从启动到持久化成功回执用时 2.820 秒。实际走到选定干地并恢复原 S5。后续侦察确认火线，库存仍为 0。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#6fbfe6e-两侧原生出口的模型准入重验)
