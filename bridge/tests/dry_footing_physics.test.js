@@ -8,7 +8,7 @@ import entityFactory from 'prismarine-entity';
 import itemFactory from 'prismarine-item';
 import { Vec3 } from 'vec3';
 import WorldSync from 'prismarine-world/src/worldsync.js';
-import { findNetherGroundRoute, followDryGround, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
+import { findNetherGroundRoute, followDryGround, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
@@ -76,6 +76,47 @@ test('连通干地沿直线合并路点，仅在转角和终点结束寻路', as
   assert.equal(await followDryGround(ctx, parents, previous, () => {}), 'reached');
   assert.deepEqual(arrivals, [[8, 61, 0], [8, 61, 4]]);
 });
+
+for (const obstacle of [false, true]) {
+  test(obstacle ? '下界直段遇到新挡块时立即松开前进' : '下界满格干地连续走八格，中途不松开前进键', async () => {
+    let blocked = false;
+    const {ctx, bot, controls} = stairWorld(p =>
+      p.y <= 60 || (blocked && p.x === 5 && p.z === 0 && [61, 62].includes(p.y)) ? 'nether_bricks' : 'air');
+    bot.game.dimension = 'the_nether';
+    const parents = new Map();
+    let target = bot.entity.position.floored();
+    for (let i = 0; i < 8; i++) {
+      const previous = target;
+      target = previous.offset(1, 0, 0);
+      parents.set(target.toString(), previous);
+    }
+    const moves = [], looks = [];
+    const simulate = ctx.sleep;
+    ctx.sleep = async () => {
+      moves.push(controls.forward);
+      await simulate();
+      if (obstacle && bot.entity.position.x > 2.5) blocked = true;
+    };
+    const look = bot.look;
+    bot.look = async (yaw, pitch) => {
+      looks.push(Math.abs(yaw - bot.entity.yaw));
+      await look.call(bot, yaw, pitch);
+    };
+    const outcome = await followNetherPath(ctx, parents, target);
+    assert.ok(looks.length && looks.every(turn => turn <= Math.PI / 24 + 1e-8));
+    assert.equal(controls.forward, false);
+    if (obstacle) {
+      assert.equal(outcome, 'unreachable');
+      assert.ok(bot.entity.position.x < 5);
+    } else {
+      assert.equal(outcome, 'reached', `${bot.entity.position} after ${moves.length} ticks; onGround=${bot.entity.onGround}`);
+      assert.ok(bot.entity.position.floored().equals(target));
+      const first = moves.indexOf(true);
+      assert.ok(first >= 0);
+      assert.ok(moves.slice(first, moves.lastIndexOf(true) + 1).every(Boolean));
+    }
+  });
+}
 
 test('有记录的旧圆石柱旁逐格开可回走的台阶，按 Java 碰撞下到原矿道', async () => {
   const mined = new Set(), exit = {x:0,z:0,low:57,high:65};
