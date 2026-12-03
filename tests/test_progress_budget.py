@@ -357,6 +357,69 @@ def test_s5_empty_patrol_and_repeated_scout_at_one_footing_select_local_recovery
     assert code == "interrupt" and step is None
 
 
+@pytest.mark.parametrize("same_session", [True, False])
+def test_verified_fortress_recovery_consumes_only_paid_failures_in_its_session(same_session):
+    state = adaptive_state("S5")
+    state.update(goal_id="stage:s5", created_at=0)
+    initialize_monitor(state)
+    monitor = state["autonomy"]
+    entry = {"x": 271, "y": 57, "z": 247}
+    west = {"x": 266, "y": 56, "z": 250}
+
+    def nether(revision, foot):
+        return dict(world(revision), dimension="the_nether", nether_footing=foot, nether_mining_hostiles=[],
+                    position=dict(foot, x=foot["x"] + 0.5, z=foot["z"] + 0.5))
+
+    def finish(action_id, tool, observation, *, verified, **extra):
+        state["counters"]["actions"] += 1
+        pending = dict(action_id=action_id, goal_id=state["goal_id"], tool=tool, status="succeeded" if verified else "failed",
+                       receipt_confirmed=True, session_id=observation["session_id"], revision=observation["revision"] - 1,
+                       budget_phase=monitor["phase"], **extra)
+        record_action_progress(state, pending, {"observation": observation}, observation["revision"], verified=verified)
+
+    observe_progress(state, nether(4, {"x": 266, "y": 56, "z": 259}), 4)
+    # _10 的四次旧物理失败已触发第一次升级。真实侦察、换位和下一次普通侦察都通过。
+    for action_id, tool, revision in [("4fc7d30c505f", "raid_fortress", 10), ("48ea719fa8d8", "collect_blaze_rods", 14),
+                                      ("e0044d9e743b", "raid_fortress", 18), ("f8d18578112e", "raid_fortress", 24),
+                                      ("420f4316a80e", "raid_fortress", 28)]:
+        finish(action_id, tool, nether(revision, entry), verified=revision == 10)
+    assert monitor["ineffective_actions"] == 4 and monitor["review_reason"] == "NAV_LIVELOCK"
+    code, scout = review(state, nether(28, entry), 28)
+    assert not code and scout.arguments == {"recovery_survey_only": True}
+    finish("d74acc2db57b", scout.tool, nether(32, entry), verified=True, expected_condition=scout.verify)
+    state["s5_recovery_survey_sites"] = [["dev", entry["x"], entry["y"], entry["z"]]]
+    assert review(state, nether(32, entry), 32) == ("interrupt", None)
+    assert monitor["escalations"] == 1
+    assert "reviewed_failures" not in monitor
+    expected_limit = state["progress_watchdog"]["action_limit"]
+    expected_deadline = state["deadline_at"]
+
+    finish("84631e6bdcd4", "goto", nether(39, west), verified=True, baseline_position=nether(35, entry)["position"],
+           arguments=west, expected_condition={"type": "cognitive_fortress_move", "target": west},
+           cognitive_recovery={"facts": {"original_goal": state["goal_id"], "session_id": "dev", "ineffective_actions": 4}})
+    observation = nether(43, west)
+    finish("4e4918eb1ebc", "raid_fortress", observation, verified=True)
+    assert state["counters"]["actions"] == 8
+
+    if not same_session:
+        code, scout = review(state, dict(observation, session_id="new-session"), 43)
+        assert not code and scout.arguments == {"recovery_survey_only": True}
+        return
+
+    assert review(state, observation, 43) == ("", None)
+    assert monitor["last_window"] == {"progress": 0, "ineffective": 4, "ended_at_action": 8}
+    assert monitor["ineffective_actions"] == 4 and monitor["escalations"] == 1
+    assert state["progress_watchdog"]["action_limit"] == expected_limit and state["deadline_at"] == expected_deadline
+    assert monitor["verified_progress"] == 0 and state["progress_watchdog"]["milestone_peaks"]["blaze_rod"] == 0
+
+    finish("new-failure-1", "raid_fortress", nether(47, west), verified=False)
+    assert review(state, nether(47, west), 47) == ("", None)
+    finish("new-failure-2", "raid_fortress", nether(51, west), verified=False)
+    code, scout = review(state, nether(51, west), 51)
+    assert not code and scout.arguments == {"recovery_survey_only": True}
+    assert monitor["ineffective_actions"] == 6 and monitor["review_reason"] == "NAV_LIVELOCK"
+
+
 def test_hard_limits_survive_progress_and_refunded_actions():
     state = monitored()
     monitor = state["autonomy"]
