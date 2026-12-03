@@ -103,6 +103,8 @@ def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *
     args = pending.get("arguments") or {}
     if tool == "hunt_material" and args.get("item"):
         monitor["objective"] = args["item"]
+    if state["stage"] == "S2" and tool == "shear_sheep":
+        monitor["objective"] = "wool"
     if tool in {"raid_fortress", "collect_blaze_rods"}:
         monitor["objective"] = "blaze_rod"
         site = nether_site(observation)

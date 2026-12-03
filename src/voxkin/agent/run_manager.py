@@ -18,6 +18,7 @@ from voxkin.agent.goals import (
     inventory_count,
 )
 from voxkin.agent.progress import is_complete, stage_by_id
+from voxkin.agent.progress_budget import s2_wool_recovery_ready
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.runner import StepSpec, TaskRunner, Verifier
 from voxkin.agent.tasks import TaskStore
@@ -90,6 +91,10 @@ class RunManager:
     def goal_outcome(self, task_id: int) -> tuple[str, str]:
         checkpoint = self._store.load_goal_state(task_id) or {}
         return checkpoint.get("status") or "", checkpoint.get("block_reason") or ""
+
+    def s2_wool_recovery_ready(self, task_id: int, world: dict[str, Any]) -> bool | None:
+        state = self._store.load_goal_state(task_id) or {}
+        return s2_wool_recovery_ready(state, world)
 
     def pause_for_player(self, task_id: int | None, *, explicit: bool = False) -> str:
         if task_id != self._task_id or self._goal_supervisor is None or not self.running:

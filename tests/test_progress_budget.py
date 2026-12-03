@@ -8,7 +8,7 @@ from voxkin.agent.cognitive_recovery import FORTRESS_PASSAGE
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.actions import ActionError
 from voxkin.agent.goals import GOALS, goal_for_stage
-from voxkin.agent.progress_budget import observe_progress, record_action_progress
+from voxkin.agent.progress_budget import observe_progress, record_action_progress, s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, review
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
@@ -161,6 +161,65 @@ def monitored(stage="S5"):
     initialize_monitor(state)
     observe_progress(state, world(), 0)
     return state
+
+
+@pytest.mark.parametrize(("evidence", "milestone"), [
+    ({"inventory": {"white_wool": 3}}, "wool"),
+    ({"inventory": {"blue_bed": 1}}, "bed"),
+    ({"shelter": {"position": {"x": 0, "y": 64, "z": 0}, "size": 4, "sealed": True},
+      "nearby_beds": [{"x": 0, "y": 65, "z": 0}]}, "shelter_bed"),
+])
+def test_new_wool_recovery_evidence_renews_only_the_local_window(evidence, milestone):
+    state = monitored("S2")
+    blocked_world = world(201)
+    if milestone == "shelter_bed":
+        blocked_world["shelter"] = evidence["shelter"]
+    observe_progress(state, blocked_world, 1)
+    state.update(status="blocked", block_reason="budget_recovery_exhausted", last_observation=blocked_world,
+                 deadline_at=10)
+    state["counters"].update(actions=20, attempts={"hunt_material": 15})
+    monitor = state["autonomy"]
+    monitor.update(objective="wool", phase="SUSPENDED", reason="budget_recovery_exhausted",
+                   review_reason="STAGNATION", escalations=2, dispatches=20, local_recoveries=1,
+                   ineffective_actions=15)
+    watchdog = state["progress_watchdog"]
+    watchdog["action_limit"] = 20
+    hard_deadline = monitor["hard_deadline_at"]
+    hard_actions = state["budget"]["hard_actions"]
+    verified_progress = monitor["verified_progress"]
+    original_counts = ("dispatches", "escalations", "local_recoveries", "ineffective_actions")
+
+    assert s2_wool_recovery_ready(state, {**world(201), **evidence}) is False
+    observation = {**world(202), **evidence}
+    assert s2_wool_recovery_ready(state, observation) is True
+    state["status"] = "active"
+    monitor["phase"] = "STAGNATING"
+    observe_progress(state, observation, 11)
+    assert review(state, observation, 11) == ("", None)
+    assert watchdog["last_progress"] == f"milestone:{milestone}"
+    assert 20 < watchdog["action_limit"] <= hard_actions
+    assert 10 < state["deadline_at"] <= hard_deadline
+    assert monitor["verified_progress"] == verified_progress + 1 and monitor["review_reason"] == ""
+    assert tuple(monitor[key] for key in original_counts) == (20, 2, 1, 15)
+    assert state["counters"] == {"actions": 20, "attempts": {"hunt_material": 15}}
+    assert monitor["hard_deadline_at"] == hard_deadline
+    assert state["budget"]["hard_actions"] == hard_actions
+    assert review(state, observation, hard_deadline) == ("budget_hard_limit", None)
+
+    state["status"] = "blocked"
+    assert s2_wool_recovery_ready(state, {**world(203), **evidence}) is False
+
+
+def test_an_unsealed_or_outside_bed_does_not_resume_wool_recovery():
+    state = monitored("S2")
+    state.update(status="blocked", block_reason="budget_recovery_exhausted", last_observation=world())
+    state["autonomy"]["failed_tool"] = "shear_sheep"
+    shelter = {"position": {"x": 0, "y": 64, "z": 0}, "size": 4, "sealed": False}
+    observation = {**world(2), "shelter": shelter, "nearby_beds": [{"x": 0, "y": 65, "z": 0}]}
+    assert s2_wool_recovery_ready(state, observation) is False
+    shelter["sealed"] = True
+    observation["nearby_beds"] = [{"x": 3, "y": 65, "z": 0}]
+    assert s2_wool_recovery_ready(state, observation) is False
 
 
 def terminal(state, revision, x, tool, args, *, verified, inventory=None):

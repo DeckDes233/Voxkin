@@ -196,20 +196,27 @@ class PlayerIdle:
             return
         if not self._survival_requested and elapsed < self._idle_delay_s:
             return
-        if not self._survival_requested:
+        after_idle = not self._survival_requested
+        if after_idle:
             self._restore_checkpoint()
-            if self._task_id is not None:
-                outcome, _ = self._runs.goal_outcome(self._task_id)
-                self._resume_requested = outcome in {"active", "waiting", "recovering", "blocked", "failed",
-                                                     "disconnected", "preempted", "dead", "unknown"}
             self._survival_requested = True
-        await self._advance_survival(world)
+        await self._advance_survival(world, after_idle=after_idle)
 
-    async def _advance_survival(self, world: dict[str, Any]) -> None:
+    async def _advance_survival(self, world: dict[str, Any], *, after_idle: bool = False) -> None:
         resume_requested = self._resume_requested
         self._resume_requested = False
         if self._task_id is not None:
             outcome, reason = self._runs.goal_outcome(self._task_id)
+            if (not resume_requested and self._stage == "S2"
+                    and outcome == "blocked" and reason == "budget_recovery_exhausted"):
+                wool_ready = self._runs.s2_wool_recovery_ready(self._task_id, world)
+                if wool_ready is False:
+                    self._phase = "survival_blocked"
+                    return
+                resume_requested = wool_ready is True
+            resume_requested = resume_requested or (after_idle and outcome in {
+                "active", "waiting", "recovering", "blocked", "failed", "disconnected", "preempted", "dead", "unknown",
+            })
             if outcome == "done":
                 following = next_stage(self._stage)
                 self._stage = following.id if following else ""
