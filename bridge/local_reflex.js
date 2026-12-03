@@ -73,6 +73,19 @@ export function isOverworldSpiderThreat(bot, spider, engaged) {
   return !(clearDay && block?.skyLight === 15);
 }
 
+export function listenForMiningArrowHits(bot, activeTool, onHit) {
+  // Mineflayer 的 entityHurt 只转发射手。同一伤害包先保留直接致伤的箭。
+  bot._client.prependListener('damage_event', packet => {
+    if (activeTool() !== 'strip_mine' || !bot.entity || packet.entityId !== bot.entity.id ||
+        !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) return;
+    // Java 1.21.1 的射手和直接致伤实体均以 ID+1 编码，0 表示没有实体。
+    const source = packet.sourceCauseId > 0 ? bot.entities?.[packet.sourceCauseId - 1] : null;
+    const arrow = packet.sourceDirectId > 0 ? bot.entities?.[packet.sourceDirectId - 1] : null;
+    if (archers.has(source?.name) && source.isValid !== false && source.position &&
+        ['arrow', 'spectral_arrow'].includes(arrow?.name)) onHit(source, arrow);
+  });
+}
+
 export function exposedOverworldArcher(bot, feet = bot?.entity?.position) {
   if (!feet || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) return null;
   let nearest = null, range = 16;
@@ -88,6 +101,19 @@ export function exposedOverworldArcher(bot, feet = bot?.entity?.position) {
     if (!covered) { nearest = entity; range = distance; }
   }
   return nearest;
+}
+
+export async function retreatFromMiningArrow(ctx, retreat) {
+  const {bot} = ctx, body = bot.entity;
+  const live = () => !ctx.interrupted && bot.entity === body && bot.health > 0 &&
+    ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension);
+  const settled = () => live() && body.onGround === true && dryMiningFooting(bot, body.position);
+  // 中箭可能正处于上台阶或击退的空中帧。只等短暂的落地观察，再找掩体。
+  for (let tick = 0; tick < 10 && live() && body.onGround !== true; tick++) await ctx.sleep(50);
+  if (!settled()) return false;
+  const archer = exposedOverworldArcher(bot);
+  if (!archer) return true;
+  return await retreat(archer) && settled() && !exposedOverworldArcher(bot);
 }
 
 export async function consumeOutsideArcherFire(bot) {
