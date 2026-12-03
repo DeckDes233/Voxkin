@@ -56,6 +56,8 @@ SCENES = (
     Scene("sealed_goal", goal=(26, Y, 0), blocks=("fill 23 211 -3 29 216 3 bedrock",), blocked=True),
     Scene("alternating_target", start=(8.5, Y, 0.5), event="alternate"),
     Scene("nether_level_run", goal=(17, Y, 0), dimension=NETHER),
+    Scene("relocate_pickup", event="ore", blocks=("setblock 1 212 0 iron_ore", "setblock 0 212 1 deepslate_diamond_ore",
+                                                "setblock 1 214 0 stone", "setblock 0 214 1 stone")),
 )
 
 
@@ -161,6 +163,7 @@ def metrics(frames: list[dict], before: list[float], after: list[float], start: 
         "backtracking": reversals, "revisits": counter("revisits"),
         "goal_updates": counter("goal_updates"), "path_updates": counter("path_updates"),
         "first_livelock_s": (livelock - start) / 1000 if livelock is not None else None,
+        "position_discontinuities": counter("position_discontinuities"),
     }
 
 
@@ -169,7 +172,11 @@ async def visit(harness: Bridge, args: argparse.Namespace, scene: Scene, trial: 
         return await asyncio.to_thread(paper.rcon, HOST, args.rcon_port, args.rcon_password, command)
 
     async def fixture(command: str) -> str:
-        return await world(f"execute in {scene.dimension} run {command}")
+        reply = await world(f"execute in {scene.dimension} run {command}")
+        if any(error in reply for error in ("not loaded", "out of this world", "Unknown or incomplete",
+                                             "No player was found", "No entity was found")):
+            raise RuntimeError(f"{command}: {reply}")
+        return reply
 
     async def feet() -> list[float]:
         reply = await world(f"data get entity {ACTOR} Pos")
@@ -183,6 +190,9 @@ async def visit(harness: Bridge, args: argparse.Namespace, scene: Scene, trial: 
                     "fill -4 211 -7 34 211 7 stone",
                     *scene.blocks):
         await fixture(command)
+    if scene.event == "ore":
+        await world(f"clear {ACTOR}")
+        await world(f"give {ACTOR} minecraft:iron_pickaxe 1")
     start_position = scene.start
     await fixture(f"tp {ACTOR} {' '.join(map(str, start_position))} 0 0")
     await harness.ready(lambda state: state["dimension"].removeprefix("minecraft:") ==
@@ -208,6 +218,11 @@ async def visit(harness: Bridge, args: argparse.Namespace, scene: Scene, trial: 
             await asyncio.sleep(2)
             marker["target_x"] = last
         await harness.action(action_id + "-stop", "stop", {})
+    elif scene.event == "ore":
+        receipt = await harness.action(action_id, "explore_mining_site", {"connected_route": True, "min_distance": 8})
+        marker["ore_pickup"] = (receipt.get("data") or {}).get("ore_pickup")
+        held = await world(f"data get entity {ACTOR} Inventory")
+        marker["paper_ore_inventory"] = sorted(item for item in ("raw_iron", "diamond") if f'"minecraft:{item}"' in held)
     else:
         x, y, z = scene.goal
         task = asyncio.create_task(harness.action(action_id, "goto", {
@@ -227,6 +242,9 @@ async def visit(harness: Bridge, args: argparse.Namespace, scene: Scene, trial: 
     status = receipt.get("status")
     if scene.event in {"follow", "alternate"}:
         passed = status == "succeeded" and "target_x" in marker and math.dist(after, (marker["target_x"], Y, 0.5)) <= 2.85
+    elif scene.event == "ore":
+        passed = status == "succeeded" and math.hypot(after[0] - before[0], after[2] - before[2]) >= 8 \
+            and marker["paper_ore_inventory"] == ["diamond", "raw_iron"]
     elif scene.blocked:
         passed = status in {"failed", "blocked"} and math.dist(after, scene.goal) > 2.75
     else:
@@ -265,7 +283,13 @@ async def benchmark(args: argparse.Namespace, folder: Path, revision: str, scene
                                           env=env, stdout=stream, stderr=subprocess.STDOUT)
                 await harness.ready(lambda state: LEADER in [p["name"] for p in state.get("players", [])])
             for trial, scene in enumerate(scenes, 1):
-                outcomes.append(await visit(harness, args, scene, trial))
+                try:
+                    outcomes.append(await visit(harness, args, scene, trial))
+                except (asyncio.TimeoutError, OSError, RuntimeError, ValueError) as error:
+                    print(f"{trial} {scene.name}: fixture error ({type(error).__name__}) {error}", flush=True)
+                    outcomes.append({"scene": scene.name, "accepted": None, "fixture_error": str(error)})
+                    if process.poll() is not None:
+                        break
         finally:
             paper.stop_process(leader)
             paper.stop_process(process)
@@ -274,6 +298,8 @@ async def benchmark(args: argparse.Namespace, folder: Path, revision: str, scene
             await runner.cleanup()
     frames = traces(logs)
     for outcome in outcomes:
+        if "start_ms" not in outcome:
+            continue
         samples = [frame for frame in frames if outcome["start_ms"] <= frame["sampled_at_ms"] <= outcome["end_ms"]]
         outcome["metrics"] = metrics(samples, outcome["before_paper"], outcome["after_paper"], outcome["start_ms"])
         with (folder / f"{outcome['scene']}-trace.jsonl").open("x", encoding="utf-8") as stream:
@@ -307,7 +333,7 @@ def main() -> None:
     if requested & set((claim.get("ports") or {}).values()):
         raise SystemExit("主项目 marker 已预留本次要求的端口")
     status = subprocess.check_output(["git", "status", "--porcelain", "--", "bridge"], cwd=args.checkout, text=True)
-    if status.strip() and any(not line.endswith(("bench/",)) for line in status.splitlines()):
+    if status.strip():
         raise SystemExit("受检 Bridge 必须来自可辨认的提交；请先提交")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.checkout, text=True).strip()
     args.host = HOST
