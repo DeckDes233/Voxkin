@@ -160,6 +160,10 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 重生后原 S5 task 1 恢复并实际派发 `2ec4d587b2ff hunt_animal`，真实回执 `partial`。211.0 秒观察窗结束时，原任务仍在等安全的户外补给，S5 未验收。Paper 退出 0、保存三界，源玩家文件哈希一致。本机证据为 `spider-safety-live-v6/work/acceptance/agent3_20261204_s5_spider_low_health_05/`。本次已实测更长的干地撤退，持续脱险仍失败。 [Minecraft Java 普通蜘蛛机制](https://minecraft.wiki/w/Spider)
 
+`agent3_20261204_s5_spider_low_health_07` 使用 `e087d8185637a083fb6e83f1b1288a588870a9a6` 再从原始源复制，以相同脚位和相同的真实 HP6 夹具验证。Bridge 和 Paper 均确认入洞前生命值 6。实际普通蜘蛛 232 在 (94.4327,-13,108.5442) 距角色 1.283 格，角色从东侧下至 (100.0402,-24,103.6592)，再走到 (102.4994,-16,122.4748)，拉开至 6.233 格。该蜘蛛随后近至 1.652 格，最后一次伤害前角色生命值 1.33。Paper 02:51:58 记录角色死于蜘蛛。场景未到 `_05` 的终点 x91、z133.7，旧点绕弯没有在这一轮得到实机验证。追击段位置来自持久安全事件与 Bridge 日志，额外的逐帧观察器在重生后才接入。
+
+重生后同一 S5 task 1 执行 `f26208593c32 hunt_animal`，实机结果为 `partial`。211.3 秒专项窗结束时没有通过 S5。Paper 退出 0、保存三界，源玩家哈希一致。本机证据在 `spider-corner-live/work/acceptance/agent3_20261204_s5_spider_low_health_07/`。
+
 ## 玩家空闲与接管
 
 试验 `idle_proof_v1` 运行 GitHub `develop` 基线 `40b0a69`，使用独立 Paper Java 1.21.1 世界（种子 20261022）、真实机器人和第二个 Mineflayer 玩家。真实时标观察到空闲 600.8 秒后启动 S0。玩家拒绝接管后，S0 task 1 继续运行。玩家确认后，task 1 暂停为 `paused_by_user/player_interaction`。
