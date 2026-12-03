@@ -1662,6 +1662,17 @@ class GoalSupervisor:
             if (status != "succeeded" or pending.get("receipt_confirmed") is not True or not _fresh_terminal_state(pending, status, state)
                     or str((observation or {}).get("dimension")).removeprefix("minecraft:") != "overworld" or not on_dry_ground):
                 return False, "上行或换岸后缺少主世界干地的新鲜回执"
+            if condition.get("leg") == "bank_rise":
+                ascent = data.get("surface_ascent")
+                ascent = ascent if isinstance(ascent, dict) else {}
+                feet, landed = observation.get("position"), ascent.get("position")
+                extent = ascent.get("connected_extent")
+                if (not self._finite_position(feet) or not self._finite_position(landed)
+                        or any(math.floor(float(feet[a])) != math.floor(float(landed[a])) for a in "xz")
+                        or abs(float(feet["y"]) - float(landed["y"])) > 1
+                        or not self._finite_number(extent) or float(extent) < 8
+                        or access.get("connected_land") is not True):
+                    return False, "短台阶后还没有确认通向新干地的实际落脚"
             if condition.get("type") in {"min_height", "position"}:
                 return self._verify_method_condition(condition, observation)
         if condition.get("type") == FORTRESS_RECOVERY_SURVEY:
