@@ -171,6 +171,10 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 重生后同一 S5 task 1 执行 `f26208593c32 hunt_animal`，实机结果为 `partial`。211.3 秒专项窗结束时没有通过 S5。Paper 退出 0、保存三界，源玩家哈希一致。本机证据在 `spider-corner-live/work/acceptance/agent3_20261204_s5_spider_low_health_07/`。
 
+`agent3_20261204_s5_spider_low_health_08b` 使用 `bda8ad358d392226337c71ce99e7104839364bd7` 从同一原始源复验。隔离中转输入保留三界、玩家及洞区字节，因独立自然试验占用原档端口而重建未监听端口配置。真实 Paper `Inventory[{Slot:-106b}].id` 回读 `minecraft:shield`，Paper 与 Bridge 均确认初始生命值 6。全段取得实时观察。
+
+普通蜘蛛 237 自原洞脚位追击，角色到 (86.766,-4,112.481) 时实距 7.077 格。真实避险期间也有苦力怕进入控制范围。此后同一蜘蛛追至 (107.628,-19,114.5)，03:10:10 Paper 确认角色死亡。全程没有举盾反射或 status 29 格挡回执，封存角色的副手盾承伤统计与源档同为 690。此次证实装备、实际多敌撤退和死亡，未激活单蛛盾兜底。重生后原 S5 task 1 的 `ffdbf34338b8 hunt_animal` 实机回执成功。211.5 秒专项观察结束，S5 未通过。Paper 退出 0、保存三界，原始主世界和角色哈希一致。日志及逐帧记录在 `spider-shield-live/work/acceptance/agent3_20261204_s5_spider_low_health_08b/`。前一次 `_08` 在源端口校验时退出，未启动 Paper。
+
 ## 玩家空闲与接管
 
 试验 `idle_proof_v1` 运行 GitHub `develop` 基线 `40b0a69`，使用独立 Paper Java 1.21.1 世界（种子 20261022）、真实机器人和第二个 Mineflayer 玩家。真实时标观察到空闲 600.8 秒后启动 S0。玩家拒绝接管后，S0 task 1 继续运行。玩家确认后，task 1 暂停为 `paused_by_user/player_interaction`。
