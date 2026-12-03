@@ -159,6 +159,21 @@ async def test_studio_dashboard_in_browser(studio):
                 await page.wait_for_function("window.__studioSockets.length >= 2")
                 await expect(page.locator("#bridgeConnection")).to_have_text("● 在线")
 
+                await page.evaluate("""window.savedStudioFetch = window.fetch.bind(window);
+                    window.fetch = (url, init) => {
+                      const path = new URL(url, location.href).pathname;
+                      if (['/api/status', '/api/bridge/state'].includes(path)) {
+                        return Promise.reject(new TypeError('Failed to fetch'));
+                      }
+                      return window.savedStudioFetch(url, init);
+                    };""")
+                await page.evaluate("window.__studioSockets.at(-1).close()")
+                await expect(page.locator("#bridgeConnection")).to_contain_text("Studio 断线")
+                await expect(page.locator("#pills")).to_have_attribute("data-stale", "true")
+                await page.evaluate("window.fetch = window.savedStudioFetch")
+                await expect(page.locator("#pills")).not_to_have_attribute("data-stale", "true")
+                await expect(page.locator("#bridgeConnection")).to_have_text("● 在线")
+
                 await page.locator("#feedFilter").select_option("action")
                 await expect(page.locator("#feedList")).to_contain_text("已记录动作进度")
                 await page.locator("#feedFilter").select_option("cognitive")

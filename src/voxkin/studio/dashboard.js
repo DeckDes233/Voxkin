@@ -170,6 +170,7 @@ export function createDashboard() {
   let world = null;
   let socket = false;
   let bridgeConnected = null;
+  let httpAvailable = null;
   let lastFrameAt = null;
   let frameSerial = 0;
   let inventoryDeltas = new Map();
@@ -477,7 +478,9 @@ export function createDashboard() {
   function paintWorld() {
     worldPaint = 0;
     const age = finite(lastFrameAt) ? (Date.now() - lastFrameAt) / 1000 : null;
-    if (bridgeConnected === false) badge('bridgeConnection', '× 已离线', 'negative');
+    if (!socket && httpAvailable === false) {
+      badge('bridgeConnection', world ? '× Studio 断线 · 最后观察' : '× Studio 断线', 'negative');
+    } else if (bridgeConnected === false) badge('bridgeConnection', '× 已离线', 'negative');
     else if (!world || (age ?? Infinity) > 15) badge('bridgeConnection', bridgeConnected ? '◷ 等待新鲜世界帧' : '◌ 等待 Bridge', 'warning');
     else if (socket) badge('bridgeConnection', '● 在线', 'positive');
     else badge('bridgeConnection', '◷ 在线 · 轮询刷新', 'warning');
@@ -591,12 +594,16 @@ export function createDashboard() {
       .then(async (response) => {
         if (!response.ok) throw new Error('世界状态 HTTP ' + response.status);
         const packet = await response.json();
+        httpAvailable = true;
+        scheduleWorld();
         if (start !== frameSerial) return;
         bridgeConnected = packet.connected === true;
         if (bridgeConnected && finite(packet.age_s) && packet.age_s <= 15) {
           receiveWorld(packet.state, Date.now() - packet.age_s * 1000);
         } else clearWorld();
       }).catch(() => {
+        httpAvailable = false;
+        scheduleWorld();
         if (start === frameSerial && (!lastFrameAt || Date.now() - lastFrameAt > 15_000)) {
           bridgeConnected = null;
           clearWorld();
