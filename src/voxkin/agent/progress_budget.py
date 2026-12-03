@@ -4,7 +4,10 @@ import math
 
 from voxkin.agent.blaze_progress import combat_milestone
 from voxkin.agent.fortress_progress import fortress_bank_milestone
-from voxkin.agent.goal_methods import FOOD_ITEMS, S2_SHELTER_BLOCKS, S2_WOOD_BLOCKS, S4_TARGET_Y, _fresh_terminal_observation
+from voxkin.agent.goal_methods import (
+    FOOD_ITEMS, S2_SHELTER_BLOCKS, S2_WOOD_BLOCKS, S4_TARGET_Y,
+    _bed_inside, _fresh_terminal_observation, _shelter_structurally_ready,
+)
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 from voxkin.agent.progress_monitor import record_terminal, stage_progress
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
@@ -20,6 +23,46 @@ _MILESTONES = {
     "S5": {"obsidian": 10, "flint_and_steel": 1, "water_bucket": 1, "blaze_rod": 12, "ender_pearl": 24},
     "S6": {"ender_eye": 12},
 }
+
+
+def _s2_shelter_bed(observation: dict) -> bool:
+    return (
+        dimension_id(observation.get("dimension")) == "minecraft:overworld"
+        and _shelter_structurally_ready(observation)
+        and _bed_inside(observation)
+    )
+
+
+def s2_wool_recovery_ready(state: dict, observation: dict) -> bool | None:
+    """返回 None 时，沿用该目标的常规自动恢复判断。"""
+    monitor = state.get("autonomy") or {}
+    if (state.get("stage") != "S2" or state.get("status") != "blocked"
+            or state.get("block_reason") != "budget_recovery_exhausted"
+            or (monitor.get("objective") != "wool" and monitor.get("failed_tool") != "shear_sheep")):
+        return None
+
+    previous = state.get("last_observation") or {}
+    previous_inventory = previous.get("inventory") or {}
+    if (inventory_count(previous_inventory, "wool") >= 3 or inventory_count(previous_inventory, "bed") >= 1
+            or _s2_shelter_bed(previous)):
+        return None
+
+    watchdog = state.get("progress_watchdog") or {}
+    peaks = watchdog.get("milestone_peaks") or {}
+    previous_revision = watchdog.get("revision")
+    session, revision = observation.get("session_id"), observation.get("revision")
+    if (not peaks or not session or type(revision) is not int or type(previous_revision) is not int
+            or observation.get("ready") is not True or observation.get("alive") is not True
+            or dimension_id(observation.get("dimension")) != "minecraft:overworld"
+            or (watchdog.get("session_id") == session and revision <= previous_revision)):
+        return False
+
+    inventory = observation.get("inventory") or {}
+    return (
+        (inventory_count(inventory, "wool") >= 3 and peaks.get("wool", 0) < 3)
+        or (inventory_count(inventory, "bed") >= 1 and peaks.get("bed", 0) < 1)
+        or (_s2_shelter_bed(observation) and not peaks.get("shelter_bed"))
+    )
 
 
 def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:
@@ -40,6 +83,7 @@ def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:
     if stage == "S2":
         evidence["shelter_material"] = min(40, sum(inventory_count(inventory, item) for item in S2_SHELTER_BLOCKS))
         evidence["sealed_shelter"] = int((observation.get("shelter") or {}).get("sealed") is True)
+        evidence["shelter_bed"] = int(_s2_shelter_bed(observation))
     if stage == "S4" or (stage == "S5" and state.get("s5_rebuild_pickaxe")):
         stairs = state.get("s4_mining_stairs") or []
         if stairs:
