@@ -110,10 +110,13 @@ export class FollowMotion {
     };
   }
 
-  stop() {
+  stop(abrupt = true) {
     const pathfinder = this.bot.pathfinder;
     this.bot.removeListener('blockUpdate', this.onBlockUpdate);
-    if (this.goal && pathfinder.goal === this.goal) stopPathfinderAndClearGoal(pathfinder);
+    if (this.goal && pathfinder.goal === this.goal) {
+      if (abrupt) stopPathfinderAndClearGoal(pathfinder);
+      else pathfinder.setGoal(null);
+    }
     if (this.sprintSetting && !pathfinder.goal) {
       const {movements, allowSprinting} = this.sprintSetting;
       movements.allowSprinting = allowSprinting;
@@ -131,7 +134,12 @@ export class FollowMotion {
 
     const position = bot.entity.position;
     const gap = position.distanceTo(target.position);
-    if (this.goal && gap <= this.distance + 0.2) this.stop();
+    if (this.goal && gap <= this.distance + 0.35) this.stop(false);
+    if (this.goal && this.sprintSetting) {
+      const {movements} = this.sprintSetting;
+      if (gap > this.distance + 8) movements.allowSprinting = true;
+      if (gap < this.distance + 4) movements.allowSprinting = false;
+    }
     if (this.goal) return;
     // 在停止和重新开走之间留出约半格，避免跟随目标的细小移动打断站位。
     if (gap > this.distance + 0.75) {

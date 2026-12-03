@@ -115,11 +115,15 @@ test('跟随在真实间距满足时停住，微小移动不会反复设置路�
   bot.emit('blockUpdate', {type: 1}, {type: 0, position: new Vec3(1, 64, 1)});
   assert.equal(first.hasChanged(), true);
   assert.equal(first.hasChanged(), false);
+  let hardStops = 0;
+  const originalStop = bot.pathfinder.stop.bind(bot.pathfinder);
+  bot.pathfinder.stop = () => { hardStops++; originalStop(); };
   bot.entity.position = new Vec3(16.4, 64, 0.5);
   await follow.update(target, 300);
   assert.equal(bot.pathfinder.goal, null);
   assert.equal(bot.pathfinder.stopping, false);
   assert.equal(bot.pathfinder.movements.allowSprinting, false);
+  assert.equal(hardStops, 0);
   assert.ok(Math.abs(looks.at(-1)) <= Math.PI / 12 + 1e-8);
   target.position.x += 0.4;
   await follow.update(target, 400);
