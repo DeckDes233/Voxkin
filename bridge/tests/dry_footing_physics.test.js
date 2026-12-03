@@ -14,7 +14,7 @@ import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
 import { deferBlazeMelee } from '../blaze_doorway.js';
-import {exposedOverworldArcher, takeArcherCover} from '../local_reflex.js';
+import {exposedOverworldArcher, takeArcherCover, takeSpiderDistance} from '../local_reflex.js';
 import {planOldPillarStairs, returnToObsidianFooting} from '../obsidian_return.js';
 
 function stairWorld(blockAt) {
@@ -92,6 +92,51 @@ test('实走连通地形时沿两个一级台阶下坡，不另规划直落两�
   assert.deepEqual(arrivals, ['(0, 62, 1)', '(1, 61, 1)', '(1, 61, 0)']);
   assert.ok(bot.entity.onGround);
 });
+
+function spiderStairway(webHeight = null) {
+  const floor = new Map([['0,0', 61], ['1,0', 60], ['0,-1', 60], ['0,-2', 59], ['0,-3', 59]]);
+  const {ctx, bot, controls} = stairWorld(p => {
+    if (p.x === 0 && p.y === webHeight && p.z === -1) return 'cobweb';
+    return p.y <= (floor.get(`${p.x},${p.z}`) ?? 63) ? 'deepslate' : 'air';
+  });
+  bot.entity.position = new Vec3(0.38845, 62, 0.5);
+  bot.health = 8;
+  const spider = {name: 'spider', position: new Vec3(1.7, 62, 0.7433)};
+  const observeThreats = () => [{name: spider.name, entity: spider, distance: spider.position.distanceTo(bot.entity.position)}];
+  return {ctx, bot, controls, spider, observeThreats};
+}
+
+test('避开近处蜘蛛时沿可落脚的两个台阶跑开，按实际脚位核对距离', async () => {
+  const {ctx, bot, spider, observeThreats} = spiderStairway();
+  ctx.walkOnce = () => assert.fail('安全短台阶不应重新请求 Pathfinder');
+  assert.equal(await takeSpiderDistance(ctx, spider, observeThreats), true);
+  assert.ok(bot.entity.position.floored().equals(new Vec3(0, 60, -2)));
+  assert.ok(bot.entity.position.distanceTo(spider.position) >= 3);
+  assert.equal(bot.entity.onGround, true);
+});
+
+test('蜘蛛移动后占住下一步时撤销步行输入并保留未脱险状态', async () => {
+  const {ctx, bot, controls, spider, observeThreats} = spiderStairway();
+  const tick = ctx.sleep;
+  ctx.sleep = async () => {
+    await tick();
+    spider.position = new Vec3(0.5, 61, -0.5);
+  };
+  assert.equal(await takeSpiderDistance(ctx, spider, observeThreats), false);
+  assert.equal(bot.entity.position.floored().z, 0);
+  assert.equal(controls.forward, false);
+  assert.equal(controls.jump, false);
+});
+
+for (const y of [61, 63]) {
+  test(`蜘蛛逼近时保留对${y === 61 ? '落点' : '跨级头部空间'}内蜘蛛网的保护`, async () => {
+    const {ctx, bot, spider, observeThreats} = spiderStairway(y);
+    assert.equal(bot.blockAt(new Vec3(0, y, -1)).boundingBox, 'empty');
+    const original = bot.entity.position.clone();
+    assert.equal(await takeSpiderDistance(ctx, spider, observeThreats), false);
+    assert.ok(bot.entity.position.equals(original));
+  });
+}
 
 test('普通采木用已加载干地走到可见树根并核对实际掉落数', async () => {
   const data = minecraftData('1.21.1');
