@@ -25,7 +25,8 @@ ACTION_EVENTS = {
 }
 COGNITIVE_EVENTS = {
     "cognitive_call_skipped", "cognitive_diagnosis_selected", "cognitive_diagnosis_observed",
-    "cognitive_recovery_selected", "cognitive_resume_original",
+    "cognitive_recovery_selected", "cognitive_resume_original", "cognitive_recovery_admission_retried",
+    "cognitive_recovery_invalidated",
 }
 COGNITIVE_EVIDENCE_FIELDS = (
     "layer", "fault", "event_key", "request_id", "diagnosis_request_id", "diagnosis_action_id",
