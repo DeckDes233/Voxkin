@@ -294,6 +294,16 @@ Paper 于 03:59:33 正常保存三界。原始摘要和逐帧证据在 `agent-4/
 
 04:39:26 Paper 保存三界并退出 0，源种子文件与观察器指纹一致，无清理错误。证据在 `studio-survival-live-v9/work/acceptance/agent3_20261204_studio_survival_01/`。本轮验收的是单次产品入口的起跑与跨关，固定预算的全链验收仍以完整自然试验为准。
 
+### bddffc1 新种子的连续生存在 S2 阻塞
+
+`agent3_20261204_studio_continuous_seed_20261204_01` 使用 `bddffc136cc65a6491d1694d7eb774152d15e7cf`。从没有存档的 Paper 模板生成全新世界，服务端 04:54:03 首次自动存盘的 Java NBT 核实种子 20261204、DataVersion 3955。04:49:08 以官方 Studio 入口提交一次请求，首次就绪时空背包、无任务。产品自行使用 `adaptive`，无模型和布景。
+
+S0 task 1 的 SQLite 验收事件为 27，revision 40，取得木镐和工作台。S1 task 2 自行启动，实际动作 `a6c0b72952bf` 有真实成功回执，S1 账本验收事件为 77，revision 81。随后自动进入 S2 task 3。S2 共派发 17 条找羊毛动作，其中 15 条真实返回 `partial`，另两条因观察过期未启动。实际搜寻中有四条换位和一条普通移动动作确认成功。原任务仍无羊毛或床，在 (-123.437,69,27.562) 用尽当前恢复次数。
+
+实际过夜期间骷髅箭、苦力怕爆炸各击杀角色一次，僵尸击杀四次。Paper 的死亡统计总量 6、各生物来源与服务端日志一致。同 S2 发生九次重新检查，每次回到 `goal_blocked`，没有新的目标动作派发。日出后到第 1 日 tick 2451，角色 (-22.5,68,9.5) 存活、生命值 20，Studio 仍显示 `survival_requested=true`、`survival_blocked`，S3–S6 未启动。
+
+验收方于 05:11:10 通过 Studio 正常停止入口结束观察，05:11:15 Paper 正常保存三界并退出 0，源配置与辅助脚本的指纹一致，清理错误为空。证据在 `studio-new-seed-live-v10/work/acceptance/agent3_20261204_studio_continuous_seed_20261204_01/`，`agent3_observer_stop.json` 保留停止前的真实任务状态。 [Minecraft Java 羊的生成与羊毛](https://minecraft.wiki/w/Sheep)
+
 ## DeepSeek 存档故障复现
 
 以下三轮均运行冻结候选 `7610737208033747fea0c325b2159848d605444a`，Paper Java 1.21.1 与真实 Bridge，模型配置为 DeepSeek V4.1 Flash。每轮从原位置复制三界并新建单独 S5 任务，未注入地形、坐标或物资。这不是自然空背包通关数据。
