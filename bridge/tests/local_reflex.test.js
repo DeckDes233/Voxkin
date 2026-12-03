@@ -50,6 +50,18 @@ test('一次走到撤退点后仍有追兵时继续移动，重新观察确认�
   assert.equal(result, 'clear');
 });
 
+test('撤离复查期间取消或死亡不能被当作脱险', async () => {
+  for (const cancelled of [true, false]) {
+    const bot = {health: 6, entity: {position: new Vec3(0.5, 64, 0.5)}};
+    const ctx = {bot, sleep: async () => {
+      if (cancelled) ctx.interrupted = true;
+      else bot.health = 0;
+    }};
+    const result = await evadeOverworldPursuit(ctx, () => null, () => assert.fail('没有威胁位置'), () => false);
+    assert.equal(result, cancelled ? 'cancelled' : 'exposed');
+  }
+});
+
 test('无进展后只在当前格试一次就地封洞', async () => {
   const ctx = {bot: {health: 15, entity: {position: new Vec3(0.5, 64, 0.5)}}, sleep: async () => {}};
   let cover = 0;
