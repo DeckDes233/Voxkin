@@ -692,16 +692,18 @@ async def test_diagnosis_preserves_safety_when_scout_confirms_current_fire_line(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("worker", ["live", "timeout", "restart", "stop", "expired"])
+@pytest.mark.parametrize("worker", ["live", "timeout", "restart", "stop", "expired", "reflex"])
 async def test_fortress_scout_rejection_waits_until_fresh_and_safe(tmp_path, monkeypatch, worker):
     # 独立实机 _12 的 rev36→44 由替身复现。后续安全帧用于检查恢复合同。
     if worker == "timeout":
         monkeypatch.setattr("voxkin.agent.goal_supervisor.MAX_READY_WAIT_S", 0.08)
     foot = {"x": 254, "y": 59, "z": 250}
-    observed = {**world(), "revision": 36, "dimension": "the_nether", "position": foot,
+    requested_rev, rejected_rev = (4, 7) if worker == "reflex" else (36, 44)
+    observed = {**world(), "revision": requested_rev, "dimension": "the_nether", "position": foot,
                 "nether_footing": foot, "food": 20, "nether_mining_hostiles": [], "on_fire": False,
                 "inventory": {"diamond_pickaxe": 1, "iron_sword": 1, "shield": 1, "bread": 8}}
-    threats = [{"name": "blaze", "distance": dist} for dist in (0.50, 1.40, 3.36, 3.61)]
+    distances = (3.898,) if worker == "reflex" else (0.50, 1.40, 3.36, 3.61)
+    threats = [{"name": "blaze", "distance": dist} for dist in distances]
     rejected, continued = asyncio.Event(), asyncio.Event()
     requests = []
 
@@ -709,11 +711,14 @@ async def test_fortress_scout_rejection_waits_until_fresh_and_safe(tmp_path, mon
         assert tool == "raid_fortress" and args["scout_only"] is True
         requests.append((action_id, observed["revision"]))
         if len(requests) == 1:
-            observed.update(revision=44, health=18.33, nether_mining_hostiles=threats)
+            observed.update(revision=rejected_rev, health=18.33, nether_mining_hostiles=threats)
+            if worker == "reflex":
+                # 受控 Paper 先拒绝本地安全占用，再检查版本。
+                observed.update(ready=False, executor={"active_action_id": None, "safety_active": True})
             rejected.set()
             return ActionResult(action_id, False, status="blocked", data={
-                "admission": {"started": False, "retryable": True, "reason": "stale_observation",
-                              "requested_revision": 36, "expected_revision": 43},
+                "admission": {"started": False, "retryable": True,
+                              "reason": "safety_active" if worker == "reflex" else "stale_observation"},
                 "observation": deepcopy(observed),
             })
         continued.set()
@@ -734,7 +739,7 @@ async def test_fortress_scout_rejection_waits_until_fresh_and_safe(tmp_path, mon
         ledger = store.load_goal_state(task_id)
         hard_deadline = ledger["autonomy"]["hard_deadline_at"]
         assert ledger["status"] == "waiting" and ledger["pending_action"] is None
-        assert ledger["s5_fortress_safety_wait"]["revision"] == 44
+        assert ledger["s5_fortress_safety_wait"]["revision"] == rejected_rev
         assert ledger["counters"]["actions"] == ledger["autonomy"]["escalations"] == 0
         if worker == "timeout":
             assert (await asyncio.wait_for(manager.wait(), 2))["result"]["status"] == "waiting"
@@ -764,26 +769,27 @@ async def test_fortress_scout_rejection_waits_until_fresh_and_safe(tmp_path, mon
                 assert store.get_task(task_id).status == "blocked" and len(requests) == 1
                 return
         # 拒绝回执同一帧即使看起来安全也不能恢复。下一帧仍近敌时亦须等。
-        observed["nether_mining_hostiles"] = []
+        observed.update(ready=True, executor=world()["executor"], nether_mining_hostiles=[])
         assert not manager.on_state_update(observed)
         await asyncio.sleep(0)
-        observed.update(revision=45, nether_mining_hostiles=threats)
+        observed.update(revision=rejected_rev + 1, nether_mining_hostiles=threats)
         assert not manager.on_state_update(observed)
         await asyncio.sleep(0)
-        observed.update(revision=46, nether_mining_hostiles=[], nether_footing=None)
+        observed.update(revision=rejected_rev + 2, nether_mining_hostiles=[], nether_footing=None)
         assert not manager.on_state_update(observed)
         await asyncio.sleep(0)
         assert len(requests) == 1 and store.cognitive_usage(task_id)["calls"] == 0
 
-        observed.update(revision=47, nether_footing=foot)
+        safe_rev = rejected_rev + 3
+        observed.update(revision=safe_rev, nether_footing=foot)
         manager.on_state_update(observed)
         await asyncio.wait_for(continued.wait(), 2)
-        assert manager.current_task_id == task_id and [rev for _, rev in requests] == [36, 47]
+        assert manager.current_task_id == task_id and [rev for _, rev in requests] == [requested_rev, safe_rev]
         ledger = store.load_goal_state(task_id)
         assert "s5_fortress_safety_wait" not in ledger
         assert ledger["autonomy"]["hard_deadline_at"] == hard_deadline and ledger["autonomy"]["escalations"] == 0
         assert [event["payload"]["safe_revision"] for event in store.events(task_id)
-                if event["kind"] == "fortress_safety_wait_resolved"] == [47]
+                if event["kind"] == "fortress_safety_wait_resolved"] == [safe_rev]
     finally:
         await manager.close()
         store.close()
