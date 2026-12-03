@@ -52,6 +52,7 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
   let firstLivelockAt = null;
   let lastTraceAt = -Infinity;
   let lastPointAt = -Infinity;
+  let manualRoute = null;
 
   function clearPositionHistory() {
     latest = null;
@@ -79,8 +80,8 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
     const position = point(bot.entity?.position);
     if (!position) return;
     const timestamp = now();
-    const mode = movementMode(bot);
-    const liveTarget = goalTarget(bot.pathfinder?.goal);
+    const mode = manualRoute ? 'manual' : movementMode(bot);
+    const liveTarget = manualRoute?.target ?? goalTarget(bot.pathfinder?.goal);
     const currentDimension = String(bot.game?.dimension || '');
     if (world !== bot.world || dimension !== currentDimension) {
       clearPositionHistory();
@@ -116,9 +117,10 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
     else noteCell(position);
     const livelock = cells.length === 4 && cells[0] === cells[2] && cells[1] === cells[3];
     if (livelock && firstLivelockAt === null) firstLivelockAt = timestamp;
-    while (path.length && Math.abs(path[0].x - position.x) <= 0.35 &&
-        Math.abs(path[0].z - position.z) <= 0.35 && Math.abs(path[0].y - position.y) < 1) {
-      path.shift();
+    const pendingPath = manualRoute?.path ?? path;
+    while (pendingPath.length && Math.abs(pendingPath[0].x - position.x) <= 0.35 &&
+        Math.abs(pendingPath[0].z - position.z) <= 0.35 && Math.abs(pendingPath[0].y - position.y) < 1) {
+      pendingPath.shift();
     }
     previous = position;
     latest = {
@@ -129,8 +131,8 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
       travel_yaw_rad: travel,
       mode,
       target: liveTarget,
-      path_status: status,
-      path_reset_reason: resetReason,
+      path_status: manualRoute ? 'observed_dry_steps' : status,
+      path_reset_reason: manualRoute ? null : resetReason,
       replans,
       failures,
       revisits,
@@ -183,8 +185,14 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
   telemetry.set(bot, {
     snapshot: () => latest && {
       ...latest,
-      path: [...path],
+      path: [...(manualRoute?.path ?? path)],
       recent_positions: [...recentPositions],
+    },
+    trackManual(cells) {
+      const nodes = cells.map(cell => point(cell.offset(0.5, 0, 0.5))).filter(Boolean);
+      const route = {target: nodes.at(-1), path: nodes.slice(0, MAX_PATH_POINTS)};
+      manualRoute = route;
+      return () => { if (manualRoute === route) manualRoute = null; };
     },
   });
 }
@@ -195,4 +203,8 @@ export function navigationSnapshot(bot) {
 
 export function navigationActive(bot) {
   return Boolean(bot?.entity && movementMode(bot) !== 'idle');
+}
+
+export function trackManualNavigation(bot, cells) {
+  return telemetry.get(bot)?.trackManual(cells) ?? (() => {});
 }
