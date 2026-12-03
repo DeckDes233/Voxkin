@@ -234,6 +234,7 @@ async def test_studio_dashboard_in_browser(studio):
                     stage_ledger.log_event(task_id, "cognitive_diagnosis_selected", {
                         "event_key": incident, "request_id": None, "candidate": "observe_here", "source": "local",
                     })
+                    await expect(page.locator("#cognitionOutcome")).to_contain_text("observe_here · 本地选择 · 等待可核对结果")
                     stage_ledger.log_event(task_id, "cognitive_diagnosis_observed", {
                         "event_key": incident, "request_id": None, "candidate": "observe_here",
                         "action_id": "local-observe-test", "status": "succeeded", "verified": True,
@@ -245,6 +246,38 @@ async def test_studio_dashboard_in_browser(studio):
                 dashboard = (await (await client.get("/api/run/status?view=dashboard")).json())["dashboard"]["cognitive"]
                 assert all(row["kind"] != "cognitive_recovery_invalidated" for row in dashboard["events"])
                 assert dashboard["latest_request_events"][0]["payload"]["request_id"] == model_request
+
+                # suspend_goal 的 action_id 是先前失败动作。确认挂起要匹配本次决策和检查点。
+                suspend_request = "model-suspend-test"
+                suspend_event = "validated-suspension-test"
+                suspend_decision = {"event_key": suspend_event, "request_id": suspend_request,
+                                    "source": "llm", "candidate": "suspend_goal", "action_id": "prior-failure-test"}
+                stage_ledger = TaskStore(Path("data/tasks.db"))
+                try:
+                    assert stage_ledger.admit_cognitive_call(task_id, suspend_request, "L2", "STAGNATION",
+                                                            suspend_event, BrainConfig(max_calls_per_task=8)) == "admitted"
+                    stage_ledger.finish_cognitive_call(suspend_request, "completed", {"prompt_tokens": 70, "completion_tokens": 5})
+                    stage_ledger._connection.execute("update cognitive_calls set candidate_id=? where request_id=?",
+                                                      ("suspend_goal", suspend_request))
+                    stage_ledger.log_event(task_id, "cognitive_diagnosis_selected", suspend_decision)
+                    snapshot = stage_ledger.load_goal_state(task_id)
+                    snapshot["autonomy"]["phase"] = "SUSPENDED"
+                    snapshot["block_reason"] = "budget_recovery_exhausted"
+                    snapshot["cognitive_checkpoint"] = {
+                        "diagnosis_attempt": {**suspend_decision, "request_id": "unrelated-older-test"},
+                    }
+                    stage_ledger.save_goal_state(task_id, snapshot)
+                    await expect(page.locator("#cognitionOutcome")).to_have_text("suspend_goal · 采纳模型建议 · 等待可核对结果")
+                    snapshot["cognitive_checkpoint"]["diagnosis_attempt"] = suspend_decision
+                    stage_ledger.save_goal_state(task_id, snapshot)
+                finally:
+                    stage_ledger.close()
+                await expect(page.locator("#cognitionSuggestion")).to_have_text("suspend_goal · Runtime 已采纳，原目标已挂起")
+                await expect(page.locator("#cognitionOutcome")).to_have_text("suspend_goal · 采纳模型建议 · 已挂起，未派发动作")
+                dashboard = (await (await client.get("/api/run/status?view=dashboard")).json())["dashboard"]["cognitive"]
+                assert dashboard["diagnosis_attempt"] == {
+                    "event_key": suspend_event, "request_id": suspend_request, "candidate": "suspend_goal", "source": "llm",
+                }
 
                 await page.locator("#feedFilter").select_option("")
                 await page.locator("#feedSearch").fill("")
