@@ -31,6 +31,8 @@ Open [Voxkin Studio](http://127.0.0.1:8765).
 
 Keep Core running, follow the setup guide to prepare a test server, and start the bridge in another terminal. Use `VOXKIN_INDEPENDENT=0` for player interaction or `1` for autonomous completion. Keep offline-mode servers and unauthenticated Studio on the local machine or an isolated, trusted LAN. [Minecraft setup (Chinese)](docs/ENTER_MINECRAFT_CN.md) · [Run and resume scripts](scripts/README.md) · [Optional client audio mod](mod/README.md)
 
+The player edition starts autonomous survival after 600 seconds of inactivity and advances as soon as each stage passes. Voxkin asks before handing control to a player, then resumes from the checkpoint after 300 seconds of inactivity. [Player settings](config/README.md)
+
 ## Live test status
 
 - **G1 autonomous completion.** Paper 1.21.1 runs have passed S0–S4 from an empty inventory. S5 reached a Nether fortress. Collecting blaze rods and ender pearls and returning remain to be verified. A standalone S6 run defeated the Ender Dragon and returned to the Overworld from an End battle save. A continuous S0–S6 pass from an empty inventory is still open. [Stage results](docs/evidence/COGNITIVE_RUNTIME_TESTS.md) · [Standalone S6 evidence](docs/evidence/NATURAL_S0_S6_20261202.md#独立-s6-验收通过)

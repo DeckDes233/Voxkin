@@ -50,8 +50,9 @@ export const skills = {
 | `clickWindowSlot` | `(window, slot, mouseButton, mode) => Promise` | 容器格子点击 |
 | `craftWithWindow` | `(recipe, window, width, height, times) => Promise` | 按配方合成 |
 | `pickRecipe` / `materialsShortage` / `recipeRequirements` / `missingMaterials` | 配方辅助 | 材料核对 |
-| `findFuelItem` | `() => item \| null` | 找可用燃料 |
-| `craftItem` / `smeltItem` | `(args) => Promise<string>` | 已有动作实现，可复用 |
+| `prepareFurnace` | `(check) => Promise<Block>` | 确认可见近炉或放置自用熔炉，给连续批次固定方块位置 |
+| `craftItem` | `(args) => Promise<string>` | 合成并核对成品 |
+| `smeltItem` | `(args, furnace, check) => Promise<object>` | 读取固定熔炉当前窗口，按槽位与余火补燃料，取出并核对成品 |
 | `findFoodForEating` / `findFood` | 食物选择 | 食物优先级 |
 | `eatFood` | `(args) => Promise<string>` | 已有动作实现 |
 | `findNearbyBed` | `(range) => block \| null` | 找床 |

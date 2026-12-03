@@ -46,6 +46,36 @@ STT 单次识别使用文件。播放按声卡写入时标计。文字回合、W
 
 玩家任务续做共用游戏技能清单。模型每轮选择一个技能，下一轮看到该技能的真实结果和更新后的世界状态。隔离探针使用实际 DeepSeek 回复与模拟游戏回执，侧重验证按回执纠错和组合技能。原始结果见 `work/quickstart_player/playable_dec03/g2_deepseek_probe.json` 与 `restart_receipt.json`。[苦力怕机制](https://minecraft.wiki/w/Creeper) · [应急庇护所机制](https://minecraft.wiki/w/Tutorial%3AShelter_types#Emergency_shelter)
 
+### 玩家版空闲调度与工作台回收（2026-12-03）
+
+18:50 重载玩家版后，Voxkin 回到原 Java 1.21.1 Fabric 局域网世界。Studio 确认麦克风和本地 Whisper 已就绪，沿用 GPT-SoVITS 与真实 `deepseek-v4.1-flash`。以首次可用世界观察为计时起点，记录 Bridge 的终态与背包。运行证据位于 `work/quickstart_player/playable_dec03/`。
+
+| 检查 | 验证环境 | 回执 |
+| --- | --- | --- |
+| 60 秒补给 | 原生存世界，空闲计时器自然触发 | 18:51:16 搜索猎物，在黄昏且附近没有找到可猎动物时停止。18:51:17 开始砍树，18:51:58 库存确认增加 4 个金合欢原木。两项终态均进入后台日志。 |
+| 300 秒庇护所 | 同一世界，空闲计时器自然触发 | 18:55:16 启动建造。首次缺材料，补土入包后重试。18:56:19 完成 3×3 小庇护所，观察确认人在屋内、结构封闭、缺失方块为 0。 |
+| 600 秒自主生存 | 同一世界，空闲计时器自然触发 | 19:00:17 第一份轮询回执看到 S0 正在合成，空闲计时 601.5 秒。SQLite 确认 S0 和 S1 都已验收，随后进入 S2。 |
+| 玩家打断和续做 | 同一世界验证打断和重载，确定性时钟验证续做 | Studio 输入一条背包查询后，任务 3 在 S2 暂停并保存检查点。Core 重载后读回同一任务。用确定性时钟验证下一次空闲满 600 秒时恢复该任务。 |
+| 工作台归属与放置 | 同一世界及 Bridge 回归测试 | 首轮 S0 从屋内够不着墙后的台子。修复后先核对支撑面可见与距离，再放下工作台。19:12 完成一条真人服 Studio 文字委托，石镐从 3 把变为 4 把。工作台从放下后 0 张回到 1 张，合成回执确认回包。同轮只有一次合成派发。[工作台机制](https://minecraft.wiki/w/Crafting_Table) |
+| 输出校验 | 确定性协议和故障输入，当前 Studio 注册表启用 VKIL v1 | 覆盖非法 ID、错误参数、指令冲突、重复与跳号、取消后的旧帧，以及 DeepSeek 决策候选和游戏会话回执。[校验说明](VKIL.md#线上传输l0与验证) |
+
+第一条真人服石镐试验中，工作台两次成功回包，模型因回执仅列出合成结果、背包按格重复显示物品而多做一把。复测前把开工前和当前的背包数量按物品 ID 合计，并把已拾回的自放工作台写入同一回执。新一条试验仅合成一把。可比对 `player_table_receipt.json` 和 `player_table_retest.json`。计时器实测记录在 `idle_reload_receipt.json`、`idle_wall_receipts.json` 与同目录运行日志。
+
+当前工作区回归结果为 Python 1,026 项、Bridge 591 项通过。
+
+### 荣耀本 S0–S6 五轮上机评测（2026-12-03）
+
+批次 `honor_dec03_real5_verified` 使用开发快照 `7641b7a`、Paper Java 1.21.1 和同一种子 20261022。每轮从新世界与空背包起步。卡点恢复配置打开真实 `deepseek-v4.1-flash`，首次连接预检使用与生产一致的流式 JSON，返回 HTTP 200。截至 20:42 的只读快照，SQLite 中前三轮的阶段模型调用均为 0。
+
+| 轮次 | 已验收 | 动作数 | 下一项 |
+| --- | --- | --- | --- |
+| 1 | S0–S4 | S5 64 个动作 | S5 在水洞边反复找不到安全换位，同一方法失败 9 次，正常保存。 |
+| 2 | S0–S3 | S4 77 个动作 | S4 在矿道出口下方遇到敌怪，找不到可安全开挖的撤离路线，同一方法失败 9 次，正常保存。 |
+| 3 | S0–S3 | 进行中 | 已进入 S4。S3 用 12 个动作。 |
+| 4–5 | 待启动 | 待运行 | 荣耀本独立进程按顺序启动。 |
+
+前两轮正常清理。截至此次读取，未查到批次开始之后的 Kernel-Power 41 或 WER 1001。回执快照位于 `work/sol_retest_20261129/honor_dec03_real5/`，包括 `summary.json`、`trial_1/result.json` 和 `trial_2/result.json`。
+
 ## S5 两种恢复策略的真实模型对照（2026-12-03）
 
 读取 Paper 存档 `local_dec03_live_cognitive_13` 的 S5 失败观察，在离线回放中将角色放在相邻的实测掩体 `(270,56,250)`。生产调度器从“先到连通要塞走廊巡查”和“守刷怪笼，确认新棒入包”中选择。三次分别使用同一真实模型 `deepseek-v4.1-flash`，每行一次 API 请求，游戏派发均为 0。耗时从进入调度器选择函数计到取得可执行候选，包括模型、传输、验证和回退。结果适用于此次回放。
@@ -578,3 +608,22 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 原始数据在 `work/mc/local_dec03_fresh_adaptive_31/.voxkin-studio/`，`data/tasks.db` 事件 101–142、154–158，另见 `logs/bridge.out.log`。Bridge 在 04:59:45.268、05:01:13.517 UTC 两次报泥土拾取寻路超时，分别在 0.205 和 0.213 秒后输出拾取日志。S3 两次生铁超时至拾取日志分别相隔 0.216 和 2.448 秒。拾取日志在函数收尾时汇总，无法还原物品进背包的准确时刻。旧代码每块都重扫全范围。寻路返回后固定等待 400 毫秒，即使已收到库存增加仍请求全包刷新。Java 版泥土硬度 0.5，这些动作时间还包括寻路、拾取和对账。[Minecraft Wiki 泥土](https://minecraft.wiki/w/Dirt)
 
 程序回放在 Node 22.23.2 使用 Mineflayer-pathfinder 的实际 `goto` 和替身库存事件。第 25 毫秒安排一次入包，路径本身一直等待。五组对照中，旧路径等到设置的 250 毫秒超时，实际返回范围 250.758–280.508 毫秒，新路径在库存增量后返回，范围 31.292–47.955 毫秒。另一个无移动的 39 格替身采集回放，候选扫描 39 次降至 1 次，仍核对 39 块库存。原始输出 `work/replay_s2_pickup31.json`。程序回放未使用 Paper、真实移动、网络或 LLM，未测量新代码的实机改善。[拾取回归](../bridge/tests/pathfinder_control.test.js) · [采集回归](../bridge/tests/gather.test.js)
+
+## 15. 玩家原存档自主通关与交互（2026-12-03）
+
+本机 Minecraft Java 1.21.1 Fabric 世界，Node 22.23.4。沿用玩家原存档和阶段任务，未注入物品、时间或地形。阶段记录取自任务库，游戏动作以 Bridge 回执和背包观察验收。接手回复使用真实 GPT-SoVITS，本地直接生成短句，该回合未调用 LLM。
+
+| 检查 | 游戏证据 | 回归覆盖 |
+| --- | --- | --- |
+| 转圈、原地往返、走走停停 | 旧日志中，同一次前往砂砾有 1 次无路、7 次空路径误报到达，空路径均未通过站位验收。更新后原地等待期间保持通关任务，停掉了重复闲逛。 | Java 1.21.1 方块碰撞数据回放覆盖连走、台阶与假到达。玩家视角的转动幅度没有逐帧记录。 |
+| 清理树苗和腐肉 | 原存档核对时背包仍有空位，保留了树苗。 | 空格剩 2 格或更少时才清。保留应急储备，离开掉落物并核对空格实际增加。 |
+| 羊肉接着烧铁 | 旧版实机拆炉两次，同地点重新放炉烧铁。 | Java 1.21.1 炉窗协议回放，同一个炉先烧 4 块羊肉，再用余火烧 1 块铁；第二批没有新增燃料。 |
+| 就近采铁和钻石 | 原存档 S3、S4 已完成。旧版的专门采集分别确认 11 块粗铁、6 颗钻石。 | Java 1.21.1 方块与掉落事件回放覆盖约 3 格内顺手采掘、保留承重脚下块，以及背包实增和漏拾分别记录。 |
+| S5 卡住后恢复 | 原任务 6 沿有支撑的干台阶实际从 Y=1 上行至 Y=55。旧版随后连发 9 次出口移动，水平位置相同，实际还差 17 格高度。20:55 按玩家要求关闭角色和 Studio，保留 Minecraft 世界和任务检查点。 | 新版 `goto` 核对三维脚位。Core 记录未达到出口的回执，回放原存档后改为上行至 Y=61。河岸采集覆盖水面以上的砂砾，要求实际燧石入包。该轮未进入 S6。 |
+| 600 秒起跑、确认后接手、300 秒续跑 | 实机上行期间，真实语音回复 `我在沿台阶往上走，要我现在过来吗？`，拒绝后说 `好，我继续。`。角色仍在原动作中，从 Y=43 走到 Y=47，空闲钟未重置。 | 可控时钟验证 599.9/600 和 299.9/300 秒边界、同一玩家确认才暂停，以及每关验收后立即启动下一关。Studio 明确停止后保留任务，即使随后收到新世界观察也保持暂停。 |
+
+发布工作树的 Python 1,042 项、Bridge 613 项均通过。独立安装 wheel 后核对了 69 项技能和 Studio 4 个资源文件，Bridge 入口成功加载 48 项动态技能。
+
+原始记录在 `work/quickstart_player/playable_dec03/`，包括 `bridge.out.log`、`data/tasks.db`、`continuous_survival_river_route_receipt.json`、`survival_handoff_active_live.json` 和 `user_paused_for_revision_receipt.json`。炉窗回放细节见 [回归证据](evidence/COGNITIVE_RUNTIME_TESTS.md)。
+
+机制核对见 [步行](https://minecraft.wiki/w/Walking)、[交互距离](https://minecraft.wiki/w/Interaction_range)、[掉落物](https://minecraft.wiki/w/Item_%28entity%29)、[腐肉](https://minecraft.wiki/w/Rotten_Flesh)、[树苗](https://minecraft.wiki/w/Sapling)、[烧炼](https://minecraft.wiki/w/Smelting)、[铁矿石](https://minecraft.wiki/w/Iron_Ore)、[钻石矿石](https://minecraft.wiki/w/Diamond_Ore)、[燧石](https://minecraft.wiki/w/Flint)、[砂砾](https://minecraft.wiki/w/Gravel) 和 [河流](https://minecraft.wiki/w/River)。

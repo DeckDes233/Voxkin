@@ -31,6 +31,8 @@ $env:DEEPSEEK_API_KEY = "<你的 API 密钥>"
 
 保持 Core 运行，按接入指南准备测试服务器并在另一个终端启动 Bridge。玩家互动使用 `VOXKIN_INDEPENDENT=0`，自主通关使用 `1`。离线模式服务器和无认证的 Studio 仅用于本机或可信隔离局域网。 [Minecraft 接入](docs/ENTER_MINECRAFT_CN.md) · [运行与续跑脚本](scripts/README.md) · [可选客户端音频 Mod](mod/README.md)
 
+玩家版首次空闲 600 秒开始自主通关，每关验收后立即继续。角色收到接手请求时会先确认，得到玩家同意后才暂停。之后空闲 300 秒从检查点续跑。 [玩家版设置](config/README.md)
+
 ## 实测状态
 
 - **G1 自主通关**。Paper 1.21.1 已从空背包连续通过 S0–S4。S5 实测已进入下界并到达要塞，烈焰棒、末影珍珠与返程仍待验收。独立 S6 从末地战斗存档击败末影龙并返回主世界。从空背包连续通过 S0–S6 仍待验证。 [逐阶段实测](docs/evidence/COGNITIVE_RUNTIME_TESTS.md) · [独立 S6 回执](docs/evidence/NATURAL_S0_S6_20261202.md#独立-s6-验收通过)
