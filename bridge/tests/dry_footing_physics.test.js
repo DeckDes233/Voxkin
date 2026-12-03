@@ -77,6 +77,85 @@ test('连通干地沿直线合并路点，仅在转角和终点结束寻路', as
   assert.deepEqual(arrivals, [[8, 61, 0], [8, 61, 4]]);
 });
 
+function shallowRockPocket(openSurface = true) {
+  const dug = [];
+  const removed = new Set();
+  let surfaceOpen = openSurface;
+  const top = (x, z) => {
+    if (x === 0 && z === 0) return 60;
+    if (x === 1 && z === 0) return 59;
+    if (x === 0 && z === 1) return 62;
+    if (surfaceOpen && z >= 2) return 62;
+    if ((x === -1 && z === 0) || (x === 0 && z === -1)) return 63;
+    return 66;
+  };
+  const {ctx, bot} = stairWorld(p => {
+    const height = top(p.x, p.z);
+    if (removed.has(p.toString()) || p.y > height) return 'air';
+    return p.y === height ? 'grass_block' : p.y >= height - 2 ? 'dirt' : 'stone';
+  });
+  bot.entity.yaw = Math.PI / 2;
+  const original = bot.blockAt;
+  bot.blockAt = point => {
+    const p = point.floored(), block = original(p);
+    let sky = block.boundingBox === 'empty';
+    for (let y = p.y + 1; sky && y <= top(p.x, p.z); y++) sky = removed.has(p.offset(0, y - p.y, 0).toString());
+    block.skyLight = sky ? 15 : 0;
+    return block;
+  };
+  bot.canDigBlock = () => true;
+  bot.heldItem = {type: minecraftData('1.21.1').itemsByName.stone_pickaxe.id};
+  bot.dig = async block => {
+    const {position} = block;
+    removed.add(position.toString());
+    dug.push([position.x, position.y, position.z]);
+  };
+  ctx.equipToolFor = async () => {};
+  return {ctx, bot, dug, closeSurface: () => { surfaceOpen = false; }};
+}
+
+test('上方都是干地也先验连通，选少挖一块能退出低坑的方向', async () => {
+  const defaultRoute = shallowRockPocket();
+  const actual = await skills.strip_mine.handler({rise: 1}, defaultRoute.ctx);
+  assert.equal(actual.status, 'succeeded');
+  assert.ok(defaultRoute.bot.entity.position.floored().equals(new Vec3(-1, 62, 0)));
+  assert.deepEqual(defaultRoute.dug, [[-1, 63, 0], [-1, 62, 0]]);
+  const deadEnd = await reachableDryGround(defaultRoute.ctx, 180, 12, false, true);
+  assert.ok(deadEnd.points.every(p => Math.abs(p.z) < 2));
+
+  const preferred = shallowRockPocket();
+  const escaped = await skills.strip_mine.handler({rise: 1, prefer_connected_surface: true}, preferred.ctx);
+  assert.equal(escaped.status, 'succeeded');
+  assert.deepEqual(escaped.data.surface_ascent.position, {x: 0, y: 62, z: 1});
+  assert.ok(escaped.data.surface_ascent.connected_extent >= 8);
+  assert.equal(preferred.bot.entity.onGround, true);
+  assert.deepEqual(preferred.dug, [[0, 62, 1]]);
+});
+
+test('找不到通往连通地表的方向时保留原落点并不盲挖', async () => {
+  const {ctx, bot, dug} = shallowRockPocket(false);
+  await assert.rejects(skills.strip_mine.handler({rise: 1, prefer_connected_surface: true}, ctx),
+    error => error.data?.reason === 'no_connected_surface_ascent');
+  assert.ok(bot.entity.position.floored().equals(new Vec3(0, 61, 0)));
+  assert.deepEqual(dug, []);
+});
+
+test('开口后干地被堵住，已站上台阶也只回报部分完成', async () => {
+  const {ctx, bot, dug, closeSurface} = shallowRockPocket();
+  const dig = bot.dig;
+  bot.dig = async block => {
+    await dig(block);
+    closeSurface();
+  };
+  const result = await skills.strip_mine.handler({rise: 1, prefer_connected_surface: true}, ctx);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.data.reason, 'ascent_surface_not_connected');
+  assert.deepEqual(result.data.surface_ascent.position, {x: 0, y: 62, z: 1});
+  assert.ok(result.data.surface_ascent.connected_extent < 8);
+  assert.equal(bot.entity.onGround, true);
+  assert.deepEqual(dug, [[0, 62, 1]]);
+});
+
 for (const obstacle of [false, true]) {
   test(obstacle ? '下界直段遇到新挡块时立即松开前进' : '下界满格干地连续走八格，中途不松开前进键', async () => {
     let blocked = false;

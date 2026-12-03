@@ -2486,6 +2486,48 @@ function dryStairSupport(block) {
   return block?.boundingBox === 'block' && !isHazardBlock(block) && !waterLike(block);
 }
 
+const MIN_CONNECTED_ASCENT_EXTENT = 8;
+
+async function surfaceAscentExtent(ctx, landing) {
+  const position = toVec3(ctx.bot, landing);
+  if (!dryMiningFooting(ctx.bot, position)) return 0;
+  const ground = await reachableDryGround(ctx, 800, 24, false, true, -Infinity, false, position);
+  return ground.points.reduce((extent, cell) => Math.max(extent, Math.hypot(cell.x - landing.x, cell.z - landing.z)), 0);
+}
+
+async function connectedSurfaceAscents(ctx, feet, headings, visited) {
+  const bot = ctx.bot;
+  if (!['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) || !dryMiningFooting(bot, bot.entity.position)) return [];
+  const choices = [];
+  for (const heading of headings) {
+    checkInterrupted(ctx);
+    const landing = offsetPos(feet, heading.x, 1, heading.z);
+    const support = blockAtPos(bot, offsetPos(landing, 0, -1, 0));
+    if (visited.has(formatPosition(landing)) || !dryStairSupport(support)
+        || /sand$|gravel|anvil|concrete_powder|dragon_egg/.test(support.name)) continue;
+    const opening = stairOpening(feet, landing, 1);
+    if (!opening.every(cell => dryStairOpening(bot, cell))) continue;
+    const excavated = opening.filter(cell => !isPassableBlock(blockAtPos(bot, cell)));
+    if (typeof bot.canDigBlock === 'function' && !excavated.every(cell => bot.canDigBlock(blockAtPos(bot, cell)))) continue;
+    const cleared = new Set(excavated.map(cell => formatPosition(cell)));
+    // 只预览将开挖的格子。保留原支撑和已观察的其他方块，未知地形仍不能参与规划。
+    const blockAt = p => {
+      const cell = p.floored();
+      if (!cleared.has(formatPosition(cell))) return bot.blockAt(cell, false);
+      let above = cell.offset(0, 1, 0);
+      while (cleared.has(formatPosition(above))) above = above.offset(0, 1, 0);
+      const upper = bot.blockAt(above, false);
+      const skyLight = upper?.boundingBox === 'empty' && !waterLike(upper) ? surfaceSkyLight(bot, above) : 0;
+      return {position: cell, name: 'air', boundingBox: 'empty', skyLight};
+    };
+    const preview = {bot: {entity: bot.entity, game: bot.game, registry: bot.registry, world: bot.world, blockAt},
+      get interrupted() { return ctx.interrupted; }};
+    const extent = await surfaceAscentExtent(preview, landing);
+    if (extent >= MIN_CONNECTED_ASCENT_EXTENT) choices.push({heading, rise: 1, extent, excavations: excavated.length});
+  }
+  return choices.sort((a, b) => a.excavations - b.excavations || b.extent - a.extent);
+}
+
 async function findDryStairDetour(ctx, origin, headings, limit, visited) {
   const bot = ctx.bot;
   const canOpen = (from, heading, rise) => {
@@ -2519,13 +2561,14 @@ async function findDryStairDetour(ctx, origin, headings, limit, visited) {
   return null;
 }
 
-async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
+async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, preferConnectedSurface = false) {
   const bot = ctx.bot;
   const headings = [preferred, ...CARDINAL_HEADINGS.filter(h => h.name !== preferred.name)];
   const visited = new Set();
   const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension);
   let climbed = 0;
   let lateral = 0;
+  let surfaceAscent;
   while (climbed < count) {
     requireConnected(ctx);
     checkInterrupted(ctx);
@@ -2534,8 +2577,9 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
     const feet = floorPos(bot.entity.position, bot);
     visited.add(formatPosition(feet));
     let moved = false;
-    const candidates = headings.map(heading => ({heading, rise: 1}));
-    if (lateral < 8) {
+    const candidates = preferConnectedSurface ? await connectedSurfaceAscents(ctx, feet, headings, visited)
+      : headings.map(heading => ({heading, rise: 1}));
+    if (!preferConnectedSurface && lateral < 8) {
       const preferredSide = !nether && await findDryStairDetour(ctx, feet, headings, 8 - lateral, visited);
       const sides = preferredSide ? [preferredSide, ...headings.filter(heading => heading !== preferredSide)] : headings;
       candidates.push(...sides.map(heading => ({heading, rise: 0})));
@@ -2580,6 +2624,16 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
       const actual = floorPos(bot.entity.position, bot);
       if (actual.x === landing.x && actual.y === landing.y && actual.z === landing.z) {
         if (!dryMiningFooting(bot, bot.entity.position)) throw new Error('上行后无法确认落点仍是干地');
+        if (preferConnectedSurface) {
+          checkInterrupted(ctx);
+          const connected = outcome === 'reached' && bot.entity.onGround === true;
+          const extent = connected ? await surfaceAscentExtent(ctx, actual) : 0;
+          surfaceAscent = {position: actual, connected_extent: extent};
+          if (extent < MIN_CONNECTED_ASCENT_EXTENT) {
+            return {status: 'partial', detail: '已移动到上行落点，尚未确认能沿干地继续换区',
+              data: {phase: 'safe_stop', reason: 'ascent_surface_not_connected', surface_ascent: surfaceAscent}};
+          }
+        }
         if (rise) climbed++;
         else lateral++;
         moved = true;
@@ -2590,12 +2644,15 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand) {
       }
     }
     if (!moved) {
-      const error = new Error(`从 ${formatPosition(feet)} 未找到有支撑的安全上行台阶（已横移 ${lateral} 格）`);
-      error.data = {phase: 'safe_stop', reason: 'no_safe_ascent', position: feet, progress: climbed, lateral};
+      const error = new Error(preferConnectedSurface ? `从 ${formatPosition(feet)} 未确认通往连通干地的安全上行台阶`
+        : `从 ${formatPosition(feet)} 未找到有支撑的安全上行台阶（已横移 ${lateral} 格）`);
+      error.data = {phase: 'safe_stop', reason: preferConnectedSurface ? 'no_connected_surface_ascent' : 'no_safe_ascent',
+        position: feet, progress: climbed, lateral};
       throw error;
     }
   }
-  return {status: 'succeeded', detail: `沿干燥台阶实际上升 ${count} 层，现在 Y=${floorPos(bot.entity.position, bot).y}`};
+  return {status: 'succeeded', detail: `沿干燥台阶实际上升 ${count} 层，现在 Y=${floorPos(bot.entity.position, bot).y}`,
+    ...(surfaceAscent ? {data: {surface_ascent: surfaceAscent}} : {})};
 }
 
 async function widenNetherLanding(ctx, landing) {
@@ -2634,7 +2691,8 @@ async function stripMine(args, ctx) {
   const rise = clampInt(args.rise, 0, 0, 8);
   if (rise > 0) {
     const heading = directionFromName(args.direction) || directionFromYaw(bot.entity.yaw) || CARDINAL_HEADINGS[0];
-    return withDryMiningMovement(ctx, () => climbMiningStairs(ctx, rise, heading, args.fill_gaps === true, args.clear_by_hand === true), {surfaceOnly: true});
+    return withDryMiningMovement(ctx, () => climbMiningStairs(ctx, rise, heading, args.fill_gaps === true,
+      args.clear_by_hand === true, args.prefer_connected_surface === true), {surfaceOnly: true});
   }
   const length = clampInt(args.length, 32, 1, 128);
   const branchCount = clampInt(args.branches, 2, 0, 8);
@@ -3434,6 +3492,7 @@ export const skills = {
       { name: 'shaft', type: 'number', required: false, default: 0, description: '开始前先挖多深的垂直竖井。' },
       { name: 'require_exit_bank', type: 'boolean', required: false, default: false, description: '下界下探前先确认目标高度有相连的干地。' },
       { name: 'rise', type: 'number', required: false, default: 0, description: '只沿有支撑的干地向上开挖台阶，最多 8 层。' },
+      { name: 'prefer_connected_surface', type: 'boolean', required: false, default: false, description: '主世界上行时选可连通至少 8 格干地且少开挖的方向，并核对实际落点。' },
       { name: 'fill_gaps', type: 'boolean', required: false, default: false, description: '上行时用圆石补齐已观察的干地落脚格或狭窄岩台侧边。' },
       { name: 'keep_roof', type: 'boolean', required: false, default: false, description: '在主世界低顶矿道仅开挖脚和头两格，保留上方顶板。' },
       { name: 'covered_only', type: 'boolean', required: false, default: false, description: '横向矿道保留顶板，只沿实测有遮挡的通道推进。' },
