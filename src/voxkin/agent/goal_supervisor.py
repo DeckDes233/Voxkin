@@ -22,8 +22,8 @@ from voxkin.agent.cognitive_recovery import (
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
 from voxkin.agent.late_game_methods import (
-    _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key, prepare_late_action,
-    s5_supply_ascent_detour,
+    S5_FURNACE_RETREAT, _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key,
+    prepare_late_action, s5_furnace_retreat, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
@@ -667,6 +667,47 @@ class GoalSupervisor:
             return None
         return step, key
 
+    def _furnace_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
+        budget = self.state["budget"]
+        if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
+                or monitor.get("failed_tool") != "smelt_batch" or monitor["local_recoveries"] >= budget["max_local_recoveries"]
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            return None
+        failed_id = monitor.get("failed_action_id")
+        history = self.state.get("action_history") or []
+        row = next((entry for entry in reversed(history) if entry.get("action_id") == failed_id), {})
+        data = row.get("result_data") or {}
+        terminal = _fresh_terminal_observation(row, data) or {}
+        feet, old_feet = world.get("position"), terminal.get("position")
+        hostiles = world.get("overworld_search_hostiles")
+        access = world.get("surface_access") or {}
+        if (not failed_id or row.get("tool") != "smelt_batch" or row.get("receipt_confirmed") is not True
+                or row.get("status") != "failed" or row.get("goal_id") != self.goal.goal_id
+                or not str(row.get("result_detail") or "").endswith("当前脚位或附近威胁不适合开炉")
+                or data.get("phase") != "running" or data.get("progress") != 0
+                or dimension_id(terminal.get("dimension")) != dimension_id(world.get("dimension"))
+                or dimension_id(world.get("dimension")) != "minecraft:overworld"
+                or not self._finite_position(feet) or not self._finite_position(old_feet)
+                or math.dist([feet[a] for a in "xyz"], [old_feet[a] for a in "xyz"]) > 2
+                or not terminal.get("overworld_search_hostiles") or not isinstance(hostiles, list)
+                or access.get("covered_footing") is not True or access.get("in_water")):
+            return None
+        planned = dict(self.state)
+        if hostiles:
+            step = s5_furnace_retreat(world, planned)
+            if step is None:
+                return None, "留在干燥掩体内，等开炉警戒区清空或出现安全撤离条件"
+        else:
+            step, index = choose_s5_action(world, planned)
+            step, _ = prepare_late_action(step, index, world, planned)
+            if step is None or step.tool != "smelt_batch" or step.arguments.get("item") != (row.get("arguments") or {}).get("item"):
+                return None
+        key = f"s5:furnace_recovery:{failed_id}"
+        if self._method_failure_count(key) >= self.goal.budget.max_attempts_per_method:
+            return None
+        return replace(step, verify={**step.verify, "furnace_incident": failed_id}), key
+
     def stop(self, reason: str = "user_stop") -> None:
         self.invalidate_decision()
         persisted = self.store.load_goal_state(self.task_id) if self.task_id is not None else None
@@ -986,8 +1027,16 @@ class GoalSupervisor:
                 else:
                     admission_retry = self._retry_fortress_admission(state) if monitor is not None else None
                 wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None and not admission_retry else None
+                furnace_repair = self._furnace_before_review(state, monitor) if monitor is not None else None
+                if furnace_repair is not None and furnace_repair[0] is None:
+                    wait_reason = furnace_repair[1]
+                    if self.state.get("status") != "waiting" or self.state.get("block_reason") != wait_reason:
+                        self.state.update(status="waiting", block_reason=wait_reason)
+                        self._save()
+                    await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
+                    continue
                 local_repair = admission_retry or wood_probe or wool_recovery or (
-                    self._flint_surface_before_review(state, monitor) if monitor is not None else None)
+                    furnace_repair or (self._flint_surface_before_review(state, monitor) if monitor is not None else None))
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
@@ -2212,6 +2261,12 @@ class GoalSupervisor:
                 return False, "撤离后还未确认采矿警戒区清空"
             if condition.get("wool_search_threat") and observation.get("overworld_search_hostiles") != []:
                 return False, "撤离后还未确认找羊警戒区清空"
+            if condition.get("site") == S5_FURNACE_RETREAT:
+                access = observation.get("surface_access") or {}
+                if (dimension_id(observation.get("dimension")) != "minecraft:overworld"
+                        or observation.get("overworld_search_hostiles") != [] or access.get("in_water")
+                        or not (access.get("covered_footing") or access.get("dry_footing"))):
+                    return False, "撤离后还未确认主世界干地及开炉警戒区清空"
             if condition.get("site") == "s5_supply_ascent_detour":
                 access = observation.get("surface_access") or {}
                 if (str(observation.get("dimension")).removeprefix("minecraft:") != "overworld"
@@ -3722,7 +3777,7 @@ class GoalSupervisor:
             self._save_recovered_wood(pending, data)
         self._record_s5_portal_transition(pending, data)
         condition = pending.get("expected_condition") or {}
-        if (condition.get("site") in {"s5_supply_ascent_detour", _S5_GRAVEL_RECOVERY, _S5_FLINT_SURFACE}
+        if (condition.get("site") in {"s5_supply_ascent_detour", S5_FURNACE_RETREAT, _S5_GRAVEL_RECOVERY, _S5_FLINT_SURFACE}
                 and pending.get("receipt_confirmed") is True):
             history = self.state.setdefault("action_history", [])
             if not any(row.get("action_id") == pending.get("action_id") for row in history):
@@ -5958,7 +6013,7 @@ class GoalSupervisor:
             self.state["pending_action"] = None
             record_original_attempt(self.store, self.task_id, self.state, pending, data)
             record_action_progress(self.state, pending, data, time.time())
-            if step.verify.get("site") == _S5_FLINT_SURFACE and pending.get("receipt_confirmed") is True:
+            if step.verify.get("site") in {_S5_FLINT_SURFACE, S5_FURNACE_RETREAT} and pending.get("receipt_confirmed") is True:
                 # 寻路可能只确认水平接近。保留未达站位的实测回执，下一轮选阶梯或其它路径。
                 history = self.state.setdefault("action_history", [])
                 if not any(row.get("action_id") == action_id for row in history):

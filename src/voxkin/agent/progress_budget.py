@@ -9,6 +9,7 @@ from voxkin.agent.goal_methods import (
     _bed_inside, _fresh_terminal_observation, _shelter_structurally_ready,
 )
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
+from voxkin.agent.late_game_methods import S5_FURNACE_RETREAT
 from voxkin.agent.progress_monitor import record_terminal, stage_progress
 from voxkin.agent.recovery_evidence import s2_wool_search_receipt, s2_wool_survey_positions
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
@@ -219,12 +220,26 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
         return
     monitor = state.get("autonomy")
     action_id = pending.get("action_id")
+    condition = pending.get("expected_condition") or {}
     if monitor and action_id in monitor.get("method_receipts", {}):
         return
     observe_progress(state, receipt, now)
     if monitor and action_id and action_id not in monitor["receipt_ids"]:
         if state["stage"] == "S2":
             _record_wool_search_progress(state, pending, receipt, data, now)
+        furnace_incident = condition.get("furnace_incident")
+        if state["stage"] == "S5" and (furnace_incident or condition.get("site") == S5_FURNACE_RETREAT):
+            if furnace_incident:
+                monitor["local_recoveries"] += 1
+            if verified and stage_progress(state, "furnace_worksite"):
+                if furnace_incident:
+                    monitor["verified_local_recoveries"] += 1
+                    if state.get("cognitive_signal") == "REPEATED_FAILURE":
+                        state.pop("cognitive_signal")
+                        checkpoint = state.get("cognitive_checkpoint") or {}
+                        if str(checkpoint.get("original_method") or "").startswith("s5:smelt_batch:"):
+                            state.pop("cognitive_checkpoint")
+                _extend(state, "furnace_worksite", now)
         reason = combat_milestone(state, pending, receipt, data) or fortress_bank_milestone(state, pending, receipt, data)
         if reason:
             method = pending.get("method_key")
@@ -241,6 +256,8 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
                 watchdog["action_limit"], state["counters"]["actions"] + budget["batch_actions"]))
             state["deadline_at"] = min(monitor["hard_deadline_at"], max(state["deadline_at"], now + min(300, budget["max_elapsed_s"])))
     record_terminal(state, pending, receipt, data, verified=verified, now=now)
+    if condition.get("site") == S5_FURNACE_RETREAT:
+        return
     if revision < watchdog["revision"]:
         return
     # 方法名称和参数变化并非游戏进展。只认有实际探查坐标的回执。

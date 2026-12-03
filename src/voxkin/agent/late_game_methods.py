@@ -26,6 +26,7 @@ _S5_GRAVEL_RECOVERY = "s5_gravel_recovery"
 
 
 _S5_FLINT_SURFACE = "s5_flint_surface"
+S5_FURNACE_RETREAT = "s5_furnace_retreat"
 
 
 def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
@@ -486,6 +487,29 @@ def _s5_return_to_portal(step: StepSpec, index: int | None, state: dict, ledger:
     return None, None
 
 
+def s5_furnace_retreat(state: dict, ledger: dict) -> StepSpec | None:
+    feet = state.get("position")
+    access = state.get("surface_access") or {}
+    health = state.get("health")
+    if (str(state.get("dimension")).removeprefix("minecraft:") != "overworld"
+            or not _position(feet) or access.get("covered_footing") is not True or access.get("in_water")
+            or state.get("is_day") is not True or state.get("on_fire") or _danger_now(state)
+            or type(health) not in (int, float) or not math.isfinite(health) or health <= 10
+            or state.get("overworld_mining_hostiles") != []
+            or not state.get("overworld_search_hostiles")):
+        return None
+    for row in reversed((ledger.get("action_history") or [])[-24:]):
+        prior = row.get("baseline_position")
+        if ((row.get("expected_condition") or {}).get("site") == S5_FURNACE_RETREAT
+                and row.get("status") != "rejected_before_start" and row.get("receipt_confirmed") is True
+                and _position(prior) and math.dist([feet[a] for a in "xyz"], [prior[a] for a in "xyz"]) < 4):
+            return None
+    return StepSpec("先沿干地撤出开炉警戒区", "explore_mining_site",
+                    {"min_distance": 8, "avoid_positions": [dict(feet)], "furnace_threat_recovery": True},
+                    {"type": "late_threat_relocation", "min_distance": 8, "site": S5_FURNACE_RETREAT},
+                    retries=0, timeout_s=100, effect_class="replan")
+
+
 def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, ledger: dict) -> tuple[StepSpec | None, int | None]:
     ledger.pop("late_game_wait_reason", None)
     if (ledger.get("stage") == "S5" and step is not None
@@ -500,6 +524,9 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
     if (ledger.get("stage") == "S5" and step.tool == "smelt_batch"
             and str(state.get("dimension") or "").removeprefix("minecraft:") == "overworld"
             and state.get("overworld_search_hostiles")):
+        retreat = s5_furnace_retreat(state, ledger)
+        if retreat:
+            return retreat, None
         ledger["late_game_wait_reason"] = "等开炉警戒区清空，再继续熔炼"
         return None, None
     if (ledger.get("stage") == "S5" and state.get("on_fire") is True
@@ -1018,7 +1045,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         return f"{prefix}:portal_approach:{start}:{target}:{bool(step.arguments.get('nether_toward'))}"
     if step.verify.get("type") == "late_threat_relocation":
         hazard = step.arguments["avoid_positions"][0]
-        return f"{prefix}:leave_threat:{math.floor(hazard['x'] / 8)}:{math.floor(hazard['y'] / 4)}:{math.floor(hazard['z'] / 8)}"
+        method = "furnace_retreat" if step.verify.get("site") == S5_FURNACE_RETREAT else "leave_threat"
+        return f"{prefix}:{method}:{math.floor(hazard['x'] / 8)}:{math.floor(hazard['y'] / 4)}:{math.floor(hazard['z'] / 8)}"
     if step.verify.get("type") == "late_material_relocation":
         site = step.arguments["avoid_positions"][0]
         key = f"{prefix}:relocate_material:{step.verify['item']}:{math.floor(site['x'] / 32)}:{math.floor(site['z'] / 32)}"

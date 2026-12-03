@@ -747,7 +747,7 @@ async function runAction(message, token) {
   if (message.tool === 'goto' && args.nether_safe === true && args.nether_retreat === true) token.retreatStartHealth = bot.health;
   token.seekingEmergencyFood = message.tool === 'hunt_animal' && args.nearby_only === true;
   token.leavingMiningThreat = message.tool === 'explore_mining_site'
-    && (args.covered_escape === true || args.wool_search_recovery === true);
+    && (args.covered_escape === true || args.wool_search_recovery === true || args.furnace_threat_recovery === true);
   interrupted = false;
   currentTool = message.tool;
   currentActionId = message.action_id || '';

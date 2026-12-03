@@ -1,4 +1,5 @@
 from copy import deepcopy
+import time
 
 import pytest
 
@@ -7,6 +8,7 @@ from voxkin.agent.late_game_methods import choose_s5_action, choose_s6_action, i
 from voxkin.agent.cognitive_recovery import interrupt_plan
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.goals import GOALS
+from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import initialize_monitor
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
@@ -1260,6 +1262,63 @@ def test_s5_furnace_and_provisioning_use_the_full_combat_search_radius():
     state["overworld_search_hostiles"] = []
     assert choose_s5_action(state, ledger)[0] == smelt
     assert prepare_late_action(smelt, None, state, ledger) == (smelt, None)
+
+
+def test_s5_furnace_recovery_charges_once_and_reopens_only_after_dry_clearance(tmp_path):
+    state = world(raw_iron=5, furnace=1, oak_planks=1, diamond_pickaxe=1, water_bucket=1, apple=1)
+    state.update(position={"x": 75.676, "y": -7, "z": 75.563}, revision=4, session_id="fresh", food=18,
+                 surface_access={"covered_footing": True, "sky_light": 0}, overworld_mining_hostiles=[],
+                 overworld_search_hostiles=[{"name": "skeleton", "distance": 11.735}])
+    now = time.time()
+    store = TaskStore(tmp_path / "furnace.db")
+    store.initialize()
+    try:
+        supervisor = GoalSupervisor(GOALS["S5"], store, None, lambda: state)
+        supervisor.state = supervisor._new_state()
+        ledger = supervisor.state
+        ledger["budget"].update(mode="adaptive", policy_version=2)
+        ledger["counters"]["actions"] = 8
+        initialize_monitor(ledger)
+        observe_progress(ledger, state, now)
+        ledger["deadline_at"] = now - 10
+        monitor = ledger["autonomy"]
+        monitor.update(reason="budget_recovery_exhausted", phase="STAGNATING", failed_tool="smelt_batch",
+                       failed_action_id="old-smelt", escalations=1, dispatches=9, review_reason="REPEATED_FAILURE")
+        ledger["cognitive_signal"] = "REPEATED_FAILURE"
+        ledger["action_history"] = [{
+            "action_id": "old-smelt", "goal_id": GOALS["S5"].goal_id, "tool": "smelt_batch",
+            "status": "failed", "receipt_confirmed": True, "session_id": "old", "revision": 14,
+            "arguments": {"item": "raw_iron"}, "result_detail": "当前脚位或附近威胁不适合开炉",
+            "result_data": {"phase": "running", "progress": 0, "observation": {**state, "session_id": "old", "revision": 18}},
+        }]
+        step, key = supervisor._furnace_before_review(state, monitor)
+        assert step.tool == "explore_mining_site" and step.arguments["furnace_threat_recovery"]
+        assert monitor["local_recoveries"] == 0 and ledger["deadline_at"] < now
+        assert supervisor._furnace_before_review({**state, "is_day": False}, monitor)[0] is None
+        assert supervisor._furnace_before_review({**state, "overworld_search_hostiles": None}, monitor) is None
+        old_hard = monitor["hard_deadline_at"]
+        monitor["hard_deadline_at"] = now - 1
+        assert supervisor._furnace_before_review(state, monitor) is None
+        monitor["hard_deadline_at"] = old_hard
+
+        end = {**state, "revision": 5, "position": {"x": 66.5, "y": -6, "z": 75.5}}
+        pending = {"action_id": "relocated", "session_id": "fresh", "revision": 4, "baseline_position": state["position"],
+                   "status": "succeeded", "receipt_confirmed": True, "tool": step.tool, "method_key": key,
+                   "expected_condition": step.verify, "arguments": step.arguments}
+        receipt = {"observation": end, "relocation": {"origin": state["position"], "destination": end["position"]}}
+        assert not supervisor._verify_pending_method_condition(step.verify, end, pending, "succeeded", receipt)[0]
+        end["overworld_search_hostiles"] = []
+        assert supervisor._verify_pending_method_condition(step.verify, end, pending, "succeeded", receipt)[0]
+        record_action_progress(ledger, pending, receipt, now, verified=True)
+        record_action_progress(ledger, pending, receipt, now, verified=True)
+        assert monitor["local_recoveries"] == monitor["verified_local_recoveries"] == 1
+        assert ledger["progress_watchdog"]["last_progress"] == "furnace_worksite"
+        assert ledger["deadline_at"] > now and monitor["hard_deadline_at"] == old_hard
+        assert (ledger["counters"]["actions"], monitor["dispatches"], monitor["escalations"]) == (8, 9, 1)
+        assert "cognitive_signal" not in ledger
+        assert supervisor._furnace_before_review(state, monitor) is None
+    finally:
+        store.close()
 
 
 def test_s5_replaces_worn_nether_pickaxe_with_carried_supplies():

@@ -1891,6 +1891,13 @@
           "description": "找羊遇敌时沿连通干地撤离，按找羊的十二格范围复查。"
         },
         {
+          "name": "furnace_threat_recovery",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "主世界开炉遇敌时先沿干路脱离开炉的十二格警戒区。"
+        },
+        {
           "name": "connected_route",
           "type": "boolean",
           "required": false,

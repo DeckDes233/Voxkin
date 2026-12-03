@@ -2786,21 +2786,24 @@ function safeStairOpening(bot, position) {
   });
 }
 
-export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attempted, walkOnly = false, threatRadius = 10) {
+export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attempted, walkOnly = false, threatRadius = 10, preferDry = false) {
   const bot = ctx.bot;
   const danger = threat.position.clone();
   const initialHealth = bot.health;
   const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
-  if (walkOnly && String(bot.game?.dimension).replace(/^minecraft:/, '') === 'overworld' && bot.setControlState && bot.look) {
+  const escaped = () => distance(bot.entity.position, origin) >= minimum && !ctx.nearbyHostiles(threatRadius).length;
+  const walkExistingRoute = async () => {
+    if (String(bot.game?.dimension).replace(/^minecraft:/, '') !== 'overworld' || !bot.setControlState || !bot.look) return false;
     const {points, parents} = await reachableDryGround(ctx, 400, minimum + 8);
-    const separation = origin.distanceTo(danger);
+    const source = ctx.findHostile(threatRadius)?.position || danger;
+    const separation = bot.entity.position.distanceTo(source);
     const exits = points.filter(p => distance(origin, p.offset(0.5, 0, 0.5)) >= minimum + 0.5
-      && p.distanceTo(danger) > Math.max(threatRadius + 1, separation));
+      && p.distanceTo(source) > Math.max(threatRadius + 1, separation));
     exits.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
     for (const exit of exits) {
       const path = [];
       for (let p = exit; parents.has(p.toString()); p = parents.get(p.toString())) path.push(p);
-      if (path.length > minimum * 3 || path.some(p => p.offset(0.5, 0, 0.5).distanceTo(danger) < separation - 0.5)) continue;
+      if (path.length > minimum * 3 || path.some(p => p.offset(0.5, 0, 0.5).distanceTo(source) < separation - 0.5)) continue;
       attempted.push({x: exit.x, y: exit.y, z: exit.z});
       for (const next of path.reverse()) {
         checkInterrupted(ctx);
@@ -2811,9 +2814,10 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
       }
       break;
     }
-  }
+    return escaped();
+  };
+  if ((walkOnly || preferDry) && await walkExistingRoute()) return;
   if (walkOnly) {
-    if (distance(bot.entity.position, origin) >= minimum && !ctx.nearbyHostiles(threatRadius).length) return;
     const error = new Error('已观察的干燥矿道未能通到足够远的安全位置');
     error.data = {reason: 'no_dry_retreat'};
     throw error;
@@ -2821,7 +2825,7 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
   for (let i = 0; i < minimum + 8; i++) {
     checkInterrupted(ctx);
     const actual = bot.entity.position;
-    if (distance(actual, origin) >= minimum && !ctx.nearbyHostiles(threatRadius).length) return;
+    if (escaped()) return;
     const currentThreat = ctx.findHostile(threatRadius);
     const source = currentThreat?.position || danger;
     const feet = actual.floored();
@@ -2841,7 +2845,7 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
         if (!isPassableBlock(bot.blockAt(p)) && !(await digAt(ctx, p, {clearByHand: true})).ok) break;
       }
       if (!dryMiningFooting(bot, next)) continue;
-      if (await stepForward(ctx, next) !== 'reached' || !bot.entity.position.floored().equals(next)) continue;
+      if (await stepForward(ctx, next, preferDry) !== 'reached' || !bot.entity.position.floored().equals(next)) continue;
       moved = true;
       break;
     }
@@ -2850,6 +2854,7 @@ export async function leaveCoveredMiningSite(ctx, threat, origin, minimum, attem
       error.data = {reason: 'no_safe_excavation'};
       throw error;
     }
+    if (preferDry && await walkExistingRoute()) return;
   }
 }
 

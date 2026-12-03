@@ -1679,3 +1679,29 @@ test('找羊退路看见采矿警戒区外的苦力怕后沿干地背离它', as
   assert.deepEqual(ctx.nearbyHostiles(12), []);
   assert.ok(bot.entity.onGround && Object.values(controls).every(value => !value));
 });
+
+test('开炉范围内有骷髅时，打通一格后沿现成干路撤离', async () => {
+  const table = new Vec3(-1, 61, 0);
+  const dug = [];
+  const {ctx, bot, controls} = stairWorld(p => {
+    if (p.equals(table) && !dug.length) return 'crafting_table';
+    return p.y <= 60 || p.y > 62 || p.z !== 0 ? 'stone' : 'air';
+  });
+  const origin = bot.entity.position.clone();
+  const threat = {position: origin.offset(11.73, 0, 0)};
+  bot.pathfinder = {};
+  bot.dig = async block => { dug.push(block.position); };
+  ctx.equipToolFor = async () => {};
+  ctx.findHostile = radius => bot.entity.position.distanceTo(threat.position) < radius ? threat : null;
+  ctx.nearbyHostiles = radius => ctx.findHostile(radius) ? [threat] : [];
+  ctx.walkOnce = () => assert.fail('撤离应走已经核实的干燥通道');
+  assert.deepEqual(ctx.nearbyHostiles(10), []);
+  const result = await explorationSkills.explore_mining_site.handler({
+    min_distance: 8, avoid_positions: [origin], furnace_threat_recovery: true,
+  }, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(dug, [table]);
+  assert.ok(bot.entity.position.x < origin.x - 8 && bot.entity.onGround);
+  assert.deepEqual(ctx.nearbyHostiles(12), []);
+  assert.ok(Object.values(controls).every(value => !value));
+});

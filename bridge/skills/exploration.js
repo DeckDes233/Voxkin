@@ -64,12 +64,14 @@ async function exploreMiningSite(args, ctx) {
   if (toward != null && !['x', 'y', 'z'].every(axis => Number.isFinite(toward[axis]))) throw new Error('toward 必须是有效坐标');
   const preferRiverbank = args.prefer_riverbank === true;
   const woolRecovery = args.wool_search_recovery === true;
+  const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+  const furnaceRecovery = args.furnace_threat_recovery === true && dimension === 'overworld';
   const connectedRoute = woolRecovery || preferRiverbank || args.connected_route === true;
   const surfaceRoute = woolRecovery || preferRiverbank || args.surface_route === true;
-  const coveredEscape = woolRecovery || args.covered_escape === true;
-  const threatRadius = woolRecovery ? COMBAT_SEARCH_HOSTILE_RADIUS : 10;
+  const coveredEscape = woolRecovery || furnaceRecovery || args.covered_escape === true;
+  const threatRadius = woolRecovery || furnaceRecovery ? COMBAT_SEARCH_HOSTILE_RADIUS : 10;
   const allowSupportedDrop = args.allow_supported_drop === true && connectedRoute && surfaceRoute && !preferRiverbank
-    && String(bot.game?.dimension).replace(/^minecraft:/, '') === 'overworld';
+    && dimension === 'overworld';
   const origin = bot.entity.position.clone(), attempted = [];
   const oreWork = {mined: 0};
   const oreReceipt = () => oreWork.orePickup ? {ore_pickup: oreWork.orePickup} : {};
@@ -83,7 +85,7 @@ async function exploreMiningSite(args, ctx) {
     if (ctx.interrupted || !bot.entity) fail('换矿区已取消或断开连接');
     if (bot.health <= 10) fail('血量不足，先处理生存恢复', {reason: 'low_health', health: bot.health, minimum_health: 10});
     const hostiles = ctx.nearbyHostiles?.(threatRadius);
-    if (woolRecovery && !Array.isArray(hostiles)) fail('无法确认找羊警戒区', {reason: 'combat_safety_unobserved'});
+    if ((woolRecovery || furnaceRecovery) && !Array.isArray(hostiles)) fail('无法确认搜索警戒区', {reason: 'combat_safety_unobserved'});
     if (hostiles?.length) fail('附近有敌对生物，先处理生存恢复', {reason: 'nearby_hostiles', hostiles});
   };
   const checkOres = !surfaceRoute && !coveredEscape ? async () => {
@@ -97,7 +99,7 @@ async function exploreMiningSite(args, ctx) {
       !waterLike(bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0)))) {
     if (coveredEscape) {
       try {
-        await leaveCoveredMiningSite(ctx, threat, origin, minimum, attempted, connectedRoute, threatRadius);
+        await leaveCoveredMiningSite(ctx, threat, origin, minimum, attempted, connectedRoute, threatRadius, furnaceRecovery);
       } catch (error) { fail(error.message, error.data); }
       check();
       const actual = bot.entity.position;
@@ -259,6 +261,7 @@ export const skills = {
     parameters: [
       {name: 'covered_escape', type: 'boolean', required: false, default: false, description: '步行撤退失败后允许背离敌怪开挖干燥通道。'},
       {name: 'wool_search_recovery', type: 'boolean', required: false, default: false, description: '找羊遇敌时沿连通干地撤离，按找羊的十二格范围复查。'},
+      {name: 'furnace_threat_recovery', type: 'boolean', required: false, default: false, description: '主世界开炉遇敌时先沿干路脱离开炉的十二格警戒区。'},
       {name: 'connected_route', type: 'boolean', required: false, default: false, description: '从脚下搜索连通干地，沿观察到的路点分段行走。'},
       {name: 'allow_supported_drop', type: 'boolean', required: false, default: false, description: '主世界连通地表换区时，没有普通干路才可向已验实的相邻干地下降两格。'},
       {name: 'surface_route', type: 'boolean', required: false, default: false, description: '沿连通的露天干地换区，优先寻找远离旧点的草地。'},
