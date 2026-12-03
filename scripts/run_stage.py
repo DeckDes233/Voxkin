@@ -369,21 +369,7 @@ def validate_natural_resume_source(args: argparse.Namespace) -> None:
         raise SystemExit("自然续跑汇总不能写入来源目录")
     if not (source / ".voxkin-studio/data/tasks.db").is_file():
         raise SystemExit("自然续跑来源缺少同目录 .voxkin-studio/data/tasks.db")
-    if not (source / "server.properties").is_file():
-        raise SystemExit("自然续跑来源缺少 server.properties")
-    properties = dict(line.split("=", 1) for line in (source / "server.properties").read_text(encoding="utf-8").splitlines()
-                      if "=" in line and not line.startswith("#"))
-    required = {"level-name": "world", "gamemode": "survival", "difficulty": "normal", "enable-command-block": "false"}
-    if any(properties.get(key) != value for key, value in required.items()):
-        raise SystemExit("自然续跑来源必须是 world、survival、normal 且关闭命令方块")
-    for key, host_key in (("server-port", "server-ip"), ("rcon.port", "rcon.ip")):
-        value = properties.get(key, "")
-        if not value.isdecimal() or not 0 < int(value) < 65536:
-            raise SystemExit("自然续跑来源的 Paper 端口配置无效")
-        if port_open(properties.get(host_key) or "127.0.0.1", int(value)):
-            raise SystemExit("自然续跑来源的 Paper 端口仍在监听")
-    if not paper_saved_all_dimensions(source):
-        raise SystemExit("自然续跑来源的最新 Paper 日志缺少正常关服及三界存盘记录")
+    validate_closed_world(source)
     manifest = continuation_manifest(source, args.natural_resume, natural=True)
     mode = manifest["budget_mode"]
     from voxkin.agent.goals import goal_for_stage
@@ -403,6 +389,31 @@ def validate_natural_resume_source(args: argparse.Namespace) -> None:
     args._planned_resume_task_id = args.natural_resume
     args.budget_mode = mode
     args.stage = manifest["stage"]
+
+
+def validate_closed_world(source: Path) -> None:
+    if not (source / "server.properties").is_file():
+        raise SystemExit("自然续跑来源缺少 server.properties")
+    properties = dict(line.split("=", 1) for line in (source / "server.properties").read_text(encoding="utf-8").splitlines()
+                      if "=" in line and not line.startswith("#"))
+    required = {"level-name": "world", "gamemode": "survival", "difficulty": "normal", "enable-command-block": "false"}
+    if any(properties.get(key) != value for key, value in required.items()):
+        raise SystemExit("自然续跑来源必须是 world、survival、normal 且关闭命令方块")
+    for key, host_key in (("server-port", "server-ip"), ("rcon.port", "rcon.ip")):
+        value = properties.get(key, "")
+        if not value.isdecimal() or not 0 < int(value) < 65536:
+            raise SystemExit("自然续跑来源的 Paper 端口配置无效")
+        if port_open(properties.get(host_key) or "127.0.0.1", int(value)):
+            raise SystemExit("自然续跑来源的 Paper 端口仍在监听")
+    if not paper_saved_all_dimensions(source):
+        raise SystemExit("自然续跑来源的最新 Paper 日志缺少正常关服及三界存盘记录")
+    if any(not (source / name / "level.dat").is_file() for name in ("world", "world_nether", "world_the_end")):
+        raise SystemExit("来源缺少三界存档")
+
+
+def uses_natural_harness(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "natural_start", False) or getattr(args, "natural_resume", None)
+                or getattr(args, "saved_world_fixture", False))
 
 
 def validate_continuation_source(args: argparse.Namespace) -> None:
@@ -435,16 +446,21 @@ def prepare_isolated(args: argparse.Namespace) -> None:
         raise SystemExit("源服务器缺少 server.properties，无法安全配置隔离端口")
     natural = getattr(args, "natural_start", False)
     natural_resume = getattr(args, "natural_resume", None)
-    seed = read_natural_seed(source, getattr(args, "node", DEFAULT_NODE)) if natural else None
+    saved_world_fixture = getattr(args, "saved_world_fixture", False)
+    if saved_world_fixture:
+        if args.output is not None and args.output.resolve().is_relative_to(source):
+            raise SystemExit("故障复现汇总不能写入来源目录")
+        validate_closed_world(source)
+    seed = read_natural_seed(source, getattr(args, "node", DEFAULT_NODE)) if natural or saved_world_fixture else None
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = target.with_name(f".{target.name}.preparing-{secrets.token_hex(6)}")
     try:
-        if natural or natural_resume:
-            # 只复制 Paper 启动文件；续跑另带三界和同一任务账本。
+        if uses_natural_harness(args):
+            # 复制 Paper 启动文件；存档复现带三界，只有真正续跑才带同一任务账本。
             allowed = {"paper.jar", "server.properties", "eula.txt", "cache", "libraries", "versions"}
-            if natural_resume:
+            if natural_resume or saved_world_fixture:
                 allowed.update(("world", "world_nether", "world_the_end"))
-                size = (source / ".voxkin-studio/data/tasks.db").stat().st_size
+                size = (source / ".voxkin-studio/data/tasks.db").stat().st_size if natural_resume else 0
                 for name in allowed:
                     path = source / name
                     contents = path.rglob("*") if path.is_dir() else (path,)
@@ -471,7 +487,7 @@ def prepare_isolated(args: argparse.Namespace) -> None:
                 raise SystemExit("续跑复制前后来源或副本不一致")
         staging_studio_dir = staging / ".voxkin-studio"
         create_isolated_studio_config(staging_studio_dir, studio_port, target / ".voxkin-studio",
-                                      natural=natural or bool(natural_resume))
+                                      natural=uses_natural_harness(args))
         configure_server_properties(staging, game_port, rcon_port, args.rcon_password, natural_seed=seed)
         staging.rename(target)
     except BaseException:
@@ -487,7 +503,7 @@ def prepare_isolated(args: argparse.Namespace) -> None:
     args.isolated_mode = True
     args.isolated_studio_dir = studio_dir
     args.isolated_config_path = config_path
-    if natural:
+    if seed is not None:
         args.natural_seed = seed
     print(f"隔离评测副本已准备: {target}", flush=True)
 
@@ -980,7 +996,7 @@ def start_server(args: argparse.Namespace) -> subprocess.Popen[bytes]:
         stdout=log_file,
         stderr=subprocess.STDOUT,
     )
-    if getattr(args, "natural_start", False) or getattr(args, "natural_resume", None):
+    if uses_natural_harness(args):
         args._isolated_server_process = process
     deadline = time.time() + args.server_timeout
     while time.time() < deadline:
@@ -1409,7 +1425,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
         }
     stop_server(args)
     natural_resume = getattr(args, "natural_resume", None)
-    natural = getattr(args, "natural_start", False) or bool(natural_resume)
+    natural = uses_natural_harness(args)
     if not getattr(args, "continue_task", None) and not natural:
         reset_world(Path(args.server_dir).resolve(), isolated=getattr(args, "isolated_mode", False))
     process = start_server(args)
@@ -1544,7 +1560,7 @@ def stages_for(args: argparse.Namespace) -> tuple[str, ...]:
 
 def configure_isolated_run(args: argparse.Namespace) -> None:
     args.runs = 1
-    if getattr(args, "natural_start", False) or getattr(args, "natural_resume", None):
+    if uses_natural_harness(args):
         return
     if getattr(args, "chain_s0_s6", False):
         args.stage_timeout = max(args.stage_timeout, 3600.0)
@@ -1612,6 +1628,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="仅隔离模式：继承种子、生成全新三界和空背包，不注入时间、天气或物品")
     parser.add_argument("--natural-resume", type=int, metavar="TASK_ID",
                         help="仅隔离模式：复制已正常关闭的自然世界，从原阶段任务和剩余预算继续至 S6")
+    parser.add_argument("--saved-world-fixture", action="store_true",
+                        help="仅隔离模式：复制已正常保存的三界和玩家状态，以新账本执行指定阶段的故障复现")
     parser.add_argument("--brain-config", type=Path,
                         help="仅隔离模式：Studio 子进程读取外部私有 YAML 的 llm 和 brain")
     parser.add_argument("--isolate-port", type=int, default=ISOLATED_GAME_PORT)
@@ -1635,8 +1653,19 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     natural_resume = getattr(args, "natural_resume", None)
+    saved_world_fixture = getattr(args, "saved_world_fixture", False)
 
-    if natural_resume is not None:
+    if saved_world_fixture:
+        if (args.natural_start or natural_resume is not None
+                or args.continue_task is not None or args.chain_survival or args.chain_s0_s4 or args.chain_s0_s6):
+            raise SystemExit("存档复现只能运行单个阶段，不能与自然开局或续跑混用")
+        if not (args.isolate_from and args.isolate_target) or args.stage not in {f"S{i}" for i in range(7)}:
+            raise SystemExit("存档复现要求隔离来源、目标和 S0–S6 中的单个阶段")
+        if args.difficulty != "normal":
+            raise SystemExit("存档复现使用 normal 难度")
+        if args.stage_timeout is not None and (not math.isfinite(args.stage_timeout) or args.stage_timeout <= 0):
+            raise SystemExit("阶段等待时限必须是有限正数")
+    elif natural_resume is not None:
         if natural_resume < 1 or not (args.isolate_from and args.isolate_target):
             raise SystemExit("--natural-resume 必须指定正 task ID 和隔离来源/目标")
         if args.natural_start or args.continue_task is not None or args.chain_survival or args.chain_s0_s4 or args.chain_s0_s6:
@@ -1684,7 +1713,7 @@ def main() -> int:
         raise SystemExit("S0→S4 连跑只允许在新建隔离服务器副本中运行")
     if args.bridge_restarts < 0:
         raise SystemExit("--bridge-restarts 不能小于 0")
-    if getattr(args, "natural_start", False) or natural_resume is not None:
+    if uses_natural_harness(args):
         with natural_launch_claim(args):
             if natural_resume is not None:
                 validate_natural_resume_source(args)
@@ -1747,7 +1776,7 @@ def natural_trial_evidence(args: argparse.Namespace, started_at: float, before: 
 
 
 def run_configured_stages(args: argparse.Namespace) -> int:
-    natural = bool(getattr(args, "natural_start", False) or getattr(args, "natural_resume", None))
+    natural = uses_natural_harness(args)
     started_at = time.time()
     before = checkout_snapshot() if natural else {}
     if args.isolate_from or args.isolate_target:
@@ -1816,6 +1845,11 @@ def run_configured_stages(args: argparse.Namespace) -> int:
         "budget_mode": getattr(args, "budget_mode", "acceptance"),
         **({"world_start": "natural", "world_seed": args.natural_seed}
            if getattr(args, "natural_start", False) else {}),
+        **({
+            "world_start": "saved_world_fixture",
+            "world_seed": args.natural_seed,
+            "fixture_source": str(rooted_path(Path(args.isolate_from)).resolve()),
+        } if getattr(args, "saved_world_fixture", False) else {}),
         "node": {
             "path": args.node,
             "args": list(args.node_args),

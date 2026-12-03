@@ -68,6 +68,16 @@
 
 `natural_chain_evidence.complete_evidence` 只核对一轮 S0–S6 的证据是否齐备。它需要同一个自然新世界、空背包开局、七个顺序阶段的验收和持久化证据、受检工作区身份及正常存档。该字段供 Agent 3 独立复核。模拟和离线回放的结果应独立出具。
 
+### 在存档地形上复现单阶段故障
+
+对仍有可用预算的原任务，使用下面的自然续跑入口。需要在同一地形上创建新故障对照时，从已正常保存并关闭的世界复制三界和玩家数据，在副本上建立新任务和 SQLite 账本。例如用过去停在要塞里的存档复现 S5 的选路。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_stage.py --saved-world-fixture --stage S5 --budget-mode adaptive --isolate-from work/mc/closed_fortress --isolate-target work/mc/fortress_repro --output work/acceptance/fortress_repro/stage_summary.json
+```
+
+来源端口必须已释放，Paper 日志必须记录正常停服和三界保存。复现只跑一个阶段，汇总以 `world_start: saved_world_fixture` 区分复制地形的试验。原存档及原任务账本留在原处。需要验证真实 DeepSeek 时，再明确指定准备好的私有 `--brain-config`。操作者如需用额外指令布置受控地形，将其与结果一起记录。
+
 ### 从正常关服的自然世界续跑到 S6
 
 下面以源世界最后一个任务为 4 举例。等 Paper 正常存盘退出、Studio 停止并完成数据库检查点后，再使用同一个启动锁和活动标记启动新副本。
