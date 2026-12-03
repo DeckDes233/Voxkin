@@ -698,6 +698,12 @@ Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次
 
 以上请求都挂起了原任务，未产生相关游戏移动或新增烈焰棒。双走廊场景较早的真实移动由本地选择。
 
+### fcba5c3 预先开门的真实模型复验
+
+`agent3_20261204_cognition_dynamic_pre_scout_08` 用真实 Paper Java 1.21.1 和配置的真实 OpenCode Go DeepSeek V4.1 Flash，共 1 个请求。`cbc4fd7ed402` 返回 HTTP 200，选择 `survey_corridor`。首 token 为 2429.32 ms，模型回合用时 2626.75 ms，输入／输出 845／22 token，供应商记录 USD 0。
+
+同请求的 Bridge 动作 `67b7a8368379` 用时 1.554 秒，真走约 4.92 格，按动作范围核验。后续同一 S5 重新采集烈焰棒时没有物资增加，阶段未通过。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#fcba5c3-实际模型选择路线并走到目标)
+
 ## 19. 自然世界 S1 的圆石储备等待（2026-12-04）
 
 `agent3_20261204_integrated_natural_03` 使用 `fcba5c325caee7203f56e63867efb2bdd70b71d3`，相同种子 20261022，真实 Paper Java 1.21.1 与 Mineflayer，未连接外部模型。S1 的 `ebd1952fa7c4` 在 01:24:39.977 发出，实际背包于 01:24:55.674 达到最低 3 块圆石，于 01:25:18.497 拾到第 10 块后停止增长。
