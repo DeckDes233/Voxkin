@@ -1093,7 +1093,7 @@ function inventorySnapshot(items = bot.inventory.items()) {
 
 // 捡掉落物：等实体出现、走到拾取范围内、核对背包数量变化。
 // 返回 { picked: { 物品名: 数量 }, missed: [没捡到的物品名] }。
-async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '', {accept, timeoutMs = COLLECT_DROP_TIMEOUT_MS, exact = false} = {}) {
+async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '', {accept, timeoutMs = COLLECT_DROP_TIMEOUT_MS, exact = false, walkToDrop} = {}) {
   const before = inventorySnapshot();
   const expectedBefore = expectName ? before[expectName] || 0 : 0;
   const inventory = bot.inventory;
@@ -1142,16 +1142,18 @@ async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '', {accept
         break;
       }
       try {
-        resetPathfinderGoal();
-        const goal = exact || priorItemId === item.id
-          ? new goals.GoalBlock(Math.floor(position.x), Math.floor(position.y), Math.floor(position.z))
-          : new goals.GoalNear(position.x, position.y, position.z, 1);
-        priorItemId = item.id;
-        const walk = () => gotoWithDeadline(goal, Math.max(1, Math.min(5000, deadline - Date.now())), '走到掉落物超时');
-        if (expectName) {
-          await gotoUntilInventoryGain(bot.pathfinder, goal, inventory, gainedExpected, pickupCancelled, walk);
+        if (walkToDrop) {
+          const done = () => gainedExpected() || pickupCancelled() || Date.now() >= deadline;
+          if (await walkToDrop(item, done) !== 'reached') break;
         } else {
-          await walk();
+          resetPathfinderGoal();
+          const goal = exact || priorItemId === item.id
+            ? new goals.GoalBlock(Math.floor(position.x), Math.floor(position.y), Math.floor(position.z))
+            : new goals.GoalNear(position.x, position.y, position.z, 1);
+          priorItemId = item.id;
+          const walk = () => gotoWithDeadline(goal, Math.max(1, Math.min(5000, deadline - Date.now())), '走到掉落物超时');
+          if (expectName) await gotoUntilInventoryGain(bot.pathfinder, goal, inventory, gainedExpected, pickupCancelled, walk);
+          else await walk();
         }
       } catch (error) {
         const cancel = externalCancelReason();
