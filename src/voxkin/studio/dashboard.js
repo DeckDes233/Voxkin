@@ -94,6 +94,7 @@ const ms = (value) => finite(value) ? n(value) + ' ms' : unknown;
 const blocks = (value) => finite(value) ? n(value) + ' 格' : unknown;
 const deg = (raw, yaw = true) => finite(raw) ? n(yaw ? ((raw * 180 / Math.PI % 360) + 360) % 360 : raw * 180 / Math.PI) + '°' : unknown;
 const item = (name) => itemNames[name] || name || unknown;
+const safetyHolds = (executor) => executor?.safety_active === true || executor?.safety_handoff_pending === true;
 const dimension = (name) => name ? dimensionNames[name.replace(/^minecraft:/, '')] || name : unknown;
 const text = (id, value) => {
   const node = $(id);
@@ -332,7 +333,7 @@ export function createDashboard() {
     const pending = queued && run.running ? queued : null;
     const active = exec?.active_action_id;
     const tool = active && active !== pending?.action_id ? candidate?.tool || progressed?.skill_id : pending?.tool;
-    const safety = exec?.safety_active === true;
+    const safety = safetyHolds(exec);
     const monitoring = run.autonomy?.phase;
     const [label, tone] = safety
       ? ['↻ 安全恢复', 'warning']
@@ -501,6 +502,9 @@ export function createDashboard() {
       badge('bridgeConnection', world ? '× Studio 断线 · 最后观察' : '× Studio 断线', 'negative');
     } else if (bridgeConnected === false) badge('bridgeConnection', '× 已离线', 'negative');
     else if (!world || (age ?? Infinity) > 15) badge('bridgeConnection', bridgeConnected ? '◷ 等待新鲜世界帧' : '◌ 等待 Bridge', 'warning');
+    else if (world.alive === false) badge('bridgeConnection', '◷ 在线 · 等待重生', 'warning');
+    else if (safetyHolds(world.executor)) badge('bridgeConnection', '↻ 在线 · 安全恢复', 'warning');
+    else if (world.ready === false) badge('bridgeConnection', '◷ 在线 · 等待动作就绪', 'warning');
     else if (socket) badge('bridgeConnection', '● 在线', 'positive');
     else badge('bridgeConnection', '◷ 在线 · 轮询刷新', 'warning');
     text('bridgeRevision', world?.revision != null ? '观察 #' + world.revision : '暂无世界帧');
@@ -536,7 +540,8 @@ export function createDashboard() {
   }
 
   function receiveWorld(next, receivedAt, live = false) {
-    if (!isPoint(next?.position) || next.ready === false) {
+    // ready 用于新动作准入。收到的真实世界帧仍可显示安全恢复和等待过程。
+    if (!isPoint(next?.position)) {
       clearWorld();
       return;
     }
@@ -573,7 +578,8 @@ export function createDashboard() {
       lastWorldEventAt = receivedAt;
       insertEvent('frame:' + next.session_id + ':' + next.revision, 'bridge_state',
         {session_id: next.session_id, revision: next.revision, dimension: next.dimension, position: next.position,
-          health: next.health, food: next.food, source: live ? 'WebSocket' : 'HTTP'}, receivedAt);
+          health: next.health, food: next.food, ready: next.ready, safety_active: next.executor?.safety_active,
+          safety_handoff_pending: next.executor?.safety_handoff_pending, source: live ? 'WebSocket' : 'HTTP'}, receivedAt);
     }
     scheduleWorld();
   }

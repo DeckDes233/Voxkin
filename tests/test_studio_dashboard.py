@@ -157,6 +157,23 @@ async def test_studio_dashboard_in_browser(studio):
                 await bridge.send_json({"type": "state", "data": next_frame})
                 await expect(page.get_by_role("row", name="粗铁 5 +2")).to_be_visible()
 
+                reflex_frame = sample("test1", 32, offset=2)
+                reflex_frame.update(ready=False, health=11, executor={
+                    "active_action_id": "reflex-low_oxygen-test", "safety_active": True,
+                    "safety_handoff_pending": True, "epoch": 1,
+                })
+                await bridge.send_json({"type": "state", "data": reflex_frame})
+                await expect(page.locator("#bridgeConnection")).to_have_text("↻ 在线 · 安全恢复")
+                await expect(page.locator("#bridgeRevision")).to_have_text("观察 #32")
+                await expect(page.locator("#bridgePosition")).to_have_text("6.0 / 64.0 / 10.0")
+                await expect(page.locator("#bridgeVitals")).to_have_text("11 / 14")
+                await expect(page.locator("#activityState")).to_have_text("↻ 安全恢复")
+                waiting_frame = {**sample("test1", 33, offset=2), "ready": False}
+                await bridge.send_json({"type": "state", "data": waiting_frame})
+                await expect(page.locator("#bridgeConnection")).to_have_text("◷ 在线 · 等待动作就绪")
+                await bridge.send_json({"type": "state", "data": sample("test1", 34, offset=2)})
+                await expect(page.locator("#bridgeConnection")).to_have_text("● 在线")
+
                 await page.evaluate("window.__studioSockets[0].close()")
                 await expect(page.locator("#bridgeConnection")).to_contain_text("轮询刷新")
                 await page.wait_for_function("window.__studioSockets.length >= 2")
