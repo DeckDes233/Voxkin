@@ -459,7 +459,7 @@ export function createDashboard() {
     const count = Array.isArray(nav?.path) ? nav.path.length : null;
     const sampled = Array.isArray(nav?.recent_positions) ? nav.recent_positions.length : sampledTrack.length;
     const delta = finite(nav?.distance_to_target) && finite(targetStart?.distance) ? nav.distance_to_target - targetStart.distance : null;
-    const modes = {path: '● 寻路中', manual: '● 手动运动', idle: '◌ 空闲'};
+    const modes = {path: '● 寻路中', manual: '● 直接移动', idle: '◌ 空闲'};
     badge('navMode', nav?.livelock === true ? '⚠ 检出活锁' : modes[nav?.mode] || '◌ 未采集', nav?.livelock === true ? 'warning' : nav ? 'notice' : 'muted');
     text('navStatus', nav?.path_status ? [nav.path_status, nav.path_reset_reason].filter(Boolean).join(' · ')
       : world ? '当前世界的 X／Z 坐标视图' : '等待世界帧');
@@ -490,7 +490,9 @@ export function createDashboard() {
     text('bridgePosition', coordinates(world?.navigation?.position ?? world?.position));
     text('bridgeHeld', '手持 ' + (world ? (world.held === '' ? '空手' : item(world.held)) : unknown));
     text('bridgeVitals', n(world?.health) + ' / ' + n(world?.food, 0));
-    text('bridgeTime', typeof world?.is_day === 'boolean' ? (world.is_day ? '白天' : '夜晚') : null);
+    const hasDaylight = ['overworld', 'minecraft:overworld'].includes(world?.dimension) && typeof world.is_day === 'boolean';
+    $('bridgeTime').hidden = !hasDaylight;
+    text('bridgeTime', hasDaylight ? (world.is_day ? '白天' : '夜晚') : null);
     navigationReadout();
     renderAction();
     renderInventory();
