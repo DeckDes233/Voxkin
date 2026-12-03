@@ -45,6 +45,7 @@ const groupLabels = {
   cognitive_diagnosis_selected: ['cognitive', '选定诊断'],
   cognitive_diagnosis_observed: ['cognitive', '诊断观察回执'],
   cognitive_recovery_invalidated: ['cognitive', '恢复策略已作废'],
+  cognitive_recovery_admission_retried: ['cognitive', '策略重新准入'],
   cognitive_resume_original: ['cognitive', '恢复原目标'],
   cognitive_call: ['cognitive', '模型账本'],
   llm_delta: ['cognitive', '对话模型开始返回'],
@@ -404,9 +405,13 @@ export function createDashboard() {
     const cognition = run.dashboard?.cognitive || {};
     const monitor = run.autonomy || {};
     const history = cognition.events || [];
-    const lastChoice = history.findLast((row) => ['cognitive_recovery_selected', 'cognitive_diagnosis_selected'].includes(row.kind));
+    const isChoice = (row) => ['cognitive_recovery_selected', 'cognitive_diagnosis_selected'].includes(row.kind);
+    const lastChoice = history.findLast(isChoice);
     const lastSkip = history.findLast((row) => row.kind === 'cognitive_call_skipped');
-    const recovery = history.findLast((row) => row.kind === 'cognitive_resume_original');
+    const matchesRuntime = (row) => !lastChoice || (row.created_at >= lastChoice.created_at
+      && (!lastChoice.payload.event_key || row.payload.event_key === lastChoice.payload.event_key)
+      && (row.payload.request_id ?? null) === (lastChoice.payload.request_id ?? null));
+    const recovery = history.findLast((row) => row.kind === 'cognitive_resume_original' && matchesRuntime(row));
     const signal = cognition.signal || cognition.review_reason;
     const checkpoint = cognition.checkpoint || {};
     const phase = ['PROGRESSING', 'MONITORING'].includes(monitor.phase) && recovery?.payload.verified === true
@@ -424,7 +429,7 @@ export function createDashboard() {
     text('cognitionLayer', [activeLayer, (signal || checkpoint.fault) ? '有中断证据' : null].filter(Boolean).join(' · '));
     let modelStatus = unknown;
     if (latest?.outcome === 'started') modelStatus = '已准入 · 等待模型回执';
-    else if (latest) modelStatus = [latest.provider, latest.model || (latest.requested_model && '请求 ' + latest.requested_model),
+    else if (latest) modelStatus = [latest.layer, latest.provider, latest.model || (latest.requested_model && '请求 ' + latest.requested_model),
       finite(latest.http_status) ? 'HTTP ' + latest.http_status : null, latest.outcome].filter(Boolean).join(' · ');
     else if (cognition.usage) modelStatus = signal || checkpoint.fault ? '未记录请求 · 原因缺测' : '本任务尚无请求';
     if (skipIsLatest) {
@@ -434,21 +439,35 @@ export function createDashboard() {
     text('cognitionModel', modelStatus);
     text('cognitionUsage', latest ? '总 ' + ms(latest.elapsed_ms) + ' / 首字 ' + ms(latest.ttft_ms)
       + ' · 入 ' + n(latest.input_tokens, 0) + ' / 出 ' + n(latest.output_tokens, 0) : unknown);
-    const candidate = lastChoice?.payload.candidate || checkpoint.candidate || latest?.candidate_id;
+    const requestEvents = latest?.request_id ? (cognition.latest_request_events || history)
+      .filter((row) => row.payload.request_id === latest.request_id) : [];
+    const modelSelection = requestEvents.findLast((row) => isChoice(row) && row.payload.source === 'llm');
+    const modelInvalidation = requestEvents.findLast((row) => row.kind === 'cognitive_recovery_invalidated');
+    const modelCandidate = latest?.candidate_id || modelSelection?.payload.candidate;
+    const invalidationReason = modelInvalidation?.payload.reason;
+    const modelDecision = invalidationReason === 'observation_changed' ? '观察变化，方案作废，未派发'
+      : invalidationReason === 'admission_context_changed' ? '准入条件变化，已取消重试'
+      : modelInvalidation ? '方案作废' : modelSelection ? 'Runtime 已选用，执行结果见下方' : '等待 Runtime 确认';
+    text('cognitionSuggestion', modelCandidate || modelInvalidation
+      ? [modelCandidate, modelDecision].filter(Boolean).join(' · ') : unknown);
+
+    const candidate = lastChoice?.payload.candidate || checkpoint.candidate;
     const source = lastChoice?.payload.source || checkpoint.source;
-    const relatedToChoice = (row) => row && (!lastChoice || (row.created_at >= lastChoice.created_at
-      && (!lastChoice.payload.event_key || row.payload.event_key === lastChoice.payload.event_key)));
-    const observed = history.findLast((row) => row.kind === 'cognitive_diagnosis_observed' && relatedToChoice(row));
-    const invalidated = history.findLast((row) => row.kind === 'cognitive_recovery_invalidated' && relatedToChoice(row));
-    const validated = relatedToChoice(recovery)
+    const observed = history.findLast((row) => row.kind === 'cognitive_diagnosis_observed' && matchesRuntime(row));
+    const invalidated = history.findLast((row) => row.kind === 'cognitive_recovery_invalidated' && matchesRuntime(row));
+    const validated = recovery
       ? (recovery.payload.verified === true ? '动作回执已验证，原目标续跑' : '恢复效果未确认')
-      : invalidated ? '世界观察已变化，方案作废'
-      : observed ? (observed.payload.verified === true ? '诊断观察已确认，等待后续动作' : '诊断观察未通过')
+      : invalidated ? '策略已作废'
+      : observed ? (observed.payload.verified === true
+        ? '诊断观察已确认' + (phase === 'SUSPENDED' ? '，原目标仍挂起' : '，等待后续动作')
+        : '诊断观察未通过')
       : '等待可核对结果';
-    text('cognitionOutcome', candidate ? [candidate, source === 'llm' ? '模型选定' : source === 'experience' ? '已验证经验' : source,
-      lastChoice ? 'Runtime 已选用' : null, validated].filter(Boolean).join(' · ') : unknown);
+    text('cognitionOutcome', candidate ? [candidate, source === 'llm' ? '采纳模型建议'
+      : source === 'experience' ? '已验证经验' : source === 'local' ? '本地选择' : source,
+      validated].filter(Boolean).join(' · ') : unknown);
     $('cognitionEvidence').hidden = !history.length && !latest;
-    text('cognitionJson', history.length || latest ? JSON.stringify({calls: cognition.calls, events: history}, null, 2) : null);
+    text('cognitionJson', history.length || latest ? JSON.stringify({calls: cognition.calls,
+      latest_request_events: requestEvents, events: history}, null, 2) : null);
   }
 
   function navigationReadout() {

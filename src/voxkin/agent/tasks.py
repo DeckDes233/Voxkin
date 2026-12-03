@@ -625,11 +625,16 @@ class TaskStore:
                     view[key] = bool(goal[key])
         return view
 
-    def dashboard_events(self, task_id: int, *, limit: int, cognitive: bool = False) -> list[dict]:
+    def dashboard_events(self, task_id: int, *, limit: int, cognitive: bool = False,
+                         request_id: str | None = None) -> list[dict]:
         extra = "and kind glob 'cognitive_*' " if cognitive else ""
+        values: tuple = (task_id,)
+        if request_id is not None:
+            extra += "and json_extract(payload, '$.request_id')=? "
+            values += (request_id,)
         rows = self._connection.execute(
             "select id, task_id, kind, payload, created_at from events where task_id=? "
-            + extra + "order by id desc limit ?", (task_id, limit),
+            + extra + "order by id desc limit ?", (*values, limit),
         ).fetchall()
         return [{**dict(row), "payload": json.loads(row["payload"])} for row in reversed(rows)]
 
