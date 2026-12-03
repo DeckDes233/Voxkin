@@ -1,6 +1,7 @@
 // 战斗技能模块：狩猎被动生物、与烈焰人交战、猎取末影人、破坏末地水晶、举盾格挡。
 import {
-  assessCombatEncounter, bestMeleeWeapon, blazeBehindCover, blazeRangedAim, combatEquipment, confirmedBlazeDeath,
+  assessCombatEncounter, bestMeleeWeapon, blazeBehindCover, blazeRangedAim, combatEquipment,
+  COMBAT_SEARCH_HOSTILE_RADIUS, confirmedBlazeDeath,
   observeBlazeDeath, RANGED_THREATS as rangedEncounterThreats, witherSkeletonBehindRock,
 } from '../combat_encounter.js';
 import { droppedItemName } from '../resource_sites.js';
@@ -332,7 +333,7 @@ async function ensureSafeSheepSearch(ctx, recovery, minFood = 8) {
   if (typeof ctx.nearbyHostiles !== 'function') {
     throw new Error('附近有敌对生物或无法确认安全，停止外出寻找羊');
   }
-  const hostiles = ctx.nearbyHostiles(12);
+  const hostiles = ctx.nearbyHostiles(COMBAT_SEARCH_HOSTILE_RADIUS);
   if (!hostiles) throw new Error('附近有敌对生物或无法确认安全，停止外出寻找羊');
   if (hostiles.length === 0) return;
 
@@ -359,7 +360,7 @@ async function ensureSafeSheepSearch(ctx, recovery, minFood = 8) {
       if (ctx.interrupted) throw new Error('寻找羊时被新的指令打断');
       await ctx.sleep(750);
       assertSafeSheepSearchConditions(ctx, minFood);
-      const remainingHostiles = ctx.nearbyHostiles(12);
+      const remainingHostiles = ctx.nearbyHostiles(COMBAT_SEARCH_HOSTILE_RADIUS);
       if (!remainingHostiles) {
         throw new Error('附近有敌对生物或无法确认安全，停止外出寻找羊');
       }
@@ -655,12 +656,14 @@ function assertCombatSearchSafe(ctx, minHealth, action) {
   if (typeof ctx.nearbyHostiles !== 'function') {
     throw Object.assign(new Error(`无法确认安全，停止${action}`), {data: {reason: 'combat_safety_unobserved'}});
   }
-  const hostiles = ctx.nearbyHostiles(12);
+  const hostiles = ctx.nearbyHostiles(COMBAT_SEARCH_HOSTILE_RADIUS);
   if (!Array.isArray(hostiles)) {
     throw Object.assign(new Error(`无法确认安全，停止${action}`), {data: {reason: 'combat_safety_unobserved'}});
   }
   if (hostiles.length > 0) {
-    throw Object.assign(new Error(`附近有敌对生物，停止${action}`), {data: {reason: 'nearby_hostiles', hostiles, radius: 12}});
+    throw Object.assign(new Error(`附近有敌对生物，停止${action}`), {
+      data: {reason: 'nearby_hostiles', hostiles, radius: COMBAT_SEARCH_HOSTILE_RADIUS},
+    });
   }
 }
 

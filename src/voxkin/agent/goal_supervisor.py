@@ -64,6 +64,7 @@ MAX_ACTION_RECONCILE_S = 30.0
 MAX_PREEMPTIONS = 3
 MAX_ADMISSION_RETRIES = 3
 S6_ADMISSION_OBSERVATION_WAIT_S = 0.5
+S2_WOOL_THREAT_WAIT = "等待找羊警戒区清空，再继续原任务"
 RECOVERY_BUDGET_VERSION = 1
 S6_STRONGHOLD_MAX_DESCENT_LAYERS = 96
 S6_STRONGHOLD_SEGMENT_LAYERS = 8
@@ -802,8 +803,16 @@ class GoalSupervisor:
                 limit = budget["max_actions"]
                 recovery_step = None
                 monitor = self.state.get("autonomy")
+                wool_recovery = self._plan_s2_wool_threat(state) if self.goal.stage == "S2" else None
+                if wool_recovery is not None and wool_recovery[0] is None:
+                    if self.state.get("status") != "waiting" or self.state.get("block_reason") != S2_WOOL_THREAT_WAIT:
+                        self.state.update(status="waiting", block_reason=S2_WOOL_THREAT_WAIT)
+                        self._save()
+                    await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
+                    continue
                 wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None else None
-                local_repair = wood_probe or (self._flint_surface_before_review(state, monitor) if monitor is not None else None)
+                local_repair = wood_probe or wool_recovery or (
+                    self._flint_surface_before_review(state, monitor) if monitor is not None else None)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None:
@@ -1512,9 +1521,10 @@ class GoalSupervisor:
             retries[method_key] = retry_count
         lifetime_rejections[method_key] = int(lifetime_rejections.get(method_key, 0)) + 1
         pending["status"] = "rejected_before_start"
-        hold = self.state.get("mining_threat_hold") or {}
-        if hold.get("retreat_action_id") == pending.get("action_id") and pending.get("action_id"):
-            hold.pop("retreat_action_id")
+        for hold_key in ("mining_threat_hold", "s2_wool_threat_hold"):
+            hold = self.state.get(hold_key) or {}
+            if pending.get("action_id") and hold.get("retreat_action_id") == pending["action_id"]:
+                hold.pop("retreat_action_id")
         if safety:
             pending["admission_deferral"] = deferral
         pending["result_data"] = data
@@ -1551,6 +1561,13 @@ class GoalSupervisor:
             },
         )
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
+            if (pending.get("expected_condition") or {}).get("wool_search_threat") and (
+                hold := self.state.get("s2_wool_threat_hold")
+            ):
+                hold["admission_exhausted"] = True
+                self.state.update(status="waiting", block_reason=S2_WOOL_THREAT_WAIT)
+                self._save()
+                return "retry"
             if monitor := self.state.get("autonomy"):
                 local = not monitor["incident_open"] and monitor["local_recoveries"] < self.state["budget"]["max_local_recoveries"]
                 monitor.update(reason="STALE_ADMISSION", incident_open=True,
@@ -1853,6 +1870,8 @@ class GoalSupervisor:
                 return False, "未在主世界确认新的干地采铁点"
             if condition.get("mining_threat") and observation.get("overworld_mining_hostiles") != []:
                 return False, "撤离后还未确认采矿警戒区清空"
+            if condition.get("wool_search_threat") and observation.get("overworld_search_hostiles") != []:
+                return False, "撤离后还未确认找羊警戒区清空"
             if condition.get("site") == "s5_supply_ascent_detour":
                 access = observation.get("surface_access") or {}
                 if (str(observation.get("dimension")).removeprefix("minecraft:") != "overworld"
@@ -3499,6 +3518,50 @@ class GoalSupervisor:
                           retries=0, timeout_s=45, effect_class="replan")
         return retreat, f"{self.goal.stage.lower()}:mining_threat_retreat:{session}:{hold['revision']}", None
 
+    def _plan_s2_wool_threat(self, world: dict) -> tuple[StepSpec | None, str] | None:
+        hostiles = world.get("overworld_search_hostiles")
+        hold = self.state.get("s2_wool_threat_hold")
+        session, revision = world.get("session_id"), world.get("revision")
+        key = "s2:wool_threat_retreat"
+        if hostiles == [] and hold and session and type(revision) is int:
+            if session != hold["session"] or revision > hold["revision"]:
+                self.state.pop("s2_wool_threat_hold")
+                if self.state.get("block_reason") == S2_WOOL_THREAT_WAIT:
+                    self.state.update(status="active", block_reason="")
+                self._save()
+                return None
+        if not hold and not hostiles:
+            return None
+        if world.get("is_day") is not True or str(world.get("dimension") or "").removeprefix("minecraft:") != "overworld":
+            # 入夜时沿用 S2 的搭棚或留在庇护所方案。
+            return None
+        monitor = self.state.get("autonomy")
+        count, budget = self.state["counters"]["actions"], self.state["budget"]
+        limit = budget["hard_actions"] if monitor else budget["max_actions"]
+        if max(count, monitor["dispatches"] if monitor else 0) >= limit:
+            return None
+        if not isinstance(hostiles, list) or not session or type(revision) is not int or hostiles == []:
+            return None, key
+        if hold is None:
+            step = choose_s2_action(world, self.state)
+            if step is None or not (step.tool == "shear_sheep"
+                                    or step.tool == "hunt_material" and step.arguments.get("item") == "wool"):
+                return None
+            hold = self.state["s2_wool_threat_hold"] = {"session": session, "revision": revision,
+                                                        "method": f"{key}:{session}:{revision}"}
+        elif hold["session"] != session or revision > hold["revision"]:
+            hold.update(session=session, revision=revision)
+        feet, surface = world.get("position"), world.get("surface_access") or {}
+        if (hold.get("retreat_action_id") or hold.get("admission_exhausted") or not self._finite_position(feet)
+                or world.get("on_fire") is True
+                or not self._finite_number(world.get("health")) or world["health"] <= 10 or surface.get("in_water")
+                or not any(surface.get(field) is True for field in ("dry_footing", "covered_footing", "connected_land"))):
+            return None, key
+        return (StepSpec("先沿连通干地离开敌怪，再继续找羊", "explore_mining_site",
+                         {"min_distance": 8, "avoid_positions": [dict(feet)], "wool_search_recovery": True},
+                         {"type": "s2_threat_relocation", "min_distance": 8, "wool_search_threat": True},
+                         timeout_s=45, effect_class="replan"), hold["method"])
+
     def _plan_s2_dirt_collection(self, step: StepSpec, key: str, state: dict) -> tuple[StepSpec | None, str]:
         history = self.state.get("action_history", [])
         failure_count = self._method_failure_count(key)
@@ -5133,6 +5196,8 @@ class GoalSupervisor:
         self.state["counters"]["actions"] = int(counters.get("actions", 0)) + 1
         if step.verify.get("mining_threat") and self.state.get("mining_threat_hold"):
             self.state["mining_threat_hold"]["retreat_action_id"] = action_id
+        if step.verify.get("wool_search_threat") and self.state.get("s2_wool_threat_hold"):
+            self.state["s2_wool_threat_hold"]["retreat_action_id"] = action_id
         respawn = self.state.pop("pending_respawn", None)
         if respawn is not None:
             # 首个经过准入的新动作和任务总表一起提交；普通观察与后续派发不写任务总表。

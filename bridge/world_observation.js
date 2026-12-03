@@ -296,6 +296,7 @@ export function createObservation(bot, options) {
     nearby_crafting_table: Boolean(nearbyCraftingTable || nearbyOwnedCraftingTable),
     surface_access: observeSurfaceAccess(bot, makeVec),
     ...(Array.isArray(options.overworldMiningHostiles) ? {overworld_mining_hostiles: options.overworldMiningHostiles} : {}),
+    ...(Array.isArray(options.overworldSearchHostiles) ? {overworld_search_hostiles: options.overworldSearchHostiles} : {}),
     nether_portal_bank: observePortalBank(bot, makeVec),
     ...(netherFeet?.y === Math.floor(position?.y) + 1 ? {nether_footing_y: netherFeet.y} : {}),
     ...(netherFeet && bot.entity.onGround && dryMiningFooting(bot, netherFeet)

@@ -42,6 +42,61 @@ def modern_state(**updates: object) -> dict:
     return state
 
 
+@pytest.mark.asyncio
+async def test_s2_wool_recovery_uses_the_search_radius_and_keeps_the_task(tmp_path):
+    origin = {"x": -3.45, "y": 80, "z": 47.58}
+    threats = [{"name": "creeper", "distance": 11.793}]
+    world = modern_state(
+        position=origin, revision=10, surface_access={"connected_land": True, "sky_light": 15},
+        overworld_mining_hostiles=[], overworld_search_hostiles=threats,
+    )
+    store = TaskStore(tmp_path / "s2-search-threat.db")
+    store.initialize()
+    task = store.create_task("准备过夜", "S2")
+    events = asyncio.Event()
+    retreated, hunted = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        sent.append((tool, action_id))
+        if tool == "explore_mining_site":
+            assert args["wool_search_recovery"] is True and args["avoid_positions"] == [origin]
+            world.update(revision=11, position={"x": -3.50, "y": 82.02, "z": 44.50})
+            retreated.set()
+            return ActionResult(action_id, False, status="blocked", data={
+                "reason": "no_dry_retreat", "observation": dict(world),
+            })
+        assert tool == "hunt_material" and args["item"] == "wool"
+        hunted.set()
+        return ActionResult(action_id, False, status="unknown")
+
+    goal = replace(GOALS["S2"], budget=replace(GOALS["S2"].budget, mode="adaptive", policy_version=2))
+    supervisor = GoalSupervisor(goal, store, dispatch, lambda: dict(world), observation_event=events)
+    run = asyncio.create_task(supervisor.run(task.id))
+    try:
+        await asyncio.wait_for(retreated.wait(), 2)
+        world["revision"] = 12
+        events.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        ledger = store.load_goal_state(task.id)
+        assert ledger["status"] == "waiting" and len(sent) == 1
+        assert ledger["s2_wool_threat_hold"]["retreat_action_id"] == sent[0][1]
+        assert ledger["counters"]["actions"] == 1 and ledger["autonomy"]["escalations"] == 0
+
+        world.update(revision=13, overworld_search_hostiles=[])
+        events.set()
+        await asyncio.wait_for(hunted.wait(), 2)
+        await asyncio.wait_for(run, 2)
+        assert supervisor.task_id == task.id and [tool for tool, _ in sent] == ["explore_mining_site", "hunt_material"]
+        assert "s2_wool_threat_hold" not in store.load_goal_state(task.id)
+    finally:
+        if not run.done():
+            supervisor.stop()
+            await asyncio.wait_for(run, 2)
+        store.close()
+
+
 @pytest.mark.parametrize("stage", ["S1", "S5"])
 def test_interrupted_action_saves_one_verified_or_recovered_outcome_across_restart(tmp_path, stage):
     path = tmp_path / "interrupt.db"

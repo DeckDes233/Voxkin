@@ -1605,3 +1605,25 @@ test('上方洞穴有苦力怕，先沿已打通的矿道步行撤离', async ()
   assert.equal(bot.entity.position.y, origin.y);
   assert.ok(Object.values(controls).every(value => !value));
 });
+
+test('找羊退路看见采矿警戒区外的苦力怕后沿干地背离它', async () => {
+  const {ctx, bot, controls} = stairWorld(p => p.y <= 60 || p.y > 63 || p.z !== 0 ? 'stone' : 'air');
+  const origin = bot.entity.position.clone();
+  const threat = {name: 'creeper', position: origin.offset(11.793, 0, 0)};
+  bot.pathfinder = {};
+  let checkedAtSearchRadius = false;
+  ctx.findHostile = radius => {
+    if (radius === 12) checkedAtSearchRadius = true;
+    return bot.entity.position.distanceTo(threat.position) <= radius ? threat : null;
+  };
+  ctx.nearbyHostiles = radius => ctx.findHostile(radius) ? [threat] : [];
+  ctx.walkOnce = () => assert.fail('找羊脱险应使用可实走的干地路径');
+  assert.deepEqual(ctx.nearbyHostiles(8), []);
+  const result = await explorationSkills.explore_mining_site.handler({
+    min_distance: 8, avoid_positions: [origin], wool_search_recovery: true,
+  }, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.ok(checkedAtSearchRadius && bot.entity.position.x < origin.x - 8);
+  assert.deepEqual(ctx.nearbyHostiles(12), []);
+  assert.ok(bot.entity.onGround && Object.values(controls).every(value => !value));
+});

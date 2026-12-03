@@ -54,6 +54,7 @@ import {
   blazeRangedAim,
   chooseRetreatDestination,
   combatEquipment,
+  COMBAT_SEARCH_HOSTILE_RADIUS,
   creeperBehindRock,
   witherSkeletonBehindRock,
   evaluateEncounterStep,
@@ -743,7 +744,8 @@ async function runAction(message, token) {
   const args = message.arguments || {};
   if (message.tool === 'goto' && args.nether_safe === true && args.nether_retreat === true) token.retreatStartHealth = bot.health;
   token.seekingEmergencyFood = message.tool === 'hunt_animal' && args.nearby_only === true;
-  token.leavingMiningThreat = message.tool === 'explore_mining_site' && args.covered_escape === true;
+  token.leavingMiningThreat = message.tool === 'explore_mining_site'
+    && (args.covered_escape === true || args.wool_search_recovery === true);
   interrupted = false;
   currentTool = message.tool;
   currentActionId = message.action_id || '';
@@ -4617,6 +4619,8 @@ function buildStateObservation() {
       findObservedBlocks(bot, [craftingTable], 4, 1).length),
     overworldMiningHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('overworld')
       ? nearbyHostiles(MINE_HOSTILE_RADIUS, 1) : null,
+    overworldSearchHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('overworld')
+      ? nearbyHostiles(COMBAT_SEARCH_HOSTILE_RADIUS) : null,
     netherMiningHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('the_nether')
       ? nearbyHostiles(8) : null,
     shelter: !bot?.entity || (rememberedShelter?.dimension && rememberedShelter.dimension !== String(bot.game?.dimension || ''))
