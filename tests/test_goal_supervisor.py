@@ -4056,6 +4056,44 @@ async def test_s2_supervisor_reconciles_material_collection_then_builds(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reaches_dry", [False, True])
+async def test_s1_recovery_does_not_craft_at_the_saved_underwater_site(tmp_path, reaches_dry):
+    store = TaskStore(tmp_path / "flooded-workstation.db")
+    store.initialize()
+    task = store.create_task("S1", "S1")
+    state = modern_state(food=19, inventory={"crafting_table": 1, "cobblestone": 3, "stick": 2})
+    state.update(position={"x": 0.7, "y": 55.1545, "z": 98.5},
+                 surface_access={"in_water": True, "open_water": False, "sky_light": 0,
+                                 "exit": {"x": 0, "y": 72, "z": 98}})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if tool == "swim_out":
+            if reaches_dry:
+                state.update(position={"x": 0.5, "y": 60, "z": 99.5}, surface_access={"dry_footing": True})
+            return ActionResult(action_id, True, status="succeeded", data={
+                "events": ["dry_bank_reached"] if reaches_dry else [],
+                "observation": dict(state),
+            })
+        assert not state["surface_access"].get("in_water")
+        assert tool == "craft" and arguments["item"] == "stone_pickaxe"
+        state["inventory"]["stone_pickaxe"] = 1
+        return ActionResult(action_id, True, status="succeeded", data={"observation": dict(state)})
+
+    goal = replace(GOALS["S1"], budget=GoalBudget(max_actions=2, max_elapsed_s=60, max_attempts_per_method=2))
+    supervisor = GoalSupervisor(goal, store, dispatch, lambda: state)
+    try:
+        await supervisor.run(task.id)
+        assert calls[0] == ("swim_out", {"shallow_exit": False})
+        assert [tool for tool, _ in calls] == (["swim_out", "craft"] if reaches_dry else ["swim_out", "swim_out"])
+        assert ("stone_pickaxe" in state["inventory"]) is reaches_dry
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("in_water", [False, True])
 async def test_s2_exhausted_sheep_search_relocates_before_new_region_retry(tmp_path, in_water):
     store = TaskStore(tmp_path / "sheep-relocation.db")
