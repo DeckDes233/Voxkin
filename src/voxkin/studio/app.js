@@ -42,7 +42,7 @@ function renderPills(status) {
 }
 
 async function loadStatus() {
-  const response = await fetch("/api/status?view=studio");
+  const response = await fetch("/api/status?view=studio", {signal: AbortSignal.timeout(5000)});
   const status = await response.json();
   state.status = status;
   renderPills(status);
@@ -144,7 +144,7 @@ function renderTurns() {
 }
 
 async function loadMetrics() {
-  const response = await fetch("/api/metrics?limit=20");
+  const response = await fetch("/api/metrics?limit=20", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   state.turns = data.recent;
   renderTurns();
@@ -158,6 +158,7 @@ function connect() {
   socket.onopen = () => {
     dashboard.socketChanged(true);
     loadRunStatus();
+    refreshMetrics();
   };
   socket.onmessage = (message) => {
     const received = performance.now();
@@ -222,7 +223,7 @@ function handleEvent(payload) {
         `${stt}首字 ${fmt(s.llm_ttft_ms)}ms · 首次可听 ${fmt(s.first_audible_ms)}ms`,
         "sentence"
       );
-      loadMetrics();
+      refreshMetrics();
       break;
     }
     case "turn_interrupted":
@@ -335,11 +336,11 @@ async function saveConfig() {
   $("configNote").textContent = data.saved
     ? `已保存 ${data.changed.length} 项，重启服务后生效`
     : "保存失败";
-  loadStatus();
+  refreshStatus();
 }
 
 async function loadMic() {
-  const response = await fetch("/api/mic");
+  const response = await fetch("/api/mic", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   const labels = { stopped: "未启动", starting: "启动中", running: "正在聆听", ready: "正在聆听" };
   const state = labels[data.state] || data.state;
@@ -627,11 +628,11 @@ async function micAction(action) {
   if (!response.ok) {
     pushEvent("麦克风", `${action} 失败：HTTP ${response.status}`, "error");
   }
-  loadMic();
+  refreshMic();
 }
 
 async function loadServices() {
-  const response = await fetch("/api/services");
+  const response = await fetch("/api/services", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   const box = $("services");
   const names = Object.keys(data);
@@ -669,7 +670,7 @@ async function serviceAction(name, action) {
   } else {
     pushEvent("服务", `${name} 已执行 ${action}`);
   }
-  loadServices();
+  refreshServices();
 }
 
 async function testLlm() {
@@ -684,7 +685,7 @@ async function testLlm() {
 }
 
 async function loadLogs() {
-  const response = await fetch("/api/logs?lines=60");
+  const response = await fetch("/api/logs?lines=60", {signal: AbortSignal.timeout(5000)});
   const data = await response.json();
   $("logs").textContent = data.lines.join("\n");
 }
@@ -706,18 +707,38 @@ $("runSurvival").addEventListener("click", () => runAction("survival/start"));
 $("runResume").addEventListener("click", () => runAction("resume"));
 $("runStop").addEventListener("click", () => runAction("stop"));
 
+function recoverableRead(load, elementId) {
+  const panel = $(elementId);
+  let reading = false;
+  return async () => {
+    if (reading) return;
+    reading = true;
+    try {
+      await load();
+      panel.removeAttribute("data-stale");
+      panel.removeAttribute("title");
+    } catch {
+      panel.dataset.stale = "true";
+      panel.title = "暂时无法刷新，正在重试";
+    } finally {
+      reading = false;
+    }
+  };
+}
+
+const refreshStatus = recoverableRead(loadStatus, "pills");
+const refreshMetrics = recoverableRead(loadMetrics, "latencyTable");
+const refreshLogs = recoverableRead(loadLogs, "logs");
+const refreshServices = recoverableRead(loadServices, "services");
+const refreshMic = recoverableRead(loadMic, "micState");
+
 connect();
 persona.load().catch(error => pushEvent('角色表现', error.message, 'error'));
-loadStatus();
-loadMetrics();
-loadLogs();
-loadServices();
-loadMic();
-loadRunStatus();
-setInterval(loadStatus, 3000);
-setInterval(loadServices, 4000);
-setInterval(loadMic, 2500);
-setInterval(loadRunStatus, 1500);
-dashboard.fetchWorld();
-setInterval(dashboard.fetchWorld, 3000);
-setInterval(loadLogs, 5000);
+for (const [read, period] of [
+  [refreshStatus, 3000], [refreshServices, 4000], [refreshMic, 2500], [refreshLogs, 5000],
+  [loadRunStatus, 1500], [dashboard.fetchWorld, 3000],
+]) {
+  read();
+  setInterval(read, period);
+}
+refreshMetrics();
