@@ -28,7 +28,7 @@ function renderPills(status) {
     ["STT", status.stt.loaded ? status.stt.model : `${status.stt.model} 待加载`, status.stt.loaded ? "ok" : "warn"],
     ["语音缓存", cacheLabel, cache.count ? "ok" : "warn"],
     ["音频", status.audio.output, "ok"],
-    ["状态", status.speaking ? "正在说话" : "空闲", status.speaking ? "warn" : "ok"],
+    ["对话状态", status.speaking ? "进行中" : "空闲", status.speaking ? "warn" : "ok"],
   ];
   const box = $("pills");
   box.replaceChildren();

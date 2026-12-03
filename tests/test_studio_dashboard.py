@@ -129,6 +129,9 @@ async def test_studio_dashboard_in_browser(studio):
             expect = playwright_api.expect
             await expect(page.locator("#stageList button")).to_have_count(7)
             await expect(page.locator("#bridgeConnection")).to_have_text("× 已离线")
+            await expect(page.get_by_text("对话状态：空闲", exact=True)).to_be_visible()
+            await page.locator("#stageList button[data-stage=S4]").click()
+            await expect(page.locator("#stageRequirements")).to_have_text("验收条件 · 持有 1 × 钻石镐")
             await page.locator("#stageList button[data-stage=S0]").click()
             await expect(page.locator("#stageEvidenceSummary")).to_contain_text("观察 #12")
             await expect(page.locator("#cognitionModel")).to_contain_text("最新观察未确认处境安全")

@@ -279,7 +279,8 @@ export function createDashboard() {
     for (const button of stageList.querySelectorAll('button')) button.setAttribute('aria-pressed', String(button.dataset.stage === selectedStage));
     const selected = rows.find((row) => row.id === selectedStage);
     text('stageTitle', selected ? selected.id + ' · ' + selected.title : '阶段验收');
-    text('stageRequirements', selected ? describeAcceptance(selected.acceptance) : '阶段条件暂未取得');
+    text('stageRequirements', selected?.acceptance
+      ? '验收条件 · ' + describeAcceptance(selected.acceptance) : '阶段条件暂未取得');
     text('stageResult', selected ? describeStage(selected, run)[0] : unknown);
     const task = selected?.task;
     const observation = selected?.evidence?.observation;
