@@ -872,6 +872,40 @@ test('只有一点铁镐耐久时仍可直接采已看见的钻矿，以实际�
   assert.deepEqual(opened.map(block => block.position), [position]);
 });
 
+test('最后一下已用于可见钻矿时，即使槽位未同步也停止开挖第二块', async () => {
+  const ores = [new Vec3(2, 61, 0), new Vec3(0, 61, 2)];
+  const {ctx, bot, pick, opened} = oreWorld(1, ores, p => p.y <= 60 ? 'stone' : 'air',
+    {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe', owned: 1});
+  bot.dig = async block => { opened.push(block); };
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+    assert.equal(error.data.reason, 'diamond_pickaxe_missing');
+    assert.equal(error.data.inventory_count, 2);
+    assert.equal(error.data.resource_search?.local_routes_exhausted, undefined);
+    return true;
+  });
+  assert.equal(opened.length, 1);
+  assert.equal(pick.maxDurability - pick.durabilityUsed, 1);
+});
+
+test('已用尽的铁镐槽仍显示旧值时，用另一把实持铁镐开挖下一块可见钻矿', async () => {
+  const ores = [new Vec3(2, 61, 0), new Vec3(0, 61, 2)];
+  const {ctx, bot, pick, opened} = oreWorld(1, ores, p => p.y <= 60 ? 'stone' : 'air',
+    {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe', owned: 1});
+  const backup = {...pick, slot: 37};
+  bot.inventory.items = () => [pick, backup];
+  const held = [];
+  bot.dig = async block => {
+    opened.push(block);
+    held.push(bot.heldItem);
+  };
+  const result = await skills.mine_collect.handler(dryDiamondArgs, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 3);
+  assert.equal(opened.length, 2);
+  assert.equal(held[0], pick);
+  assert.equal(held[1], backup);
+});
+
 test('局部钻矿达到最低库存后按实际入包成功，取消有独立回执', async () => {
   const success = diamondPocket(6, {owned: 2});
   const result = await skills.mine_collect.handler(dryDiamondArgs, success.ctx);
