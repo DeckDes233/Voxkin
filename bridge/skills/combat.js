@@ -2269,6 +2269,55 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
     const refusedScreens = new Set();
     const shooters = () => Object.values(bot.entities || {}).filter(e => e.name === 'blaze' && e.isValid !== false &&
       !confirmedBlazeDeath(e) && e.position?.distanceTo(bot.entity.position) <= 48);
+    const tryDoorOpening = async ({here, peek, opening}, until, canStrike) => {
+      const route = [here, peek, opening];
+      const health = bot.health;
+      const shelter = here.offset(0.5, 0, 0.5), openingFeet = opening.offset(0.5, 0, 0.5);
+      const safeFooting = p => dryMiningFooting(bot, p) && !besideDrop(bot, p) && !netherRouteExclusion(bot, {position: p});
+      const canStrikeFrom = feet => blaze.isValid !== false && !confirmedBlazeDeath(blaze) &&
+        canStrike(feet, blaze) && !blazeBehindCover(bot, blaze, feet);
+      const guard = (feet, to) => {
+        if (ctx.interrupted || !bot.usingHeldItem || bot.inventory?.slots?.[45]?.name !== 'shield') return null;
+        const destination = to.offset(0.5, 0, 0.5);
+        const aim = findIncomingProjectile(ctx)?.position || blaze.position.offset(0, 1.1, 0);
+        for (const origin of [feet, feet.plus(destination).scaled(0.5), destination]) {
+          const {threats} = assessCombatEncounter({entities: bot.entities, origin, registry: bot.registry,
+            radius: 48, behindFloor: e => blazeBehindCover(bot, e, origin)});
+          if (threats.some(({entity, name, distance}) => name === 'blaze'
+            ? !insideBlazeShieldAngle(origin, aim, entity.position) : distance <= 6)) return null;
+        }
+        return aim;
+      };
+      const advance = (feet, from, to) => Date.now() < until && bot.health >= health && !isBurning(ctx) &&
+        route.every(safeFooting) && blazeBehindCover(bot, blaze, shelter) && canStrikeFrom(openingFeet) &&
+        to.offset(0.5, 0, 0.5).distanceTo(blaze.position) >= 1.4 && shelteredBlazeApproach(bot, from, to, shooters())
+        ? guard(feet, to) : null;
+      if (!bot.entity.onGround || !dryFootCell(bot, bot.entity.position).equals(here) ||
+          !advance(bot.entity.position, here, peek) || !advance(peek.offset(0.5, 0, 0.5), peek, opening)) return null;
+
+      // 侧身点够不着时，门洞内只多探一格，每一步都保留通向原掩体的退路。
+      for (let i = 1; i < route.length; i++) {
+        const from = route[i - 1], to = route[i];
+        const aim = feet => advance(feet, from, to);
+        if (!dryFootCell(bot, bot.entity.position).equals(from) || !aim(bot.entity.position) ||
+            await walkDryCell(ctx, to, 'the_nether', false, aim) !== 'reached') break;
+        recordStep();
+        if (to.equals(opening) && aim(bot.entity.position) && canStrikeFrom(bot.entity.position)) {
+          ctx.log('已持盾走到烈焰人门洞剑距', {opening, target: blaze.id});
+          return 'reached';
+        }
+      }
+
+      const foot = dryFootCell(bot, bot.entity.position);
+      const index = route.findIndex(p => p.equals(foot));
+      if (index < 0) return 'retreat_required';
+      for (const to of route.slice(0, index).reverse()) {
+        const aim = feet => safeFooting(to) && guard(feet, to);
+        if (await walkDryCell(ctx, to, 'the_nether', true, aim) !== 'reached') return 'retreat_required';
+        recordStep();
+      }
+      return blazeBehindCover(bot, blaze) ? 'sheltered' : 'retreat_required';
+    };
     const screenAt = async feet => {
       if (screenAttempts >= 5 || !bot.placeBlock || !bot.entity.onGround || !bot.usingHeldItem) return false;
       const item = bot.inventory.items?.().find(i => i.count > 0 && ['cobblestone','cobbled_deepslate','blackstone','netherrack'].includes(i.name));
@@ -2323,6 +2372,7 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
     let crossfireUntil = 0;
     let retreatCheck = 0, retreatCell = '';
     let lastShot = 0, doorway = null, usedDoorway = false, waitUntil = 0, lurkUntil = 0;
+    let triedDoorOpening = false;
     while (Date.now() < deadline && blaze.isValid !== false && !outcome.killed) {
       throwIfInterrupted(ctx, '持盾与烈焰人交战');
       const position = bot.entity.position;
@@ -2481,6 +2531,15 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
           recordStep();
           doorway = null;
           continue;
+        }
+        if (!ranged && !triedDoorOpening) {
+          const result = await tryDoorOpening(doorway, Math.min(lurkUntil, deadline), canStrike);
+          triedDoorOpening = result !== null;
+          if (result === 'reached') {
+            doorway = null;
+            continue;
+          }
+          if (result === 'retreat_required') break;
         }
         if (Date.now() >= lurkUntil) break;
         await ctx.sleep(100);
