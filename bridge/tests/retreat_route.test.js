@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRetreatTrail, retreatWaypoints, retreatAlongTrail } from '../retreat_route.js';
+import { createRetreatFailures, createRetreatTrail, retreatWaypoints, retreatAlongTrail } from '../retreat_route.js';
 
 test('trail is bounded, samples distinct positions, and resets on dimension change', () => {
   const trail = createRetreatTrail({ maxPoints: 3, minDistance: 1 });
@@ -60,4 +60,38 @@ test('retreat requires real movement and improved safety when a score is supplie
     safetyScore: () => 1,
   });
   assert.equal(result, false);
+});
+
+test('同一危险和落脚格不立即重试已经证实的失败撤退，取消不记作失败', async () => {
+  let position = {x: 9.5, y: 64, z: 0.5};
+  let time = 1000;
+  const attempted = [];
+  const failures = createRetreatFailures({now: () => time});
+  const scope = {dimension: 'overworld', danger: 'creeper:4,64,1'};
+  const trail = [0, 3, 6, 9].map(x => ({x, y: 64, z: 0}));
+  const run = (risk = scope) => retreatAlongTrail({
+    trail, currentPosition: () => position, makeGoal: point => point,
+    failures, scope: risk,
+    gotoWaypoint: async goal => {
+      attempted.push(goal.x);
+      if (goal.x === 6) throw Object.assign(new Error('空路径'), {name: 'NoPath'});
+      if (goal.x === 0) throw Object.assign(new Error('抢占'), {name: 'PathStopped'});
+    },
+  });
+  assert.equal(await run(), false);
+  assert.deepEqual(attempted.splice(0), [6, 3, 0]);
+  position = {...position, x: 9.6};
+  assert.equal(await run(), false);
+  assert.deepEqual(attempted.splice(0), [0]);
+  failures.invalidate({x: 100, y: 64, z: 0}, 'overworld');
+  await run();
+  assert.deepEqual(attempted.splice(0), [0]);
+  failures.invalidate({x: 6, y: 64, z: 0}, 'overworld');
+  await run();
+  assert.deepEqual(attempted.splice(0), [6, 3, 0]);
+  await run({...scope, danger: 'new threat'});
+  assert.deepEqual(attempted.splice(0), [6, 3, 0]);
+  time += 5000;
+  await run();
+  assert.deepEqual(attempted, [6, 3, 0]);
 });

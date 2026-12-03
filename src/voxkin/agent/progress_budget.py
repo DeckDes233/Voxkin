@@ -4,9 +4,14 @@ import math
 
 from voxkin.agent.blaze_progress import combat_milestone
 from voxkin.agent.fortress_progress import fortress_bank_milestone
-from voxkin.agent.goal_methods import FOOD_ITEMS, S2_SHELTER_BLOCKS, S2_WOOD_BLOCKS, S4_TARGET_Y, _fresh_terminal_observation
+from voxkin.agent.goal_methods import (
+    FOOD_ITEMS, S2_SHELTER_BLOCKS, S2_WOOD_BLOCKS, S4_TARGET_Y,
+    _bed_inside, _fresh_terminal_observation, _shelter_structurally_ready,
+)
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
+from voxkin.agent.late_game_methods import S5_FURNACE_RETREAT
 from voxkin.agent.progress_monitor import record_terminal, stage_progress
+from voxkin.agent.recovery_evidence import s2_wool_search_receipt, s2_wool_survey_positions
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
 
 
@@ -20,6 +25,46 @@ _MILESTONES = {
     "S5": {"obsidian": 10, "flint_and_steel": 1, "water_bucket": 1, "blaze_rod": 12, "ender_pearl": 24},
     "S6": {"ender_eye": 12},
 }
+
+
+def _s2_shelter_bed(observation: dict) -> bool:
+    return (
+        dimension_id(observation.get("dimension")) == "minecraft:overworld"
+        and _shelter_structurally_ready(observation)
+        and _bed_inside(observation)
+    )
+
+
+def s2_wool_recovery_ready(state: dict, observation: dict) -> bool | None:
+    """返回 None 时，沿用该目标的常规自动恢复判断。"""
+    monitor = state.get("autonomy") or {}
+    if (state.get("stage") != "S2" or state.get("status") != "blocked"
+            or state.get("block_reason") != "budget_recovery_exhausted"
+            or (monitor.get("objective") != "wool" and monitor.get("failed_tool") != "shear_sheep")):
+        return None
+
+    previous = state.get("last_observation") or {}
+    previous_inventory = previous.get("inventory") or {}
+    if (inventory_count(previous_inventory, "wool") >= 3 or inventory_count(previous_inventory, "bed") >= 1
+            or _s2_shelter_bed(previous)):
+        return None
+
+    watchdog = state.get("progress_watchdog") or {}
+    peaks = watchdog.get("milestone_peaks") or {}
+    previous_revision = watchdog.get("revision")
+    session, revision = observation.get("session_id"), observation.get("revision")
+    if (not peaks or not session or type(revision) is not int or type(previous_revision) is not int
+            or observation.get("ready") is not True or observation.get("alive") is not True
+            or dimension_id(observation.get("dimension")) != "minecraft:overworld"
+            or (watchdog.get("session_id") == session and revision <= previous_revision)):
+        return False
+
+    inventory = observation.get("inventory") or {}
+    return (
+        (inventory_count(inventory, "wool") >= 3 and peaks.get("wool", 0) < 3)
+        or (inventory_count(inventory, "bed") >= 1 and peaks.get("bed", 0) < 1)
+        or (_s2_shelter_bed(observation) and not peaks.get("shelter_bed"))
+    )
 
 
 def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:
@@ -40,6 +85,7 @@ def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:
     if stage == "S2":
         evidence["shelter_material"] = min(40, sum(inventory_count(inventory, item) for item in S2_SHELTER_BLOCKS))
         evidence["sealed_shelter"] = int((observation.get("shelter") or {}).get("sealed") is True)
+        evidence["shelter_bed"] = int(_s2_shelter_bed(observation))
     if stage == "S4" or (stage == "S5" and state.get("s5_rebuild_pickaxe")):
         stairs = state.get("s4_mining_stairs") or []
         if stairs:
@@ -80,6 +126,33 @@ def _extend(state: dict, reason: str, now: float) -> None:
     if monitor := state.get("autonomy"):
         state["deadline_at"] = min(state["deadline_at"], monitor["hard_deadline_at"])
         watchdog["action_limit"] = min(watchdog["action_limit"], budget["hard_actions"])
+
+
+def _record_wool_search_progress(state: dict, pending: dict, receipt: dict, data: dict, now: float) -> None:
+    points = s2_wool_search_receipt(pending, data, receipt)
+    if not points:
+        return
+    origin = pending.get("baseline_position")
+    if not isinstance(origin, dict) or not all(
+        type(origin.get(axis)) in (int, float) and math.isfinite(origin[axis]) for axis in ("x", "z")
+    ):
+        return
+
+    def chunk(point: dict) -> str:
+        return f"{math.floor(point['x'] / 16)},{math.floor(point['z'] / 16)}"
+
+    watchdog = state["progress_watchdog"]
+    if "wool_search_chunks" not in watchdog:
+        history = [row for row in (state.get("action_history") or []) if row.get("action_id") != pending["action_id"]]
+        watchdog["wool_search_chunks"] = list(dict.fromkeys(map(chunk, s2_wool_survey_positions(history, receipt))))
+    covered = watchdog["wool_search_chunks"]
+    known = set(covered)
+    additions = dict.fromkeys(chunk(point) for point in points)
+    covered.extend(key for key in additions if key not in known)
+    # 起点原地检查只记覆盖。走到新扫过的区块才滚动软窗口，已扫区不能重复记账。
+    origin_chunk = chunk(origin)
+    if any(key not in known and key != origin_chunk for key in additions) and stage_progress(state, "wool_search_coverage"):
+        _extend(state, "wool_search_coverage", now)
 
 
 def observe_progress(state: dict, observation: dict, now: float) -> None:
@@ -147,10 +220,26 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
         return
     monitor = state.get("autonomy")
     action_id = pending.get("action_id")
+    condition = pending.get("expected_condition") or {}
     if monitor and action_id in monitor.get("method_receipts", {}):
         return
     observe_progress(state, receipt, now)
     if monitor and action_id and action_id not in monitor["receipt_ids"]:
+        if state["stage"] == "S2":
+            _record_wool_search_progress(state, pending, receipt, data, now)
+        furnace_incident = condition.get("furnace_incident")
+        if state["stage"] == "S5" and (furnace_incident or condition.get("site") == S5_FURNACE_RETREAT):
+            if furnace_incident:
+                monitor["local_recoveries"] += 1
+            if verified and stage_progress(state, "furnace_worksite"):
+                if furnace_incident:
+                    monitor["verified_local_recoveries"] += 1
+                    if state.get("cognitive_signal") == "REPEATED_FAILURE":
+                        state.pop("cognitive_signal")
+                        checkpoint = state.get("cognitive_checkpoint") or {}
+                        if str(checkpoint.get("original_method") or "").startswith("s5:smelt_batch:"):
+                            state.pop("cognitive_checkpoint")
+                _extend(state, "furnace_worksite", now)
         reason = combat_milestone(state, pending, receipt, data) or fortress_bank_milestone(state, pending, receipt, data)
         if reason:
             method = pending.get("method_key")
@@ -167,6 +256,8 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
                 watchdog["action_limit"], state["counters"]["actions"] + budget["batch_actions"]))
             state["deadline_at"] = min(monitor["hard_deadline_at"], max(state["deadline_at"], now + min(300, budget["max_elapsed_s"])))
     record_terminal(state, pending, receipt, data, verified=verified, now=now)
+    if condition.get("site") == S5_FURNACE_RETREAT:
+        return
     if revision < watchdog["revision"]:
         return
     # 方法名称和参数变化并非游戏进展。只认有实际探查坐标的回执。

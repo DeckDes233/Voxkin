@@ -4,10 +4,11 @@ import time
 
 import pytest
 
+from voxkin.agent.cognitive_recovery import FORTRESS_PASSAGE
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.actions import ActionError
 from voxkin.agent.goals import GOALS, goal_for_stage
-from voxkin.agent.progress_budget import observe_progress, record_action_progress
+from voxkin.agent.progress_budget import observe_progress, record_action_progress, s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, review
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
@@ -160,6 +161,112 @@ def monitored(stage="S5"):
     initialize_monitor(state)
     observe_progress(state, world(), 0)
     return state
+
+
+@pytest.mark.parametrize(("evidence", "milestone"), [
+    ({"inventory": {"white_wool": 3}}, "wool"),
+    ({"inventory": {"blue_bed": 1}}, "bed"),
+    ({"shelter": {"position": {"x": 0, "y": 64, "z": 0}, "size": 4, "sealed": True},
+      "nearby_beds": [{"x": 0, "y": 65, "z": 0}]}, "shelter_bed"),
+])
+def test_new_wool_recovery_evidence_renews_only_the_local_window(evidence, milestone):
+    state = monitored("S2")
+    blocked_world = world(201)
+    if milestone == "shelter_bed":
+        blocked_world["shelter"] = evidence["shelter"]
+    observe_progress(state, blocked_world, 1)
+    state.update(status="blocked", block_reason="budget_recovery_exhausted", last_observation=blocked_world,
+                 deadline_at=10)
+    state["counters"].update(actions=20, attempts={"hunt_material": 15})
+    monitor = state["autonomy"]
+    monitor.update(objective="wool", phase="SUSPENDED", reason="budget_recovery_exhausted",
+                   review_reason="STAGNATION", escalations=2, dispatches=20, local_recoveries=1,
+                   ineffective_actions=15)
+    watchdog = state["progress_watchdog"]
+    watchdog["action_limit"] = 20
+    hard_deadline = monitor["hard_deadline_at"]
+    hard_actions = state["budget"]["hard_actions"]
+    verified_progress = monitor["verified_progress"]
+    original_counts = ("dispatches", "escalations", "local_recoveries", "ineffective_actions")
+
+    assert s2_wool_recovery_ready(state, {**world(201), **evidence}) is False
+    observation = {**world(202), **evidence}
+    assert s2_wool_recovery_ready(state, observation) is True
+    state["status"] = "active"
+    monitor["phase"] = "STAGNATING"
+    observe_progress(state, observation, 11)
+    assert review(state, observation, 11) == ("", None)
+    assert watchdog["last_progress"] == f"milestone:{milestone}"
+    assert 20 < watchdog["action_limit"] <= hard_actions
+    assert 10 < state["deadline_at"] <= hard_deadline
+    assert monitor["verified_progress"] == verified_progress + 1 and monitor["review_reason"] == ""
+    assert tuple(monitor[key] for key in original_counts) == (20, 2, 1, 15)
+    assert state["counters"] == {"actions": 20, "attempts": {"hunt_material": 15}}
+    assert monitor["hard_deadline_at"] == hard_deadline
+    assert state["budget"]["hard_actions"] == hard_actions
+    assert review(state, observation, hard_deadline) == ("budget_hard_limit", None)
+
+    state["status"] = "blocked"
+    assert s2_wool_recovery_ready(state, {**world(203), **evidence}) is False
+
+
+def test_an_unsealed_or_outside_bed_does_not_resume_wool_recovery():
+    state = monitored("S2")
+    state.update(status="blocked", block_reason="budget_recovery_exhausted", last_observation=world())
+    state["autonomy"]["failed_tool"] = "shear_sheep"
+    shelter = {"position": {"x": 0, "y": 64, "z": 0}, "size": 4, "sealed": False}
+    observation = {**world(2), "shelter": shelter, "nearby_beds": [{"x": 0, "y": 65, "z": 0}]}
+    assert s2_wool_recovery_ready(state, observation) is False
+    shelter["sealed"] = True
+    observation["nearby_beds"] = [{"x": 3, "y": 65, "z": 0}]
+    assert s2_wool_recovery_ready(state, observation) is False
+
+
+def test_wool_search_progress_requires_a_truly_new_scanned_chunk():
+    # _02 实机的找羊接续坐标，Bridge 回执在本测试中为替身。
+    start = {"x": -43.450, "y": 64, "z": -28.5}
+    frontier = {"x": -61.270, "y": 69, "z": -28.508}
+    state = monitored("S2")
+    watchdog, monitor = state["progress_watchdog"], state["autonomy"]
+    watchdog.update(action_limit=20, exploration_credits=3)
+    monitor.update(objective="wool", dispatches=20, escalations=2, review_reason="STAGNATION")
+    state["counters"].update(actions=20, method_failures={"wool": 7})
+    hard_deadline, hard_actions = monitor["hard_deadline_at"], state["budget"]["hard_actions"]
+
+    def scout(revision, points, *, started=True):
+        receipt = {
+            **world(revision), "position": points[-1],
+            "surface_access": {"connected_land": True, "sky_light": 15},
+        }
+        pending = {
+            "action_id": str(revision), "tool": "hunt_material", "arguments": {"item": "wool"},
+            "method_key": "wool", "receipt_confirmed": True, "session_id": "dev",
+            "revision": revision - 1, "status": "partial", "baseline_position": start,
+            "progress_before": monitor["verified_progress"],
+        }
+        data = {
+            "observation": receipt, "admission": {"started": started},
+            "resource_search": {"resource": "wool", "no_eligible_sheep": True,
+                                "inventory_count": 0, "surveyed_positions": points},
+        }
+        record_action_progress(state, pending, data, revision)
+        return receipt
+
+    scout(2, [start])
+    assert watchdog["action_limit"] == 20 and monitor["verified_progress"] == 0
+    scout(3, [start, frontier], started=False)
+    assert watchdog["wool_search_chunks"] == ["-3,-2"]
+    receipt = scout(4, [start, frontier])
+    assert monitor["verified_progress"] == 1 and watchdog["last_progress"] == "wool_search_coverage"
+    assert watchdog["wool_search_chunks"] == ["-3,-2", "-4,-2"]
+    assert review(state, receipt, 4) == ("", None)
+    assert 20 < watchdog["action_limit"] <= hard_actions
+    deadline = state["deadline_at"]
+    scout(5, [start, {**frontier, "x": -62}])
+    assert monitor["verified_progress"] == 1 and state["deadline_at"] == deadline
+    assert state["counters"] == {"actions": 20, "method_failures": {"wool": 7}}
+    assert monitor["dispatches"] == 20 and monitor["escalations"] == 2
+    assert review(state, receipt, hard_deadline) == ("budget_hard_limit", None)
 
 
 def terminal(state, revision, x, tool, args, *, verified, inventory=None):
@@ -318,6 +425,7 @@ def test_unreachable_nether_survey_uses_the_stage_detour_before_escalating():
     code, step = review(state, obs, 10, terrain_detour=lambda: supervisor._s5_terrain_detour(obs))
     assert code == "" and step.tool == "strip_mine"
     assert step.verify["type"] == "position" and step.verify["dimension"] == "the_nether"
+    assert step.verify["site"] == FORTRESS_PASSAGE
     assert monitor["local_stage_method"].startswith(base + ":passage:")
     assert monitor["local_recoveries"] == 1 and monitor["escalations"] == 0
     for changed in ({"session_id": "another"}, {"on_fire": True}, {"health": 6}, {"nether_mining_hostiles": [{}]},
@@ -353,6 +461,69 @@ def test_s5_empty_patrol_and_repeated_scout_at_one_footing_select_local_recovery
     assert step.verify == {"type": "autonomy_relocation", "min_distance": 16, "dimension": "the_nether"}
     code, step = review(state, dict(obs, health=4), revision)
     assert code == "interrupt" and step is None
+
+
+@pytest.mark.parametrize("same_session", [True, False])
+def test_verified_fortress_recovery_consumes_only_paid_failures_in_its_session(same_session):
+    state = adaptive_state("S5")
+    state.update(goal_id="stage:s5", created_at=0)
+    initialize_monitor(state)
+    monitor = state["autonomy"]
+    entry = {"x": 271, "y": 57, "z": 247}
+    west = {"x": 266, "y": 56, "z": 250}
+
+    def nether(revision, foot):
+        return dict(world(revision), dimension="the_nether", nether_footing=foot, nether_mining_hostiles=[],
+                    position=dict(foot, x=foot["x"] + 0.5, z=foot["z"] + 0.5))
+
+    def finish(action_id, tool, observation, *, verified, **extra):
+        state["counters"]["actions"] += 1
+        pending = dict(action_id=action_id, goal_id=state["goal_id"], tool=tool, status="succeeded" if verified else "failed",
+                       receipt_confirmed=True, session_id=observation["session_id"], revision=observation["revision"] - 1,
+                       budget_phase=monitor["phase"], **extra)
+        record_action_progress(state, pending, {"observation": observation}, observation["revision"], verified=verified)
+
+    observe_progress(state, nether(4, {"x": 266, "y": 56, "z": 259}), 4)
+    # _10 的四次旧物理失败已触发第一次升级。真实侦察、换位和下一次普通侦察都通过。
+    for action_id, tool, revision in [("4fc7d30c505f", "raid_fortress", 10), ("48ea719fa8d8", "collect_blaze_rods", 14),
+                                      ("e0044d9e743b", "raid_fortress", 18), ("f8d18578112e", "raid_fortress", 24),
+                                      ("420f4316a80e", "raid_fortress", 28)]:
+        finish(action_id, tool, nether(revision, entry), verified=revision == 10)
+    assert monitor["ineffective_actions"] == 4 and monitor["review_reason"] == "NAV_LIVELOCK"
+    code, scout = review(state, nether(28, entry), 28)
+    assert not code and scout.arguments == {"recovery_survey_only": True}
+    finish("d74acc2db57b", scout.tool, nether(32, entry), verified=True, expected_condition=scout.verify)
+    state["s5_recovery_survey_sites"] = [["dev", entry["x"], entry["y"], entry["z"]]]
+    assert review(state, nether(32, entry), 32) == ("interrupt", None)
+    assert monitor["escalations"] == 1
+    assert "reviewed_failures" not in monitor
+    expected_limit = state["progress_watchdog"]["action_limit"]
+    expected_deadline = state["deadline_at"]
+
+    finish("84631e6bdcd4", "goto", nether(39, west), verified=True, baseline_position=nether(35, entry)["position"],
+           arguments=west, expected_condition={"type": "cognitive_fortress_move", "target": west},
+           cognitive_recovery={"facts": {"original_goal": state["goal_id"], "session_id": "dev", "ineffective_actions": 4}})
+    observation = nether(43, west)
+    finish("4e4918eb1ebc", "raid_fortress", observation, verified=True)
+    assert state["counters"]["actions"] == 8
+
+    if not same_session:
+        code, scout = review(state, dict(observation, session_id="new-session"), 43)
+        assert not code and scout.arguments == {"recovery_survey_only": True}
+        return
+
+    assert review(state, observation, 43) == ("", None)
+    assert monitor["last_window"] == {"progress": 0, "ineffective": 4, "ended_at_action": 8}
+    assert monitor["ineffective_actions"] == 4 and monitor["escalations"] == 1
+    assert state["progress_watchdog"]["action_limit"] == expected_limit and state["deadline_at"] == expected_deadline
+    assert monitor["verified_progress"] == 0 and state["progress_watchdog"]["milestone_peaks"]["blaze_rod"] == 0
+
+    finish("new-failure-1", "raid_fortress", nether(47, west), verified=False)
+    assert review(state, nether(47, west), 47) == ("", None)
+    finish("new-failure-2", "raid_fortress", nether(51, west), verified=False)
+    code, scout = review(state, nether(51, west), 51)
+    assert not code and scout.arguments == {"recovery_survey_only": True}
+    assert monitor["ineffective_actions"] == 6 and monitor["review_reason"] == "NAV_LIVELOCK"
 
 
 def test_hard_limits_survive_progress_and_refunded_actions():

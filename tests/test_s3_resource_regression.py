@@ -16,6 +16,32 @@ def test_s3_leaves_a_confirmed_small_pocket_by_a_short_stair():
     assert choose_s3_resource_action(state, ledger).arguments["connected_route"]
 
 
+def test_s3_tries_a_dry_surface_relocation_after_a_confirmed_unsupported_iron_stair():
+    state = _s3_state({"stone_pickaxe": 1})
+    state.update(session_id="paper", revision=221, ready=True, alive=True,
+                 surface_access={"dry_footing": True, "sky_light": 14})
+    data = {"reason": "no_safe_stair", "observation": state,
+            "candidates": [{"reason": "unsupported", "loaded": True, "name": "air"}] * 4}
+    stair = {"action_id": "stair", "tool": "strip_mine", "arguments": {"target": "iron_ore"},
+             "status": "blocked", "receipt_confirmed": True, "session_id": "paper", "revision": 217,
+             "result_data": data}
+    ledger = {"s3_ore_no_progress": 1, "s3_ore_expose_used": 1, "action_history": [stair],
+              "last_s3_mining_failure": {"action_id": "stair", "data": data}}
+    step = choose_s3_resource_action(state, ledger)
+    assert step.tool == "explore_mining_site" and step.verify["type"] == "s3_mining_relocation"
+    assert step.arguments == {"min_distance": 16, "avoid_positions": [], "surface_route": True,
+                              "connected_route": True, "allow_supported_drop": True}
+
+    ended = {**state, "revision": 225}
+    ledger["action_history"].append({
+        **stair, "action_id": "attempted", "tool": step.tool, "arguments": step.arguments, "revision": 221,
+        "expected_condition": step.verify, "result_data": {"relocation": {"origin": state["position"]},
+                                                          "observation": ended},
+    })
+    assert choose_s3_resource_action(ended, ledger).tool == "strip_mine"
+    assert choose_s3_resource_action({**state, "session_id": "other"}, ledger).tool == "strip_mine"
+
+
 def _s3_state(inventory: dict[str, int]) -> dict:
     return {
         "dimension": "overworld",
@@ -32,6 +58,20 @@ def _s3_state(inventory: dict[str, int]) -> dict:
         },
         "executor": {"safety_active": False},
     }
+
+
+def test_s3_recovers_known_iron_from_its_safe_furnace_before_mining_more():
+    state = _s3_state({"raw_iron": 1, "stone_pickaxe": 1})
+    state.update(session_id="paper", nearby_owned_furnace=True, nearby_owned_furnace_work={
+        "item": "raw_iron", "count": 8, "position": {"x": -65, "y": 63, "z": 27},
+    })
+    step = choose_s3_resource_action(state, {})
+    assert step.tool == "smelt_batch" and step.arguments["recover_owned"] is True
+    assert step.verify["items"] == {"iron_ingot": 1}
+    assert choose_s3_preflight_action(state, {}) == (False, step)
+    method = step.verify["furnace_recovery_method"]
+    assert choose_s3_resource_action(state, {"counters": {"attempts": {method: 1}}}).tool == "mine_collect"
+    assert choose_s3_resource_action({**state, "nearby_owned_furnace": False}, {}).tool == "mine_collect"
 
 
 @pytest.mark.parametrize(

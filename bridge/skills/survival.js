@@ -3,6 +3,8 @@
 // 本模块只使用 ctx 上的能力，不 import 任何运行时依赖；ctx 里没有的可选能力一律 typeof 判断后再调用。
 
 import { shaftFlowBarrier, shallowSurfaceExit, waterLike } from '../water_escape.js';
+import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
+import { isDryPlacementTarget } from '../placement.js';
 
 /* ============================ 纯逻辑：可以单独测试 ============================ */
 
@@ -474,6 +476,14 @@ function isOpenSpace(block) {
   return Boolean(block) && isAirBlock(block) && !DANGER_BLOCKS.has(block.name);
 }
 
+function isShelterSolid(block) {
+  return isSolidBlock(block) && !DANGER_BLOCKS.has(block.name) && block.name !== 'soul_campfire' && !waterLike(block);
+}
+
+function isShelterInterior(block) {
+  return isOpenSpace(block) && block.name !== 'soul_fire' && !waterLike(block);
+}
+
 function entityIntersectsBlock(entity, x, y, z) {
   const position = entity?.position;
   if (!position || ![position.x, position.y, position.z].every(Number.isFinite)) return false;
@@ -508,8 +518,7 @@ async function moveClearOfShelterCell(ctx, plan, center, x, y, z, { force = fals
       const floor = blockAt(bot, spot.x, center.y, spot.z);
       const feet = blockAt(bot, spot.x, spot.y, spot.z);
       const head = blockAt(bot, spot.x, spot.y + 1, spot.z);
-      return isSolidBlock(floor) && !DANGER_BLOCKS.has(floor.name)
-        && isOpenSpace(feet) && isOpenSpace(head);
+      return isShelterSolid(floor) && isShelterInterior(feet) && isShelterInterior(head);
     })
     .sort((left, right) => {
       const leftDistance = Math.hypot(left.x + 0.5 - current.x, left.z + 0.5 - current.z);
@@ -603,20 +612,20 @@ function footprintOk(ctx, plan, center) {
       const x = center.x + dx;
       const z = center.z + dz;
       const ground = blockAt(bot, x, center.y, z);
-      if (!isSolidBlock(ground) || DANGER_BLOCKS.has(ground.name)) return false;
+      if (!isShelterSolid(ground)) return false;
 
       const interior = dx > plan.min && dx < plan.max && dz > plan.min && dz < plan.max;
       for (let dy = 1; dy <= 2; dy += 1) {
         const block = blockAt(bot, x, center.y + dy, z);
         if (!block) return false;
         if (interior) {
-          if (!isOpenSpace(block)) return false;
-        } else if (!isOpenSpace(block) && !isSolidBlock(block)) {
+          if (!isShelterInterior(block)) return false;
+        } else if (!isDryPlacementTarget(block) && !isShelterSolid(block)) {
           return false;
         }
       }
       const roof = blockAt(bot, x, center.y + 3, z);
-      if (!roof || (!isOpenSpace(roof) && !isSolidBlock(roof))) return false;
+      if (!isDryPlacementTarget(roof) && !isShelterSolid(roof)) return false;
     }
   }
   return true;
@@ -631,10 +640,10 @@ async function findShelterCenters(ctx, plan) {
     let supports = [];
     try {
       supports = bot.findBlocks({
-        matching: (block) => isSolidBlock(block) && !DANGER_BLOCKS.has(block.name),
+        matching: isShelterSolid,
         // 先筛出头顶有空间的地面，避免取土坑里的地下石块占满候选。
         useExtraInfo: block => Math.abs(block.position.y - (base.y - 1)) <= 12 &&
-          isOpenSpace(blockAt(bot, block.position.x, block.position.y + 1, block.position.z)),
+          isShelterInterior(blockAt(bot, block.position.x, block.position.y + 1, block.position.z)),
         maxDistance: 40,
         count: 768,
       });
@@ -663,7 +672,7 @@ async function findShelterCenters(ctx, plan) {
       seen.add(key);
       const reused = plan.blocks.reduce((count, cell) => {
         const block = blockAt(bot, center.x + cell.x, center.y + cell.y, center.z + cell.z);
-        return count + Number(isSolidBlock(block) && !DANGER_BLOCKS.has(block.name));
+        return count + Number(isShelterSolid(block));
       }, 0);
       const roofLight = blockAt(bot, center.x, center.y + 4, center.z)?.skyLight;
       const darkDescent = startLight >= 12 && base.y - 1 - center.y >= 4 && Number.isFinite(roofLight) && roofLight < 8;
@@ -695,7 +704,7 @@ async function findShelterCenters(ctx, plan) {
 function resolveShelterMaterials(ctx, plan, requested, center) {
   const reused = plan.blocks.reduce((count, cell) => {
     const block = blockAt(ctx.bot, center.x + cell.x, center.y + cell.y, center.z + cell.z);
-    return count + Number(isSolidBlock(block) && !DANGER_BLOCKS.has(block.name));
+    return count + Number(isShelterSolid(block));
   }, 0);
   const needed = Math.max(0, plan.blockCount - reused);
   if (requested) {
@@ -767,7 +776,7 @@ async function clearShelterScaffold(ctx, plan, center) {
   if (!insideShelterRoom(player, shelter)) return false;
   const solid = (cell, y) => {
     const block = blockAt(ctx.bot, center.x + cell.x, center.y + y, center.z + cell.z);
-    return isSolidBlock(block) && !DANGER_BLOCKS.has(block.name);
+    return isShelterSolid(block);
   };
   if (!plan.blocks.every(cell => solid(cell, cell.y)) || !plan.footprintCells.every(cell => solid(cell, 0))) return false;
   const scaffold = [];
@@ -775,7 +784,7 @@ async function clearShelterScaffold(ctx, plan, center) {
     for (const dy of [2, 1]) {
       const x = center.x + cell.x, y = center.y + dy, z = center.z + cell.z;
       const block = blockAt(ctx.bot, x, y, z);
-      if (isOpenSpace(block)) continue;
+      if (isShelterInterior(block)) continue;
       if (!['dirt', 'cobblestone'].includes(block?.name) || Math.hypot(player.x - x, player.y - y, player.z - z) > 4) return false;
       scaffold.push({x, y, z, name: block.name});
     }
@@ -784,7 +793,7 @@ async function clearShelterScaffold(ctx, plan, center) {
     assertNotInterrupted(ctx, '清理庇护所内垫脚方块');
     if (blockAt(ctx.bot, x, y, z)?.name !== name) return false;
     await ctx.breakBlock({x, y, z});
-    if (!isOpenSpace(blockAt(ctx.bot, x, y, z))) return false;
+    if (!isShelterInterior(blockAt(ctx.bot, x, y, z))) return false;
   }
   return true;
 }
@@ -795,13 +804,13 @@ function assertShelterSealed(ctx, plan, center) {
   const missing = [];
   for (const cell of plan.blocks) {
     const block = blockAt(bot, center.x + cell.x, center.y + cell.y, center.z + cell.z);
-    if (!isSolidBlock(block) || DANGER_BLOCKS.has(block.name)) {
+    if (!isShelterSolid(block)) {
       missing.push(`${center.x + cell.x},${center.y + cell.y},${center.z + cell.z}`);
     }
   }
   for (const cell of plan.footprintCells) {
     const block = blockAt(bot, center.x + cell.x, center.y, center.z + cell.z);
-    if (!isSolidBlock(block) || DANGER_BLOCKS.has(block.name)) {
+    if (!isShelterSolid(block)) {
       throw new Error(
         `庇护所地面 (${center.x + cell.x}, ${center.y}, ${center.z + cell.z}) 不安全或不完整`
       );
@@ -813,7 +822,7 @@ function assertShelterSealed(ctx, plan, center) {
   for (const cell of plan.interiorCells) {
     for (let dy = 1; dy <= 2; dy += 1) {
       const block = blockAt(bot, center.x + cell.x, center.y + dy, center.z + cell.z);
-      if (!isOpenSpace(block)) {
+      if (!isShelterInterior(block)) {
         throw new Error(`庇护所内部 (${center.x + cell.x}, ${center.y + dy}, ${center.z + cell.z}) 被方块占住了`);
       }
     }
@@ -827,7 +836,7 @@ async function groundShelter(ctx) {
   const plan = shelterPlan(3);
   const solid = (x, y, z) => {
     const block = blockAt(ctx.bot, x, y, z);
-    return isSolidBlock(block) && !DANGER_BLOCKS.has(block.name) && !waterLike(block);
+    return isShelterSolid(block);
   };
   const shell = [...plan.blocks, ...plan.footprintCells.map(cell => ({...cell, y: 0}))];
   if (!shell.every(cell => solid(center.x + cell.x, center.y + cell.y, center.z + cell.z))) return null;
@@ -861,7 +870,7 @@ async function groundShelter(ctx) {
     if (actual?.x !== start.x || actual.y !== y || actual.z !== start.z) throw new Error('未站稳在就地庇护所的下一层');
   }
   assertNotInterrupted(ctx, '封住就地庇护所');
-  await ctx.placeBlock({ block: roof.name, x: start.x, y: start.y - 1, z: start.z });
+  await ctx.placeBlock({ block: roof.name, x: start.x, y: start.y - 1, z: start.z }, {dryTarget: true});
   assertShelterSealed(ctx, plan, center);
   const shelter = {position: center, size: 3};
   ctx.rememberShelter?.(shelter);
@@ -1273,7 +1282,7 @@ export const skills = {
         const y = center.y + cell.y;
         const z = center.z + cell.z;
         const existing = blockAt(bot, x, y, z);
-        if (isSolidBlock(existing) && !DANGER_BLOCKS.has(existing.name)) {
+        if (isShelterSolid(existing)) {
           reused += 1;
           if (typeof ctx.reportProgress === 'function') {
             const completed = placed + reused;
@@ -1286,7 +1295,7 @@ export const skills = {
           }
           continue;
         }
-        if (!isOpenSpace(existing)) {
+        if (!isDryPlacementTarget(existing)) {
           throw new Error(`庇护所目标位置 (${x}, ${y}, ${z}) 被${existing ? existing.name : '未知方块'}占住，不能继续搭`);
         }
         const material = queue.shift();
@@ -1308,17 +1317,17 @@ export const skills = {
           });
         }
         try {
-          await ctx.placeBlock({ block: material, x, y, z });
+          await ctx.placeBlock({ block: material, x, y, z }, {dryTarget: true});
         } catch (error) {
           assertNotInterrupted(ctx, '搭建庇护所');
           const afterFailure = blockAt(bot, x, y, z);
-          if (afterFailure?.name !== material && isOpenSpace(afterFailure) && typeof ctx.travelTo === 'function') {
+          if (afterFailure?.name !== material && isDryPlacementTarget(afterFailure) && typeof ctx.travelTo === 'function') {
             try {
               const cleared = await moveClearOfShelterCell(ctx, plan, center, x, y, z, { force: true });
               if (!cleared) await ctx.travelTo(x, y, z, 1);
               assertNotInterrupted(ctx, '搭建庇护所');
               await moveClearOfShelterCell(ctx, plan, center, x, y, z);
-              await ctx.placeBlock({ block: material, x, y, z });
+              await ctx.placeBlock({ block: material, x, y, z }, {dryTarget: true});
             } catch (retryError) {
               assertNotInterrupted(ctx, '搭建庇护所');
               const placedAfterRetry = blockAt(bot, x, y, z);
@@ -1659,7 +1668,7 @@ export const skills = {
       }
       // 先停追击：把寻路和移动控制都松掉。
       try {
-        if (bot.pathfinder && typeof bot.pathfinder.stop === 'function') bot.pathfinder.stop();
+        stopPathfinderAndClearGoal(bot.pathfinder);
         if (typeof bot.clearControlStates === 'function') bot.clearControlStates();
       } catch (error) {
         logOf(ctx, '停下追击失败', error.message);
@@ -1706,14 +1715,14 @@ export const skills = {
         type: 'boolean',
         required: false,
         default: false,
-        description: '在干洞中复核浅水深度和近岸后，打开一格顶板上浮。',
+        description: '开阔水域要求连通干岸。干洞中先复核浅水深度和近岸，再打开一格顶板上浮。',
       },
       {
         name: 'radius',
         type: 'number',
         required: false,
         default: 12,
-        description: '局部出口搜索半径，最多搜索 8 格。',
+        description: '靠岸搜索半径，普通脱困最多 12 格，连通干岸最多 16 格。',
       },
       {
         name: 'timeout',

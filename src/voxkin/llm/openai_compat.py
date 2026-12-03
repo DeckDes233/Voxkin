@@ -61,6 +61,14 @@ class OpenAICompatLLM:
     def stream_decision(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[LLMDelta]:
         return self.stream_chat(messages, decision=True)
 
+    def decision_identity(self) -> dict[str, str]:
+        host = urlsplit(self.config.base_url).hostname
+        provider = {"opencode.ai": "opencode", "api.deepseek.com": "deepseek"}.get(host, "openai_compat")
+        return {"provider": provider, "requested_model": self.config.model}
+
+    def stream_decision_observed(self, messages: Sequence[dict[str, str]], *, fast_json: bool) -> AsyncIterator[LLMDelta]:
+        return self.stream_chat(messages, decision=fast_json, observe_decision=True)
+
     def supports_fast_conversation(self) -> bool:
         endpoint = urlsplit(self.config.base_url)
         model = self.config.model.lower()
@@ -80,7 +88,7 @@ class OpenAICompatLLM:
         self,
         messages: Sequence[dict[str, str]],
         tools: Sequence[dict[str, Any]] | None = None,
-        *, decision: bool = False, fast_conversation: bool = False,
+        *, decision: bool = False, fast_conversation: bool = False, observe_decision: bool = False,
     ) -> AsyncIterator[LLMDelta]:
         payload = {
             "model": self.config.model,
@@ -110,11 +118,15 @@ class OpenAICompatLLM:
         headers.update(self.config.headers)
         session = self._get_session()
         async with session.post(url, json=payload, headers=headers) as response:
+            if observe_decision:
+                yield LLMDelta(kind="metadata", metadata={"http_status": response.status, "streaming": self.config.stream})
             if response.status != 200:
                 body = await response.text()
                 raise LLMError(f"LLM 请求失败 status={response.status} body={body[:500]}")
             if not self.config.stream:
                 data = await response.json()
+                if observe_decision and isinstance(data.get("model"), str):
+                    yield LLMDelta(kind="metadata", metadata={"model": data["model"]})
                 if isinstance(data.get("usage"), dict):
                     yield self._usage_delta(data["usage"])
                 text = data["choices"][0]["message"].get("content") or ""
@@ -122,11 +134,12 @@ class OpenAICompatLLM:
                     yield LLMDelta(kind="text", text=text)
                 yield LLMDelta(kind="done")
                 return
-            async for delta in self._iter_sse(response):
+            async for delta in self._iter_sse(response, observe_decision=observe_decision):
                 yield delta
 
-    async def _iter_sse(self, response: aiohttp.ClientResponse) -> AsyncIterator[LLMDelta]:
+    async def _iter_sse(self, response: aiohttp.ClientResponse, *, observe_decision: bool = False) -> AsyncIterator[LLMDelta]:
         tool_calls: dict[int, dict[str, Any]] = {}
+        model_reported = False
         async for raw_line in response.content:
             line = raw_line.decode("utf-8").strip()
             if not line or not line.startswith("data:"):
@@ -135,6 +148,9 @@ class OpenAICompatLLM:
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
+            if observe_decision and not model_reported and isinstance(chunk.get("model"), str) and chunk["model"]:
+                model_reported = True
+                yield LLMDelta(kind="metadata", metadata={"model": chunk["model"]})
             if isinstance(chunk.get("usage"), dict):
                 yield self._usage_delta(chunk["usage"])
             choices = chunk.get("choices") or []

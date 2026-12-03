@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import sys
 import time
@@ -11,6 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from voxkin.config import BrainConfig
+
+
+def _cognitive_label(value: object) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_:.@/-]{1,128}", value) else None
 
 
 @dataclass(frozen=True)
@@ -72,6 +77,10 @@ class TaskStore:
                 payload text not null default '{}',
                 created_at real not null
             );
+            create index if not exists tasks_dashboard_stage on tasks(stage, updated_at, id);
+            create index if not exists events_dashboard_task on events(task_id, id);
+            create index if not exists events_dashboard_cognitive on events(task_id, id)
+                where kind glob 'cognitive_*';
             create index if not exists events_goal_task_id on events (task_id)
                 where kind = 'goal_event';
             create index if not exists events_action_outcome on events (task_id, json_extract(payload, '$.action_id'))
@@ -91,7 +100,9 @@ class TaskStore:
                 request_id text primary key, task_id integer not null, layer text not null,
                 fault text not null, event_key text not null, started real not null,
                 outcome text not null, tokens integer, cost_usd real,
-                input_tokens integer, output_tokens integer
+                input_tokens integer, output_tokens integer,
+                provider text, requested_model text, model text, http_status integer,
+                ttft_ms real, elapsed_ms real, candidate_id text
             );
             create index if not exists cognitive_task_calls on cognitive_calls(task_id, fault, started);
             create table if not exists recovery_experiences (
@@ -109,11 +120,15 @@ class TaskStore:
             create table if not exists run_queue_requests (request_id text primary key, task_id integer not null);
             """
         )
-        columns = {row["name"] for row in self._connection.execute("pragma table_info(cognitive_calls)")}
-        for column in ("input_tokens", "output_tokens"):
-            if column not in columns:
-                self._connection.execute(f"alter table cognitive_calls add column {column} integer")
-        self._connection.commit()
+        additions = {"input_tokens": "integer", "output_tokens": "integer", "provider": "text",
+                     "requested_model": "text", "model": "text", "http_status": "integer",
+                     "ttft_ms": "real", "elapsed_ms": "real", "candidate_id": "text"}
+        with self._connection:
+            self._connection.execute("begin immediate")
+            columns = {row["name"] for row in self._connection.execute("pragma table_info(cognitive_calls)")}
+            for column, sql_type in additions.items():
+                if column not in columns:
+                    self._connection.execute(f"alter table cognitive_calls add column {column} {sql_type}")
 
     @contextmanager
     def _cognitive_transaction(self):
@@ -127,8 +142,10 @@ class TaskStore:
         finally:
             self._connection.execute(f"pragma busy_timeout={int(previous)}")
 
-    def admit_cognitive_call(self, task_id: int, request_id: str, layer: str, fault: str, event_key: str, config: BrainConfig) -> str:
+    def admit_cognitive_call(self, task_id: int, request_id: str, layer: str, fault: str, event_key: str,
+                             config: BrainConfig, *, identity: dict | None = None) -> str:
         now = time.time()
+        identity = identity or {}
         # 同一数据库中并发的入口共用调用上限；未知用量不能被当作零成本放行下一次调用。
         with self._cognitive_transaction():
             totals = self.cognitive_usage(task_id)
@@ -148,9 +165,12 @@ class TaskStore:
                     return "circuit_open"
                 if row[1] is not None and now - row[1] < config.interrupt_cooldown_s:
                     return "cooldown"
-            self._connection.execute("insert into cognitive_calls(request_id,task_id,layer,fault,event_key,started,outcome) "
-                                     "values(?,?,?,?,?,?,'started')",
-                                     (request_id, task_id, layer, fault, event_key, now))
+            self._connection.execute(
+                "insert into cognitive_calls(request_id,task_id,layer,fault,event_key,started,outcome,provider,requested_model) "
+                "values(?,?,?,?,?,?,'started',?,?)",
+                (request_id, task_id, layer, fault, event_key, now,
+                 _cognitive_label(identity.get("provider")), _cognitive_label(identity.get("requested_model"))),
+            )
         return "admitted"
 
     def finish_cognitive_call(self, request_id: str, outcome: str, usage: dict) -> None:
@@ -161,10 +181,21 @@ class TaskStore:
         input_tokens, output_tokens = count("prompt_tokens"), count("completion_tokens")
         if tokens is None and input_tokens is not None and output_tokens is not None:
             tokens = input_tokens + output_tokens
+
+        def duration(key):
+            value = usage.get(key)
+            return float(value) if type(value) in (float, int) and 0 <= value <= sys.float_info.max else None
+
         cost = float(cost) if type(cost) in (float, int) and 0 <= cost <= sys.float_info.max else None
+        status = usage.get("http_status")
+        status = status if type(status) is int and 100 <= status <= 599 else None
         with self._cognitive_transaction():
-            self._connection.execute("update cognitive_calls set outcome=?,tokens=?,cost_usd=?,input_tokens=?,output_tokens=? where request_id=?",
-                                     (outcome, tokens, cost, input_tokens, output_tokens, request_id))
+            self._connection.execute(
+                "update cognitive_calls set outcome=?,tokens=?,cost_usd=?,input_tokens=?,output_tokens=?,model=?,"
+                "http_status=?,ttft_ms=?,elapsed_ms=?,candidate_id=? where request_id=?",
+                (outcome, tokens, cost, input_tokens, output_tokens, _cognitive_label(usage.get("model")),
+                 status, duration("ttft_ms"), duration("elapsed_ms"), _cognitive_label(usage.get("candidate_id")), request_id),
+            )
 
     def cognitive_usage(self, task_id: int) -> dict:
         return dict(self._connection.execute(
@@ -584,6 +615,76 @@ class TaskStore:
             (task_id, kind),
         )
         return any(json.loads(row["payload"]).get("event") == event for row in rows)
+
+    def dashboard_stage_task(self, stage: str, current: int | None) -> dict | None:
+        row = self._connection.execute(
+            "select id, stage, status, created_at, updated_at from tasks "
+            "where id=? and stage=?", (current, stage),
+        ).fetchone()
+        if row is None:
+            row = self._connection.execute(
+                "select id, stage, status, created_at, updated_at from tasks "
+                "where stage=? and status not in ('queued','queue_cancelled') "
+                "order by updated_at desc, id desc limit 1", (stage,),
+            ).fetchone()
+        if row is None:
+            return None
+        view = dict(row)
+        # 只取看板需要的字段，避免发送整个动作历史。
+        goal = self._connection.execute(
+            "select json_extract(payload,'$.status') status, "
+            "json_extract(payload,'$.detail') detail, json_extract(payload,'$.block_reason') reason, "
+            "json_extract(payload,'$.autonomy.phase') phase, "
+            "json_extract(payload,'$.night_required') night_required, "
+            "json_extract(payload,'$.sleep_confirmed') sleep_confirmed, "
+            "json_extract(payload,'$.guarded_night_confirmed') guarded_night_confirmed, "
+            "case when json_extract(payload,'$.status')='done' "
+            "then json_extract(payload,'$.last_observation') end last_observation "
+            "from goal_states where task_id=?", (view["id"],),
+        ).fetchone()
+        view["last_observation"] = None
+        if goal:
+            view.update({key: goal[key] for key in ("status", "detail", "reason", "phase") if goal[key] is not None})
+            if goal["last_observation"]:
+                view["last_observation"] = json.loads(goal["last_observation"])
+            for key in ("night_required", "sleep_confirmed", "guarded_night_confirmed"):
+                if goal[key] is not None:
+                    view[key] = bool(goal[key])
+        return view
+
+    def dashboard_events(self, task_id: int, *, limit: int, cognitive: bool = False,
+                         request_id: str | None = None) -> list[dict]:
+        extra = "and kind glob 'cognitive_*' " if cognitive else ""
+        values: tuple = (task_id,)
+        if request_id is not None:
+            extra += "and json_extract(payload, '$.request_id')=? "
+            values += (request_id,)
+        rows = self._connection.execute(
+            "select id, task_id, kind, payload, created_at from events where task_id=? "
+            + extra + "order by id desc limit ?", (*values, limit),
+        ).fetchall()
+        return [{**dict(row), "payload": json.loads(row["payload"])} for row in reversed(rows)]
+
+    def dashboard_calls(self, task_id: int, limit: int = 8) -> list[dict]:
+        rows = self._connection.execute(
+            "select * from cognitive_calls where task_id=? order by started desc, request_id desc limit ?",
+            (task_id, limit),
+        ).fetchall()
+        # 兼容旧账本以及提供者没有回传的字段。
+        keys = ("request_id", "layer", "fault", "event_key", "started", "outcome", "tokens", "cost_usd",
+                "input_tokens", "output_tokens", "provider", "requested_model", "model", "http_status",
+                "ttft_ms", "elapsed_ms", "candidate_id")
+        return [{key: row.get(key) for key in keys} for row in map(dict, rows)]
+
+    def dashboard_resource_outcomes(self, task_id: int, request_id: str, limit: int = 8) -> list[dict]:
+        rows = self._connection.execute(
+            "select action_id, outcome, evidence from recovery_experiences where task_id=? "
+            "and outcome in ('success','failure') "
+            "and json_extract(evidence, '$.scope')='original_resource' "
+            "and json_extract(evidence, '$.request_id')=? order by recorded desc limit ?",
+            (task_id, request_id, limit),
+        ).fetchall()
+        return [{**dict(row), "evidence": json.loads(row["evidence"])} for row in rows]
 
     def close(self) -> None:
         self._connection.close()

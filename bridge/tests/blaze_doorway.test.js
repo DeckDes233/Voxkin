@@ -3,6 +3,9 @@ import test from 'node:test';
 import {EventEmitter} from 'node:events';
 import {Vec3} from 'vec3';
 import {blazeDoorway, blazeMeleeDeferred, completeBlazeDoorway, deferBlazeMelee} from '../blaze_doorway.js';
+import {blazeMeleeAim} from '../blaze_gallery.js';
+import {blazeBehindCover} from '../combat_encounter.js';
+import {dryMiningFooting} from '../dry_footing.js';
 import {skills} from '../skills/combat.js';
 
 function room() {
@@ -125,4 +128,100 @@ for (const approaches of [false, true]) test(`火球过后才搭门，烈焰人$
   assert.equal(placements.length,7);
   assert.equal(rods,Number(approaches));
   assert.equal(blazeMeleeDeferred(bot,target),!approaches);
+});
+
+const openingScenarios = [
+  {name: '可持盾抵达剑距', stepSize: 0.36, hits: 1},
+  {name: '落点仍差剑距就退回', stepSize: 0.24, hits: 0},
+  {name: '途中封闭就退回', stepSize: 0.36, hits: 0, blocked: true},
+  {name: '出现夹击就交回撤退', stepSize: 0.36, hits: 0, crossfire: true},
+];
+for (const {name, stepSize, hits, blocked, crossfire} of openingScenarios) test(`实测门框的第二格${name}`, async t => {
+  t.mock.timers.enable({apis: ['Date'], now: 100000});
+  const {bot, ctx, target, blocks} = room();
+  const home = new Vec3(315, 56, 250), peek = home.offset(0, 0, 1), opening = home.offset(1, 0, 1);
+  const localBlockAt = bot.blockAt;
+  const inRoom = point => point.minus(home).offset(0, 64, 0);
+  bot.blockAt = point => ({...localBlockAt(inRoom(point)), position: point.floored()});
+  const brick = bot.blockAt(home.offset(0, -1, 0));
+  // _09 关服保存的门框和第二次真实战斗中实体 141 的脚位。
+  const frame = [[1, 0, 0, 'blackstone'], [1, 1, 0, 'cobblestone'], [1, 2, 0, 'cobblestone'],
+    [1, 0, 2, 'cobbled_deepslate'], [1, 1, 2, 'netherrack'], [1, 2, 2, 'blackstone'], [1, 2, 1, 'blackstone']];
+  for (const [x, y, z, name] of frame) blocks.set(new Vec3(x, y + 64, z).toString(), {...brick, name});
+  bot.entity.position = new Vec3(315.6058543659141, 56, 250.52824031399606);
+  Object.assign(target, {id: 141, width: 0.6, height: 1.8, position: new Vec3(315.5, 56, 254.8)});
+  const recordedTarget = new Vec3(319.64592216195746, 56, 252.42635784192962);
+  const recorded = {...target, position: recordedTarget};
+  assert.equal(blazeBehindCover(bot, target), false);
+  assert.equal(blazeBehindCover(bot, recorded), true);
+  assert.equal(blazeMeleeAim(bot, recorded, peek.offset(0.5, 0, 0.5)), null);
+  assert.ok(blazeMeleeAim(bot, recorded, opening.offset(0.5, 0, 0.5)));
+
+  const controls = {}, visits = [home];
+  let targetMoved = false, pathChanged = false, doorSince, reachedSwordRange = false, retreatRequested = false;
+  bot.setControlState = (key, value) => { controls[key] = value; };
+  bot.lookAt = async aim => {
+    const feet = bot.entity.position;
+    bot.entity.yaw = Math.atan2(feet.x - aim.x, feet.z - aim.z);
+  };
+  bot.attack = entity => {
+    assert.equal(entity, target);
+    assert.ok(!bot.usingHeldItem && bot.entity.position.floored().equals(opening));
+    bot.emit('entityHurt', entity, bot.entity);
+    entity.isValid = false;
+  };
+  ctx.log = message => {
+    if (message === '在实测两格高门口侧面等待烈焰人') doorSince = Date.now();
+    if (message === '已持盾走到烈焰人门洞剑距') reachedSwordRange = true;
+  };
+  ctx.retreatFrom = async () => {
+    retreatRequested = true;
+    return false;
+  };
+  ctx.sleep = async ms => {
+    t.mock.timers.tick(ms);
+    if (!targetMoved && bot.usingHeldItem) {
+      targetMoved = true;
+      target.position = recordedTarget;
+    }
+    const forward = Number(Boolean(controls.forward)) - Number(Boolean(controls.back));
+    const right = Number(Boolean(controls.right)) - Number(Boolean(controls.left));
+    if (!forward && !right) return;
+    assert.ok(bot.usingHeldItem);
+    const yaw = bot.entity.yaw;
+    // 模拟服务器在格内不同位置确认落脚，借此区分已经到格和实际进入剑距。
+    const stride = stepSize / Math.hypot(forward, right);
+    const next = bot.entity.position.offset(stride * (Math.cos(yaw) * right - Math.sin(yaw) * forward), 0,
+      stride * (-Math.sin(yaw) * right - Math.cos(yaw) * forward));
+    assert.ok(dryMiningFooting(bot, next));
+    bot.entity.position = next;
+    const foot = next.floored();
+    if (!visits.at(-1).equals(foot)) visits.push(foot);
+    if (!pathChanged && foot.equals(peek) && (blocked || crossfire)) {
+      pathChanged = true;
+      if (blocked) blocks.set(inRoom(opening).toString(), brick);
+      if (crossfire) bot.entities[142] = {...target, id: 142, position: new Vec3(312.5, 56, 251.5)};
+    }
+  };
+
+  await assert.rejects(skills.fight_blaze.handler({count: 1}, ctx), error => {
+    const combat = error.data.blaze_combat;
+    assert.equal(combat.swings, hits, error.message);
+    assert.equal(combat.confirmed_hits, hits);
+    assert.equal(combat.confirmed_deaths, 0);
+    assert.equal(error.data.inventory.blaze_rod, 0);
+    if (!hits) {
+      assert.equal(combat.retreat, crossfire ? 'unconfirmed' : 'already_sheltered', error.message);
+      assert.equal(combat.stop, 'no_melee_position');
+    }
+    return true;
+  });
+  assert.ok(Number.isFinite(doorSince));
+  assert.equal(reachedSwordRange, hits > 0);
+  assert.equal(retreatRequested, Boolean(crossfire));
+  if (crossfire) assert.deepEqual(visits, [home, peek]);
+  else if (blocked) assert.deepEqual(visits, [home, peek, home]);
+  else if (hits) assert.deepEqual(visits, [home, peek, opening]);
+  else assert.deepEqual(visits, [home, peek, opening, peek, home]);
+  if (!hits) assert.ok(Date.now() - doorSince < 4800);
 });

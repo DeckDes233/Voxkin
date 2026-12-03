@@ -1,5 +1,7 @@
 import { surfaceSkyLight, waterLike } from './water_escape.js';
 import { magmaCubeBehindCover } from './combat_encounter.js';
+import { stopPathfinderAndClearGoal } from './pathfinder_control.js';
+import { trackManualNavigation } from './navigation_telemetry.js';
 
 const HAZARDS = new Set(['lava', 'fire', 'soul_fire', 'magma_block', 'campfire', 'soul_campfire', 'cactus', 'sweet_berry_bush', 'powder_snow', 'wither_rose']);
 
@@ -96,6 +98,21 @@ export function dryMiningFooting(bot, position) {
   return true;
 }
 
+export function supportedDrySurfaceDrop(bot, from, to) {
+  if (String(bot.game?.dimension).replace(/^minecraft:/, '') !== 'overworld'
+      || from.y - to.y !== 2 || Math.abs(from.x - to.x) + Math.abs(from.z - to.z) !== 1
+      || !dryMiningFooting(bot, from) || !dryMiningFooting(bot, to) || besideDrop(bot, to)
+      || !(surfaceSkyLight(bot, from) >= 12 && surfaceSkyLight(bot, to) >= 12)) return false;
+  const floor = bot.blockAt(to.offset(0, -1, 0), false);
+  if (!floor?.shapes?.some(shape => shape.length === 6 &&
+      shape.every((value, index) => value === (index < 3 ? 0 : 1)))) return false;
+  // 检查下降全过程中的身体净空。只看落脚点会漏掉上缘的液体或碰撞。
+  return [0, 1, 2, 3].every(dy => {
+    const block = bot.blockAt(to.offset(0, dy, 0), false);
+    return block?.boundingBox === 'empty' && !waterLike(block) && !HAZARDS.has(block.name);
+  });
+}
+
 export function exposedMagmaCube(bot, p, cubes, retreatFrom = null) {
   const feet = p.offset(0.5, 0, 0.5);
   const previous = retreatFrom?.offset(0.5, 0, 0.5);
@@ -108,12 +125,23 @@ export function walkNetherCell(ctx, p, retreating = false, shieldAim = null) {
   return walkDryCell(ctx, p, 'the_nether', retreating, shieldAim);
 }
 
-export async function walkDryCell(ctx, p, dimension, retreating = false, shieldAim = null) {
+export async function walkDryCell(ctx, p, dimension, retreating = false, shieldAim = null, mayProceed = null,
+  {arrivalRadius = 0.28, arrivalOffset, supportedDrop = false} = {}) {
   const bot = ctx.bot, start = dryFootCell(bot, bot.entity.position);
+  const shift = value => Math.max(-0.2, Math.min(0.2, value ?? 0));
+  const targetX = p.x + 0.5 + shift(arrivalOffset?.x);
+  const targetZ = p.z + 0.5 + shift(arrivalOffset?.z);
   const nether = dimension === 'the_nether', health = bot.health;
   if (!nether && (dimension !== 'overworld' || !dryMiningFooting(bot, start))) return 'unreachable';
-  if (Math.abs(start.x - p.x) + Math.abs(start.z - p.z) > 1 || Math.abs(p.y - start.y) > 1) return 'unreachable';
-  if (bot.pathfinder?.goal) bot.pathfinder.setGoal(null);
+  if (supportedDrop) {
+    const position = bot.entity.position;
+    const lateral = start.x === p.x ? position.x - start.x - 0.5 : position.z - start.z - 0.5;
+    if (bot.entity.onGround !== true || Math.abs(position.y - start.y) > 0.05 || Math.abs(lateral) > 0.18
+        || !supportedDrySurfaceDrop(bot, start, p)) return 'unreachable';
+  } else if (Math.abs(start.x - p.x) + Math.abs(start.z - p.z) > 1 || Math.abs(p.y - start.y) > 1) {
+    return 'unreachable';
+  }
+  if (bot.pathfinder?.goal) stopPathfinderAndClearGoal(bot.pathfinder);
   const ledge = nether && (besideDrop(bot, start) || besideDrop(bot, p));
   if (ledge && !dryMiningFooting(bot, start)) return 'unreachable';
   const wasSneaking = ledge && bot.getControlState?.('sneak') === true;
@@ -124,6 +152,13 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
       const pos = bot.entity.position;
       if (String(bot.game?.dimension).replace(/^minecraft:/, '') !== dimension || bot.health <= 0 ||
           (!retreating && bot.health < health)) return 'unreachable';
+      if (supportedDrop) {
+        const actual = pos.floored();
+        const onRoute = (actual.x === start.x && actual.z === start.z) || (actual.x === p.x && actual.z === p.z);
+        if (!onRoute || pos.y < p.y - 0.05 || pos.y > start.y + 0.05 || !supportedDrySurfaceDrop(bot, start, p)) {
+          return 'unreachable';
+        }
+      }
       const safe = dryMiningFooting(bot, p);
       const hazard = nether ? netherRouteExclusion(bot, {position: p}) : miningRouteExclusion(bot, {position: p});
       const descending = ledge && p.y < start.y;
@@ -133,8 +168,8 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         ctx.log?.('干地停步', {target: p, footing: safe, hazard, cliff, magma_cube: cube});
         return 'unreachable';
       }
-      const dx = p.x + 0.5 - pos.x, dz = p.z + 0.5 - pos.z, distance = Math.hypot(dx, dz);
-      if (distance <= 0.28 && Math.abs(pos.y - p.y) <= 0.25 && bot.entity.onGround) return 'reached';
+      const dx = targetX - pos.x, dz = targetZ - pos.z, distance = Math.hypot(dx, dz);
+      if (distance <= arrivalRadius && Math.abs(pos.y - p.y) <= 0.25 && bot.entity.onGround) return 'reached';
       if (distance > 2.4) return 'unreachable';
       let forward = distance > 0.18;
       if (shieldAim) {
@@ -177,6 +212,7 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         }
       }
       if (ctx.interrupted) return 'cancelled';
+      if (mayProceed && !mayProceed()) return 'unreachable';
       if (ledge) bot.setControlState('sneak', !descending);
       bot.setControlState('jump', p.y > pos.y + 0.25 && bot.entity.onGround);
       bot.setControlState('forward', forward);
@@ -227,14 +263,15 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
   const queue = [here], seen = new Set([here.toString()]);
   const parents = new Map();
   const scores = [], depths = [];
+  const guided = Boolean(guide?.destination && guide.accept);
   let target = null;
-  if (guide) { scores.push(0); depths.push(0); }
+  if (guided) { scores.push(0); depths.push(0); }
   for (let i = 0; i < queue.length && i < limit; i++) {
     if (i % 24 === 0) {
       if (ctx.interrupted) throw new Error('干地步行搜索被打断');
       await new Promise(resolve => setImmediate(resolve));
     }
-    if (guide) {
+    if (guided) {
       let best = i;
       for (let j=i+1; j<scores.length; j++) if (scores[j] < scores[best]) best = j;
       if (best !== i) {
@@ -244,7 +281,7 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
       }
     }
     const from = queue[i];
-    if (guide && guide.accept(from) && dryMiningFooting(bot, from)) { target = from; break; }
+    if (guided && guide.accept(from) && dryMiningFooting(bot, from)) { target = from; break; }
     for (const [dx, dz] of [[1,0], [0,1], [-1,0], [0,-1]]) {
       for (const dy of [0, 1, -1]) {
         const p = from.offset(dx, dy, dz);
@@ -269,7 +306,7 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
           continue;
         }
         queue.push(p);
-        if (guide) {
+        if (guided) {
           const depth = depths[i] + 1;
           depths.push(depth);
           scores.push(depth + 1.5 * p.distanceTo(guide.destination));
@@ -279,7 +316,7 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
       }
     }
   }
-  return {here, points: queue.slice(1), parents, ...(guide ? {target} : {})};
+  return {here, points: queue.slice(1), parents, ...(guided ? {target} : {})};
 }
 
 // 仅改变已验证相邻格的展开顺序。有完整连通路径且终点满足调用方的物理验收，才返回 target。
@@ -292,15 +329,19 @@ export function reachableNetherGround(ctx, limit = 320, radius = 24, minimumY = 
   return reachableDryGround(ctx, limit, radius, true, false, minimumY, retreating);
 }
 
-export async function followDryGround(ctx, parents, target, check) {
+function dryGroundPath(parents, target) {
   const path = [];
   let start = target;
   while (parents.has(start.toString())) {
     path.push(start);
     start = parents.get(start.toString());
   }
+  return {start, path: path.reverse()};
+}
+
+export async function followDryGround(ctx, parents, target, check, atWaypoint) {
+  const {start, path} = dryGroundPath(parents, target);
   if (!dryFootCell(ctx.bot, ctx.bot.entity.position).equals(start)) return 'unreachable';
-  path.reverse();
   for (let first = 0; first < path.length;) {
     check();
     const previous = first === 0 ? start : path[first - 1];
@@ -313,9 +354,109 @@ export async function followDryGround(ctx, parents, target, check) {
     const p = path[end];
     const outcome = await ctx.walkOnce(p.x, p.y, p.z, 0, 5000 + (end - first) * 400);
     if (outcome !== 'reached') return outcome;
+    if (atWaypoint) await atWaypoint();
     first = end + 1;
   }
   return 'reached';
+}
+
+// 高差路沿用已检查的每个相邻脚位，避免子目标的 A* 另选一条跨落差的路径。
+export async function followDryGroundCells(ctx, parents, target, check, onStep, mayProceed) {
+  const {bot} = ctx;
+  const {start, path} = dryGroundPath(parents, target);
+  if (!dryFootCell(bot, bot.entity.position).equals(start)) return 'unreachable';
+  const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+  let from = start;
+  for (const to of path) {
+    check();
+    const status = await walkDryCell(ctx, to, dimension, false, null, mayProceed && (() => mayProceed(from, to)));
+    check();
+    onStep?.(from, to, status);
+    if (status !== 'reached') return status;
+    from = to;
+  }
+  return 'reached';
+}
+
+function fullDryNetherCell(bot, feet) {
+  if (!dryMiningFooting(bot, feet) || netherRouteExclusion(bot, {position: feet}) || besideDrop(bot, feet)) return false;
+  const floor = bot.blockAt(feet.offset(0, -1, 0), false);
+  return floor?.shapes?.some(shape => shape.length === 6
+    && shape.every((value, index) => value === (index < 3 ? 0 : 1))) === true;
+}
+
+function netherLevelRun(bot, route, next, start) {
+  const direction = route[next].minus(start);
+  if (direction.y !== 0 || Math.abs(direction.x) + Math.abs(direction.z) !== 1 ||
+      bot.entity.onGround !== true || !dryFootCell(bot, bot.entity.position).equals(start) ||
+      ![bot.entity.yaw, bot.entity.pitch].every(Number.isFinite) ||
+      Math.abs(bot.entity.position.y - start.y) > 0.02 || !fullDryNetherCell(bot, start)) return [];
+  const lateral = direction.x * (bot.entity.position.z - start.z - 0.5)
+    - direction.z * (bot.entity.position.x - start.x - 0.5);
+  if (Math.abs(lateral) > 0.17) return [];
+  const cells = [];
+  let previous = start;
+  for (const cell of route.slice(next, next + 8)) {
+    if (!cell.minus(previous).equals(direction) || !fullDryNetherCell(bot, cell)) break;
+    cells.push(cell);
+    previous = cell;
+  }
+  return cells;
+}
+
+async function walkNetherLevelRun(ctx, start, cells) {
+  const {bot} = ctx;
+  const route = [start, ...cells];
+  const heading = cells[0].minus(start), center = start.offset(0.5, 0, 0.5);
+  const health = bot.health;
+  const turnLimit = 150 * Math.PI / 180 * 0.05;
+  if (bot.pathfinder?.goal) stopPathfinderAndClearGoal(bot.pathfinder);
+  const finishTrace = trackManualNavigation(bot, cells);
+  try {
+    bot.setControlState('jump', false);
+    bot.setControlState('sprint', false);
+    for (let tick = 0; tick < cells.length * 22; tick++) {
+      if (ctx.interrupted) return 'cancelled';
+      const pos = bot.entity.position;
+      if (String(bot.game?.dimension).replace(/^minecraft:/, '') !== 'the_nether' ||
+          bot.health <= 0 || bot.health < health || Math.abs(pos.y - start.y) > 0.02) return 'unreachable';
+      const along = (pos.x - center.x) * heading.x + (pos.z - center.z) * heading.z;
+      const across = (pos.z - center.z) * heading.x - (pos.x - center.x) * heading.z;
+      const index = Math.floor(along + 0.5);
+      if (!route[index] || !dryFootCell(bot, pos).equals(route[index]) || Math.abs(across) > 0.23) return 'unreachable';
+      const cubes = Object.values(bot.entities || {}).filter(entity => entity?.name === 'magma_cube');
+      // 每个物理步重新检查脚下和前方两格；新障碍出现时，在前进前交还上层。
+      if (route.slice(index, index + 3).some(cell =>
+        !fullDryNetherCell(bot, cell) || exposedMagmaCube(bot, cell, cubes))) return 'unreachable';
+      const remaining = cells.length - along;
+      if (Math.hypot(remaining, across) <= 0.28 && index === cells.length) {
+        if (bot.entity.onGround) return 'reached';
+        bot.setControlState('forward', false);
+        await ctx.sleep(50);
+        continue;
+      }
+      if (remaining < -0.28) return 'unreachable';
+
+      // 前进方向来自整段路线，视线向前取至少一格，不追着脚边的格中心反复转身。
+      const lookAhead = Math.max(1, Math.min(remaining, 2));
+      const dx = heading.x * lookAhead + heading.z * across;
+      const dz = heading.z * lookAhead - heading.x * across;
+      const yaw = bot.entity.yaw, pitch = bot.entity.pitch;
+      const targetYaw = Math.atan2(-dx, -dz);
+      const turn = Math.atan2(Math.sin(targetYaw - yaw), Math.cos(targetYaw - yaw));
+      if (!Number.isFinite(turn) || !Number.isFinite(pitch)) return 'unreachable';
+      bot.setControlState('forward', Math.abs(turn) <= 2 * turnLimit);
+      if (Math.abs(turn) > 0.035 || Math.abs(pitch) > 0.035) {
+        await bot.look(yaw + Math.max(-turnLimit, Math.min(turn, turnLimit)),
+          Math.sign(pitch) * Math.max(0, Math.abs(pitch) - Math.PI / 30), true);
+      }
+      await ctx.sleep(50);
+    }
+    return 'unreachable';
+  } finally {
+    bot.setControlState('forward', false);
+    finishTrace();
+  }
 }
 
 export async function followNetherPath(ctx, parents, target, retreating = false, shieldAim = null) {
@@ -324,9 +465,15 @@ export async function followNetherPath(ctx, parents, target, retreating = false,
   const start = dryFootCell(bot, bot.entity.position);
   if (!path.length) return start.equals(target) ? 'reached' : 'unreachable';
   if (!parents.get(path.at(-1).toString()).equals(start)) return 'unreachable';
-  for (const p of path.reverse()) {
-    const outcome = await walkNetherCell(ctx, p, retreating, shieldAim);
+  const route = path.reverse();
+  for (let i = 0; i < route.length;) {
+    const previous = i ? route[i - 1] : start;
+    const run = !retreating && !shieldAim && !bot.usingHeldItem ? netherLevelRun(bot, route, i, previous) : [];
+    const outcome = run.length >= 2
+      ? await walkNetherLevelRun(ctx, previous, run)
+      : await walkNetherCell(ctx, route[i], retreating, shieldAim);
     if (outcome !== 'reached') return outcome;
+    i += Math.max(run.length, 1);
   }
   return dryFootCell(bot, bot.entity.position).equals(target) ? 'reached' : 'unreachable';
 }

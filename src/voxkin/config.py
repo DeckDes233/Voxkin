@@ -56,6 +56,7 @@ class TTSConfig:
     start_command: list[str] = field(default_factory=list)
     working_dir: str = ""
     health_url: str = "http://127.0.0.1:9880/openapi.json"
+    parallel_infer: bool | None = None
 
 
 @dataclass
@@ -184,6 +185,8 @@ class VoxkinConfig:
                 raise ValueError(f"interaction.{name} 必须是布尔值")
         if self.llm.provider not in {"openai_compat", "scripted"}:
             raise ValueError(f"未知的 LLM provider: {self.llm.provider}")
+        if self.tts.parallel_infer is not None and type(self.tts.parallel_infer) is not bool:
+            raise ValueError("tts.parallel_infer 必须是布尔值或 null")
         if self.tts.engine not in {"genie", "gpt_sovits", "silent"}:
             raise ValueError(f"未知的 TTS engine: {self.tts.engine}")
         if self.audio.output not in {"speaker", "wav_dir", "minecraft_file", "websocket"}:

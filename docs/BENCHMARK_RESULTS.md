@@ -76,6 +76,26 @@ STT 单次识别使用文件。播放按声卡写入时标计。文字回合、W
 
 前两轮正常清理。截至此次读取，未查到批次开始之后的 Kernel-Power 41 或 WER 1001。回执快照位于 `work/sol_retest_20261129/honor_dec03_real5/`，包括 `summary.json`、`trial_1/result.json` 和 `trial_2/result.json`。
 
+## S5 空候选诊断的真实模型回放（2026-12-03）
+
+北京时间 22:52，复用 `local_dec03_live_cognitive_13` 的确认回执和相邻干地掩体。回放缺少已验收的走廊侦察，新建短时离线任务。`tools/bench_cognitive_fork.py --diagnostic` 向 OpenCode Go 的真实 `deepseek-v4.1-flash` 发出 **1** 次流式 JSON 请求。OpenCode 报告 HTTP 200 和模型 `deepseek-v4.1-flash`。模型选择 `survey_routes`，请求 Bridge 再测一次脚位附近可达的走廊。Core 接受该意图。
+
+| 首个可见正文 | 请求结束 | 输入 / 输出 / 合计 token | 报告余额扣款 | 游戏派发 |
+| ---: | ---: | ---: | ---: | ---: |
+| 2706.14 ms | 2754.37 ms | 558 / 20 / 578 | USD 0 | 0 |
+
+数据来自离线任务的 SQLite 调用账本。原任务存档只读。这次实测覆盖真实模型收到异常快照并选择补查。游戏派发为零，Paper 动作、资源入包和原目标恢复尚待独立复测。单次值仅描述该请求。脱敏账本在认知分支的 `work/cognitive-20261203/diagnostic-provider-fresh-replay.json`。 [OpenCode 计费字段](https://opencode.ai/docs/console/api/inference/#cost)
+
+## S5 受控要塞真实模型诊断（2026-12-04）
+
+`agent3_20261203_cognition_branch_corridor_01` 跑在提交 `60a97c3490393a418f95d39153f61c2827180dfd`、真实 Paper Java 1.21.1 和 Mineflayer。由隔离副本在要塞实景中布置可观察走廊，Launcher 用真实 OpenCode Go 的 `deepseek-v4.1-flash`。本轮实际只有一次 L2 请求。
+
+| 请求 ID | HTTP | 首 token | 完成响应 | 输入／输出 token | 提供商费用 | 候选 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `6e5fac3078df` | 200 | 3.375 s | 3.454 s | 636／22 | 0 USD | `observe_here` |
+
+在模型响应后，Core 记录 `observation_changed`，该请求没有触发 Bridge 动作。此后新观测下由本地选择同名补查，实机观测验收成功，仍未恢复原 S5 目标。本行记录单次请求及分阶段结果。Paper、请求账本和实机回执的核验口径见 [Agent 3 实机验收](evidence/HEADLESS_VALIDATION_20261203.md)。
+
 ## S5 两种恢复策略的真实模型对照（2026-12-03）
 
 读取 Paper 存档 `local_dec03_live_cognitive_13` 的 S5 失败观察，在离线回放中将角色放在相邻的实测掩体 `(270,56,250)`。生产调度器从“先到连通要塞走廊巡查”和“守刷怪笼，确认新棒入包”中选择。三次分别使用同一真实模型 `deepseek-v4.1-flash`，每行一次 API 请求，游戏派发均为 0。耗时从进入调度器选择函数计到取得可执行候选，包括模型、传输、验证和回退。结果适用于此次回放。
@@ -627,3 +647,111 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 原始记录在 `work/quickstart_player/playable_dec03/`，包括 `bridge.out.log`、`data/tasks.db`、`continuous_survival_river_route_receipt.json`、`survival_handoff_active_live.json` 和 `user_paused_for_revision_receipt.json`。炉窗回放细节见 [回归证据](evidence/COGNITIVE_RUNTIME_TESTS.md)。
 
 机制核对见 [步行](https://minecraft.wiki/w/Walking)、[交互距离](https://minecraft.wiki/w/Interaction_range)、[掉落物](https://minecraft.wiki/w/Item_%28entity%29)、[腐肉](https://minecraft.wiki/w/Rotten_Flesh)、[树苗](https://minecraft.wiki/w/Sapling)、[烧炼](https://minecraft.wiki/w/Smelting)、[铁矿石](https://minecraft.wiki/w/Iron_Ore)、[钻石矿石](https://minecraft.wiki/w/Diamond_Ore)、[燧石](https://minecraft.wiki/w/Flint)、[砂砾](https://minecraft.wiki/w/Gravel) 和 [河流](https://minecraft.wiki/w/River)。
+
+## 16. Paper 固定导航场景（2026-12-03）
+
+同种子隔离 Paper Java 1.21.1-133 + 真实 Mineflayer Bridge，每种场景旧版 `e1e6c8b`、新版 `256dba9` 各一次。试验端通过实际 Bridge 动作协议派发，不调用 LLM。下表的角度和停顿取 Bridge 物理轨迹采样，抵达与采矿入包分别取 Paper 坐标或玩家存盘。角度变化采用圆统计，首尾截断与采样相位影响小差值。
+
+| 场景 | 到达或库存 | 轨迹与耗时（旧→新） |
+| --- | --- | --- |
+| 主世界平地直走 | 两版走到目标 2 格范围内，净位移 24 格 | 5.48 s → 5.41 s，单次差值不作为提速证据 |
+| 动态墙 | 两版各重规划 1 次，实际到达 | 6.27 s → 6.26 s |
+| 交替变向的玩家目标 | 两版到达终点跟随范围，均折返 8 次 | 抽样停顿 2.96 s → 1.83 s，累计转向 1440° → 1530°；未观察到固定目标活锁 |
+| 下界满格干地同高直段 | 两版进入目标格，净位移约 16.8 格 → 16.9 格 | 最大相邻帧转向 90° → 15°；总耗时 3.94 s → 4.79 s，抽样停顿 0.12 s → 0.86 s |
+| 朝新矿区移动时顺路采集 | 旧版移动未入包；新版移动后确认原铁 1、钻石 1 | 包含挖掘、拾取和返回落点，采样 2.04 s → 5.32 s |
+
+上下台阶、小障碍、窄矿道、绕水、绕大型建筑和多路径选择均通过目标脚位核对，封闭目标均报告未到达。每项只有固定场景单次样本。详见 [导航实现、完整矩阵与原始路径](evidence/NAVIGATION_NATURAL_MOTION_20261203.md)。
+
+## 17. GPT-SoVITS 单句推理模式（2026-12-03）
+
+12 月 3 日 22:44（北京时间），使用本机运行的 GPT-SoVITS v2pro 20250604、生产 HTTP WAV 适配器及相同的参考音频。两种 `parallel_infer` 各热身一次后，交错发出四对固定短句（两条各两对），每对固定随机种子、流式 WAV、`cut5`、批大小 1。直接用固定测试文本，无 LLM 或 STT 请求。首块时间从发起合成测到适配器拿到第一块 PCM，同一块含达到阈值的非静音采样；未测扬声器首写和声学首音。
+
+| 试验 | 并行首块 ms | 串行首块 ms | 每对 PCM SHA-256 |
+| --- | ---: | ---: | --- |
+| 7 字短句 1 | 1208.42 | 790.17 | 相同 |
+| 24 字短句 1 | 1373.78 | 1027.45 | 相同 |
+| 24 字短句 2 | 1102.09 | 1037.67 | 相同 |
+| 7 字短句 2 | 1070.09 | 936.29 | 相同 |
+| **中位数** | **1155.26** | **981.87** | 相同 4/4 |
+
+这组本机样本首块中位数提前约 173 ms。只覆盖该引擎版本、单句和当前参考音频。原始逐轮时标和 PCM 哈希保存在本机试验目录 `work/tts_dec03_pilot/result.json`。已有部署可在 `tts.parallel_infer` 显式选择 `false`，字段省略时沿用已安装服务的默认值。
+
+### 真实 WebSocket 首块复测
+
+2026-12-04 03:35（北京时间），复用同一本地 GPT-SoVITS、参考音频、`cut5`、批大小 1 和固定随机种子。生产 `ConversationPipeline` 收到固定文本替身的回复，生产 `WebSocketAudioSink` 通过回环 WebSocket 发送 32 kHz PCM。两个模式分别预热一次，交错测量 6 对短回复，包含 2 对双句。客户端核对每个分块的字节数，并以同一 WebSocket 的有序结束标记确认收到整轮。
+
+| 指标中位数 | `parallel_infer: true` | `parallel_infer: false` |
+| --- | ---: | ---: |
+| 合成开始到首 PCM | 846.3 ms | 670.2 ms |
+| 文本提交到回环客户端首 PCM | 847.3 ms | 671.2 ms |
+| 文本提交到回环客户端末 PCM | 1681.2 ms | 1442.7 ms |
+
+6 对整段 PCM 的 SHA-256 全部逐对相同。本机这组样本的回环首块中位数相差 176.1 ms。入口是固定文字，输出时标来自回环客户端，不含 STT、真实 LLM 或声卡首音。原始分块统计和摘要保存于本机 `work/tts_ws_pairs_20261204/result.json`。
+
+## 18. 受控要塞安全停点的真实模型请求（2026-12-04）
+
+Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次用同一冻结代码 `11144c6a886b8db93acfc85889d9f8877f9b8170` 与相同隔离故障布景。每次只发 1 个真实请求，无测试模型服务。数据来自本轮 SQLite `cognitive_calls`。
+
+| 试验尾号／请求 | 结果 | 首 token | 总时长 | 输入／输出 token |
+| --- | --- | ---: | ---: | ---: |
+| `closed_corridor_03`／`59195608ce7e` | 请求超时，无 HTTP 状态、无模型结果 | — | 4225.29 ms | — |
+| `closed_corridor_05`／`0975ce1816a4` | HTTP 200，选择 `suspend_goal`，供应商记录 USD 0 | 2033.35 ms | 2192.81 ms | 772／22 |
+
+超时后真实 Bridge 的成功补查由本地选择，成功调用后执行的是挂起。两轮都未取得原目标物资。两次观测单列，不估计常态延迟或成功率。 [独立实机复核](evidence/HEADLESS_VALIDATION_20261203.md#封闭安全点的模型请求复验)
+
+### ebc8d3b 走廊受控复验
+
+两次使用完整候选 `ebc8d3b42c08e8816589fbc91adfeb015d275c48`、相同供应商及真实 Paper，两个布景及实际门时序见 [独立实机复核](evidence/HEADLESS_VALIDATION_20261203.md#ebc8d3b-双走廊模型与动态门时序)。每轮各一个请求。
+
+| 试验／请求 | 模型选择 | 首 token | 总时长 | 输入／输出 token |
+| --- | --- | ---: | ---: | ---: |
+| `branch_options_06`／`fe9e75e507dc` | HTTP 200，`suspend_goal` | 1888.02 ms | 2280.47 ms | 763／22 |
+| `dynamic_gates_07`／`31cd41ff48f9` | HTTP 200，`suspend_goal` | 2166.59 ms | 3142.84 ms | 775／22 |
+
+以上请求都挂起了原任务，未产生相关游戏移动或新增烈焰棒。双走廊场景较早的真实移动由本地选择。
+
+### fcba5c3 预先开门的真实模型复验
+
+`agent3_20261204_cognition_dynamic_pre_scout_08` 用真实 Paper Java 1.21.1 和配置的真实 OpenCode Go DeepSeek V4.1 Flash，共 1 个请求。`cbc4fd7ed402` 返回 HTTP 200，选择 `survey_corridor`。首 token 为 2429.32 ms，模型回合用时 2626.75 ms，输入／输出 845／22 token，供应商记录 USD 0。
+
+同请求的 Bridge 动作 `67b7a8368379` 用时 1.554 秒，真走约 4.92 格，按动作范围核验。后续同一 S5 重新采集烈焰棒时没有物资增加，阶段未通过。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#fcba5c3-实际模型选择路线并走到目标)
+
+### fcba5c3 两处原生出口的模型复验
+
+`agent3_20261204_cognition_native_exits_09` 使用真实 Paper Java 1.21.1 和真实 OpenCode Go DeepSeek V4.1 Flash。SQLite 的两次真实请求均返回 HTTP 200。下表的游戏动作根据同一请求键和真实 Bridge 回执关联。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#fcba5c3-两侧原生出口的实机复验)
+
+| 请求 | 首 token | 总时长 | 输入／输出 token | 同请求游戏动作 |
+| --- | ---: | ---: | ---: | --- |
+| `8e87d7f20d15` | 3052.82 ms | 3213.35 ms | 835／24 | `ef1b2aa18008`，2.476 s，位移核验通过 |
+| `2e268bcf9fb5` | 2131.16 ms | 2321.05 ms | 826／23 | `a66a653d7751`，2.501 s，位移核验通过 |
+
+两次供应商费用均列 USD 0。第二次动作有对应原资源复核，库存维持 0，结果为失败。
+
+### 4a2425a 要塞准入拒绝后的真实模型请求
+
+在 Paper Java 1.21.1 实机试验 `agent3_20261204_s5_fortress_safety_wait_01` 中，OpenCode Go 的 `deepseek-v4.1-flash` 实际请求 `656d02f160e6` 返回 HTTP 200。SQLite `cognitive_calls` 记录首 token 1494.90 ms、总时长 1608.86 ms、输入 909 token、输出 22 token、供应商账本 USD 0。模型选择 `suspend_goal`，账本以此挂起。该请求发生在标记烈焰人已清理、侦察恢复和后续真实采棒失败之后。该轮没有模型派发的物理动作，也没有烈焰棒增加。 [独立实机证据](evidence/HEADLESS_VALIDATION_20261203.md#4a2425a-延迟旧要塞侦察触发真实安全拒绝)
+
+### 0a2f675 双原生出口的真实模型复验
+
+Paper Java 1.21.1 实机试验 `agent3_20261204_cognition_native_exits_13` 只发送一次真实 OpenCode Go `deepseek-v4.1-flash` 请求。`3b6f1e86a3a5` 返回 HTTP 200，SQLite 实测首 token 1765.02 ms、完成响应 1872.23 ms、输入 846 token、输出 26 token，供应商账本 USD 0。模型选择 `survey_corridor` 后，真实 Bridge `2af30429ab35` 在 2.477 秒核验走位成功。原任务另一次实际采棒 `5b17c6e6b4a5` 的真实库存 0→0，恢复证据为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#0a2f675-真实模型再次改道原任务物资为零)
+
+### 6fbfe6e 两侧原生出口的模型重验
+
+真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
+
+同请求的旧观察在动作启动前被拒，重验后 `84631e6bdcd4` 从启动到持久化成功回执用时 2.820 秒。实际走到选定干地并恢复原 S5。后续侦察确认火线，库存仍为 0。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#6fbfe6e-两侧原生出口的模型准入重验)
+
+## 19. 自然世界 S1 的圆石储备等待（2026-12-04）
+
+`agent3_20261204_integrated_natural_03` 使用 `fcba5c325caee7203f56e63867efb2bdd70b71d3`，相同种子 20261022，真实 Paper Java 1.21.1 与 Mineflayer，未连接外部模型。S1 的 `ebd1952fa7c4` 在 01:24:39.977 发出，实际背包于 01:24:55.674 达到最低 3 块圆石，于 01:25:18.497 拾到第 10 块后停止增长。
+
+该动作在 01:27:31.447 返回成功。同一会话继续制成石镐、石剑和熔炉并进入 S2。
+
+使用同一种子和原验收预算，`61e7b315ea44dce9c6521273e4cdf81d94d44b77` 的独立自然试验 `agent3_20261204_stone_reserve_natural_02` 在相同出发区域执行 `2eb1d1bb1e83`。两次请求的最低目标均为 3，储备目标均为 32。收尾脚位都在主世界 (0.5,65,99.44) 一带，两次 S1 均连续制作工具并完成。
+
+| 版本 | 采石动作总时长 | 末次入包到回执 | 末次入包后零增量回报 | 动作结束圆石 |
+| --- | ---: | ---: | ---: | ---: |
+| `fcba5c3` | 171.47 秒 | 132.95 秒 | 45 | 10 |
+| `61e7b31` | 43.54 秒 | 8.89 秒 | 3 | 11 |
+
+每版各一次真实 Paper 测量。计时采用任务账本的派发、进度和成功事件，原始记录分别在两份自然世界副本的 `.voxkin-studio/data/tasks.db`。

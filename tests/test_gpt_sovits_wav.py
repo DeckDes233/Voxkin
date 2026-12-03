@@ -37,6 +37,26 @@ async def engine_using(handler):
             await client.close()
 
 
+@pytest.mark.parametrize("parallel_infer", [None, False, True])
+async def test_only_explicit_inference_mode_is_sent_to_speech_service(parallel_infer):
+    requests = []
+
+    async def speech(request):
+        requests.append(await request.json())
+        return web.Response(body=FIXED)
+
+    async with engine_using(speech) as engine:
+        engine.config.parallel_infer = parallel_infer
+        assert b"".join([part.tobytes() async for part in engine.synthesize("短音频")]) == SAMPLES
+
+    assert len(requests) == 1
+    assert requests[0]["streaming_mode"] is True
+    if parallel_infer is None:
+        assert "parallel_infer" not in requests[0]
+    else:
+        assert requests[0]["parallel_infer"] is parallel_infer
+
+
 @pytest.mark.parametrize("mode", ["finite", "zero", "sentinel", "extra_chunks"])
 async def test_first_complete_sample_available_before_tail_and_no_metadata_audio(mode):
     packet = FIXED

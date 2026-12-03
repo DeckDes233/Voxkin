@@ -3,7 +3,10 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 
-from voxkin.agent.cognitive_recovery import FORTRESS_RECOVERY_SURVEY, next_fortress_recovery_survey, unspent_fortress_recovery
+from voxkin.agent.cognitive_recovery import (
+    COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY, fortress_move_verified, next_fortress_recovery_survey,
+    unspent_fortress_recovery,
+)
 from voxkin.agent.goals import dimension_id
 from voxkin.agent.resource_policy import choose_supply_opportunity
 from voxkin.agent.runner import StepSpec
@@ -79,7 +82,8 @@ def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *
         return
     monitor["receipt_ids"].append(action_id)
     del monitor["receipt_ids"][:-32]
-    if (pending.get("expected_condition") or {}).get("type") == FORTRESS_RECOVERY_SURVEY:
+    condition = (pending.get("expected_condition") or {}).get("type")
+    if condition in {FORTRESS_RECOVERY_SURVEY, COGNITIVE_OBSERVATION}:
         # 原地观察按动作计数，但不会重写造成这次异常的工具，也不会增加探索进度。
         if not verified:
             monitor["ineffective_actions"] += 1
@@ -99,6 +103,8 @@ def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *
     args = pending.get("arguments") or {}
     if tool == "hunt_material" and args.get("item"):
         monitor["objective"] = args["item"]
+    if state["stage"] == "S2" and tool == "shear_sheep":
+        monitor["objective"] = "wool"
     if tool in {"raid_fortress", "collect_blaze_rods"}:
         monitor["objective"] = "blaze_rod"
         site = nether_site(observation)
@@ -116,9 +122,21 @@ def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *
     monitor["food"] = observation.get("food")
     monitor["free_slots"] = observation.get("inventory_free_slots")
     phase = pending.get("budget_phase")
+    if (verified and phase == "ESCALATING" and monitor["escalations"] > 0
+            and condition == "cognitive_fortress_move" and fortress_move_verified(pending, data)):
+        facts = (pending.get("cognitive_recovery") or {}).get("facts") or {}
+        covered = facts.get("ineffective_actions")
+        session, goal = observation["session_id"], state.get("goal_id")
+        if (goal and pending.get("goal_id") == facts.get("original_goal") == goal
+                and facts.get("session_id") == monitor.get("route_session") == session
+                and type(covered) is int and monitor["window_failures"] < covered <= monitor["ineffective_actions"]):
+            reviewed = monitor.get("reviewed_failures") or {}
+            if reviewed.get("session_id") != session or reviewed["through"] < covered:
+                # 记下已处理的失败范围，保留原始失败数和物资验收。
+                monitor["reviewed_failures"] = {"session_id": session, "through": covered}
     if phase == "RECOVERING" and verified:
         monitor["verified_local_recoveries"] += 1
-        if (pending.get("expected_condition") or {}).get("type") == "autonomy_relocation":
+        if condition == "autonomy_relocation":
             monitor["retry_site"] = {"method": monitor.get("last_method"), "dimension": observation.get("dimension"),
                                      "position": observation.get("position"), "attempt": monitor["local_recoveries"]}
     if phase in {"RECOVERING", "ESCALATING"}:
@@ -211,11 +229,14 @@ def review(state: dict, world: dict, now: float, *,
     if used >= monitor["window_end"]:
         gains = monitor["verified_progress"] - monitor["window_progress"]
         failures = monitor["ineffective_actions"] - monitor["window_failures"]
+        reviewed = monitor.get("reviewed_failures") or {}
+        covered = reviewed["through"] if reviewed and reviewed["session_id"] == world.get("session_id") else 0
+        new_failures = monitor["ineffective_actions"] - max(monitor["window_failures"], covered)
         monitor["action_reviews"] += 1
         monitor["last_window"] = {"progress": gains, "ineffective": failures, "ended_at_action": used}
         monitor.update(window_end=used + budget["batch_actions"], window_progress=monitor["verified_progress"],
                        window_failures=monitor["ineffective_actions"])
-        if not gains and failures * 2 >= budget["batch_actions"]:
+        if not gains and new_failures * 2 >= budget["batch_actions"]:
             due = due or "REPEATED_FAILURE"
     if not due and (used >= watchdog.get("action_limit", budget["max_actions"]) or now >= state["deadline_at"]):
         due = "STAGNATION"

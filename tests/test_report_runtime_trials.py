@@ -139,3 +139,77 @@ def test_report_preserves_historical_action_rates_and_counts_verified_original_r
     assert usage["llm_original_resource_outcomes"] == {"failure": 1}
     assert usage["verified_llm_recovery_rate"] == 1 and usage["verified_llm_original_resource_rate"] == 0
     assert read_cognitive_usage(database, 4, 8, 15)["verified_llm_original_resource_rate"] is None
+
+
+def test_chain_evidence_requires_exact_checkout_and_all_ledger_acceptances(tmp_path):
+    from scripts.report_runtime_trials import STAGE_IDS, natural_chain_evidence
+
+    commit = "a" * 40
+    summary = {"world_start": "natural", "isolated": True, "records": [{}], "cleanup_errors": []}
+    initial = {"initial_observation": {"inventory": {}, "alive": True}}
+    evidence = {
+        "minecraft_version": "1.21.1", "paper_ready_from_log": True,
+        "commit": commit, "worktree_clean": True,
+        "checkout_after": {"commit": commit, "worktree_clean": True}, "standard_bridge_entry": True,
+        "paper_exit_code": 0, "paper_saved_all_dimensions": True,
+    }
+    stages = [
+        {"done": True, "acceptance_confirmed": True, "stage": stage, "task_id": index,
+         "stage_completion_evidence": {"goal_id": f"stage:{stage.lower()}", "session_id": "bridge-session", "revision": index}}
+        for index, stage in enumerate(STAGE_IDS, 1)
+    ]
+    assert natural_chain_evidence(summary, initial, stages, evidence, STAGE_IDS)["complete_evidence"]
+    assert not natural_chain_evidence(summary, initial, stages[:-1], evidence, STAGE_IDS)["complete_evidence"]
+
+    stages[-1]["stage_completion_evidence"] = None
+    changed = {**evidence, "checkout_after": {"commit": "b" * 40, "worktree_clean": True}}
+    checks = natural_chain_evidence(summary, initial, stages, changed, STAGE_IDS)
+    assert not checks["checks"]["recorded_stage_acceptance"]
+    assert not checks["checks"]["clean_checkout"]
+    assert natural_chain_evidence({"world_start": "fixture"}, initial, stages, evidence, STAGE_IDS) is None
+
+
+def test_stage_ledger_only_counts_distinct_verified_collection_progress():
+    from scripts.report_runtime_trials import stage_ledger_evidence
+
+    events = [
+        ("goal_action_progress", {"action_id": "a", "data": {"item": "coal", "collected": 1}}, 1),
+        ("goal_action_progress", {"action_id": "a", "data": {"item": "coal", "collected": 2}}, 2),
+        ("goal_action_progress", {"action_id": "b", "data": {"item": "coal", "collected": 4}}, 3),
+        ("goal_action_finished", {"action_id": "a"}, 4),
+        ("goal_done", {"goal_id": "stage:s3", "evidence": {"inventory": {"coal": 2}, "revision": 14}}, 5),
+    ]
+    result, gains = stage_ledger_evidence(events)
+    assert result == {"goal_id": "stage:s3", "recorded_at": 5, "revision": 14, "inventory": {"coal": 2}}
+    assert gains == {"coal": 2}
+    assert stage_ledger_evidence(None) == (None, None)
+
+
+def test_report_preserves_diagnosis_links_without_attributing_local_moves_to_llm(tmp_path):
+    from scripts.report_runtime_trials import stage_accounting
+
+    database = tmp_path / "tasks.db"
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            create table events(id integer primary key, task_id int, created_at real, kind text, payload text);
+            create table cognitive_calls(task_id int, started real, tokens int, cost_usd real, outcome text, request_id text);
+            create table recovery_experiences(task_id int, recorded real, outcome text, evidence text, action_id text);
+        """)
+        db.execute("insert into cognitive_calls values(4,20,30,null,'completed','request')")
+        payload = {"request_id": "request", "verified": True, "action_id": "probe", "snapshot": {"unneeded": "data"}}
+        db.execute("insert into events values(1,4,21,'cognitive_diagnosis_observed',?)", (json.dumps(payload),))
+        evidence = {"source": "local", "diagnosis_request_id": "request", "scope": "action"}
+        db.execute("insert into recovery_experiences values(4,23,'action_verified',?,'move')", (json.dumps(evidence),))
+        db.commit()
+
+    observed = stage_accounting(database, 4, 10, 20, {}, 30)
+    assert observed["cognitive_trace"] == [{
+        "event": "cognitive_diagnosis_observed", "recorded_at": 21,
+        "request_id": "request", "action_id": "probe", "verified": True,
+    }]
+    calls = observed["cognitive_usage_in_window"]
+    assert calls["calls_detail"][0]["request_id"] == "request"
+    assert calls["llm_recovery_action_outcomes"] == {}
+    assert calls["recovery_evidence"] == [{
+        "recorded_at": 23, "outcome": "action_verified", "action_id": "move", **evidence,
+    }]

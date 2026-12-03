@@ -1,5 +1,6 @@
 // 自动战斗共享的威胁评估；实体元数据索引由当前版本的 registry 提供。
 export const MINE_HOSTILE_RADIUS = 8;
+export const COMBAT_SEARCH_HOSTILE_RADIUS = 12;
 export const HOSTILE_MOBS = new Set([
   'zombie', 'skeleton', 'spider', 'creeper', 'witch', 'enderman', 'slime',
   'magma_cube', 'pillager', 'vindicator', 'drowned', 'husk', 'stray',
@@ -46,6 +47,21 @@ function metadataValue(entity, key, metadataKeys) {
   }
   const index = Array.isArray(metadataKeys) ? metadataKeys.indexOf(key) : -1;
   return index >= 0 ? metadata[index] : undefined;
+}
+
+export function currentZombifiedPiglinAttacker(bot, hit, sessionId, now) {
+  const source = hit?.source;
+  if (source?.name !== 'zombified_piglin' || source.isValid === false ||
+      bot.entities?.[source.id] !== source || hit.player !== bot.entity ||
+      hit.sessionId !== sessionId || hit.dimension !== bot.game?.dimension ||
+      now < hit.at || now >= hit.expiresAt) return null;
+  const metadataKeys = bot.registry?.entitiesByName?.zombified_piglin?.metadataKeys;
+  const health = metadataValue(source, 'health', metadataKeys);
+  if (Number.isFinite(health) && health <= 0) return null;
+  const position = bot.entity?.position;
+  if (distance3(position, hit.position) > MINE_HOSTILE_RADIUS ||
+      distance3(position, source.position) > MINE_HOSTILE_RADIUS) return null;
+  return source;
 }
 
 function flagIsSet(value) {
@@ -124,7 +140,7 @@ export function combatEquipment(bot) {
   };
 }
 
-function creeperIsFusing(entity, registry) {
+export function creeperIsFusing(entity, registry) {
   const metadataKeys = registry && registry.entitiesByName && registry.entitiesByName.creeper
     ? registry.entitiesByName.creeper.metadataKeys
     : null;

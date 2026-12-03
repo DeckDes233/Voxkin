@@ -1,4 +1,5 @@
 from copy import deepcopy
+import time
 
 import pytest
 
@@ -7,6 +8,7 @@ from voxkin.agent.late_game_methods import choose_s5_action, choose_s6_action, i
 from voxkin.agent.cognitive_recovery import interrupt_plan
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.goals import GOALS
+from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import initialize_monitor
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
@@ -74,6 +76,60 @@ def test_s5_retries_flint_at_the_observed_surface_exit_after_a_failed_gravel_sit
     state.update(position={"x": -11, "y": 78, "z": 88}, surface_access={"sky_light": 15, "connected_land": True})
     assert prepare_late_action(flint, 1, state, ledger) == (flint, 1)
     assert late_method_key("S5", flint, state["position"]) != previous_key
+
+
+def test_s5_flint_reaches_for_an_observed_crossing_after_an_empty_dry_relocation():
+    flint = StepSpec("找燧石", "collect_flint", {"count": 1}, {"type": "inventory", "items": {"flint": 1}})
+    feet = {"x": 102.30482696036462, "y": 61, "z": 27.53693976861544}
+    state = world(iron_pickaxe=1, cobblestone=65)
+    state.update(
+        ready=True, alive=True, position=feet, revision=362, session_id="natural-run",
+        is_day=True, health=20, food=19, overworld_mining_hostiles=[],
+        surface_access={"sky_light": 15, "exit": None, "dry_footing": True},
+    )
+    row = {
+        "tool": "explore_mining_site", "status": "blocked", "receipt_confirmed": True,
+        "session_id": "natural-run", "revision": 359,
+        "arguments": {"min_distance": 20, "surface_route": True, "connected_route": True},
+        "expected_condition": {"type": "late_material_relocation", "item": "flint", "min_distance": 20},
+        "result_data": {
+            "relocation": {"origin": feet, "attempted_positions": [], "dry_ground_extent": 1.1957437606680752},
+            "observation": deepcopy(state),
+        },
+    }
+    ledger = {"stage": "S5", "action_history": [row]}
+    crossing, index = prepare_late_action(flint, 1, state, ledger)
+    assert (crossing.tool, index) == ("explore_mining_site", None)
+    assert crossing.arguments["search_surface_bank"] is True
+    assert crossing.verify["min_distance"] == 8
+    assert late_method_key("S5", crossing).startswith("s5:flint_surface:crossing")
+
+    # 准入拒绝不能耗掉渡水尝试。
+    attempted = deepcopy(row)
+    attempted.update(arguments=crossing.arguments, expected_condition=crossing.verify, status="rejected_before_start")
+    ledger["action_history"].append(attempted)
+    assert prepare_late_action(flint, 1, state, ledger)[0] == crossing
+
+    # 确实找不到可见对岸后，改查实际可挖、可支撑的上行路线。
+    attempted["status"] = "blocked"
+    ascent, _ = prepare_late_action(flint, 1, state, ledger)
+    assert ascent.tool == "strip_mine" and ascent.arguments == {"rise": 1, "fill_gaps": True, "prefer_connected_surface": True}
+    assert ascent.verify["type"] == "min_height" and ascent.verify["y"] == 62
+
+    # 两条物理方法都证实未位移，保留目标并等待新地形。
+    ledger["action_history"].append({
+        **attempted, "tool": "strip_mine", "arguments": ascent.arguments, "expected_condition": ascent.verify,
+        "baseline_position": feet,
+        "result_data": {"reason": "no_safe_ascent", "observation": deepcopy(state)},
+    })
+    assert prepare_late_action(flint, 1, state, ledger) == (None, None)
+    assert "上行" in ledger["late_game_wait_reason"]
+
+    # 真实地形接通后可以正常采集，旧失败不永久封锁。
+    state["surface_access"]["connected_land"] = True
+    next_step, _ = prepare_late_action(flint, 1, state, ledger)
+    assert next_step.tool == "collect_flint"
+    assert "late_game_wait_reason" not in ledger
 
 
 def test_s5_follows_its_ascent_until_it_observes_a_new_gravel_worksite():
@@ -1186,6 +1242,83 @@ def test_s5_uses_the_night_underground_for_stationary_preparation_before_hunting
     assert step.arguments == {"item": "flint_and_steel", "count": 1}
     state["inventory"]["flint_and_steel"] = 1
     assert choose_s5_action(state, {})[0].tool == "hunt_animal"
+
+
+def test_s5_furnace_and_provisioning_use_the_full_combat_search_radius():
+    state = world(raw_iron=5, furnace=1, oak_planks=1, diamond_pickaxe=1, water_bucket=1)
+    state.update(position={"x": 75.676, "y": -7, "z": 75.563}, is_day=False, food=18, health=20,
+                 surface_access={"sky_light": 0, "exit": None, "covered_footing": True},
+                 overworld_mining_hostiles=[], overworld_search_hostiles=[{"name": "skeleton", "distance": 11.735}])
+    ledger = {"stage": "S5"}
+    step, index = choose_s5_action(state, ledger)
+    assert step.tool == "hunt_animal"
+    smelt = ingot_dependency(state["inventory"], 1)
+    assert smelt.tool == "smelt_batch"
+    assert prepare_late_action(smelt, None, state, ledger) == (None, None)
+    assert ledger["late_game_wait_reason"] == "等开炉警戒区清空，再继续熔炼"
+    next_step, _ = prepare_late_action(step, index, state, ledger)
+    assert next_step is None or next_step.tool != "smelt_batch"
+
+    state["overworld_search_hostiles"] = []
+    assert choose_s5_action(state, ledger)[0] == smelt
+    assert prepare_late_action(smelt, None, state, ledger) == (smelt, None)
+
+
+def test_s5_furnace_recovery_charges_once_and_reopens_only_after_dry_clearance(tmp_path):
+    state = world(raw_iron=5, furnace=1, oak_planks=1, diamond_pickaxe=1, water_bucket=1, apple=1)
+    state.update(position={"x": 75.676, "y": -7, "z": 75.563}, revision=4, session_id="fresh", food=18,
+                 surface_access={"covered_footing": True, "sky_light": 0}, overworld_mining_hostiles=[],
+                 overworld_search_hostiles=[{"name": "skeleton", "distance": 11.735}])
+    now = time.time()
+    store = TaskStore(tmp_path / "furnace.db")
+    store.initialize()
+    try:
+        supervisor = GoalSupervisor(GOALS["S5"], store, None, lambda: state)
+        supervisor.state = supervisor._new_state()
+        ledger = supervisor.state
+        ledger["budget"].update(mode="adaptive", policy_version=2)
+        ledger["counters"]["actions"] = 8
+        initialize_monitor(ledger)
+        observe_progress(ledger, state, now)
+        ledger["deadline_at"] = now - 10
+        monitor = ledger["autonomy"]
+        monitor.update(reason="budget_recovery_exhausted", phase="STAGNATING", failed_tool="smelt_batch",
+                       failed_action_id="old-smelt", escalations=1, dispatches=9, review_reason="REPEATED_FAILURE")
+        ledger["cognitive_signal"] = "REPEATED_FAILURE"
+        ledger["action_history"] = [{
+            "action_id": "old-smelt", "goal_id": GOALS["S5"].goal_id, "tool": "smelt_batch",
+            "status": "failed", "receipt_confirmed": True, "session_id": "old", "revision": 14,
+            "arguments": {"item": "raw_iron"}, "result_detail": "当前脚位或附近威胁不适合开炉",
+            "result_data": {"phase": "running", "progress": 0, "observation": {**state, "session_id": "old", "revision": 18}},
+        }]
+        step, key = supervisor._furnace_before_review(state, monitor)
+        assert step.tool == "explore_mining_site" and step.arguments["furnace_threat_recovery"]
+        assert monitor["local_recoveries"] == 0 and ledger["deadline_at"] < now
+        assert supervisor._furnace_before_review({**state, "is_day": False}, monitor)[0] is None
+        assert supervisor._furnace_before_review({**state, "overworld_search_hostiles": None}, monitor) is None
+        old_hard = monitor["hard_deadline_at"]
+        monitor["hard_deadline_at"] = now - 1
+        assert supervisor._furnace_before_review(state, monitor) is None
+        monitor["hard_deadline_at"] = old_hard
+
+        end = {**state, "revision": 5, "position": {"x": 66.5, "y": -6, "z": 75.5}}
+        pending = {"action_id": "relocated", "session_id": "fresh", "revision": 4, "baseline_position": state["position"],
+                   "status": "succeeded", "receipt_confirmed": True, "tool": step.tool, "method_key": key,
+                   "expected_condition": step.verify, "arguments": step.arguments}
+        receipt = {"observation": end, "relocation": {"origin": state["position"], "destination": end["position"]}}
+        assert not supervisor._verify_pending_method_condition(step.verify, end, pending, "succeeded", receipt)[0]
+        end["overworld_search_hostiles"] = []
+        assert supervisor._verify_pending_method_condition(step.verify, end, pending, "succeeded", receipt)[0]
+        record_action_progress(ledger, pending, receipt, now, verified=True)
+        record_action_progress(ledger, pending, receipt, now, verified=True)
+        assert monitor["local_recoveries"] == monitor["verified_local_recoveries"] == 1
+        assert ledger["progress_watchdog"]["last_progress"] == "furnace_worksite"
+        assert ledger["deadline_at"] > now and monitor["hard_deadline_at"] == old_hard
+        assert (ledger["counters"]["actions"], monitor["dispatches"], monitor["escalations"]) == (8, 9, 1)
+        assert "cognitive_signal" not in ledger
+        assert supervisor._furnace_before_review(state, monitor) is None
+    finally:
+        store.close()
 
 
 def test_s5_replaces_worn_nether_pickaxe_with_carried_supplies():

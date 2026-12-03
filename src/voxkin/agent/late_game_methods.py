@@ -26,6 +26,7 @@ _S5_GRAVEL_RECOVERY = "s5_gravel_recovery"
 
 
 _S5_FLINT_SURFACE = "s5_flint_surface"
+S5_FURNACE_RETREAT = "s5_furnace_retreat"
 
 
 def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
@@ -137,6 +138,79 @@ def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpe
                          "avoid_positions": [dict(feet)]},
                         {**route, "type": "surface_ascent_relocation", "min_distance": 8, "leg": "detour", "cell": cell},
                         retries=1, timeout_s=130, effect_class="replan")
+    return None
+
+
+def _s5_flint_bank_recovery(state: dict, ledger: dict) -> StepSpec | None:
+    feet = state.get("position")
+    access = state.get("surface_access") or {}
+    executor = state.get("executor") or {}
+    if (not _position(feet) or not state.get("session_id") or state.get("ready") is not True
+            or state.get("alive") is not True or state.get("is_day") is not True or state.get("on_fire")
+            or not access.get("dry_footing") or access.get("connected_land") or access.get("in_water")
+            or state.get("overworld_mining_hostiles") != [] or _danger_now(state)
+            or executor.get("active_action_id") or executor.get("safety_active")
+            or executor.get("safety_handoff_pending")
+            or not all(type(state.get(key)) in (int, float) and math.isfinite(state[key]) and state[key] >= floor
+                       for key, floor in (("health", 16), ("food", 10)))):
+        return None
+    if inventory_count(state.get("inventory") or {}, "gravel") and _observed_gravel_worksite(state):
+        return None
+
+    y = math.floor(feet["y"])
+    cell = f"{math.floor(feet['x'] / 8)}:{y}:{math.floor(feet['z'] / 8)}"
+    for row in reversed((ledger.get("action_history") or [])[-32:]):
+        rule, args = row.get("expected_condition") or {}, row.get("arguments") or {}
+        ascent = row.get("tool") == "strip_mine" and rule.get("site") == _S5_FLINT_SURFACE and rule.get("leg") == "bank_rise"
+        relocation = (row.get("tool") == "explore_mining_site" and rule.get("type") == "late_material_relocation"
+                      and rule.get("item") == "flint" and args.get("surface_route") is True)
+        if not (ascent or relocation) or row.get("receipt_confirmed") is not True:
+            continue
+        if row.get("status") not in {"blocked", "failed", "partial"}:
+            continue
+        data = row.get("result_data") or {}
+        route = data.get("relocation") or {}
+        end = _fresh_terminal_observation(row, data) or {}
+        origin, terminal = row.get("baseline_position") if ascent else route.get("origin"), end.get("position")
+        if (not (_position(origin) and _position(terminal)) or end.get("session_id") != state["session_id"]
+                or str(end.get("dimension") or "").removeprefix("minecraft:") != "overworld"
+                or type(state.get("revision")) is not int or type(end.get("revision")) is not int
+                or state["revision"] < end["revision"]
+                or any(math.dist(tuple(feet[k] for k in "xyz"), tuple(point[k] for k in "xyz")) >= 2
+                       for point in (origin, terminal))):
+            continue
+        if ascent:
+            if data.get("reason") not in {"nearby_hostiles", "low_health"}:
+                ledger["late_game_wait_reason"] = "当前凹口没有确认的对岸或上行路，等待新地形或落脚后再找砂砾"
+                return None
+            continue
+        if data.get("reason") or row.get("status") != "blocked":
+            # 敌情、缺血等独立问题不能用来判定原来的地形已走不通。
+            continue
+        if args.get("search_surface_bank") is True:
+            inventory = state.get("inventory") or {}
+            rise = min(1, 319 - y)
+            if rise < 1 or not any(inventory_count(inventory, pick) for pick in S3_MINING_PICKAXES):
+                ledger["late_game_wait_reason"] = "当前没有确认能到的对岸，等待安全上行所需的工具或新地形"
+                return None
+            args = {"rise": rise, "prefer_connected_surface": True}
+            if any(inventory_count(inventory, material) for material in ("cobblestone", "cobbled_deepslate")):
+                args["fill_gaps"] = True
+            return StepSpec("水面无法连到安全岸边，从凹口开一段有支撑的上行台阶", "strip_mine", args,
+                            {"site": _S5_FLINT_SURFACE, "leg": "bank_rise", "cell": cell,
+                             "type": "min_height", "y": y + rise},
+                            retries=1, timeout_s=135, effect_class="replan")
+        extent = route.get("dry_ground_extent")
+        if (route.get("attempted_positions") != [] or type(extent) not in (int, float)
+                or not math.isfinite(extent) or not 0 <= extent < 4):
+            return None
+        # 实际连通干地不足四格，先核查明水和可站立的对岸，仍以真正落脚验收。
+        return StepSpec("当前干地不连通，确认安全对岸后继续找砂砾", "explore_mining_site",
+                        {"min_distance": 8, "connected_route": True, "surface_route": True,
+                         "search_surface_bank": True, "avoid_positions": [dict(feet)]},
+                        {"site": _S5_FLINT_SURFACE, "leg": "crossing", "cell": cell,
+                         "type": "late_material_relocation", "item": "flint", "min_distance": 8},
+                        retries=1, timeout_s=120, effect_class="replan")
     return None
 
 
@@ -413,6 +487,29 @@ def _s5_return_to_portal(step: StepSpec, index: int | None, state: dict, ledger:
     return None, None
 
 
+def s5_furnace_retreat(state: dict, ledger: dict) -> StepSpec | None:
+    feet = state.get("position")
+    access = state.get("surface_access") or {}
+    health = state.get("health")
+    if (str(state.get("dimension")).removeprefix("minecraft:") != "overworld"
+            or not _position(feet) or access.get("covered_footing") is not True or access.get("in_water")
+            or state.get("is_day") is not True or state.get("on_fire") or _danger_now(state)
+            or type(health) not in (int, float) or not math.isfinite(health) or health <= 10
+            or state.get("overworld_mining_hostiles") != []
+            or not state.get("overworld_search_hostiles")):
+        return None
+    for row in reversed((ledger.get("action_history") or [])[-24:]):
+        prior = row.get("baseline_position")
+        if ((row.get("expected_condition") or {}).get("site") == S5_FURNACE_RETREAT
+                and row.get("status") != "rejected_before_start" and row.get("receipt_confirmed") is True
+                and _position(prior) and math.dist([feet[a] for a in "xyz"], [prior[a] for a in "xyz"]) < 4):
+            return None
+    return StepSpec("先沿干地撤出开炉警戒区", "explore_mining_site",
+                    {"min_distance": 8, "avoid_positions": [dict(feet)], "furnace_threat_recovery": True},
+                    {"type": "late_threat_relocation", "min_distance": 8, "site": S5_FURNACE_RETREAT},
+                    retries=0, timeout_s=100, effect_class="replan")
+
+
 def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, ledger: dict) -> tuple[StepSpec | None, int | None]:
     ledger.pop("late_game_wait_reason", None)
     if (ledger.get("stage") == "S5" and step is not None
@@ -424,6 +521,14 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             return detour, None
     if step is None:
         return None, index
+    if (ledger.get("stage") == "S5" and step.tool == "smelt_batch"
+            and str(state.get("dimension") or "").removeprefix("minecraft:") == "overworld"
+            and state.get("overworld_search_hostiles")):
+        retreat = s5_furnace_retreat(state, ledger)
+        if retreat:
+            return retreat, None
+        ledger["late_game_wait_reason"] = "等开炉警戒区清空，再继续熔炼"
+        return None, None
     if (ledger.get("stage") == "S5" and state.get("on_fire") is True
             and str(state.get("dimension") or "").removeprefix("minecraft:") == "the_nether"
             and step.tool in {"collect_blaze_rods", "fight_blaze", "raid_fortress"}):
@@ -541,6 +646,10 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
     overworld = str(state.get("dimension") or "").removeprefix("minecraft:") == "overworld"
     flint_exit = needs_new_worksite = False
     if step.tool == "collect_flint" and overworld:
+        if ledger.get("stage") == "S5":
+            crossing = _s5_flint_bank_recovery(state, ledger)
+            if crossing is not None or ledger.get("late_game_wait_reason"):
+                return crossing, None
         surface_step = _s5_flint_surface_step(step, state, ledger)
         if surface_step is not None:
             return surface_step, index if surface_step.tool == "collect_flint" else None
@@ -861,7 +970,8 @@ def sustenance(state: dict, *, reserve: int = 0, cook_for: int = 0) -> StepSpec 
     nether_cook = dimension == "the_nether" and state.get("nether_mining_hostiles") == []
     if (((overworld and reserve and safe_to_cook) or nether_cook) and food >= 14 and isinstance(health, (int, float)) and health > 10
             and not (overworld and cook_for and state.get("overworld_mining_hostiles"))
-            and not _danger_now(state) and not (state.get("surface_access") or {}).get("in_water")
+            and not _danger_now(state) and not state.get("overworld_search_hostiles")
+            and not (state.get("surface_access") or {}).get("in_water")
             and has_furnace(inventory, nearby_owned=nearby_furnace)):
         fuel = next((name for name in ("coal", "charcoal") if inventory_count(inventory, name) >= (1 if cook_for else 2)), None)
         meats = ("beef", "porkchop", "mutton", "chicken", "salmon", "cod")
@@ -935,7 +1045,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         return f"{prefix}:portal_approach:{start}:{target}:{bool(step.arguments.get('nether_toward'))}"
     if step.verify.get("type") == "late_threat_relocation":
         hazard = step.arguments["avoid_positions"][0]
-        return f"{prefix}:leave_threat:{math.floor(hazard['x'] / 8)}:{math.floor(hazard['y'] / 4)}:{math.floor(hazard['z'] / 8)}"
+        method = "furnace_retreat" if step.verify.get("site") == S5_FURNACE_RETREAT else "leave_threat"
+        return f"{prefix}:{method}:{math.floor(hazard['x'] / 8)}:{math.floor(hazard['y'] / 4)}:{math.floor(hazard['z'] / 8)}"
     if step.verify.get("type") == "late_material_relocation":
         site = step.arguments["avoid_positions"][0]
         key = f"{prefix}:relocate_material:{step.verify['item']}:{math.floor(site['x'] / 32)}:{math.floor(site['z'] / 32)}"
@@ -1276,6 +1387,7 @@ def choose_s5_action(state: dict[str, Any], ledger: dict[str, Any]) -> tuple[Ste
         if (supply.tool == "hunt_animal" and _s3_needs_surface_route(state)
                 and state.get("is_day") is False and state.get("food", 0) >= 12
                 and isinstance(health, (int, float)) and health > 10 and not _danger_now(state)
+                and not state.get("overworld_search_hostiles")
                 and cursor < 6 and not rods and not inventory_count(inventory, "flint_and_steel")):
             dependency = ingot_dependency(inventory, 1, nearby_owned_furnace=state.get("nearby_owned_furnace"))
             if dependency and dependency.tool == "smelt_batch":

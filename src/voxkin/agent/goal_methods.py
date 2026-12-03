@@ -5,7 +5,14 @@ from dataclasses import replace
 from typing import Any
 
 from voxkin.agent.goals import inventory_count
-from voxkin.agent.recovery_evidence import _fresh_terminal_observation
+from voxkin.agent.recovery_evidence import (
+    SURFACE_IRON_RELOCATION,
+    _fresh_terminal_observation,
+    dry_overworld_surface,
+    s3_surface_iron_stair_blocked,
+    s4_surface_iron_avoid_positions,
+    surface_iron_relocation_tried,
+)
 from voxkin.agent.runner import StepSpec
 
 
@@ -728,6 +735,11 @@ def choose_s3_preflight_action(
     if not isinstance(shelter.get("inside"), bool):
         return wait("等待 Bridge 明确观察角色位于庇护所内还是室外")
 
+    if health > 10 and food >= S3_SAFE_FOOD:
+        recovery = _s3_recover_furnace_work(state, goal_state)
+        if recovery is not None:
+            goal_state.pop("s3_preflight_wait_reason", None)
+            return False, recovery
     if inside:
         if food < S3_SAFE_FOOD and food_stock > 0:
             return eat()
@@ -1006,6 +1018,25 @@ def _s3_smelt_fuel_need(count: int, fuel_item: str) -> int:
     return total
 
 
+def _surface_iron_relocation(
+    stage: str, state: dict[str, Any], goal_state: dict[str, Any], avoid: list[dict]
+) -> StepSpec | None:
+    if (not dry_overworld_surface(state) or _danger_now(state) or state.get("overworld_mining_hostiles")
+            or (state.get("health") or 0) <= 10
+            or surface_iron_relocation_tried(goal_state.get("action_history") or [], state)):
+        return None
+    minimum = 16 if stage == "S3" else 12
+    verify_type = "s3_mining_relocation" if stage == "S3" else "s4_iron_relocation"
+    return _s3_action(
+        "沿已观察的干地离开受阻的采铁点",
+        "explore_mining_site",
+        {"min_distance": minimum, "avoid_positions": avoid, "connected_route": True, "surface_route": True,
+         "allow_supported_drop": True},
+        {"type": verify_type, "min_distance": minimum, "site": SURFACE_IRON_RELOCATION},
+        180.0 if stage == "S3" else 150.0,
+    )
+
+
 def _s3_relocate(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
     position = state.get("position") or {}
     try:
@@ -1081,10 +1112,38 @@ def _s3_new_mining_area_after_reconnect(state: dict, ledger: dict) -> bool:
     return math.hypot(a["x"] - b["x"], a["z"] - b["z"]) > 128
 
 
+def _s3_recover_furnace_work(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
+    if (state.get("nearby_owned_furnace") is not True or _danger_now(state)
+            or goal_state.get("s3_low_oxygen_relocation_required")):
+        return None
+    retained = state.get("nearby_owned_furnace_work")
+    station = retained.get("position") if isinstance(retained, dict) else None
+    if (not isinstance(station, dict) or not all(type(station.get(axis)) is int for axis in "xyz")
+            or retained.get("item") != "raw_iron" or type(retained.get("count")) is not int or retained["count"] <= 0):
+        return None
+    inventory = state.get("inventory") or {}
+    ingots = inventory_count(inventory, "iron_ingot")
+    if ingots >= _s3_iron_ingot_requirement(inventory):
+        return None
+    location = ",".join(str(station[a]) for a in "xyz")
+    recovery_key = f"s3:recover_furnace:{state.get('session_id', '')}:{location}:{retained['count']}:{ingots}"
+    if ((goal_state.get("counters") or {}).get("attempts") or {}).get(recovery_key):
+        return None
+    return _s3_action(
+        "收取安全自用炉内的铁锭，再补缺少的材料", "smelt_batch",
+        {"item": "raw_iron", "count": 1, "output": "iron_ingot", "recover_owned": True},
+        {"type": "inventory", "items": {"iron_ingot": ingots + 1}, "furnace_recovery_method": recovery_key},
+        120.0,
+    )
+
+
 def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
     """按缺失铁制品净成本选择采矿、熔炼与逐件合成动作。"""
     if goal_state.get("s3_low_oxygen_relocation_required"):
         return _s3_relocate(state, goal_state)
+    recovery = _s3_recover_furnace_work(state, goal_state)
+    if recovery is not None:
+        return recovery
     inventory = state.get("inventory") or {}
     ingots = inventory_count(inventory, "iron_ingot")
     raw_iron = inventory_count(inventory, "raw_iron")
@@ -1108,6 +1167,14 @@ def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
                 candidates = failure_data.get("candidates") or []
                 water_blocked = (failure_data.get("reason") == "no_safe_stair" and bool(candidates)
                                  and all(isinstance(c, dict) and c.get("name") in {"water", "bubble_column"} for c in candidates))
+                if failure_data.get("reason") == "no_safe_stair":
+                    stop = next((row for row in reversed(goal_state.get("action_history") or [])
+                                 if row.get("action_id") == failure.get("action_id")), {})
+                    if s3_surface_iron_stair_blocked(stop, state):
+                        avoid = list(goal_state.get("s3_ore_avoid_positions") or [])[-128:]
+                        relocation = _surface_iron_relocation("S3", state, goal_state, avoid)
+                        if relocation is not None:
+                            return relocation
                 if exposed < S3_ORE_EXPOSE_MAX and math.isfinite(y) and not water_blocked:
                     no_stair = failure_data.get("reason") == "no_safe_stair"
                     descend = y > 16 and not no_stair
@@ -1353,6 +1420,10 @@ def choose_s4_preflight_action(
     goal_state.pop("s4_preflight_wait_reason", None)
     goal_state.pop("s4_preflight_block_reason", None)
 
+    if (is_overworld and 0 < health <= S4_MIN_HEALTH and state.get("overworld_mining_hostiles")
+            and not (shelter.get("inside") is True and shelter.get("sealed") is True)):
+        return wait("附近仍有敌怪，先由本地安全控制撤离，再进食回血")
+
     if goal_state.get("s4_threat_position") and is_overworld and health > S4_MIN_HEALTH:
         return True, None
     if needs_diamond_mining and not isinstance(shelter.get("inside"), bool):
@@ -1421,6 +1492,11 @@ def choose_s4_preflight_action(
     needs_iron_pickaxe = needs_diamond_mining and not any(
         inventory_count(inventory, item) > 0 for item in S4_DIAMOND_MINING_PICKAXES
     )
+    needs_stone_pickaxe = (
+        needs_diamond_mining and not needs_iron_pickaxe
+        and (goal_state.get("s4_last_diamond_search") or {}).get("opening_tool_limited") is True
+        and inventory_count(inventory, "stone_pickaxe") < 1
+    )
     if inventory_count(inventory, "crafting_table") < 1 and not _nearby_crafting_table(state):
         step = wood_step(4, "工作台")
         if step is not None:
@@ -1465,6 +1541,8 @@ def choose_s4_preflight_action(
                       for planks, log in S3_OVERWORLD_WOOD_SOURCES), default=0)
         makeable = inventory_count(inventory, "stick") + boards // 2 * 4
         stick_target = max(stick_target, min(8, makeable))
+    if needs_stone_pickaxe:
+        stick_target = max(stick_target, 2)
     goal_state.pop("s3_preflight_wait_reason", None)
     goal_state.pop("s3_preflight_terminal_reason", None)
     stick_step = _s3_ensure_sticks(inventory, stick_target, "S4 工具", state, goal_state)
@@ -1487,6 +1565,13 @@ def choose_s4_preflight_action(
                 return False, None
             return block("缺少可挖钻石的镐，且当前库存无法安全补齐铁镐")
         return False, safe_gathering_step(iron_step)
+    if needs_stone_pickaxe:
+        stone_step = _s4_ensure_stone_pickaxe(inventory, state, goal_state)
+        if stone_step is not None:
+            return False, safe_gathering_step(stone_step)
+        if propagate_wood_wait_or_block():
+            return False, None
+        return block("当前无法补齐开挖钻矿围岩所需的石镐")
 
     if needs_diamond_mining and health <= S4_MIN_HEALTH:
         if food_stock > 0 and food < 20:
@@ -1556,7 +1641,8 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
             avoid = [*(goal_state.get("s4_surface_stops") or []), failure["position"]]
             arguments = {"min_distance": 12, "avoid_positions": avoid[-12:]}
             if ((state.get("surface_access") or {}).get("connected_land") is True
-                    and any(c.get("reason") in {"up_stair_support", "unstable_opening"} for c in failure.get("candidates", []))):
+                    and any(c.get("reason") in {"up_stair_support", "return_headroom", "unstable_opening"}
+                            for c in failure.get("candidates", []))):
                 arguments.update(connected_route=True, prefer_higher_ground=True)
             return _s3_action(relocation_reason, "explore_mining_site",
                               arguments,
@@ -1588,13 +1674,24 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
         return _s3_action(
             "从当前新鲜观察位置采集钻石总目标",
             "mine_collect",
-            {"block": "diamond_ore", "count": S4_DIAMOND_TARGET, "range": 64},
+            {"block": "diamond_ore", "count": S4_DIAMOND_TARGET, "range": 64, "dry_ore_approach": True},
             {"type": "inventory", "items": {"diamond": S4_DIAMOND_TARGET}},
             300.0,
         )
 
     segments = int(goal_state.get("s4_descent_segments", 0))
     if y <= S4_TARGET_Y or segments >= S4_MAX_DESCENT_SEGMENTS:
+        last_search = goal_state.get("s4_last_diamond_search") or {}
+        site = last_search.get("position")
+        if (last_search.get("local_routes_exhausted") is True and isinstance(site, dict)
+                and all(type(site.get(axis)) in (int, float) and math.isfinite(site[axis]) for axis in "xyz")):
+            avoid = [*(goal_state.get("s4_surface_stops") or []), dict(site)]
+            return _s3_action(
+                "离开已查完的钻石矿区，到新的干地继续找矿", "explore_mining_site",
+                {"min_distance": 12, "avoid_positions": avoid[-12:], "connected_route": True},
+                {"type": "s4_surface_relocation", "min_distance": 12, "site": "s4_diamond_relocation"},
+                150,
+            )
         goal_state["s4_resource_block_reason"] = (
             f"已达到有界 S4 下探范围（Y={y:g}, descent_segments={segments}），仍缺少 {S4_DIAMOND_TARGET - diamonds} 颗钻石"
         )
@@ -1621,18 +1718,38 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
 def record_s4_diamond_outcome(
     goal_state: dict[str, Any], pending: dict[str, Any], state: dict[str, Any], status: str
 ) -> bool:
-    if pending.get("tool") != "mine_collect" or (pending.get("arguments") or {}).get("block") != "diamond_ore":
+    arguments = pending.get("arguments") or {}
+    if pending.get("tool") != "mine_collect" or arguments.get("block") != "diamond_ore":
         return False
     if not _fresh_terminal_state(pending, status, state):
         return False
     before = int(pending.get("baseline_diamond_count", 0))
-    after = inventory_count(state.get("inventory") or {}, "diamond")
-    goal_state["s4_diamond_no_progress"] = 0 if after > before else int(goal_state.get("s4_diamond_no_progress", 0)) + 1
+    inventory = state.get("inventory") or {}
+    after = inventory_count(inventory, "diamond")
+    result_data = pending.get("result_data") or {}
+    search = result_data.get("resource_search")
+    guarded_approach = arguments.get("dry_ore_approach") is True
+    exhausted = (guarded_approach and isinstance(search, dict)
+                 and search.get("resource") == "diamond_ore" and search.get("local_routes_exhausted") is True
+                 and type(search.get("inventory_count")) is int and search["inventory_count"] == after)
+    opening_tool_limited = (
+        guarded_approach and status in {"blocked", "failed"}
+        and result_data.get("phase") == "safe_stop"
+        and result_data.get("reason") == "diamond_pickaxe_needs_durability"
+    )
+    can_continue_after_supply = opening_tool_limited and inventory_count(inventory, "stone_pickaxe") < 1
+    gained_and_can_continue = after > before and not exhausted
+    goal_state["s4_diamond_no_progress"] = (
+        0 if gained_and_can_continue or can_continue_after_supply
+        else int(goal_state.get("s4_diamond_no_progress", 0)) + 1
+    )
     goal_state["s4_last_diamond_search"] = {
         "action_id": pending.get("action_id"),
         "baseline": before,
         "observed": after,
         "position": state.get("position"),
+        "local_routes_exhausted": exhausted,
+        "opening_tool_limited": opening_tool_limited,
     }
     return True
 
@@ -1685,7 +1802,7 @@ def _s4_stair_relocation_reason(data: dict) -> str | None:
     if (any(c.get("reason") == "unsupported" for c in candidates)
             and all(c.get("reason") in {"unsupported", "up_stair_support"} for c in candidates)):
         return "离开缺少阶梯支撑的矿点，再从干地开矿"
-    if all(c.get("reason") in {"up_stair_support", "unstable_opening", "unsupported"} for c in candidates):
+    if all(c.get("reason") in {"up_stair_support", "return_headroom", "unstable_opening", "unsupported"} for c in candidates):
         return "保留返程阶梯和不稳定地层，到新的干地再下探"
     return None
 
@@ -1791,6 +1908,36 @@ def _s4_mine_stone_material(
     )
 
 
+def _s4_ensure_stone_pickaxe(
+    inventory: dict[str, Any], state: dict[str, Any], goal_state: dict[str, Any]
+) -> StepSpec | None:
+    stone_materials = _s4_stone_material_count(inventory)
+    if stone_materials >= 3:
+        return _s3_action(
+            "用现有石料合成石镐",
+            "craft",
+            {"item": "stone_pickaxe", "count": 1},
+            {"type": "inventory", "items": {"stone_pickaxe": 1}},
+            60.0,
+        )
+    if inventory_count(inventory, "wooden_pickaxe") > 0:
+        return _s4_mine_stone_material(inventory, 3, state, "重做石镐")
+    plank_step = _s3_ensure_planks(inventory, 3, "木镐", state, goal_state)
+    if plank_step is not None:
+        return plank_step
+    if inventory_count(inventory, "stick") < 2:
+        return _s3_ensure_sticks(inventory, 2, "木镐", state, goal_state)
+    if any(inventory_count(inventory, item) >= 3 for item in (*S3_WOOD_PLANKS, "bamboo_planks")):
+        return _s3_action(
+            "先合成采石用木镐，再恢复石镐",
+            "craft",
+            {"item": "wooden_pickaxe", "count": 1},
+            {"type": "inventory", "items": {"wooden_pickaxe": 1}},
+            60.0,
+        )
+    return None
+
+
 def _s4_ensure_mining_pickaxe(
     inventory: dict[str, Any], state: dict[str, Any], goal_state: dict[str, Any]
 ) -> StepSpec | None:
@@ -1816,30 +1963,7 @@ def _s4_ensure_mining_pickaxe(
     furnace = has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace"))
     needs_stone_mining_tool = raw_iron < raw_target or (not furnace and stone_materials < 8)
     if stone_pickaxe < 1 and needs_stone_mining_tool:
-        if stone_materials >= 3:
-            return _s3_action(
-                "用现有石料重做可挖铁矿的石镐",
-                "craft",
-                {"item": "stone_pickaxe", "count": 1},
-                {"type": "inventory", "items": {"stone_pickaxe": 1}},
-                60.0,
-            )
-        if inventory_count(inventory, "wooden_pickaxe") > 0:
-            return _s4_mine_stone_material(inventory, 3, state, "重做石镐")
-        plank_step = _s3_ensure_planks(inventory, 3, "木镐", state, goal_state)
-        if plank_step is not None:
-            return plank_step
-        if inventory_count(inventory, "stick") < 2:
-            return _s3_ensure_sticks(inventory, 2, "木镐", state, goal_state)
-        if any(inventory_count(inventory, item) >= 3 for item in (*S3_WOOD_PLANKS, "bamboo_planks")):
-            return _s3_action(
-                "先合成采石用木镐，再恢复石镐",
-                "craft",
-                {"item": "wooden_pickaxe", "count": 1},
-                {"type": "inventory", "items": {"wooden_pickaxe": 1}},
-                60.0,
-            )
-        return None
+        return _s4_ensure_stone_pickaxe(inventory, state, goal_state)
 
     can_mine_stone = any(
         inventory_count(inventory, item) > 0
@@ -1854,10 +1978,18 @@ def _s4_ensure_mining_pickaxe(
     if raw_iron < raw_target:
         if not can_mine_iron:
             return None
+        arguments = {"block": "iron_ore", "count": raw_target, "range": 64}
+        avoid = s4_surface_iron_avoid_positions(goal_state.get("action_history") or [], state)
+        if avoid:
+            if (state.get("surface_access") or {}).get("connected_land") is not True:
+                relocation = _surface_iron_relocation("S4", state, goal_state, avoid)
+                if relocation is not None:
+                    return relocation
+            arguments["avoid_positions"] = avoid
         return _s3_action(
             "采集用于恢复铁镐的铁矿",
             "mine_collect",
-            {"block": "iron_ore", "count": raw_target, "range": 64},
+            arguments,
             {"type": "inventory", "items": {"raw_iron": raw_target}},
             250.0,
         )
@@ -1919,6 +2051,11 @@ def s4_method_key(step: StepSpec, state: dict[str, Any], goal_state: dict[str, A
     if step.verify.get("type") == "s4_threat_relocation":
         pos = step.arguments["avoid_positions"][0]
         return f"s4:retreat:{math.floor(pos['x'] / 16)}:{math.floor(pos['y'] / 8)}:{math.floor(pos['z'] / 16)}"
+    if step.verify.get("site") == "s4_diamond_relocation":
+        context = _s3_wood_search_context(state) or "unknown"
+        return f"s4:diamond_relocation:{context}"
+    if step.verify.get("type") == "s4_iron_relocation":
+        return f"s4:iron_relocation:{_s3_wood_search_context(state) or 'unknown'}"
     if step.verify.get("type") == "s4_surface_relocation" and step.arguments.get("prefer_higher_ground"):
         stop = step.arguments["avoid_positions"][-1]
         return f"s4:relocate_uphill:{math.floor(stop['x'] / 16)}:{math.floor(stop['y'] / 4)}:{math.floor(stop['z'] / 16)}"
@@ -1937,7 +2074,10 @@ def s4_method_key(step: StepSpec, state: dict[str, Any], goal_state: dict[str, A
         if block == "diamond_ore":
             context = _s3_wood_search_context(state) or "unknown"
             baseline = inventory_count(inventory, "diamond")
-            return f"s4:diamond_search:{context}:{baseline}"
+            key = f"s4:diamond_search:{context}:{baseline}"
+            if step.arguments.get("dry_ore_approach") is True and inventory_count(inventory, "stone_pickaxe") > 0:
+                key += ":stone_pickaxe"
+            return key
         if block in {*S3_OVERWORLD_WOOD_LOGS, "wood_log"}:
             context = _s3_wood_search_context(state) or "unknown"
             return f"s4:wood_search:{context}:{block}"

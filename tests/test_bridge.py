@@ -16,6 +16,7 @@ from dev_llm_server import build_app as build_llm_app
 
 from support import ToneTTS
 from voxkin.agent.actions import ActionDispatcher, ActionError
+from voxkin.agent.arbiter import ActionArbiter
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tasks import TaskStore
 from voxkin.audio.sinks import WavDirSink
@@ -334,6 +335,74 @@ async def test_survival_chat_keeps_world_ownership_until_the_player_turn_handler
         assert await ws.receive_json(timeout=1) == {"type": "survival_activity", "running": False}
     finally:
         await ws.close()
+
+
+@pytest.mark.parametrize("case", ["fresh", "old_revision", "foreign_session", "already_started"])
+async def test_player_handoff_rechecks_only_an_unstarted_action_with_fresh_state(stack, case):
+    harness, client = stack
+    harness.dispatcher.require_protocol = True
+    harness.pipeline.set_action_controller(ActionArbiter(harness.dispatcher))
+    harness.pipeline.set_state_provider(harness.dispatcher.state_snapshot)
+    world = {
+        "session_id": "world",
+        "revision": 10,
+        "dimension": "overworld",
+        "ready": True,
+        "alive": True,
+        "health": 20,
+        "position": {"x": 0, "y": 64, "z": 0},
+    }
+
+    async def confirmed(text, player):
+        assert (text, player) == ("可以", "Steve")
+        return "好，我现在过来。", {"name": "come_to_player", "arguments": {"player": player}}
+
+    harness.pipeline.set_player_turn_handler(confirmed)
+    events = harness.hub.subscribe()
+    try:
+        async with client.ws_connect("/ws/bridge?name=test") as ws:
+            assert (await ws.receive_json(timeout=1))["type"] == "welcome"
+            await ws.send_json({"type": "state", "data": world})
+            await ws.send_json({"type": "chat", "text": "可以", "player": "Steve"})
+            first = await ws.receive_json(timeout=2)
+            assert first["tool"] == "come_to_player" and first["state_revision"] == 10
+            observation = {
+                **world,
+                "session_id": "other" if case == "foreign_session" else "world",
+                "revision": 10 if case == "old_revision" else 12,
+            }
+            await ws.send_json({
+                "type": "action_result",
+                "action_id": first["action_id"],
+                "skill_id": "come_to_player",
+                "ok": False,
+                "status": "blocked",
+                "detail": "state revision changed",
+                "data": {
+                    "expected_revision": 11,
+                    "requested_revision": 10,
+                    "observation": observation,
+                    "admission": {"reason": "stale_observation", "started": case == "already_started",
+                                  "retryable": True},
+                },
+            })
+            if case == "fresh":
+                second = await ws.receive_json(timeout=2)
+                assert second["action_id"] != first["action_id"]
+                assert second["intent_id"] == first["intent_id"]
+                assert second["state_revision"] == 12 and second["session_id"] == first["session_id"]
+                assert second["arguments"] == {"player": "Steve"}
+                await ws.send_json({
+                    "type": "action_result", "action_id": second["action_id"], "skill_id": "come_to_player",
+                    "ok": True, "detail": "已到 Steve 附近", "data": {"observation": {**world, "revision": 13}},
+                })
+            while True:
+                event = await asyncio.wait_for(events.get(), timeout=2)
+                if event.get("type") in {"action_finished", "action_failed"}:
+                    break
+            assert event["type"] == ("action_finished" if case == "fresh" else "action_failed")
+    finally:
+        harness.hub.unsubscribe(events)
 
 
 async def test_studio_stop_disarms_an_autonomous_task_before_stopping_the_runner(stack):

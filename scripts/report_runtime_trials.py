@@ -23,6 +23,21 @@ ACTION_EVENTS = {
     "goal_method_condition_missing", "interrupted_action_blocked", "interrupted_action_replanned",
     "goal_action_recovered",
 }
+COGNITIVE_EVENTS = {
+    "cognitive_call_skipped", "cognitive_diagnosis_selected", "cognitive_diagnosis_observed",
+    "cognitive_recovery_selected", "cognitive_resume_original", "cognitive_recovery_admission_retried",
+    "cognitive_recovery_invalidated",
+}
+COGNITIVE_EVIDENCE_FIELDS = (
+    "layer", "fault", "event_key", "request_id", "diagnosis_request_id", "diagnosis_action_id",
+    "action_id", "candidate", "source", "session_id", "revision", "mode", "scope", "goal",
+    "reason", "status", "verified",
+)
+EVIDENCE_EVENTS = ACTION_EVENTS | COGNITIVE_EVENTS | {"goal_done", "goal_action_progress"}
+CALL_DETAIL_FIELDS = (
+    "request_id", "layer", "fault", "event_key", "provider", "model", "requested_model", "response_model",
+    "http_status", "request_sent", "ttft_ms", "elapsed_ms", "candidate_id",
+)
 ASSESSED_SKILL_OUTCOMES = {"verified", "failed", "blocked", "partial", "condition_unverified", "recovered_without_condition"}
 
 
@@ -34,11 +49,12 @@ def read_events(database, task_id, started_at, finished_at=math.inf):
         columns = {row[1] for row in connection.execute("pragma table_info(events)")}
         if not {"id", "task_id", "created_at", "kind", "payload"} <= columns:
             return None
-        placeholders = ",".join("?" for _ in ACTION_EVENTS)
+        kinds = sorted(EVIDENCE_EVENTS)
+        placeholders = ",".join("?" for _ in kinds)
         rows = connection.execute(
             "select kind, payload, created_at from events where task_id = ? and created_at between ? and ? "
             f"and kind in ({placeholders}) order by id",
-            (task_id, started_at, finished_at, *ACTION_EVENTS),
+            (task_id, started_at, finished_at, *kinds),
         )
         return [(kind, json.loads(payload), when) for kind, payload, when in rows]
 
@@ -49,6 +65,8 @@ def count_outcomes(events):
     started = {}
     terminal = {}
     for kind, payload, when in events:
+        if kind not in ACTION_EVENTS:
+            continue
         action_id = payload.get("action_id")
         if not action_id:
             continue
@@ -158,28 +176,43 @@ def read_cognitive_usage(database, task_id, started_at, finished_at=math.inf):
             return None
         connection.row_factory = sqlite3.Row
         fields = ["started", "tokens", "cost_usd", "outcome"]
-        fields += [name if name in columns else f"null as {name}" for name in ("input_tokens", "output_tokens")]
+        fields += [name if name in columns else f"null as {name}"
+                   for name in ("input_tokens", "output_tokens", *CALL_DETAIL_FIELDS)]
         records = list(connection.execute(
-            f"select {', '.join(fields)} from cognitive_calls where task_id = ? and started <= ?", (task_id, finished_at),
+            f"select {', '.join(fields)} from cognitive_calls where task_id = ? and started <= ? order by started",
+            (task_id, finished_at),
         ))
         outcomes = Counter()
         original_outcomes = Counter()
+        recoveries = []
         experience_columns = {row[1] for row in connection.execute("pragma table_info(recovery_experiences)")}
         if {"task_id", "recorded", "outcome", "evidence"} <= experience_columns:
-            for outcome, evidence in connection.execute(
-                "select outcome, evidence from recovery_experiences where task_id = ? and recorded between ? and ?",
+            action_field = "action_id" if "action_id" in experience_columns else "null"
+            for outcome, evidence, recorded, action_id in connection.execute(
+                f"select outcome, evidence, recorded, {action_field} from recovery_experiences "
+                "where task_id = ? and recorded between ? and ? order by recorded",
                 (task_id, started_at, finished_at),
             ):
                 detail = json.loads(evidence)
+                if detail.get("source") == "llm" or detail.get("diagnosis_request_id"):
+                    fields = (*COGNITIVE_EVIDENCE_FIELDS, "tool", "resource", "original_action_id",
+                              "stock_before", "stock_after", "terminal_revision")
+                    recoveries.append({
+                        "recorded_at": recorded, "outcome": outcome, "action_id": action_id,
+                        **{k: detail[k] for k in fields if k in detail},
+                    })
                 if detail.get("source") != "llm":
                     continue
                 if detail.get("scope") == "original_resource":
                     original_outcomes[outcome] += 1
                 else:
                     outcomes["success" if outcome == "action_verified" else outcome] += 1
+    within_window = [row for row in records if row["started"] >= started_at]
     return {
-        **_accounting_totals([row for row in records if row["started"] >= started_at]),
+        **_accounting_totals(within_window),
+        "calls_detail": [dict(row) for row in within_window],
         "task_cumulative": _accounting_totals(records),
+        "recovery_evidence": recoveries,
         "llm_recovery_action_outcomes": dict(outcomes),
         "verified_llm_recovery_rate": outcomes["success"] / outcomes.total() if outcomes else None,
         "llm_original_resource_outcomes": dict(original_outcomes),
@@ -207,18 +240,56 @@ def launch_timestamp(launch):
         return None
 
 
+def stage_ledger_evidence(events):
+    if events is None:
+        return None, None
+    verified = {payload.get("action_id") for kind, payload, _ in events if kind == "goal_action_finished"}
+    final = None
+    progress = {}
+    for kind, payload, stamp in events:
+        if kind == "goal_done" and isinstance(payload.get("evidence"), dict):
+            observed = payload["evidence"]
+            fields = ("session_id", "revision", "position", "dimension", "alive", "health", "food",
+                      "inventory", "is_day", "shelter", "nearby_beds")
+            final = {"goal_id": payload.get("goal_id"), "recorded_at": stamp,
+                     **{field: observed[field] for field in fields if field in observed}}
+        if kind != "goal_action_progress":
+            continue
+        action = payload.get("action_id")
+        data = payload.get("data")
+        if not action or action not in verified or not isinstance(data, dict):
+            continue
+        item, amount = data.get("item"), data.get("collected")
+        if isinstance(item, str) and item and type(amount) is int and amount > 0:
+            key = (action, item)
+            progress[key] = max(amount, progress.get(key, 0))
+    gains = Counter()
+    for (_, item), count in progress.items():
+        gains[item] += count
+    return final, dict(gains) if gains else None
+
+
 def stage_accounting(database, task_id, started_at, seconds, monitor, finished_at=math.inf):
     usage = read_cognitive_usage(database, task_id, started_at, finished_at)
+    events = read_events(database, task_id, started_at, finished_at)
+    final, gains = stage_ledger_evidence(events)
+    cognitive_trace = [
+        {"event": kind, "recorded_at": when, **{key: payload[key] for key in COGNITIVE_EVIDENCE_FIELDS if key in payload}}
+        for kind, payload, when in events or () if kind in COGNITIVE_EVENTS
+    ] if events is not None else None
     if usage is not None:
         usage["calls_per_hour"] = usage["calls"] * 3600 / seconds if seconds else None
     local_recoveries = (monitor or {}).get("local_recoveries")
     verified_recoveries = (monitor or {}).get("verified_local_recoveries")
     return {
-        "receipts": count_outcomes(read_events(database, task_id, started_at, finished_at)),
+        "receipts": count_outcomes(events),
+        "stage_completion_evidence": final,
+        "items_reported_collected_by_verified_actions": gains,
         "autonomy_cumulative": monitor,
         "verified_local_recovery_rate": verified_recoveries / local_recoveries
         if isinstance(verified_recoveries, int) and isinstance(local_recoveries, int) and local_recoveries else None,
         "cognitive_usage_in_window": usage,
+        "cognitive_trace": cognitive_trace,
     }
 
 
@@ -298,6 +369,39 @@ def match_goal_task(database, stage, goal):
     return matches[0] if len(matches) == 1 else None
 
 
+def natural_chain_evidence(summary, record, checkpoints, evidence, planned):
+    if summary.get("world_start") != "natural" or tuple(planned) != STAGE_IDS:
+        return None
+    after = evidence.get("checkout_after") or {}
+    commit = evidence.get("commit")
+    initial = record.get("initial_observation") or {}
+    ids = [row["task_id"] for row in checkpoints]
+    records_in_order = tuple(row["stage"] for row in checkpoints) == STAGE_IDS
+    def has_acceptance(stage):
+        proof = stage.get("stage_completion_evidence") or {}
+        return (
+            stage["acceptance_confirmed"] and proof.get("goal_id") == f"stage:{stage['stage'].lower()}"
+            and bool(proof.get("session_id")) and type(proof.get("revision")) is int
+        )
+
+    stage_proofs = all(has_acceptance(row) for row in checkpoints)
+    checks = {
+        "isolated": summary.get("isolated") is True,
+        "one_run": len(summary["records"]) == 1,
+        "paper_1_21_1": evidence.get("minecraft_version") == "1.21.1" and evidence.get("paper_ready_from_log") is True,
+        "clean_checkout": isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
+        and commit == after.get("commit") and evidence.get("worktree_clean") is True
+        and after.get("worktree_clean") is True and evidence.get("standard_bridge_entry") is True,
+        "empty_spawn_inventory": initial.get("alive") is True and initial.get("inventory") == {},
+        "ordered_stages_with_distinct_tasks": records_in_order and all(type(task) is int and task > 0 for task in ids)
+        and len(set(ids)) == len(STAGE_IDS),
+        "recorded_stage_acceptance": records_in_order and stage_proofs,
+        "paper_save": evidence.get("paper_exit_code") == 0 and evidence.get("paper_saved_all_dimensions") is True
+        and summary.get("cleanup_errors") == [],
+    }
+    return {"complete_evidence": all(checks.values()), "checks": checks}
+
+
 def summarize_stage_runs(kind, report_path, summary):
     launch = read_launch(report_path.parent)
     launch_time = launch_timestamp(launch)
@@ -330,9 +434,13 @@ def summarize_stage_runs(kind, report_path, summary):
                 finish = goal.get("updated_at")
             checkpoints.append({
                 "stage": stage, "task_id": task_id, "done": row.get("stage_complete", row.get("ok")) is True,
+                "acceptance_confirmed": row.get("stage_complete") is True,
                 "status": row.get("goal_status") or row.get("status"), "runner_status": row.get("status"),
-                "reason": goal.get("block_reason") or None,
+                "reason": goal.get("block_reason") or (row.get("detail") if row.get("ok") is False else None),
                 "actions_cumulative": (goal.get("counters") or {}).get("actions"),
+                "started_at": submitted,
+                "finished_at": finish,
+                "final_observation": row.get("final_observation"),
                 "seconds_sampled": seconds, "stage_time_basis": "legacy_run_duration" if flat_record else "stage_request_to_terminal",
                 "accounting_from": ("stage_request_and_task" if isinstance(submitted, (int, float)) else
                                     "launch_and_task" if launch_time is not None else "task_created"),
@@ -340,8 +448,20 @@ def summarize_stage_runs(kind, report_path, summary):
                 **stage_accounting(database, task_id, start, seconds, goal.get("autonomy"),
                                    finish if isinstance(finish, (int, float)) else math.inf),
             })
+        evidence = summary.get("evidence") or {}
+        planned = evidence.get("planned_stages") or [stage for stage in STAGE_IDS if stage in str(summary.get("stage") or "").split("→")]
+        reached = {row["stage"] for row in checkpoints}
         yield {
-            "trial": f"{name}#{index}" if len(records) > 1 else name, "cohort": kind, "source": report_path.as_posix(),
+            "trial": f"{name}#{index}" if len(records) > 1 else evidence.get("trial_id") or name,
+            "cohort": kind, "source": report_path.as_posix(),
+            "world_seed": summary.get("world_seed"),
+            "world_start": summary.get("world_start"),
+            "budget_mode": summary.get("budget_mode"),
+            "run_evidence": evidence or None,
+            "fixture_setup": record.get("fixture_setup"),
+            "initial_observation": record.get("initial_observation"),
+            "stages_not_started": [stage for stage in planned if stage not in reached],
+            "natural_chain_evidence": natural_chain_evidence(summary, record, checkpoints, evidence, planned),
             "report_format": "stage_summary", "elapsed_basis": None,
             "gameplay_elapsed_s": duration if rows else None,
             "elapsed_s": None, "clean_shutdown": not errors if isolated and isinstance(errors, list) else None,

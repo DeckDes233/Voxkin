@@ -1119,6 +1119,7 @@ def test_natural_resume_copies_exact_ledger_and_reaches_s6_without_world_changes
     calls = []
     monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_a, **_k: True)
     monkeypatch.setattr(run_stage, "http_json", lambda url, payload, **_k: calls.append((url.rsplit("/", 1)[-1], payload)))
+    monkeypatch.setattr(run_stage, "natural_observation", lambda *_a: None)
     monkeypatch.setattr(run_stage, "wait_for_stage_result", lambda *_a: (
         {"ok": True}, [], {"stage_complete": True, "task_id": 3 + len(calls)}))
     assert run_stage.main() == 0
@@ -1290,3 +1291,80 @@ def test_continuation_detects_copy_or_source_change(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="不一致"):
         run_stage.prepare_isolated(args)
     assert not (tmp_path / "work/mc/continue").exists()
+
+
+def test_natural_chain_stops_if_stage_result_lacks_acceptance(tmp_path, monkeypatch):
+    calls = []
+    for name in ("ensure_studio", "ensure_bridge", "stop_server", "start_server"):
+        monkeypatch.setattr(run_stage, name, lambda *_: None)
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_a, **_k: True)
+    monkeypatch.setattr(run_stage, "natural_observation", lambda *_: {"inventory": {}, "alive": True})
+    monkeypatch.setattr(run_stage, "http_json", lambda url, payload, **_k: calls.append((url, payload)))
+    monkeypatch.setattr(run_stage, "wait_for_stage_result", lambda *_: (
+        {"ok": True, "status": "done"}, [], {"task_id": 1, "stage_complete": False},
+    ))
+    args = argparse.Namespace(
+        natural_start=True, studio="http://127.0.0.1:8899", isolated_mode=True,
+        server_dir=str(tmp_path), chain_s0_s6=True, stage="S0", stage_timeout=90,
+        difficulty="normal", runs=1,
+    )
+    result = run_stage.run_once(args, 1)
+    assert result["ok"] is False
+    assert len(calls) == 1 and calls[0][1] == {"stage": "S0"}
+    assert result["stages"][0]["stage_complete"] is False
+    assert result["stages_not_started"] == ["S1", "S2", "S3", "S4", "S5", "S6"]
+
+
+def test_saved_world_fixture_copies_dimensions_without_reusing_the_task_ledger(natural_resume, monkeypatch):
+    source, source_database, _ = natural_resume
+    monkeypatch.setattr(run_stage, "read_natural_seed", lambda *_: "20261022")
+    args = run_stage.build_parser().parse_args([
+        "--saved-world-fixture", "--stage", "S5", "--isolate-from", str(source),
+        "--isolate-target", "work/mc/s5_fixture",
+    ])
+    original = source_database.read_bytes()
+    (source / "world/session.lock").write_bytes(b"closed session")
+    run_stage.prepare_isolated(args)
+    target = Path(args.server_dir)
+    assert args.natural_seed == "20261022"
+    assert run_stage.stages_for(args) == ("S5",)
+    for name in ("world", "world_nether", "world_the_end"):
+        assert (target / name / "level.dat").read_bytes() == (source / name / "level.dat").read_bytes()
+    assert not (target / "world/session.lock").exists()
+    assert not (target / ".voxkin-studio/data/tasks.db").exists()
+    assert source_database.read_bytes() == original
+
+
+def test_saved_world_fixture_rejects_continuous_natural_acceptance(monkeypatch):
+    args = run_stage.build_parser().parse_args([
+        "--saved-world-fixture", "--chain-s0-s6", "--isolate-from", "source", "--isolate-target", "target",
+    ])
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", lambda _self: args)
+    with pytest.raises(SystemExit, match="只能运行单个阶段"):
+        run_stage.main()
+
+
+def test_fault_fixture_commands_require_the_runner_owned_isolation(monkeypatch):
+    args = argparse.Namespace(
+        fixture_command=["gamerule doMobSpawning false"], saved_world_fixture=True, isolated_mode=True,
+        host="127.0.0.1", rcon_port=26789, rcon_password="fixture-only",
+    )
+    calls = []
+    monkeypatch.setattr(run_stage, "rcon", lambda *a: calls.append(a) or "changed")
+    with pytest.raises(SystemExit, match="自有的隔离存档副本"):
+        run_stage.prepare_fault_fixture(args)
+    assert calls == []
+    args._natural_run_token = "owned"
+    args._isolated_server_process = argparse.Namespace(poll=lambda: None)
+    assert run_stage.prepare_fault_fixture(args)[0]["paper_response"] == "changed"
+    assert calls == [("127.0.0.1", 26789, "fixture-only", "gamerule doMobSpawning false")]
+
+
+def test_natural_chain_rejects_pre_stage_fault_injection(monkeypatch):
+    args = run_stage.build_parser().parse_args([
+        "--natural-start", "--chain-s0-s6", "--fixture-command", "gamerule doMobSpawning false",
+    ])
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", lambda _self: args)
+    with pytest.raises(SystemExit, match="故障布置需要存档复现模式"):
+        run_stage.main()

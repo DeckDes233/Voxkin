@@ -32,6 +32,7 @@ tts:
   language: "zh"
   sample_rate: 32000
   max_chars_per_request: 30
+  parallel_infer: false  # 本机 GPT-SoVITS v2pro 的单句设置，null 时由服务端选择
   timeout_s: 120
   manage_service: false
   start_command: []
