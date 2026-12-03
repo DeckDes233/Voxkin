@@ -4,7 +4,7 @@ import {EventEmitter} from 'node:events';
 import {Vec3} from 'vec3';
 
 import { ExecutionController } from '../execution_controller.js';
-import { CloseThreatWatch, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, digEmergencyPit, evadeOverworldPursuit, isOverworldSpiderThreat, LocalReflexScheduler, shouldInterruptForHunger } from '../local_reflex.js';
+import { CloseThreatWatch, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, digEmergencyPit, evadeOverworldPursuit, isOverworldSpiderThreat, LocalReflexScheduler, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger } from '../local_reflex.js';
 import { validateActionState } from '../action_response.js';
 
 test('持续可见的苦力怕在三次反射结束后仍持有执行权，下一次确实脱险才交还', async () => {
@@ -104,6 +104,66 @@ test('采棒的真实贴身伤害在三次反射间仍由本地避险接管', as
   bot.entities[241] = {...source};
   poll(16500);
   assert.equal(watch.blocked, false);
+});
+
+test('矿工自己的伤害包必须匹配骷髅和直接命中的箭，普通回调前才走掩体策略', () => {
+  const client = new EventEmitter();
+  const skeleton = {id: 8, name: 'skeleton', position: new Vec3(48, 19, 64)};
+  const arrow = {id: 465, name: 'arrow'};
+  const bot = {_client: client, entity: {id: 438}, game: {dimension: 'overworld'}, entities: {8: skeleton, 465: arrow}};
+  const events = [];
+  client.on('damage_event', () => events.push('普通受伤回调'));
+  let tool = 'strip_mine';
+  listenForMiningArrowHits(bot, () => tool, (source, projectile) => {
+    assert.equal(source, skeleton);
+    assert.equal(projectile, arrow);
+    events.push('已核验采掘箭伤');
+  });
+  // _02 日志的实体编号按 1.21.1 格式构造成替身，原实机没有保留这一包。
+  const hit = {entityId: 438, sourceCauseId: 9, sourceDirectId: 466};
+  client.emit('damage_event', hit);
+  assert.deepEqual(events.splice(0), ['已核验采掘箭伤', '普通受伤回调']);
+  for (const packet of [{...hit, entityId: 439}, {...hit, sourceDirectId: 9}, {...hit, sourceDirectId: 0},
+    {...hit, sourceDirectId: 470}, {...hit, sourceCauseId: 0}]) {
+    client.emit('damage_event', packet);
+    assert.deepEqual(events.splice(0), ['普通受伤回调']);
+  }
+  tool = 'attack';
+  client.emit('damage_event', hit);
+  assert.deepEqual(events, ['普通受伤回调']);
+});
+
+test('采掘中箭后先等真落地，两只射手的火线均避开才确认掩体', async () => {
+  const body = {position: new Vec3(48.342, 18.420, 71.432), onGround: false};
+  const first = {id: 8, name: 'skeleton', position: new Vec3(47, 19, 64)};
+  const second = {id: 298, name: 'skeleton', position: new Vec3(58, 19, 69)};
+  const visible = new Set([first.id, second.id]);
+  const bot = {health: 16, game: {dimension: 'overworld'}, entity: body, entities: {8: first, 298: second},
+    inventory: {slots: {45: {name: 'shield'}}},
+    blockAt: p => ({name: p.y === 18 ? 'stone' : 'air', boundingBox: p.y === 18 ? 'block' : 'empty'}),
+    world: {raycast: origin => visible.has(origin.x === first.position.x ? first.id : second.id) ? null : {name: 'stone'}}};
+  let ticks = 0;
+  const ctx = {bot, sleep: async ms => {
+    assert.equal(ms, 50);
+    if (++ticks === 4) {
+      body.position = new Vec3(48.5, 19, 71.5);
+      body.onGround = true;
+    }
+  }};
+  const retreat = async target => {
+    assert.ok(body.onGround && ticks === 4);
+    visible.delete(target.id);
+    return true;
+  };
+  assert.equal(await retreatFromMiningArrow(ctx, retreat), false);
+  assert.equal(visible.size, 1);
+  assert.equal(await retreatFromMiningArrow(ctx, retreat), true);
+
+  body.onGround = false;
+  ticks = 0;
+  ctx.sleep = async () => { ticks++; };
+  assert.equal(await retreatFromMiningArrow(ctx, () => assert.fail('没有踩稳时不能走退路')), false);
+  assert.equal(ticks, 10);
 });
 
 test('普通蜘蛛只在确认蛛眼位于亮处且没有交战时放行', () => {
