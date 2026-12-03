@@ -12,9 +12,11 @@ from typing import Any, Awaitable, Callable
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
 from voxkin.agent.blaze_progress import restore_combat_method_retries
 from voxkin.agent.cognitive_recovery import (
-    COGNITIVE_OBSERVATION, EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_PASSAGE, FORTRESS_RECOVERY_SURVEY, Interrupt,
+    COGNITIVE_OBSERVATION, EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_PASSAGE, FORTRESS_RECOVERY_SURVEY,
+    FORTRESS_SAFETY_WAIT_REASON, Interrupt,
     bind_original_attempt, diagnosis_ready, fortress_move_verified, fortress_recovery_survey_verified,
-    fortress_survey_site, interrupt_plan, interrupt_suppression, record_fortress_routes, record_original_attempt, recovery_diagnoses,
+    fortress_safety_wait_ready, fortress_survey_site, interrupt_plan, interrupt_suppression, record_fortress_routes,
+    record_original_attempt, recovery_diagnoses,
     remember_outcome, safe_at_fortress, terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
@@ -912,6 +914,11 @@ class GoalSupervisor:
                 self._decision_after = None
                 if state is None:
                     return self._result(False, str(self.state.get("status") or "blocked"), str(self.state.get("block_reason") or "世界未就绪"))
+                if waiting := self.state.pop("s5_fortress_safety_wait", None):
+                    self.state.update(status="active", block_reason="")
+                    self.store.log_event(self.task_id, "fortress_safety_wait_resolved", {
+                        **waiting, "safe_session_id": state["session_id"], "safe_revision": state["revision"],
+                    })
                 if resample:
                     monitor.pop("resample_after")
                     if resample["local"]:
@@ -1621,6 +1628,17 @@ class GoalSupervisor:
         baseline_session = str(pending.get("session_id") or "")
         safety, baseline_revision = _safety_rejection(pending, data)
         deferral = "mining_hostiles" if admission["reason"] == "mining_hostiles" else "safety_handoff"
+        arguments = pending.get("arguments") or {}
+        if (self.goal.stage == "S5" and pending.get("tool") == "raid_fortress"
+                and arguments.get("scout_only") is True and not arguments.get("recovery_survey_only")
+                and pending.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")
+                and admission["reason"] == "stale_observation"):
+            observed = _fresh_terminal_observation(pending, data) or {}
+            threats = observed.get("nether_mining_hostiles")
+            if (canonical_s5_portal_dimension(observed.get("dimension")) == "minecraft:the_nether"
+                    and type(observed.get("revision")) is int and isinstance(threats, list) and threats):
+                # 要塞侦察尚未开始。附近有真实威胁时，等 Bridge 交回安全的新观察。
+                safety, baseline_revision, deferral = True, observed["revision"], "fortress_safety_wait"
         if baseline_revision is None:
             baseline_revision = self._maybe_int(pending.get("revision"))
         counters = self.state.setdefault("counters", {"actions": 0, "attempts": {}})
@@ -1674,6 +1692,14 @@ class GoalSupervisor:
                 **({"survey_retry_available": True} if pending.get("survey_reservation_released") else {}),
             },
         )
+        if deferral == "fortress_safety_wait":
+            self.state["s5_fortress_safety_wait"] = {
+                "action_id": pending.get("action_id"), "method_key": method_key,
+                "session_id": baseline_session, "revision": baseline_revision,
+            }
+            self.state.update(status="waiting", block_reason=FORTRESS_SAFETY_WAIT_REASON)
+            self._save()
+            return "retry"
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
             if monitor := self.state.get("autonomy"):
                 local = not monitor["incident_open"] and monitor["local_recoveries"] < self.state["budget"]["max_local_recoveries"]
@@ -2842,7 +2868,8 @@ class GoalSupervisor:
     async def _wait_for_usable_state(self, *, after: tuple[str, int | None] | None = None) -> dict[str, Any] | None:
         wait_s = MAX_READY_WAIT_S
         adaptive_wait = (self.state.get("budget") or {}).get("mode") == "adaptive" and not self.state.get("pending_action")
-        if adaptive_wait:
+        fortress_wait = bool(self.state.get("s5_fortress_safety_wait"))
+        if adaptive_wait or fortress_wait:
             wait_s = min(wait_s, max(0.0, absolute_deadline(self.state) - time.time()))
         deadline = time.monotonic() + wait_s
         latest: dict[str, Any] = {}
@@ -2853,7 +2880,7 @@ class GoalSupervisor:
                 self._observation_event.clear()
             latest = dict(self.state_provider() or {})
             usable, reason = self._state_usable(latest, after=after)
-            if usable:
+            if usable and fortress_safety_wait_ready(latest, self.state):
                 return latest
             if latest.get("alive") is False:
                 self.state.setdefault("pending_respawn", {key: latest.get(key) for key in ("session_id", "revision")})
@@ -2862,14 +2889,21 @@ class GoalSupervisor:
                 self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "death"})
                 self._save(task_status="dead")
                 return None
+            if fortress_wait:
+                reason = FORTRESS_SAFETY_WAIT_REASON
             if self.state.get("status") != "waiting" or self.state.get("block_reason") != reason:
                 self.state.update(status="waiting", block_reason=reason)
                 self._save()
             await self._wait_for_observation(timeout=deadline - time.monotonic())
         if self._stop_requested:
             return None
-        if adaptive_wait and time.time() >= absolute_deadline(self.state):
+        if (adaptive_wait or fortress_wait) and time.time() >= absolute_deadline(self.state):
             self._block_elapsed()
+            return None
+        if fortress_wait:
+            # 保持检查点等待，后续推送仍可恢复同一任务。
+            self.state.update(status="waiting", block_reason=FORTRESS_SAFETY_WAIT_REASON)
+            self._save()
             return None
         self.state["status"] = "disconnected" if not latest else ("waiting" if after is not None or safety_holds_executor(latest) else "blocked")
         self.state["block_reason"] = "等待 ready 新鲜观察超时"
@@ -2981,6 +3015,7 @@ class GoalSupervisor:
                     return False
             state = current
             if result.status == "blocked":
+                pending["receipt_confirmed"] = True
                 admission_outcome = await self._handle_admission_rejection(
                     pending,
                     result.data,

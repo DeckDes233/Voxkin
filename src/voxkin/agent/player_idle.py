@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from voxkin.agent.actions import ActionError
 from voxkin.agent.arbiter import ActionArbiter
+from voxkin.agent.cognitive_recovery import FORTRESS_SAFETY_WAIT_REASON
 from voxkin.agent.progress import STAGES, next_stage, stage_by_id
 from voxkin.agent.run_manager import RunManager
 from voxkin.bridge.protocol import safety_holds_executor
@@ -226,6 +227,9 @@ class PlayerIdle:
                     self._survival_requested = False
                     self._phase = "complete"
                     return
+            elif outcome == "waiting" and reason == FORTRESS_SAFETY_WAIT_REASON:
+                self._phase = "survival" if self._runs.on_state_update(world) else "survival_blocked"
+                return
             elif resume_requested or (outcome == "paused_by_user" and reason == "player_interaction"):
                 self._phase = "survival"
                 await self._runs.resume(self._task_id)

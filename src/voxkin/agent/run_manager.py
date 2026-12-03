@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from voxkin.agent.cognitive_recovery import fortress_safety_wait_ready
 from voxkin.agent.plans import AUX_PLANS, PLANS
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.goal_supervisor import GoalSupervisor
@@ -19,6 +20,7 @@ from voxkin.agent.goals import (
 )
 from voxkin.agent.progress import is_complete, stage_by_id
 from voxkin.agent.progress_budget import s2_wool_recovery_ready
+from voxkin.agent.progress_monitor import absolute_deadline
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.runner import StepSpec, TaskRunner, Verifier
 from voxkin.agent.tasks import TaskStore
@@ -713,6 +715,15 @@ class RunManager:
             return False
         if task.status not in {"active", "dead", "disconnected", "unknown", "preempted"} and goal_state.get("status") not in {"recovering", "dead", "disconnected", "unknown", "preempted", "waiting"}:
             return False
+        if goal_state.get("s5_fortress_safety_wait") and time.time() >= absolute_deadline(goal_state):
+            # 绝对截止只需结算原目标，即使 Bridge 仍处于安全反射。
+            self._task_id, self._stage, self._goal_starting = task.id, task.stage, True
+            self._goal_launch_task = asyncio.create_task(
+                self._launch_goal(goal, task.id, resume=True), name=f"finish-fortress-wait-{task.id}",
+            )
+            return True
+        if not fortress_safety_wait_ready(state, goal_state):
+            return False
         executor = state.get("executor") or {}
         if (
             state.get("ready") is not True
@@ -818,6 +829,8 @@ class RunManager:
     def request_stop(self) -> dict[str, Any]:
         """同步持久化显式停止意图，供 WebSocket 读循环立即继续消费回执。"""
         self._store.pause_run_queue(True)
+        if self._task_id is None:
+            self.status()
         if self._goal_starting and self._goal_launch_task is not None:
             self._goal_launch_task.cancel()
             self._goal_launch_task = None
@@ -837,8 +850,7 @@ class RunManager:
                 goal_state.setdefault("paused_at", time.time())
                 goal_state["status"] = "paused_by_user"
                 goal_state["block_reason"] = "目标由用户停止"
-                self._store.save_goal_state(self._task_id, goal_state)
-                self._store.set_status(self._task_id, "cancelled")
+                self._store.save_goal_state(self._task_id, goal_state, task_status="cancelled")
         if self._runner is not None:
             self._runner.cancel()
         return self.status()
