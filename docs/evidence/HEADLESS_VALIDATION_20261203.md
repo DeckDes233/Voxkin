@@ -69,6 +69,12 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 从 `3e15edd36e2c` revision 937 到 `2fd721718c9b` revision 975，九条真实连通换区以相同脚位 (-7.5222,73,73.5000) 开始和结束。每条的 `attempted_positions=[]`、`dry_ground_extent=16.0534`，要求最少换位 16 格。该处是天光 15 的外坡干地。关闭区块显示东侧可落到 y72，北、西邻格须上两级，南侧须上三级。最后 `s4:wood_search:overworld:-1:9:2:surface:wood_log:relocate:connected` 达 9 次失败上限。终态存活、生命值 20。Paper 退出 0，三界存盘，源种子文件哈希相同。证据在 `natural-live-v5/work/acceptance/agent3_20261204_integrated_natural_03/`。
 
+### db42b54 从自然 S4 旧停点找到木料并补做石镐
+
+`agent3_20261204_s4_wood_saved_01` 在 `db42b5494fba2a45fd8709f4a781acc69eb04923` 复制 `fcba5c3` 自然轮封存的 S4 世界，从 (-7.5222,73,73.5000) 原位另建 S4。角色保留原有 1 颗钻石、盾和水桶，起步无木料或铁镐。无模型、坐标或物资注入。`70762ef13e5b hunt_animal` 先走出旧停点，后续 `a0037acc4b1c` 确认 64 格内未找到木料，`f6a340d9d302` 扩至 128 格后进入林地并实际采得 4 根橡木。`b5a7737edb18` 随后核验石镐入包。短距干地换区分支在这一轮没有触发。
+
+之后 `0acace6f7b77 hunt_animal` 在靠近夜晚时未找到可安全狩猎的动物。601.4 秒专项观察窗结束时，现场仍在等安全食物补给，Paper 存盘日相为 19774，尚未进入次日。终帧 revision 189，脚位 (-70.5,72,216.5)，生命与饥饿为 20 和 18。背包有 2 根剩余橡木与石镐，仍无铁镐，钻石仍为源档的 1 颗，S4 未通过。Paper 正常退出、保存三界，源玩家文件哈希一致。证据在 `s4-supply-live-v6/work/acceptance/agent3_20261204_s4_wood_saved_01/`。 [Minecraft Java 昼夜周期](https://minecraft.wiki/w/Daylight_cycle)
+
 ### 从同一个水穴复测 S1
 
 `agent3_20261203_recovery_s1_water_01` 用 `6e7487b825b48746e36febefffbb82ac9119d96d` 从上轮关闭的世界复制三界和玩家，单开原预算的 S1。23:36:40 从 (0.7, 58.9201, 98.3) 原位登入。两次 `swim_out` 都被低氧避险抢占，Bridge 两次报告恢复呼吸但没到安全岸。中间还在 revision 28 派发了 `fe6a1547fe47` 合成，终态 revision 32 仍为水中，3053 次查询得 0 个支撑、0 次放置。派发事件未保存完整 revision 28 地形；危险状态确证来自同一动作终态。
