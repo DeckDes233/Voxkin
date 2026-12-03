@@ -277,15 +277,21 @@ class GoalSupervisor:
             self._log_cognitive_skip("invalid_context", plan.fault, plan.key, facts)
         return answer, request_id if admitted else None, brain.pending_for(plan.key)
 
-    def _recheck_recovery(self, plan: Interrupt, fresh: dict, step: StepSpec, method_key: str, *, diagnostic: bool = False) -> bool:
+    def _recheck_recovery(self, plan: Interrupt, fresh: dict, step: StepSpec, method_key: str, *,
+                          diagnostic: bool = False, read_only_probe: bool = False) -> bool:
         if (not self._deciding or self._stop_requested or not self._state_usable(fresh)[0]
                 or time.time() >= self.state["deadline_at"] or time.time() >= absolute_deadline(self.state)):
             return False
         current = interrupt_plan(self.goal.stage, fresh, self.state, step, method_key)
         equivalent_heartbeat = diagnostic or current is not None and "survey_receipt" in plan.facts and "survey_receipt" in current.facts
         if current is not None and equivalent_heartbeat and current.facts["revision"] >= plan.facts["revision"]:
-            # 仅忽略同一上下文的状态版本递增，脚位、危险、库存和实测候选继续逐项比较。
-            current = replace(current, facts={**current.facts, "revision": plan.facts["revision"]})
+            comparable = {**current.facts, "revision": plan.facts["revision"]}
+            before, after = plan.facts["health"], current.facts["health"]
+            if (diagnostic and read_only_probe and diagnosis_ready(fresh, self.state)
+                    and self._finite_number(before) and self._finite_number(after) and after >= before):
+                # 原地读状态不受回血影响。掉血或其它现场差异仍走原来的逐项比较。
+                comparable["health"] = before
+            current = replace(current, facts=comparable)
         return current == plan
 
     def _select_recovery_step(self, plan: Interrupt, chosen: str, source: str, options: dict[str, StepSpec],
@@ -393,7 +399,9 @@ class GoalSupervisor:
             if pending:
                 return None
             fresh = self.state_provider() or {}
-            if (not self._recheck_recovery(plan, fresh, step, method_key, diagnostic=True)
+            proposal = options.get(answer)
+            read_only_probe = proposal is not None and proposal.verify.get("type") == COGNITIVE_OBSERVATION
+            if (not self._recheck_recovery(plan, fresh, step, method_key, diagnostic=True, read_only_probe=read_only_probe)
                     or recovery_diagnoses(plan, fresh, self.state) != options):
                 if request_id is not None:
                     self.store.log_event(self.task_id, "cognitive_recovery_invalidated", {
@@ -404,7 +412,8 @@ class GoalSupervisor:
             source = "llm" if answer is not None else "local"
             payload = {**self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id),
                        "mode": "diagnosis", "source": source, "candidate": chosen, "candidates": list(choices),
-                       "reason": "NO_VALID_RECOVERY"}
+                       "reason": "NO_VALID_RECOVERY", "requested_revision": plan.facts["revision"],
+                       "revision": fresh["revision"]}
             self.store.log_event(self.task_id, "cognitive_diagnosis_selected", payload)
             key = f"l2:{plan.fault}:{chosen}"
             checkpoint["diagnosis_attempt"] = {**payload, "method_key": key}

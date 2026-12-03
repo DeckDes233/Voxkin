@@ -747,3 +747,81 @@ async def test_recheck_paid_fortress_recovery_after_confirmed_stale_admission(tm
         assert disposition == "interrupt" and ledger["autonomy"]["escalations"] == 2
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "damage", "hostile", "position", "inventory", "hunger", "session", "dimension",
+                                    "cancelled", "suspend_goal"])
+async def test_model_observation_survives_passive_healing_at_same_safe_fortress_footing(tmp_path, change):
+    from voxkin.llm.base import LLMDelta
+
+    # 用受控 Paper 试验的前后回执端点重演。模型与第 180 版中间帧均为测试替身。
+    foot = {"x": 271, "y": 57, "z": 249}
+    state = {**world(), "dimension": "the_nether", "revision": 174, "health": 17.724882125854492, "food": 20,
+             "nether_footing": foot, "position": {"x": 271.68116905876974, "y": 57, "z": 249.41096517229803},
+             "on_fire": False, "nether_mining_hostiles": [], "inventory_free_slots": 8}
+    calls = []
+    actions = []
+
+    class Observe:
+        async def stream_chat(self, messages):
+            prompt = json.loads(messages[-1]["content"])
+            calls.append(prompt["decision_id"])
+            assert prompt["facts"]["revision"] == 174
+            assert set(prompt["candidates"]) == {"observe_here", "suspend_goal"}
+            state.update(revision=180, health=17.991552352905273)
+            if change == "damage":
+                state["health"] = 17.2
+            elif change == "hostile":
+                state["nether_mining_hostiles"] = [{"name": "blaze"}]
+            elif change == "position":
+                new_foot = {**foot, "x": 272}
+                state.update(position=new_foot, nether_footing=new_foot)
+            elif change == "inventory":
+                state["inventory"]["bread"] = 1
+            elif change == "hunger":
+                state["food"] = 19
+            elif change == "session":
+                state["session_id"] = "rebuilt-paper-connection"
+            elif change == "dimension":
+                state.update(dimension="overworld", overworld_mining_hostiles=[])
+            elif change == "cancelled":
+                supervisor.invalidate_decision()
+            candidate = "suspend_goal" if change == "suspend_goal" else "observe_here"
+            yield LLMDelta("text", json.dumps({"decision_id": prompt["decision_id"], "candidate_id": candidate}))
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        assert tool == "observe" and state["revision"] == 180
+        actions.append(action_id)
+        state["revision"] = 181
+        return ActionResult(action_id, True, status="succeeded", data={"observation": deepcopy(state)})
+
+    store = TaskStore(tmp_path / "readonly-regeneration.db")
+    store.initialize()
+    brain = DecisionBrain(Observe(), BrainConfig())
+    try:
+        supervisor = GoalSupervisor(GOALS["S5"], store, dispatch, lambda: deepcopy(state), decision_brain=brain)
+        supervisor.task_id = store.create_task("收集烈焰棒", "S5").id
+        supervisor.state = supervisor._new_state()
+        supervisor.state["s5_recovery_survey_sites"] = [[state["session_id"], *foot.values()]]
+        supervisor.request_cognitive_interrupt("STALE_ADMISSION")
+        original = StepSpec("收集烈焰棒", "collect_blaze_rods", {"count": 2}, {})
+        selection = await supervisor._select_strategy(original, "rods", None, deepcopy(state))
+        assert len(calls) == 1
+        if change is not None:
+            assert selection is None and not actions
+            assert not any(e["kind"] == "cognitive_diagnosis_selected" for e in store.events(supervisor.task_id))
+            return
+
+        assert selection is not None
+        assert await supervisor._execute_step(*selection) == "done"
+        events = {e["kind"]: e["payload"] for e in store.events(supervisor.task_id)}
+        picked = events["cognitive_diagnosis_selected"]
+        confirmed = events["cognitive_diagnosis_observed"]
+        assert picked["source"] == "llm" and picked["request_id"] == calls[0]
+        assert (picked["requested_revision"], picked["revision"], confirmed["revision"]) == (174, 180, 181)
+        assert confirmed["request_id"] == picked["request_id"] and confirmed["action_id"] == actions[0]
+        assert confirmed["verified"] is True and supervisor.state["status"] != "done"
+    finally:
+        await brain.close()
+        store.close()
