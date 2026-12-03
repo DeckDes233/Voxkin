@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
 from voxkin.agent.blaze_progress import restore_combat_method_retries
 from voxkin.agent.cognitive_recovery import (
-    COGNITIVE_OBSERVATION, EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_RECOVERY_SURVEY, Interrupt,
+    COGNITIVE_OBSERVATION, EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_PASSAGE, FORTRESS_RECOVERY_SURVEY, Interrupt,
     bind_original_attempt, diagnosis_ready, fortress_move_verified, fortress_recovery_survey_verified,
     fortress_survey_site, interrupt_plan, interrupt_suppression, record_fortress_routes, record_original_attempt, recovery_diagnoses,
     remember_outcome, safe_at_fortress, terminal_failure,
@@ -4104,7 +4104,8 @@ class GoalSupervisor:
                 target = {"x": x + span * dx + 0.5, "y": y, "z": z + span * dz + 0.5}
                 return (StepSpec("沿有支撑的下界岩层开巷，到新位置侦察要塞", "strip_mine",
                                  {"direction": heading, "length": span, "branches": 0, "torchInterval": 0},
-                                 {"type": "position", "target": target, "radius": 0.45 if span < 4 else 2, "dimension": "the_nether"},
+                                 {"type": "position", "target": target, "radius": 0.45 if span < 4 else 2,
+                                  "dimension": "the_nether", "site": FORTRESS_PASSAGE},
                                  retries=1, timeout_s=140, effect_class="replan"), dig_key)
         if not observed_survey and not self._method_failure_count(key):
             return step, key
