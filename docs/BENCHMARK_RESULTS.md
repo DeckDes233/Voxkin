@@ -675,3 +675,14 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 | **中位数** | **1155.26** | **981.87** | 相同 4/4 |
 
 这组本机样本首块中位数提前约 173 ms。只覆盖该引擎版本、单句和当前参考音频。原始逐轮时标和 PCM 哈希保存在本机试验目录 `work/tts_dec03_pilot/result.json`。已有部署可在 `tts.parallel_infer` 显式选择 `false`，字段省略时沿用已安装服务的默认值。
+
+## 18. 受控要塞安全停点的真实模型请求（2026-12-04）
+
+Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次用同一冻结代码 `11144c6a886b8db93acfc85889d9f8877f9b8170` 与相同隔离故障布景。每次只发 1 个真实请求，无测试模型服务。数据来自本轮 SQLite `cognitive_calls`。
+
+| 试验尾号／请求 | 结果 | 首 token | 总时长 | 输入／输出 token |
+| --- | --- | ---: | ---: | ---: |
+| `closed_corridor_03`／`59195608ce7e` | 请求超时，无 HTTP 状态、无模型结果 | — | 4225.29 ms | — |
+| `closed_corridor_05`／`0975ce1816a4` | HTTP 200，选择 `suspend_goal`，供应商记录 USD 0 | 2033.35 ms | 2192.81 ms | 772／22 |
+
+超时后真实 Bridge 的成功补查由本地选择，成功调用后执行的是挂起。两轮都未取得原目标物资。两次观测单列，不估计常态延迟或成功率。 [独立实机复核](evidence/HEADLESS_VALIDATION_20261203.md#封闭安全点的模型请求复验)
