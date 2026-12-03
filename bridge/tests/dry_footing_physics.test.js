@@ -8,7 +8,8 @@ import entityFactory from 'prismarine-entity';
 import itemFactory from 'prismarine-item';
 import { Vec3 } from 'vec3';
 import WorldSync from 'prismarine-world/src/worldsync.js';
-import { findNetherGroundRoute, followDryGround, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
+import { findNetherGroundRoute, followDryGround, followDryGroundCells, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
+import {blockInReach} from '../pathfinder_control.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
@@ -75,6 +76,54 @@ test('连通干地沿直线合并路点，仅在转角和终点结束寻路', as
 
   assert.equal(await followDryGround(ctx, parents, previous, () => {}), 'reached');
   assert.deepEqual(arrivals, [[8, 61, 0], [8, 61, 4]]);
+});
+
+test('实走连通地形时沿两个一级台阶下坡，不另规划直落两层', async () => {
+  const heights = new Map([['0,0', 62], ['0,1', 61], ['1,1', 60], ['1,0', 60]]);
+  const {ctx, bot} = stairWorld(p => p.y <= (heights.get(`${p.x},${p.z}`) ?? 66) ? 'stone' : 'air');
+  bot.entity.position = new Vec3(0.5, 63, 0.5);
+  const target = new Vec3(1, 61, 0);
+  const route = await reachableDryGround(ctx, 30, 8);
+  assert.ok(route.points.some(p => p.equals(target)));
+  const arrivals = [];
+  ctx.walkOnce = () => assert.fail('干地台阶不应调用另一个寻路目标');
+  assert.equal(await followDryGroundCells(ctx, route.parents, target, () => {},
+    (from, to, status) => { if (status === 'reached') arrivals.push(to.toString()); }), 'reached');
+  assert.deepEqual(arrivals, ['(0, 62, 1)', '(1, 61, 1)', '(1, 61, 0)']);
+  assert.ok(bot.entity.onGround);
+});
+
+test('普通采木用已加载干地走到可见树根并核对实际掉落数', async () => {
+  const data = minecraftData('1.21.1');
+  const trunk = [61, 62, 63].map(y => new Vec3(11, y, 0));
+  const cut = [];
+  const {ctx, bot} = stairWorld(p => {
+    if (trunk.some(q => q.equals(p)) && !cut.some(q => q.equals(p))) return 'oak_log';
+    return p.y <= (p.x === 2 && p.z === 0 ? 58 : 60) ? 'stone' : 'air';
+  });
+  const originalBlockAt = bot.blockAt;
+  bot.blockAt = p => {
+    const block = originalBlockAt(p);
+    if (block.name === 'air') block.skyLight = 15;
+    return block;
+  };
+  bot.registry = data;
+  bot.world = {getBlock: bot.blockAt, raycast: WorldSync.prototype.raycast};
+  bot.findBlocks = () => trunk;
+  bot.dig = async block => {
+    assert.ok(blockInReach(bot, block));
+    assert.equal(bot.entity.onGround, true);
+    cut.push(block.position);
+  };
+  let drops = 0;
+  ctx.countItem = name => name === 'oak_log' ? drops : 0;
+  ctx.equipToolFor = async () => {};
+  ctx.collectDrops = async () => { drops = cut.length; };
+  ctx.travelToBlock = async () => assert.fail('已有干地站位，不需通用长途寻路');
+  const result = await skills.mine_collect.handler({block: 'wood_log', count: 1, range: 64}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(cut, [trunk[0]]);
+  assert.equal(drops, 1);
 });
 
 function shallowRockPocket(openSurface = true) {
