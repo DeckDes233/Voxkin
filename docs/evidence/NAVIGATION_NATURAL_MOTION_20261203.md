@@ -68,3 +68,9 @@ Paper 1.21.1-133，Java 21.0.12.1，Node 22.23.4 `--jitless`。同种子 `202610
 同一实机试验中，接手玩家的靠近动作按真实距离 1.4 格成功，停手 301.6 秒后原 S0 任务重新派发 `mine_collect`。账本里的参数为 `wood_log`、目标 8、最低需求 1、范围 64。旧 Bridge 对同一棵橡树的 Y=72、73、71 各跑了一次 30 秒寻路，直到测试结束也没有新增成功回执。Anvil 保存的原木连续在 Y=71–75，底部有实地支撑，离线 A* 也能规划出树附近的站位。 [Minecraft Wiki 树的结构](https://minecraft.wiki/w/Tree#Structure)
 
 普通采木在已加载地表先找能看见树干、够得到树干的干地站位，再沿相邻格走过去。走不到时，暂时避开同一段连续树干的其他高度。闭服物理回放从旧续跑脚位走了 35 格，到 `(-0.499,72,98.721)` 站稳，并通过挖掘距离和方块射线检查定位 `(1,71,102)` 的树根。回放里的库存来自测试替身，仍需 Paper 确认实际掉落与拾取。旧实机日志在 `handoff-live/work/acceptance/handoff_v2/`，闭服复算数据在 `agent-4/work/handoff-navigation-replay.json`。
+
+## S2 庇护所被郁金香阻塞
+
+Paper 1.21.1-133 的稀林试验 `agent3_20261203_cognition_s2_wood_01` 使用旧提交 `60a97c3`。十次 `make_shelter {size:4}` 均未封闭，服务端回执说明 `(198,66,338)` 仍是红色郁金香。闭服存档确认花长在 `(198,65,338)` 的草方块上，旧锚 `(199,64,337)` 的另一面墙还有一朵橙色郁金香。Prismarine 把两朵花的碰撞箱标为 `empty`，旧选址会把它们当作可放置位置。该次 Paper 和 Mojang 1.21.1 服务端打包的 `data/minecraft/tags/block/replaceable.json` 包含草和蕨。Paper 的 `Blocks` 定义也给短草标记了 `replaceable`，红色郁金香只有无碰撞属性。 [Minecraft Wiki 方块的可替换属性](https://minecraft.wiki/w/Block_property#Replaceable) · [郁金香](https://minecraft.wiki/w/Tulip)
+
+新版检查整个墙面与屋顶，已加载的空气和可覆盖的草蕨可用于施工。需覆盖花、作物或设施的候选会先被排除，移动到候选后再次检查。同一闭服存档复算时，旧版复现相同的红花拒绝。新版改选 `(209,66,341)`，Prismarine 物理回放从原脚位走过 17 个相邻格后在新址站稳。按原有墙、屋顶、地面和内部验收，内存放置替身复用 16 格，以现有材料补 24 格，保留两朵郁金香。回放文件为 `work/s2-shelter-old-60a97c3.json` 和 `work/s2-shelter-new.json`。实际放置与后续阶段推进由 Paper 复测确认。
