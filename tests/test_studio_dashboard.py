@@ -139,13 +139,16 @@ async def test_studio_dashboard_in_browser(studio):
                 await expect(page.locator("#navTarget")).to_have_text("16.0 / 64.0 / 10.0")
                 await expect(page.locator("#navFacing")).to_have_text("0° / 5.7°")
                 await expect(page.locator("#navNodes")).to_have_text("2 / 2")
+                await expect(page.locator("#bridgeTime")).to_have_text("白天")
                 next_frame = sample("test1", 31, offset=2)
                 next_nav = next_frame.pop("navigation")
+                next_nav["mode"] = "manual"
                 await bridge.send_json({"type": "navigation", "session_id": "other-session",
                                         "dimension": "overworld", "data": next_nav})
                 await bridge.send_json({"type": "navigation", "session_id": "test1",
                                         "dimension": "overworld", "data": next_nav})
                 await expect(page.locator("#navDistance")).to_contain_text("10 格（-2）")
+                await expect(page.locator("#navMode")).to_have_text("● 直接移动")
                 await expect(page.locator("#bridgePosition")).to_have_text("6.0 / 64.0 / 10.0")
                 canonical = runtime.dispatcher.state_snapshot()
                 assert canonical["position"]["x"] == 4 and canonical["revision"] == 30
@@ -218,6 +221,7 @@ async def test_studio_dashboard_in_browser(studio):
             async with client.ws_connect("/ws/bridge?name=studio-test") as bridge:
                 await bridge.send_json({"type": "state", "data": sample("test2", 2, dimension="the_nether")})
                 await expect(page.locator("#bridgeDimension")).to_have_text("下界")
+                await expect(page.locator("#bridgeTime")).to_be_hidden()
                 await expect(page.locator("#bridgeRevision")).to_have_text("观察 #2")
                 await expect(page.locator("#navDistance")).not_to_contain_text("（-2）")
 
