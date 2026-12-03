@@ -1,4 +1,4 @@
-import {dryMiningFooting, reachableDryGround} from './dry_footing.js';
+import {dryFootCell, dryMiningFooting, reachableDryGround} from './dry_footing.js';
 import {scanLoadedBlockStates} from './loaded_block_scan.js';
 import {setImmediate as yieldToGame} from 'node:timers/promises';
 import {blockInReach} from './pathfinder_control.js';
@@ -20,6 +20,12 @@ export function ironFaceInReach(bot, target, feet = bot.entity.position, maxReac
   return reach > 0 && reach <= maxReach && bot.world.raycast(eye,ray.scaled(1/reach),reach+.05)?.position.equals(target);
 }
 
+export function supportsMiningFooting(bot, target, feet = bot.entity.position) {
+  const halfWidth = (bot.entity.width || 0.6) / 2;
+  return dryFootCell(bot, feet).y === target.y + 1 &&
+    Math.abs(feet.x - target.x - 0.5) < 0.5 + halfWidth && Math.abs(feet.z - target.z - 0.5) < 0.5 + halfWidth;
+}
+
 // 同一站位的矿块共用一份干地连通图，远处矿块本身不能作为寻路落点。
 export function ironApproaches(ctx, range) {
   const bot = ctx.bot;
@@ -34,10 +40,11 @@ export function ironApproaches(ctx, range) {
     return path.reverse();
   }
 
-  function bestStand(map, target) {
+  function bestStand(map, target, keepSupport) {
     const ore = target.offset(.5,.5,.5);
     let best = null, score = Infinity;
     for (const stand of [map.here,...map.points]) {
+      if (keepSupport && supportsMiningFooting(bot, target, stand.offset(0.5, 0, 0.5))) continue;
       const eye = stand.offset(.5, bot.entity.eyeHeight || 1.62, .5);
       const ray = ore.minus(eye), reach = ray.norm();
       if (reach > 15 || stand.distanceTo(target) > 16) continue;
@@ -74,17 +81,16 @@ export function ironApproaches(ctx, range) {
       }
       if (!dryMiningFooting(bot, stand)) continue;
       const feet = index ? stand.offset(0.5, 0, 0.5) : bot.entity.position;
-      const floor = stand.offset(0, -1, 0);
-      const face = faces.find(({block}) => !floor.equals(block.position) && blockInReach(bot, block, feet));
+      const face = faces.find(({block}) => !supportsMiningFooting(bot, block.position, feet) && blockInReach(bot, block, feet));
       if (face) return {position: face.position, path: pathFrom(map, stand)};
     }
     return null;
   }
 
-  async function pathTo(target) {
+  async function pathTo(target, {keepSupport = false} = {}) {
     const map = await observedGround();
     if (!map) return null;
-    let path = bestStand(map, target);
+    let path = bestStand(map, target, keepSupport);
     if (path || ground.points.length < 899) return path;
     // 空旷地形中近邻展开可能先用完预算。保留朝远矿脉搜索过的真实落点，
     // 相邻矿块换面也逐个验视线，不因一块矿不可采就宣判整脉不可用。
@@ -96,7 +102,7 @@ export function ironApproaches(ctx, range) {
       batch = {target,map};
       extra.push(batch);
     }
-    path = bestStand(batch.map,target);
+    path = bestStand(batch.map, target, keepSupport);
     return path;
   }
   return {

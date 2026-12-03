@@ -13,7 +13,7 @@ import { besideDrop, dryFootCell, dryMiningFooting, dryNetherRoof, exposedMagmaC
 import { blockInReach } from '../pathfinder_control.js';
 import { blazeBehindCover, MINE_HOSTILE_RADIUS } from '../combat_encounter.js';
 import { surfaceSkyLight, waterLike } from '../water_escape.js';
-import { ironApproaches, ironFaceInReach, scanIron } from '../iron_approach.js';
+import { ironApproaches, ironFaceInReach, scanIron, supportsMiningFooting } from '../iron_approach.js';
 import { scanLoadedBlockStates } from '../loaded_block_scan.js';
 import { scanSurfaceLogs } from '../surface_wood_scan.js';
 import { crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
@@ -2061,6 +2061,11 @@ async function approachSurfaceLog(target, ctx, path) {
   }, { surfaceOnly: true });
 }
 
+function canMineCoalFromHere(bot, block) {
+  return bot.entity.onGround === true && dryMiningFooting(bot, bot.entity.position) &&
+    block?.shapes?.length && !supportsMiningFooting(bot, block.position) && blockInReach(bot, block);
+}
+
 // 近处矿脉从可见的岩面逐格开短通道。仅清普通岩石，保留脚下支撑和挡水顶板。
 async function approachNearbyOre(ctx, target, coalExposure = false) {
   const bot = ctx.bot;
@@ -2085,7 +2090,7 @@ async function approachNearbyOre(ctx, target, coalExposure = false) {
         const under = bot.blockAt(p.offset(0, -1, 0), false);
         const current = bot.blockAt(p, false);
         return under && !waterLike(under) && !isHazardBlock(under) && current?.name === expectName &&
-          current?.shapes?.length && blockInReach(bot, current) && safeStairOpening(bot, p);
+          canMineCoalFromHere(bot, current) && safeStairOpening(bot, p);
       };
     }
     const result = await digAt(ctx, p, {expectName, tool, routeCheck});
@@ -2102,7 +2107,7 @@ async function approachNearbyOre(ctx, target, coalExposure = false) {
     const ray = center.minus(eye), length = ray.norm();
     if (length <= MINE_REACH) {
       const face = bot.world.raycast(eye, ray.scaled(1 / length), length + 0.1);
-      if (face?.position.equals(target)) return 'reached';
+      if (face?.position.equals(target)) return !coalExposure || canMineCoalFromHere(bot, face) ? 'reached' : 'unreachable';
       if (face && !face.position.equals(feet.offset(0, -1, 0)) && ordinary.has(face.name) && safe(face.position)) {
         if (!await open(face.position)) return 'unreachable';
         continue;
@@ -2160,13 +2165,17 @@ function observedCoalCluster(bot, target) {
   return seen;
 }
 
-async function walkOreApproach(ctx, path) {
+async function walkOreApproach(ctx, path, coalFace = null) {
   for (const stand of path) {
     checkInterrupted(ctx);
     checkHealth(ctx);
     checkNearbyHostiles(ctx);
     if (!dryMiningFooting(ctx.bot, stand)) return 'unreachable';
-    const walked = await stepForward(ctx, stand, true);
+    // 站在煤块旁边时多走到格内，防止身体仍跨着煤块的边缘。
+    const settle = coalFace && stand === path.at(-1) && stand.y === coalFace.y + 1 &&
+      stand.distanceTo(coalFace) <= 2 && ctx.bot.setControlState && ctx.bot.look;
+    const walked = settle ? await walkDryCell(ctx, stand, 'overworld', false, null, null, {arrivalRadius: 0.18})
+      : await stepForward(ctx, stand, true);
     if (walked !== 'reached') return walked;
   }
   return 'reached';
@@ -2285,10 +2294,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     CARDINAL_HEADINGS.some(({ x, z }) =>
       surfaceSkyLight(bot, position.offset(x, 0, z)) > 0);
   const allowedSite = p => !avoided.some(danger => Math.hypot(p.x - danger.x, p.z - danger.z) < 8);
-  const seeCoal = p => {
-    const block = blockAtPos(bot, p);
-    return block?.shapes?.length && blockInReach(bot, block);
-  };
+  const seeCoal = p => canMineCoalFromHere(bot, blockAtPos(bot, p));
   const allowedCoal = p => {
     const here = bot.entity.position;
     const sameApproach = failedCoal.some(({anchor, cluster}) => cluster.has(p.toString()) &&
@@ -2421,12 +2427,12 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       if (withinReach()) continue;
       let outcome;
       if (coalRoutes) {
-        const path = coalVisiblePaths.get(position) ?? await coalRoutes.pathTo(position);
+        const path = coalVisiblePaths.get(position) ?? await coalRoutes.pathTo(position, {keepSupport: true});
         outcome = 'unreachable';
         if (path) {
           ctx.log?.('沿已检查的干地靠近煤矿', formatPosition(position), '脚位', formatPosition(path.at(-1) || bot.entity.position));
           outcome = await withDryMiningMovement(ctx, async () => {
-            const walked = await walkOreApproach(ctx, path);
+            const walked = await walkOreApproach(ctx, path, position);
             if (walked !== 'reached') return walked;
             if (seeCoal(position)) return 'reached';
             return approachNearbyOre(ctx, position, true);
