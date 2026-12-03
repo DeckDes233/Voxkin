@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from voxkin.agent.actions import ActionError
+from voxkin.agent.actions import ActionDispatcher, ActionError
 from voxkin.agent.goal_supervisor import (
     GoalSupervisor,
     choose_early_survival_action,
@@ -16,6 +16,8 @@ from voxkin.agent.goal_supervisor import (
     choose_s3_resource_action,
 )
 from voxkin.agent.goals import GOALS, GoalBudget, evaluate_condition, method_for_goal
+from voxkin.agent.plans import S6_STEPS
+from voxkin.agent.progress_monitor import initialize_monitor
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
@@ -916,6 +918,143 @@ async def test_repeated_stale_admission_has_a_separate_retry_fuse(tmp_path):
     assert supervisor.state["counters"]["admission_retries"]["plan:s0:0"] == 3
     assert supervisor.state["counters"]["admission_rejections_total"]["plan:s0:0"] == 3
     assert supervisor.state["block_reason"] == "budget_admission_retries"
+
+
+def _s6_dragon_observation(revision, health, **updates):
+    # _01 的真实 revision、血量及脚位。旧包没有 end_footing，落脚格按封存的末地石与玩家 NBT 建替身。
+    return modern_state(
+        session_id="native-end", dimension="the_end", revision=revision, health=health, food=20, on_fire=False,
+        position={"x": -13.5452296698, "y": 63, "z": -5.3721320118 if revision == 163 else -5.706875611},
+        inventory={"ender_pearl": 8, "diamond_sword": 1},
+        end_footing={"x": -14, "y": 63, "z": -6},
+        end_dragon={"health": 18.56573486328125, "position": {"x": -14, "y": 80, "z": -40}},
+        executor={"active_action_id": None, "safety_active": False, "safety_handoff_pending": False, "epoch": 28},
+    ) | updates
+
+
+def _s6_stale_data(requested, expected, observation):
+    return {
+        "admission": {"started": False, "retryable": True, "reason": "stale_observation"},
+        "requested_revision": requested,
+        "expected_revision": expected,
+        "observation": observation,
+    }
+
+
+@pytest.mark.asyncio
+async def test_s6_dragon_replays_native_stale_revisions_once_without_spending_method_attempt(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S6", "S6")
+    dispatcher = ActionDispatcher(require_protocol=True)
+    messages = []
+    misses = iter([(163, 165, 166, 16.433334350585938), (166, 168, 169, 17.200000762939453),
+                   (169, 170, 171, 17.5)])
+
+    async def sender(message):
+        messages.append(message)
+        requested, expected, returned, health = next(misses)
+        assert message["state_revision"] == requested
+        dispatcher.update_state(_s6_dragon_observation(expected, health))
+        observation = _s6_dragon_observation(returned, health)
+        dispatcher.update_state(observation)
+        dispatcher.resolve(ActionResult(
+            message["action_id"], False, status="blocked",
+            data=_s6_stale_data(requested, expected, observation),
+        ))
+
+    dispatcher.attach(sender)
+    dispatcher.update_state(_s6_dragon_observation(163, 15))
+    supervisor = GoalSupervisor(GOALS["S6"], store, dispatcher.dispatch_result, dispatcher.state_snapshot)
+    supervisor.task_id, supervisor.state = task.id, supervisor._new_state()
+    method = "s6:fight_dragon:default"
+    assert await supervisor._execute_step(S6_STEPS[9], method, 9) == "retry"
+    assert [request["state_revision"] for request in messages] == [163, 166]
+    assert await supervisor._execute_step(S6_STEPS[9], method, 9) == "blocked"
+
+    assert [request["state_revision"] for request in messages] == [163, 166, 169]
+    assert len({request["action_id"] for request in messages}) == 3
+    assert {request["session_id"] for request in messages} == {"native-end"}
+    assert all(request["tool"] == "fight_dragon" for request in messages)
+    ledger = store.load_goal_state(task.id)
+    assert ledger["block_reason"] == "budget_admission_retries"
+    assert ledger["counters"]["admission_retries"][method] == 3
+    assert ledger["counters"]["actions"] == 0
+    assert not ledger["counters"]["method_failures"]
+    assert [row["admission_replan"] for row in ledger["action_history"] if "admission_replan" in row] == [
+        {"receipt_revision": 166, "revision": 166, "executor_epoch": 28, "end_footing": {"x": -14, "y": 63, "z": -6}},
+    ]
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "fresh", "receipt_only", "old_bridge", "session_changed", "dimension_changed", "epoch_changed",
+    "airborne", "moved", "burning", "hurt", "reflex", "hard_budget",
+])
+async def test_s6_quick_admission_requires_the_actual_safe_landing_observation(tmp_path, monkeypatch, case):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S6", "S6")
+    event = asyncio.Event()
+    observation = _s6_dragon_observation(163, 15)
+    if case == "old_bridge":
+        observation.pop("end_footing")
+    revisions = []
+
+    def publish():
+        nonlocal observation
+        assert revisions == [163]
+        updates = {
+            "session_changed": {"session_id": "another-session"},
+            "dimension_changed": {"dimension": "overworld"},
+            "epoch_changed": {"executor": {**observation["executor"], "epoch": 29}},
+            "moved": {"end_footing": {"x": -15, "y": 63, "z": -6},
+                      "position": {"x": -14.3, "y": 63, "z": -5.706875611}},
+            "burning": {"on_fire": True},
+            "hurt": {"health": 15.5},
+        }.get(case, {})
+        observation = _s6_dragon_observation(167, 16.9) | updates
+        if case == "airborne":
+            observation.pop("end_footing")
+        if case == "reflex":
+            supervisor.interrupt_decision({"state_revision": 167})
+        event.set()
+
+    async def dispatch(tool, arguments, timeout_s, *, action_id, **kwargs):
+        nonlocal observation
+        revisions.append(observation["revision"])
+        if len(revisions) == 2:
+            return ActionResult(action_id, False, status="preempted")
+        observation = _s6_dragon_observation(165, 16.433334350585938)
+        if case != "receipt_only":
+            asyncio.get_running_loop().call_soon(publish)
+        raise ActionError("过期，原动作未启动", status="blocked", action_id=action_id, receipt_confirmed=True,
+                          data=_s6_stale_data(163, 165, _s6_dragon_observation(166, 16.433334350585938)))
+
+    if case == "receipt_only":
+        monkeypatch.setattr("voxkin.agent.goal_supervisor.S6_ADMISSION_OBSERVATION_WAIT_S", 0.05)
+    supervisor = GoalSupervisor(GOALS["S6"], store, dispatch, lambda: observation, observation_event=event)
+    supervisor.task_id, supervisor.state = task.id, supervisor._new_state()
+    if case == "hard_budget":
+        supervisor.state["budget"].update(mode="adaptive", policy_version=2, hard_actions=1)
+        initialize_monitor(supervisor.state)
+    outcome = await supervisor._execute_step(S6_STEPS[9], "s6:fight_dragon:default", 9)
+    if case == "fresh":
+        assert outcome == "preempted"
+        assert revisions == [163, 167]
+        assert supervisor.state["action_history"][0]["admission_replan"]["receipt_revision"] == 166
+        assert supervisor.state["action_history"][0]["admission_replan"]["revision"] == 167
+    else:
+        assert revisions == [163]
+        if case == "hard_budget":
+            assert outcome == "blocked"
+            assert supervisor.state["block_reason"] == "budget_hard_limit"
+            assert supervisor.state["autonomy"]["dispatches"] == 1
+        else:
+            assert "admission_replan" not in supervisor.state["action_history"][0]
+    await asyncio.sleep(0)
+    store.close()
 
 
 @pytest.mark.asyncio

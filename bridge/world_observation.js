@@ -239,6 +239,9 @@ export function createObservation(bot, options) {
   const position = bot?.entity?.position;
   const netherFeet = ['the_nether', 'minecraft:the_nether'].includes(bot?.game?.dimension)
     && position?.floored && bot.blockAt ? dryFootCell(bot, position) : null;
+  const endFeet = ['the_end', 'minecraft:the_end'].includes(bot?.game?.dimension) &&
+    bot.entity?.onGround === true && position?.floored && bot.blockAt && dryMiningFooting(bot, position)
+    ? dryFootCell(bot, position) : null;
   const playerFlags = bot?.entity?.metadata?.[0];
   const inventory = {};
   const items = bot?.inventory?.items?.() || [];
@@ -297,6 +300,7 @@ export function createObservation(bot, options) {
     ...(netherFeet?.y === Math.floor(position?.y) + 1 ? {nether_footing_y: netherFeet.y} : {}),
     ...(netherFeet && bot.entity.onGround && dryMiningFooting(bot, netherFeet)
       ? {nether_footing: {x: netherFeet.x, y: netherFeet.y, z: netherFeet.z}} : {}),
+    ...(endFeet ? {end_footing: {x: endFeet.x, y: endFeet.y, z: endFeet.z}} : {}),
     ...(Array.isArray(options.netherMiningHostiles) ? {nether_mining_hostiles: options.netherMiningHostiles} : {}),
     end_portal_room: observePortalRoom(bot, sessionId),
     end_dragon: observeDragon(bot),

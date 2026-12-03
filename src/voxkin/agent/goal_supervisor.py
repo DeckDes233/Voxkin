@@ -63,6 +63,7 @@ MAX_READY_WAIT_S = 30.0
 MAX_ACTION_RECONCILE_S = 30.0
 MAX_PREEMPTIONS = 3
 MAX_ADMISSION_RETRIES = 3
+S6_ADMISSION_OBSERVATION_WAIT_S = 0.5
 RECOVERY_BUDGET_VERSION = 1
 S6_STRONGHOLD_MAX_DESCENT_LAYERS = 96
 S6_STRONGHOLD_SEGMENT_LAYERS = 8
@@ -196,6 +197,7 @@ class GoalSupervisor:
         self._fortress_decision = False
         self._wood_prefetch: WoodPrefetch | None = None
         self._decision_after: tuple[str, int | None] | None = None
+        self._s6_reflex_generation = 0
         self.task_id: int | None = None
         self.state: dict[str, Any] = {}
         self._stop_requested = False
@@ -327,6 +329,8 @@ class GoalSupervisor:
             self.invalidate_decision()
 
     def interrupt_decision(self, event: dict) -> None:
+        if self.goal.stage == "S6":
+            self._s6_reflex_generation += 1
         if self._deciding:
             # 反射通知可以先于新世界快照到达。旧帧仍然显示安全，不可据此重新出发。
             world = self.state_provider() or {}
@@ -1483,6 +1487,8 @@ class GoalSupervisor:
         pending: dict[str, Any],
         data: dict[str, Any],
         method_key: str,
+        *,
+        s6_admission_baseline: tuple[dict[str, Any], int] | None = None,
     ) -> str | None:
         admission = data.get("admission")
         if not isinstance(admission, dict) or not (
@@ -1563,6 +1569,12 @@ class GoalSupervisor:
             )
             return "blocked"
 
+        if (not safety and retry_count == 1 and s6_admission_baseline is not None
+                and pending.get("receipt_confirmed") is True and admission.get("source") != "core"):
+            replanned = await self._replan_s6_dragon_admission(pending, data, *s6_admission_baseline)
+            if replanned is not None:
+                return replanned
+
         current = dict(self.state_provider() or {})
         usable, reason = self._state_usable(
             current,
@@ -1578,6 +1590,84 @@ class GoalSupervisor:
         self.state["block_reason"] = ""
         self._save()
         return "retry"
+
+    async def _replan_s6_dragon_admission(
+        self, pending: dict, data: dict, before: dict, reflex_generation: int,
+    ) -> str | None:
+        task_id = self.task_id
+        session = pending.get("session_id")
+        footing = before.get("end_footing")
+        epoch = (before.get("executor") or {}).get("epoch")
+        requested = data.get("requested_revision")
+        rejected_at = data.get("expected_revision")
+        receipt = data.get("observation")
+        if (task_id is None or not session or type(epoch) is not int or not isinstance(footing, dict)
+                or any(type(footing.get(axis)) is not int for axis in "xyz")
+                or type(requested) is not int or requested != pending.get("revision")
+                or type(rejected_at) is not int or rejected_at <= requested or not isinstance(receipt, dict)):
+            return None
+        receipt_revision = receipt.get("revision")
+        if type(receipt_revision) is not int or receipt_revision <= rejected_at:
+            return None
+        dragon_health = (before.get("end_dragon") or {}).get("health")
+        health = before.get("health")
+        if (not isinstance(health, (int, float)) or not 10 < health <= 20
+                or not isinstance(dragon_health, (int, float)) or not math.isfinite(dragon_health) or dragon_health <= 0):
+            return None
+
+        def same_safe_footing(world: dict) -> bool:
+            hp = world.get("health")
+            return (world.get("session_id") == session
+                    and str(world.get("dimension") or "").removeprefix("minecraft:") == "the_end"
+                    and self._state_usable(world)[0] and (world.get("executor") or {}).get("epoch") == epoch
+                    and world.get("end_footing") == footing and world.get("on_fire") is False
+                    and isinstance(hp, (int, float)) and health <= hp <= 20 and not _danger_now(world)
+                    and (world.get("end_dragon") or {}).get("health") == dragon_health
+                    and world.get("inventory") == before.get("inventory") and world.get("food") == before.get("food"))
+
+        if not same_safe_footing(before) or not same_safe_footing(receipt):
+            return None
+        deadline = time.monotonic() + min(
+            S6_ADMISSION_OBSERVATION_WAIT_S, max(0.0, absolute_deadline(self.state) - time.time())
+        )
+        saved = False
+        while (time.monotonic() < deadline and self.task_id == task_id and not self._stop_requested
+                and self._s6_reflex_generation == reflex_generation and not self.state.get("pending_respawn")
+                and not self.state.get("pending_action") and not goal_state_blocks_automatic_transition(self.state["status"])):
+            if self._observation_event is not None:
+                self._observation_event.clear()
+            current = dict(self.state_provider() or {})
+            revision = current.get("revision")
+            if not same_safe_footing(current) or type(revision) is not int:
+                return None
+            if revision >= receipt_revision:
+                break
+            if not saved:
+                self._save()
+                saved = True
+            await self._wait_for_observation(timeout=deadline - time.monotonic())
+        else:
+            return None
+        if current["health"] < receipt["health"] or self._decision_after or self.state.get("cognitive_signal"):
+            return None
+        budget = self.state["budget"]
+        monitor = self.state.get("autonomy") or {}
+        action_limit = (self.state.get("progress_watchdog") or {}).get("action_limit", budget["max_actions"])
+        if (time.time() >= min(self.state["deadline_at"], absolute_deadline(self.state))
+                or self.state["counters"]["actions"] >= action_limit
+                or monitor and (monitor.get("phase") != "PROGRESSING" or monitor.get("review_reason")
+                                or monitor.get("resample_after") or self.state["counters"]["actions"] >= monitor["window_end"])
+                or choose_supply_opportunity("S6", current, self.state)):
+            return None
+        step, index = choose_s6_action(current, self.state, self._completed_events())
+        step, index = prepare_late_action(step, index, current, self.state)
+        if step is None or step.tool != "fight_dragon" or late_method_key("S6", step, current["position"]) != pending["method_key"]:
+            return None
+        pending["admission_replan"] = {
+            "receipt_revision": receipt_revision, "revision": revision, "executor_epoch": epoch, "end_footing": dict(footing),
+        }
+        # 重用同一派发入口、硬预算和新 action_id。未启动的回执不能减少真实派发次数。
+        return await self._execute_step(step, pending["method_key"], index)
 
     def _restore_admission_streaks(self) -> None:
         # 老存档把安全让行记进了连续拒绝。只撤销可核实的那几次，保留累计尝试和真正的 stale。
@@ -4949,6 +5039,8 @@ class GoalSupervisor:
             return "blocked"
         action_id = uuid.uuid4().hex[:12]
         state_before = dict(self.state_provider() or {})
+        s6_admission_baseline = ((state_before, self._s6_reflex_generation)
+                                 if self.goal.stage == "S6" and step.tool == "fight_dragon" else None)
         survey_site = None
         if step.verify.get("type") == FORTRESS_RECOVERY_SURVEY:
             survey_site = fortress_survey_site(state_before)
@@ -5076,7 +5168,9 @@ class GoalSupervisor:
                 if consumed is not None:
                     return "done" if consumed == "continue" else "blocked"
             if status == "blocked":
-                admission_outcome = await self._handle_admission_rejection(pending, data, method_key)
+                admission_outcome = await self._handle_admission_rejection(
+                    pending, data, method_key, s6_admission_baseline=s6_admission_baseline,
+                )
                 if admission_outcome is not None:
                     return admission_outcome
             if getattr(error, "receipt_confirmed", False) and status != "unknown":
@@ -5150,7 +5244,9 @@ class GoalSupervisor:
             pending["result_data"] = data
             pending["result_detail"] = detail
         if status == "blocked":
-            admission_outcome = await self._handle_admission_rejection(pending, data, method_key)
+            admission_outcome = await self._handle_admission_rejection(
+                pending, data, method_key, s6_admission_baseline=s6_admission_baseline,
+            )
             if admission_outcome is not None:
                 return admission_outcome
         if status != "unknown":
