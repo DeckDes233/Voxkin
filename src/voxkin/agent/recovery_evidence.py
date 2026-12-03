@@ -78,6 +78,41 @@ def dry_overworld_surface(state: dict) -> bool:
             and type(sky) is int and sky >= 12)
 
 
+def s2_wool_survey_positions(history: list[dict], state: dict) -> list[dict]:
+    if not dry_overworld_surface(state):
+        return []
+    stock = inventory_count(state.get("inventory") or {}, "wool")
+    surveyed = {}
+    for row in reversed(history[-32:]):
+        if (row.get("tool") != "hunt_material" or (row.get("arguments") or {}).get("item") != "wool"
+                or not row.get("action_id") or row.get("receipt_confirmed") is not True):
+            continue
+        data = row.get("result_data") or {}
+        end = _fresh_terminal_observation(row, data)
+        if (end is None or end.get("session_id") != state.get("session_id")
+                or str(end.get("dimension")).removeprefix("minecraft:") != "overworld"
+                or end.get("alive") is not True or (data.get("admission") or {}).get("started") is False):
+            continue
+        if row.get("status") == "succeeded":
+            break
+        search = data.get("resource_search")
+        if (row.get("status") not in {"blocked", "failed", "partial"} or not isinstance(search, dict)
+                or search.get("resource") != "wool" or search.get("no_eligible_sheep") is not True
+                or type(search.get("inventory_count")) is not int or search["inventory_count"] != stock
+                or inventory_count(end.get("inventory") or {}, "wool") != stock):
+            continue
+        positions = search.get("surveyed_positions")
+        if not isinstance(positions, list):
+            continue
+        for feet in reversed(positions[:9]):
+            if _position(feet):
+                key = tuple(math.floor(feet[axis]) for axis in "xyz")
+                surveyed.setdefault(key, {axis: feet[axis] for axis in "xyz"})
+        if len(surveyed) >= 64:
+            break
+    return list(reversed(list(surveyed.values())[:64]))
+
+
 def _dry_surface_receipt_here(row: dict, data: dict, state: dict) -> dict | None:
     admission = data.get("admission") or row.get("admission") or {}
     if not row.get("action_id") or row.get("receipt_confirmed") is not True or admission.get("started") is False:

@@ -123,6 +123,61 @@ test('下降中实际出现近身敌怪时清空输入并保留未完成的换�
   assert.equal(controls.forward || controls.jump, false);
 });
 
+test('找羊复用实际扫过的脚位，先沿干地进入新观察区块', async () => {
+  const {ctx, bot, controls} = stairWorld(p => p.y <= 67 ? 'grass_block' : 'air');
+  const start = new Vec3(-72.487, 68, -3.500);
+  bot.entity.position = start.clone();
+  const blockAt = bot.blockAt;
+  bot.blockAt = p => Object.assign(blockAt(p), {skyLight: 15});
+  bot.findBlocks = () => [];
+  bot.entities = {1: {name: 'cow', isValid: true, position: start.offset(1, 0, 0)}};
+  bot.pathfinder = {movements: {maxDropDown: 4}};
+  const landed = [], attempted = [];
+  ctx.registry = minecraftData('1.21.1');
+  ctx.countItem = () => 0;
+  ctx.itemLabel = name => name;
+  ctx.random = () => 0;
+  ctx.nearbyHostiles = () => [];
+  ctx.attackEntity = () => assert.fail('牛不能用于收羊毛');
+  ctx.walkOnce = async (x, y, z) => { attempted.push({x, y, z}); return 'unreachable'; };
+  ctx.log = (message, position) => { if (message === '已沿连通干地到新找羊脚位') landed.push(position); };
+
+  const hunt = combatSkills.hunt_material.handler;
+  const args = {item: 'wool', count: 3, radius: 64};
+  let checked;
+  await assert.rejects(hunt(args, ctx), error => {
+    checked = error.data.resource_search.surveyed_positions;
+    assert.deepEqual(checked, [{x: start.x, y: start.y, z: start.z}]);
+    assert.ok(attempted.length);
+    return true;
+  });
+  const previous = [...checked, {x: -57.52, y: 65, z: 23.5}, {x: -72.5, y: 69, z: -20.31},
+    {x: -46.5, y: 65, z: -20.5}];
+  await assert.rejects(hunt({...args, surveyed_positions: previous}, ctx), error => {
+    assert.equal(error.data.resource_search.no_eligible_sheep, true);
+    assert.equal(error.data.resource_search.inventory_count, 0);
+    assert.equal(landed.length, 1);
+    assert.deepEqual(error.data.resource_search.surveyed_positions.at(-1), landed[0]);
+    const chunk = p => [Math.floor(p.x / 16), Math.floor(p.z / 16)].join(',');
+    assert.ok(!previous.some(p => chunk(p) === chunk(landed[0])));
+    assert.ok(Math.hypot(landed[0].x - start.x, landed[0].z - start.z) >= 8);
+    assert.equal(controls.forward || controls.jump, false);
+    return true;
+  });
+
+  const covered = [];
+  for (let x = -6; x <= -4; x++) {
+    for (let z = -2; z <= 0; z++) covered.push({x: x * 16 + 0.5, y: 68, z: z * 16 + 0.5});
+  }
+  bot.entity.position = start.clone();
+  bot.entity.velocity.set(0, 0, 0);
+  const fallbackCount = attempted.length;
+  await assert.rejects(hunt({...args, surveyed_positions: covered}, ctx), /还差 3 个wool/);
+  assert.equal(landed.length, 1);
+  assert.ok(attempted.length > fallbackCount);
+  assert.deepEqual(bot.entity.position, start);
+});
+
 test('角色靠近目标中心且仍在落下时不转身，落地后才确认抵达', async () => {
   const {ctx, bot, controls} = stairWorld(p => p.y <= 60 ? 'stone' : 'air');
   bot.entity.position = new Vec3(1.73, 61.12, 0.5);
