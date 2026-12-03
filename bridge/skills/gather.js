@@ -22,6 +22,7 @@ import { setImmediate as yieldToGame } from 'node:timers/promises';
 
 // 掉落在这一格之外的掉落物就算离得太远，捡不到。
 const COLLECT_DROP_RANGE = 6;
+const STONE_RESERVE_MISS_LIMIT = 3;
 // 挖方块的有效距离：超过这个距离就必须先走过去。
 const MINE_REACH = 4.5;
 // 挖矿途中血量低于这个值就中止。
@@ -2184,6 +2185,8 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   const acceptedBlockNames = new Set(targetBlockNames);
   let mined = 0;
   let tried = 0;
+  let collected = 0;
+  let stoneReserveMisses = 0;
   let lastMinedPosition = null;
   const failures = [];
   const ids = matching.length === 1 ? matching[0] : matching;
@@ -2421,11 +2424,22 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     const pickup = reserveAnchor ? reserveStonePickup(ctx, position, reserveAnchor) : undefined;
     const dropped = await collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name), pickup);
     checkInterrupted(ctx);
-    const collected = countOwned() - owned;
+    const previouslyCollected = collected;
+    collected = countOwned() - owned;
     ctx.reportProgress?.('running', `已采集 ${collected}/${need} ${label}`, Math.min(1, collected / need), {
       item: itemName, collected, target: need,
     });
     if (collected >= need) break;
+    if (reserveAnchor && collected + owned >= minimum) {
+      // 用整轮背包变化计算，已在挖掘或等候间隙入包的圆石也能清零。
+      stoneReserveMisses = collected > previouslyCollected ? 0 : stoneReserveMisses + 1;
+      if (stoneReserveMisses >= STONE_RESERVE_MISS_LIMIT) {
+        ctx.log?.('停止补采圆石', `连续 ${stoneReserveMisses} 次未增加，背包 ${collected + owned} 个`);
+        break;
+      }
+    } else {
+      stoneReserveMisses = 0;
+    }
     if (dropped.gained > 0) {
       failedApproaches = [];
       lastFailedAt = null;

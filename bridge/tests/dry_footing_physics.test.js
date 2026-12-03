@@ -171,11 +171,11 @@ test('普通采木用已加载干地走到可见树根并核对实际掉落数',
   assert.equal(drops, 1);
 });
 
-function stoneReserveWorld(initial) {
+function stoneReserveWorld(initial, stoneTargets) {
   const registry = minecraftData('1.21.1');
   const required = [new Vec3(1, 61, 0), new Vec3(0, 61, 1), new Vec3(-1, 61, 0)];
   const stock = new Vec3(2, 61, 2), cap = new Vec3(2, 60, 0), wallAboveWater = new Vec3(2, 61, -2);
-  const candidates = initial ? [stock, wallAboveWater, cap] : [...required, stock, wallAboveWater, cap];
+  const candidates = stoneTargets ?? (initial ? [stock, wallAboveWater, cap] : [...required, stock, wallAboveWater, cap]);
   const removed = [];
   const {ctx, bot, controls} = stairWorld(p => {
     if (removed.some(q => q.equals(p))) return 'air';
@@ -256,6 +256,34 @@ test('可选圆石在拾取途中掉到低处时停止追赶，并保留已有�
   assert.equal(controls.jump, false);
   assert.ok(bot.entity.position.floored().equals(new Vec3(0, 61, 0)));
   assert.equal(bot.entity.isInWater, false);
+});
+
+test('圆石最低数量达标后连续三次落空才停止，期间实际入包清零', async () => {
+  const targets = [];
+  for (const z of [-1, 0, 1, 2]) {
+    for (const x of [-3, -2, -1, 0, 1]) {
+      if (x !== 0 || z !== 0) targets.push(new Vec3(x, 61, z));
+    }
+  }
+  const {ctx, bot, removed, addDrop} = stoneReserveWorld(0, targets);
+  const breakStone = bot.dig;
+  bot.dig = async block => {
+    await breakStone(block);
+    if (removed.length === 9) addDrop();
+  };
+  const reserveAttempts = [];
+  ctx.collectDrops = async (_range, name, options) => {
+    assert.equal(name, 'cobblestone');
+    reserveAttempts.push(Boolean(options));
+    if (removed.length >= 4 && removed.length <= 6) addDrop();
+  };
+
+  const result = await skills.mine_collect.handler({block: 'stone', count: 32, range: 48, minimum_count: 3}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 4);
+  assert.equal(result.data.reserve_met, false);
+  assert.deepEqual(reserveAttempts, [...Array(6).fill(false), ...Array(6).fill(true)]);
+  assert.equal(removed.length, 12);
 });
 
 function shallowRockPocket(openSurface = true) {
