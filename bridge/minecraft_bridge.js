@@ -28,7 +28,7 @@ import { CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsi
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
-import { HUNTABLE, nearbyFoodAnimal } from './skills/combat.js';
+import { HUNTABLE, nearbyFoodAnimal, retreatFromZombifiedPiglin } from './skills/combat.js';
 import { collectedEntityLabel, droppedItemName, inspectResourceSites } from './resource_sites.js';
 import { syncWindowWithLease, writeWindowClickWithLease } from './window_sync.js';
 import { placeBedAt } from './bed_placement.js';
@@ -3663,7 +3663,9 @@ async function runLocalSafety(event, data, token) {
     const attacker = currentZombifiedPiglinAttacker(bot, directPiglinHits.get(data), sessionId, Date.now());
     if (attacker) {
       log('僵尸猪灵近身造成伤害，先撤离', attacker.id);
-      const moved = await retreatFrom(attacker);
+      const moved = ['the_nether', 'minecraft:the_nether'].includes(bot.game.dimension)
+        ? await retreatFromZombifiedPiglin(buildSkillContext(null, token), attacker)
+        : await retreatFrom(attacker);
       if (!token.cancelled && !moved) return { status: 'blocked', detail: '尚未确认撤离近身的僵尸猪灵' };
       return;
     }

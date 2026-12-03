@@ -1,14 +1,14 @@
 // 战斗技能模块：狩猎被动生物、与烈焰人交战、猎取末影人、破坏末地水晶、举盾格挡。
 import {
   assessCombatEncounter, bestMeleeWeapon, blazeBehindCover, blazeRangedAim, combatEquipment, confirmedBlazeDeath,
-  observeBlazeDeath, RANGED_THREATS as rangedEncounterThreats, witherSkeletonBehindRock,
+  observeBlazeDeath, RANGED_THREATS as rangedEncounterThreats, retreatSafetyScore, witherSkeletonBehindRock,
 } from '../combat_encounter.js';
 import { droppedItemName } from '../resource_sites.js';
 import {
   blazeMeleeAim, currentBlazeGallery, galleryGhastFireball, ghastBehindGalleryCover, skeletonBehindGalleryCover,
 } from '../blaze_gallery.js';
 import { behindBlazeScreen, blazeDoorway, blazeMeleeDeferred, blazeScreen, completeBlazeDoorway, deferBlazeMelee, insideBlazeShieldAngle, shelteredBlazeApproach, tuckBehindBlazeScreen, turnBlazeCorner } from '../blaze_doorway.js';
-import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followNetherPath, netherRouteExclusion, reachableNetherGround, supportedInwardDescent, walkDryCell, withDryGroundMovement } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followNetherPath, netherRouteExclusion, reachableNetherGround, shelteredNetherEdge, supportedInwardDescent, walkDryCell, walkNetherCell, withDryGroundMovement } from '../dry_footing.js';
 //
 // 约束（见 docs/plans/SKILL_MODULE_CONTRACT.md）：
 // - 只用 ctx 提供的能力，不 import 任何运行时依赖；bot 从 ctx.bot 取。
@@ -1147,6 +1147,62 @@ async function collectRodWithShield(ctx, drop, shooter, minHealth) {
   } finally {
     if (ctx.interrupted || !exposedBlaze(bot)) releaseBlazeGuard(bot);
   }
+}
+
+export async function retreatFromZombifiedPiglin(ctx, attacker) {
+  const bot = ctx.bot, origin = bot.entity.position.clone();
+  const attackerIsCurrent = () => !ctx.interrupted && attacker.isValid !== false &&
+    bot.entities?.[attacker.id] === attacker && Boolean(attacker.position);
+  if (!attackerIsCurrent()) return false;
+
+  const initialDistance = origin.distanceTo(attacker.position);
+  const {threats} = assessCombatEncounter({entities: bot.entities, origin, registry: bot.registry, radius: 24,
+    health: bot.health, currentTarget: attacker, equipment: combatEquipment(bot)});
+  threats.push({entity: attacker, name: attacker.name, distance: initialDistance});
+  const initialSafety = retreatSafetyScore(origin, threats);
+  const {here, points, parents} = await reachableNetherGround(ctx, 140, 10, -Infinity, true);
+  if (!attackerIsCurrent()) return false;
+
+  const center = p => p.offset(0.5, 0, 0.5);
+  const safeStep = (from, to, feet = center(from)) => {
+    const distance = feet.distanceTo(attacker.position);
+    return shelteredNetherEdge(bot, here, from, to, point =>
+      point.distanceTo(attacker.position) < distance || exposedBlaze(bot, point));
+  };
+  const safeLanding = (feet, clearance = MELEE_RANGE) => {
+    const distance = feet.distanceTo(attacker.position);
+    return distance >= clearance && distance > initialDistance + 0.5 &&
+      retreatSafetyScore(feet, threats) > initialSafety + 0.5 &&
+      !threats.some(({entity}) => entity !== attacker && entity.isValid !== false &&
+        feet.distanceTo(entity.position) < clearance) &&
+      !exposedBlaze(bot, feet);
+  };
+
+  // 相邻干地按步数展开，只有整条退路经过检查才选落点。
+  const sheltered = new Set([here.toString()]);
+  const destination = points.find(point => {
+    const parent = parents.get(point.toString());
+    if (!sheltered.has(parent.toString()) || !safeStep(parent, point)) return false;
+    sheltered.add(point.toString());
+    // 单格步行允许在格心 0.28 格内停下，规划时要给这个误差留余地。
+    return !besideDrop(bot, point) && safeLanding(center(point), MELEE_RANGE + 0.28);
+  });
+  if (!destination) return false;
+
+  const route = [];
+  for (let point = destination; !point.equals(here); point = parents.get(point.toString())) route.push(point);
+  let from = here;
+  for (const point of route.reverse()) {
+    if (!attackerIsCurrent() || !safeStep(from, point, bot.entity.position) ||
+        await walkNetherCell(ctx, point, true) !== 'reached') return false;
+    from = point;
+  }
+  const feet = bot.entity.position;
+  if (!attackerIsCurrent() || !bot.entity.onGround || !dryFootCell(bot, feet).equals(destination) ||
+      feet.distanceTo(origin) <= 0.5 || !dryMiningFooting(bot, feet) ||
+      !safeLanding(feet) || findIncomingProjectile(ctx)) return false;
+  ctx.log?.('沿相连干地拉开僵尸猪灵距离', attacker.id, feet);
+  return true;
 }
 
 // 先用盾对准来袭方向，再沿连通干地横移或倒退。实际挡住火线才算撤退成功。
