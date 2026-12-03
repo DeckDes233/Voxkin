@@ -695,7 +695,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     resolvePlayer,
     isNearDanger,
     escapeEnvironment,
-    blockIsWater,
+    blockIsWater: waterLike,
     swimToShore: (reason, timeoutMs, radius, connected) => swimToShore(reason, token, timeoutMs, radius, connected),
     describeEntity,
     runSkill,
