@@ -76,6 +76,16 @@ STT 单次识别使用文件。播放按声卡写入时标计。文字回合、W
 
 前两轮正常清理。截至此次读取，未查到批次开始之后的 Kernel-Power 41 或 WER 1001。回执快照位于 `work/sol_retest_20261129/honor_dec03_real5/`，包括 `summary.json`、`trial_1/result.json` 和 `trial_2/result.json`。
 
+## S5 受控要塞真实模型诊断（2026-12-04）
+
+`agent3_20261203_cognition_branch_corridor_01` 跑在提交 `60a97c3490393a418f95d39153f61c2827180dfd`、真实 Paper Java 1.21.1 和 Mineflayer。由隔离副本在要塞实景中布置可观察走廊，Launcher 用真实 OpenCode Go 的 `deepseek-v4.1-flash`。本轮实际只有一次 L2 请求。
+
+| 请求 ID | HTTP | 首 token | 完成响应 | 输入／输出 token | 提供商费用 | 候选 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `6e5fac3078df` | 200 | 3.375 s | 3.454 s | 636／22 | 0 USD | `observe_here` |
+
+在模型响应后，Core 记录 `observation_changed`，该请求没有触发 Bridge 动作。此后新观测下由本地选择同名补查，实机观测验收成功，仍未恢复原 S5 目标。本行记录单次请求及分阶段结果。Paper、请求账本和实机回执的核验口径见 [Agent 3 实机验收](evidence/HEADLESS_VALIDATION_20261203.md)。
+
 ## S5 两种恢复策略的真实模型对照（2026-12-03）
 
 读取 Paper 存档 `local_dec03_live_cognitive_13` 的 S5 失败观察，在离线回放中将角色放在相邻的实测掩体 `(270,56,250)`。生产调度器从“先到连通要塞走廊巡查”和“守刷怪笼，确认新棒入包”中选择。三次分别使用同一真实模型 `deepseek-v4.1-flash`，每行一次 API 请求，游戏派发均为 0。耗时从进入调度器选择函数计到取得可执行候选，包括模型、传输、验证和回退。结果适用于此次回放。
