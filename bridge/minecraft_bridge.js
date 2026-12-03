@@ -1,5 +1,6 @@
 import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape } from './water_escape.js';
-import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
+import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followDryGroundCells, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
+import { IdleWanderHistory } from './idle_wander.js';
 import {returnToObsidianFooting} from './obsidian_return.js';
 import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, inHuntingReach, releaseBlazeGuard, retreatFromBlaze, shieldFromCreeper } from './skills/combat.js';
 import {
@@ -351,7 +352,7 @@ const IDLE_WANDER_MS = 8000;
 let greetedPlayerWorld = false;
 let lastWanderAttempt = 0;
 let survivalRunning = false;
-const recentWanderCells = new Map();
+const idleWanderHistory = new IdleWanderHistory();
 let emergencyPit = null;
 const FAR_DISTANCE = Number(process.env.VOXKIN_FAR_DISTANCE || 128);
 const DISTANCE_ASK_COOLDOWN_MS = 180000;
@@ -4051,24 +4052,23 @@ function startWander() {
       interrupted = false;
       let target;
       try {
-        const now = Date.now(), dimension = String(bot.game?.dimension);
-        for (const [cell, expires] of recentWanderCells) if (expires <= now) recentWanderCells.delete(cell);
         const ctx = buildSkillContext(null, token);
-        const {here, points, parents} = await reachableDryGround(ctx, 192, 8, dimension.endsWith('the_nether'));
-        const key = p => `${dimension}:${p}`;
-        target = points.filter(p => {
-          const distance = Math.hypot(p.x - here.x, p.z - here.z);
-          return distance >= 3 && distance <= 8 && !recentWanderCells.has(key(p)) && !isNearDanger(p);
-        }).at(-1);
+        const plan = await idleWanderHistory.choose(ctx, isNearDanger);
+        target = plan.target;
         // 封闭小房间里的安全落脚点不会被当成能走到房外的目标。
         if (!target) return {status: 'partial', detail: '附近没有适合闲逛的连通干地'};
-        recentWanderCells.set(key(here), now + 60000);
-        recentWanderCells.set(key(target), now + 60000);
         log('开始闲逛', `目标 (${target.x}, ${target.y}, ${target.z})`);
         const check = () => {
           if (token.cancelled || survivalRunning || findHostile(12)) throw new Error('暂停闲逛');
         };
-        const outcome = await withDryGroundMovement(bot, () => followDryGround(ctx, parents, target, check), true);
+        const physicalRoute = plan.dimension === 'overworld' || plan.dimension === 'the_nether';
+        const outcome = await withDryGroundMovement(bot, () => physicalRoute
+          ? followDryGroundCells(ctx, plan.parents, target, check, (from, to, status) => {
+            idleWanderHistory.observeStep(from, to, status);
+            if (status === 'unreachable') log('闲逛绕开受阻的一步', from.toString(), to.toString());
+          })
+          : followDryGround(ctx, plan.parents, target, check), true);
+        if (outcome === 'reached' && !physicalRoute && ctx.bot.entity.onGround) idleWanderHistory.visit(target);
         return outcome === 'reached' ? {status: 'succeeded', detail: '闲逛完成'}
           : {status: 'partial', detail: '没有走到本次闲逛位置'};
       } catch (error) {

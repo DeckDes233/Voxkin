@@ -269,6 +269,29 @@ test('wood_log collects mixed available species and verifies their combined actu
   assert.equal(ctx.digs.length, 2);
 });
 
+test('普通采木绕过已走不到的树干，不再对同一棵树的每层发起寻路', async () => {
+  const ctx = makeContext({position: {x: 0.5, y: 10, z: 0.5}});
+  ctx.registry.blocksByName.oak_log = {id: 20, name: 'oak_log', drops: [40]};
+  ctx.registry.items[40] = {id: 40, name: 'oak_log'};
+  const trunk = [10, 11, 12].map(y => new Vec3(8, y, 0));
+  const next = new Vec3(12, 10, 0);
+  const positions = [...trunk, next];
+  for (const p of positions) ctx.blocks.set(`${p.x},${p.y},${p.z}`, {name: 'oak_log', position: p, boundingBox: 'block'});
+  ctx.bot.findBlocks = () => positions;
+  const attempted = [];
+  ctx.travelToBlock = async p => {
+    attempted.push(p);
+    if (p.x === trunk[0].x) return 'unreachable';
+    ctx.bot.entity.position = p.offset(0.5, 0, 1.5);
+    return 'reached';
+  };
+  ctx.collectDrops = async () => { ctx.inventory.oak_log = 1; };
+  const result = await skills.mine_collect.handler({block: 'wood_log', count: 1, range: 64}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(attempted, [trunk[0], next]);
+  assert.deepEqual(ctx.digs, [{x: 12, y: 10, z: 0}]);
+});
+
 test('iron search accepts deepslate iron even above zero and counts raw iron', async () => {
   const ctx = makeContext();
   ctx.registry.blocksByName.deepslate_iron_ore = { id: 20, drops: [2] };

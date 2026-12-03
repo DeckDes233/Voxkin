@@ -9,7 +9,8 @@
 //   如果 ctx 没有 craftItem，就只能在返回里说明缺什么。
 
 import { findBlocksWithExploration, resourceCandidates } from '../resource_search.js';
-import { besideDrop, dryFootCell, dryMiningFooting, dryNetherRoof, exposedMagmaCube, followDryGround, followNetherPath, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, walkDryCell, walkNetherCell, withDryGroundMovement } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, dryNetherRoof, exposedMagmaCube, followDryGround, followDryGroundCells, followNetherPath, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, walkDryCell, walkNetherCell, withDryGroundMovement } from '../dry_footing.js';
+import { blockInReach } from '../pathfinder_control.js';
 import { blazeBehindCover, MINE_HOSTILE_RADIUS } from '../combat_encounter.js';
 import { surfaceSkyLight, waterLike } from '../water_escape.js';
 import { ironApproaches, ironFaceInReach, scanIron } from '../iron_approach.js';
@@ -1894,6 +1895,48 @@ function reachableWood(bot, position) {
   return block && (!bot.canSeeBlock || bot.canSeeBlock(block));
 }
 
+function verticalLogSpan(bot, position) {
+  const at = toVec3(bot, position), name = bot.blockAt(at, false)?.name;
+  const upright = p => {
+    const block = bot.blockAt(p, false);
+    return block?.name === name && (!block.getProperties || block.getProperties().axis === 'y');
+  };
+  if (!name || !upright(at)) return {bottom: at.y, top: at.y};
+  let bottom = at.y, top = at.y;
+  const lowest = bot.game?.minY ?? -64, highest = lowest + (bot.game?.height ?? 384) - 1;
+  while (bottom > lowest && upright(at.offset(0, bottom - at.y - 1, 0))) bottom--;
+  while (top < highest && upright(at.offset(0, top - at.y + 1, 0))) top++;
+  return {bottom, top};
+}
+
+function availableLogFace(bot, block, feet) {
+  return Boolean(bot.world?.raycast && block?.shapes && blockInReach(bot, block, feet));
+}
+
+async function approachWoodOnDryGround(ctx, target) {
+  const {bot} = ctx;
+  target = toVec3(bot, target);
+  const block = blockAtPos(bot, target);
+  if (availableLogFace(bot, block)) return 'reached';
+  const feet = dryFootCell(bot, bot.entity.position);
+  const radius = Math.abs(feet.x - target.x) + Math.abs(feet.z - target.z) + 12;
+  if (radius > 72 || !dryMiningFooting(bot, feet) || !(surfaceSkyLight(bot, feet) > 0)) return null;
+  const route = await reachableDryGround(ctx, 1800, radius, false, false, -Infinity, false, null, true,
+    {destination: target, accept: p => !p.offset(0, -1, 0).equals(target) && availableLogFace(bot, block, p.offset(0.5, 0, 0.5))});
+  if (!route.target) return null;
+  const check = () => {
+    requireConnected(ctx);
+    checkInterrupted(ctx);
+    checkHealth(ctx);
+    checkNearbyHostiles(ctx);
+  };
+  ctx.log?.('沿连通干地靠近树干', formatPosition(target), '落脚', formatPosition(route.target));
+  const outcome = await followDryGroundCells(ctx, route.parents, route.target, check);
+  if (outcome !== 'reached') return outcome;
+  const current = blockAtPos(bot, target);
+  return current?.name === block?.name && availableLogFace(bot, current) ? 'reached' : 'unreachable';
+}
+
 async function walkToSurfaceLog(target, ctx) {
   const { bot } = ctx;
   const horizontal = p => Math.hypot(target.x - p.x, target.z - p.z);
@@ -2118,10 +2161,15 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   // 满足硬需求后只取手边的储备，把远程寻路的时间留给下一步。
   const reserveOnly = () => minimum < want && countOwned() >= minimum;
   const withinReach = () => args.within_reach === true || reserveOnly();
-  const surfaceWood = args.surface_wood === true && (blockName === 'wood_log' || OVERWORLD_LOGS.includes(blockName));
+  const wood = blockName === 'wood_log' || OVERWORLD_LOGS.includes(blockName);
+  const surfaceWood = args.surface_wood === true && wood;
+  const ordinaryWood = wood && !surfaceWood;
+  const canWalkToWood = ordinaryWood && ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)
+    && bot.world?.raycast && bot.setControlState && bot.look;
   const {x, y: startY, z} = bot.entity.position;
   const searchOrigin = {x, y: startY, z};
   const failedTrunks = new Set();
+  const blockedLogSpans = new Map();
   let failedApproaches = [];
   let lastFailedAt = null;
   let reportedStall = false;
@@ -2134,6 +2182,12 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     CARDINAL_HEADINGS.some(({ x, z }) =>
       surfaceSkyLight(bot, position.offset(x, 0, z)) > 0);
   const allowedSite = p => !avoided.some(danger => Math.hypot(p.x - danger.x, p.z - danger.z) < 8);
+  const allowedLog = p => {
+    const approaches = blockedLogSpans.get(`${p.x},${p.z}`);
+    const sameApproach = approaches?.some(({bottom, top, feet}) => p.y >= bottom && p.y <= top &&
+      distanceBetween(bot.entity.position, feet) < 8);
+    return !sameApproach || availableLogFace(bot, blockAtPos(bot, p));
+  };
   const scan = async (excludedCount, excluded) => {
     const nearby = withinReach();
     // 同一立足点只扫描一批树干。地形可能发生变化，使用前仍检查实际方块和天空光。
@@ -2146,7 +2200,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     const reuseMiningBatch = !surfaceWood && !nearby;
     if (reuseMiningBatch && miningBatch && distanceBetween(origin, miningBatch.origin) < 4) {
       const remaining = miningBatch.positions.filter(p =>
-        !excluded.has(`${p.x},${p.y},${p.z}`) && distanceBetween(origin, p) <= range &&
+        !excluded.has(`${p.x},${p.y},${p.z}`) && distanceBetween(origin, p) <= range && allowedLog(p) &&
         acceptedBlockNames.has(blockAtPos(bot, p)?.name));
       if (remaining.length) return remaining;
     }
@@ -2157,10 +2211,11 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       ? await scanIron(ctx, targetEntries, nearby ? Math.ceil(MINE_REACH) : range, Math.max(need * 4, 8),
         p => !excluded.has(`${p.x},${p.y},${p.z}`) && allowedSite(p))
       : bot.findBlocks({ matching: ids, maxDistance: nearby ? Math.ceil(MINE_REACH) : range, count,
-        ...(surfaceWood ? { useExtraInfo: block => allowedSite(block.position) && surfaceLog(block.position) } : {}) });
+        ...(surfaceWood ? { useExtraInfo: block => allowedSite(block.position) && surfaceLog(block.position) }
+          : blockedLogSpans.size ? { useExtraInfo: block => allowedLog(block.position) } : {}) });
     const positions = matches
       .filter(p => !nearby || (surfaceWood ? woodReach(bot, p) : distanceBetween(bot.entity.position, p)) <= MINE_REACH)
-      .filter(allowedSite);
+      .filter(p => allowedSite(p) && allowedLog(p));
     if (blockName.endsWith('_log') || blockName.endsWith('_stem')) {
       positions.sort((a, b) => Math.hypot(a.x - origin.x, a.z - origin.z) - Math.hypot(b.x - origin.x, b.z - origin.z) || a.y - b.y);
     }
@@ -2189,7 +2244,10 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       });
       if (visible) return visible;
     }
-    return ordered[0];
+    const first = ordered[0];
+    if (!canWalkToWood || distanceBetween(bot.entity.position, first) <= MINE_REACH) return first;
+    const {bottom} = verticalLogSpan(bot, first);
+    return ordered.reduce((best, p) => p.x === first.x && p.z === first.z && p.y >= bottom && p.y < best.y ? p : best, first);
   };
   // 地表补木由阶段规划扩大搜索半径并核对换区。空扫描时保留原点，让下一轮复用已加载地形。
   for await (const position of resourceCandidates(ctx, ids, range, Math.max(need * 4, 8), scan, chooseCandidate,
@@ -2223,10 +2281,11 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       }
     }
     const distance = surfaceWood ? woodReach(bot, position) : distanceBetween(bot.entity.position, position);
+    const dryWoodApproach = canWalkToWood && !availableLogFace(bot, block);
     const shortMine = (localVein || /(?:iron|diamond)_ore$/.test(block.name)) && distance <= 16 && !withinReach()
       && bot.world?.raycast && typeof ctx.walkOnce === 'function' && dryMiningFooting(bot, bot.entity.position);
     if (localVein && !shortMine && !withinReach()) continue;
-    if (shortMine || distance > MINE_REACH) {
+    if (shortMine || distance > MINE_REACH || dryWoodApproach) {
       if (withinReach()) continue;
       let outcome;
       if (ironRoutes && !localVein) {
@@ -2251,6 +2310,8 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
         outcome = await withDryMiningMovement(ctx, () => approachNearbyOre(ctx, position), {surfaceOnly: true});
       } else if (surfaceWood) {
         outcome = await approachSurfaceLog(position, ctx, surfacePaths.get(position));
+      } else if (dryWoodApproach) {
+        outcome = await approachWoodOnDryGround(ctx, position) ?? await ctx.travelToBlock(position, 30000);
       } else if (netherForaging && bot.pathfinder?.movements) {
         const blazes = Object.values(bot.entities || {}).filter(entity => entity?.name === 'blaze' &&
           entity.isValid !== false && entity.position);
@@ -2273,6 +2334,12 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       if (outcome !== 'reached') {
         failures.push(`${formatPosition(position)} 距离 ${distance.toFixed(1)} 格，太远走不过去`);
         if (ironRoutes) failedIron.push({x:position.x,y:position.y,z:position.z});
+        if (ordinaryWood) {
+          const key = `${position.x},${position.z}`;
+          const approaches = blockedLogSpans.get(key) ?? [];
+          approaches.push({...verticalLogSpan(bot, position), feet: bot.entity.position.clone()});
+          blockedLogSpans.set(key, approaches);
+        }
         if (surfaceWood) {
           failedTrunks.add(`${position.x},${position.z}`);
           failedApproaches.push({x: position.x, y: position.y, z: position.z});
