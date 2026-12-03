@@ -15,14 +15,22 @@
 | S2 | 3 | 211.8 | 10／8 | revision 200，封闭庇护所验收通过。该轮无睡觉成功回执，本项仅为当轮 S2 结果。 |
 | S3 | 4 | 396.0 | 15／11 | revision 336，背包有铁镐、盾和桶，阶段已通过。 |
 | S4 | 5 | 534.2 | 28／17 | revision 552，清点到 1 把钻石镐与 2 颗余钻，阶段已通过。此前在出口下方等待白天，随后继续。 |
-| S5 | 6 | 进行中 | 暂不结算 | 已开始。此页第一次记录时，已合成打火石、在主世界寻找安全的岩浆浇铸位置。 |
+| S5 | 6 | 1140.4 | 109／51 | 未通过。重生后补给时 `s5:relocate_material:flint:3:0` 九次物理失败，结束于 `budget_method_attempts`。阶段预算计入 91 个动作。 |
 | S6 | — | — | — | 未启动。 |
 
-本机证据目录为 `agent-3/work/acceptance/agent3_20261203_baseline_03/`。任务结束前的核验使用回环 Studio 只读状态和本轮 SQLite，关服后复算完整结果。前两次尝试在准备隔离配置与解释器时退出，未启动 Paper，排除于实机统计。复跑入口见 [scripts/README.md](../../scripts/README.md)。
+本机证据目录为 `agent-3/work/acceptance/agent3_20261203_baseline_03/`。22:30:37 到 23:12:27（北京时间）。对已关闭 Paper 的 SQLite 只读复算，七关中五关通过，S6 未启动。Paper 正常保存三界，清理错误为空，来源 `level.dat` 的 SHA256 前后相同。前两次尝试在准备隔离配置与解释器时退出，未启动 Paper，排除于实机统计。复跑入口见 [scripts/README.md](../../scripts/README.md)。
 
 ### S5 敌对生物下的真实撤退失败
 
 22:58:43，角色在 (-296.5, 28.0, 208.6) 遭 1.9 格外的僵尸打击，安全反射打断正在执行的 `safe_descend`。首次反击判断三只敌对生物的合计风险过高，尝试撤退。此后约 19.4 秒，Bridge 的 `local_damage`、`local_hostile_nearby`、`local_low_health` 合计调用 `pathfinder.stop` 53 次。最后一次伤害前，角色水平只离开约 0.4 格。22:59:02，Paper 确认角色死于僵尸。重生后继续原 S5 task 6 并恢复部分装备。出入口可达性仍需结合关闭后区块和回放核对。 [僵尸追击和普通难度攻击机制](https://minecraft.wiki/w/Zombie) · [死亡掉落及回收机制](https://minecraft.wiki/w/Die)
+
+## 跟进候选的自然通关
+
+`agent3_20261203_followup_natural_01` 使用完整候选 `f883f9e376624bdafa73b9dbb859d640960dca89`、同样的 Paper 1.21.1、同种子 20261022、新世界、固定验收预算与空背包。S0 task 1 在 57.9 秒通过，8 次派发中 7 次经核验。S1 task 2 在 112.7 秒阻塞，15 次派发有 2 次已验收、9 次真实阻塞、4 次启动前拒绝。S2–S6 未启动。Paper 正常保存三界且退出码为 0。试验报告 `complete_evidence=false`。
+
+S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作台”。最后一条 `d8c6b73b7f48` 在 revision 138 回执，角色位于 (0.7, 55.1545, 98.5)，实测水中、非开阔水面、天光 0，未发现附近可用工作台。四格放置扫描完成 2907 次查询，未知 0、可用支撑 0、实际放置尝试 0。关服后复核同 XZ 列的 y47–58 为水源，y59–61 为空气，y62 为石头。九次失败都在同一 XZ 格，水平只变化约 0.12 格，角色曾从约 y52 下沉到 y48，再因低氧回到 y56 附近。存档位置升到 y58.92，仍未落地。解除 S1 阻塞需用新鲜世界观察证明脱离水体、取得稳定工作面并让石镐实物入包。 [水中上浮与空气供应机制](https://minecraft.wiki/w/Water) · [天光机制](https://minecraft.wiki/w/Light) · [工作台合成规则](https://minecraft.wiki/w/Crafting_Table)
+
+本机证据位于 `followup/work/acceptance/agent3_20261203_followup_natural_01/`。原始回执位置在任务最终状态的 `action_history[].result_data.observation` 和 `placement_diagnostics`。关闭后地形来自该轮存档，不用来替代操作发生时的在线回执。
 
 ## 玩家空闲与接管
 
@@ -31,6 +39,18 @@
 确认后的实际接近命令 `come_to_player` 因 Bridge revision 已过期，在启动前被拒绝，玩家接管全链路未通过。300 秒到达时，本地避险仍占用执行器，迟至空闲时标 347.7 秒才续回原 S0 task 1。该时点已确认恢复调度。采到的动作计数仍为 1，运行器随即清理，旧任务尚缺续跑后的新动作回执。300 秒时执行器仍在避险。反复的 `local_hostile_nearby` 停止调用单列为行为缺陷证据，不算导航改善。Paper 正常关服存盘，退出码 0，清理错误为空。
 
 本机证据位于 `integration/work/acceptance/idle_v1/` 的 `result.json` 和 `observations.jsonl`。下一轮需在候选版本上用真实玩家确认接管动作有实际回执，再检查同一任务续跑和避险释放。
+
+## DeepSeek 存档故障复现
+
+以下三轮均运行冻结候选 `7610737208033747fea0c325b2159848d605444a`，Paper Java 1.21.1 与真实 Bridge，模型配置为 DeepSeek V4.1 Flash。每轮从原位置复制三界并新建单独 S5 任务，未注入地形、坐标或物资。这不是自然空背包通关数据。
+
+| 试验尾号 | 实际结果 | DeepSeek 调用 |
+| --- | --- | ---: |
+| `_26_01` | S5 12.8 秒未通过。两次认知升级都只剩本地 `camp_spawner`。一次被过期观察阻止启动，另一次实际执行后因新烈焰人距伏击点约 4.36 格而未通过，原任务未恢复。 | 0 |
+| `_29_01` | S5 8.9 秒未通过。7 条派发中 6 条在开始前拒绝，近处真实 Blaze 触发 `unsafe_context`，安全门拒绝模型。 | 0 |
+| `_30_01` | S5 未通过。真实 `REPEATED_SEQUENCE` 升级后安全观察仍不合适，账本记录 `unsafe_context`。 | 0 |
+
+证据目录为 `candidate/work/acceptance/agent3_20261203_candidate_cognition_{26,29,30}_01/`。旧产品曾用 `_22` 的原始要塞地形完成模型直选并走位，仍未达到阶段 S5 完整验收。当前轮继续使用新的实时回执核对。
 
 ## 复现与证据类型
 
