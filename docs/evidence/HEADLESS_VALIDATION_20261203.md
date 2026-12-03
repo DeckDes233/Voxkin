@@ -10,7 +10,7 @@
 | 高 | DeepSeek 实际执行恢复策略 | `fcba5c3` 已凭同一真实模型请求验证走位及续回原 S5，随后实际采棒仍为 0。解除条件还包括真实库存增加或相关阶段验收。 |
 | 高 | Studio 实时证据 | 已实测阶段、下界、轨迹、真模型请求、两次确认走位和回到原任务采集。`_09` 实时浏览器仍显示烈焰棒为 0。 |
 | 高 | 导航反复折返和避险 | 固定地图的基础移动与顺路拾取已通过。单目标折返和自然敌情退避需要可复核的同场实机证据。 |
-| 高 | Core 重启续跑 | `e087d818` 恢复了原 Paper 与 Bridge 会话。120 秒内原任务未派发并核验新动作。解除需同一任务的自动恢复与真实新动作，另一次只重启 Bridge 的分项尚未运行。 |
+| 已通过专项 | 重启续跑 | `e087d818` 的 Core 重启曾只恢复连接。`3b9839f` 两个新世界分别核验只重启 Core 和只重启 Bridge，均自动续回同一任务并有新的实机回执。 |
 | 已通过专项 | G2 玩家拒绝、确认接近及续跑 | `6a6c9a2` 在真实聊天中验证拒绝、接近、同任务恢复及新实物。长稳轮 `e087d818` 另验 600 秒的自然起跑。 |
 
 ## 自然通关基线
@@ -171,6 +171,10 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 
 重生后同一 S5 task 1 执行 `f26208593c32 hunt_animal`，实机结果为 `partial`。211.3 秒专项窗结束时没有通过 S5。Paper 退出 0、保存三界，源玩家哈希一致。本机证据在 `spider-corner-live/work/acceptance/agent3_20261204_s5_spider_low_health_07/`。
 
+`agent3_20261204_s5_spider_low_health_08b` 使用 `bda8ad358d392226337c71ce99e7104839364bd7` 从同一原始源复验。隔离中转输入保留三界、玩家及洞区字节，因独立自然试验占用原档端口而重建未监听端口配置。真实 Paper `Inventory[{Slot:-106b}].id` 回读 `minecraft:shield`，Paper 与 Bridge 均确认初始生命值 6。全段取得实时观察。
+
+普通蜘蛛 237 自原洞脚位追击，角色到 (86.766,-4,112.481) 时实距 7.077 格。真实避险期间也有苦力怕进入控制范围。此后同一蜘蛛追至 (107.628,-19,114.5)，03:10:10 Paper 确认角色死亡。全程没有举盾反射或 status 29 格挡回执，封存角色的副手盾承伤统计与源档同为 690。此次证实装备、实际多敌撤退和死亡，未激活单蛛盾兜底。重生后原 S5 task 1 的 `ffdbf34338b8 hunt_animal` 实机回执成功。211.5 秒专项观察结束，S5 未通过。Paper 退出 0、保存三界，原始主世界和角色哈希一致。日志及逐帧记录在 `spider-shield-live/work/acceptance/agent3_20261204_s5_spider_low_health_08b/`。前一次 `_08` 在源端口校验时退出，未启动 Paper。
+
 ## 玩家空闲与接管
 
 试验 `idle_proof_v1` 运行 GitHub `develop` 基线 `40b0a69`，使用独立 Paper Java 1.21.1 世界（种子 20261022）、真实机器人和第二个 Mineflayer 玩家。真实时标观察到空闲 600.8 秒后启动 S0。玩家拒绝接管后，S0 task 1 继续运行。玩家确认后，task 1 暂停为 `paused_by_user/player_interaction`。
@@ -196,6 +200,17 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 同任务从正常 Studio 入口暂停 10 秒。期间持续收到同会话新鲜观察，没有新的目标派发。正常续跑接口恢复后，同 task 1 真实制作工作台，动作 `8232a13c87cd` 经持久化账本和 Studio WebSocket 双核。暂停续跑分项通过。
 
 下一动作 `e5c5fc99f5d9` 已派发后，只重启 Core。原 HTTP 入口确实停止，新 Core PID 从 45716 更为 48708，Paper、Bridge 进程与 Bridge 会话均保持。恢复连接时 task 1 仍显示旧 checkpoint `goal_status=active` 和旧 pending，`running=false`，最终 SQLite 任务状态为 `cancelled`。120 秒内未出现恢复事件或新物理动作，最后的账本事件仍是重启前事件 16。Core 重启分项未通过，Bridge 单独重连分项因本轮运行器转入清理而未启动。Paper 保存三界、退出 0，源模板哈希一致。运行器的成功动作 `status=succeeded` 覆盖了分项标签 `passed`，前两项由独立结果和实机回执判定。本机证据在 `long-stability-live/work/acceptance/agent3_20261204_long_stability_01/`。
+
+### 3b9839f Core 与 Bridge 真实重启复验
+
+对 `3b9839ff1b75886b9794d671fc1101c402a691b5` 另建两个种子 20261022 的真实 Paper 新世界。两个专项通过正常入口主动开始 S0，以便扰动已派发的真动作。两次都检查同任务的后续动作、世界观察、SQLite 与 Studio WebSocket。
+
+| 试验 | 扰动与实机结果 |
+| --- | --- |
+| `agent3_20261204_stability_core_retry_02` | 暂停保持同一 task 1 和会话，期间没有派发；恢复后 `4617f37f08f0` 实际采木。专项随后停止在途 Core，原 HTTP 入口临时不可用，Core PID 47284→54088，Paper 与 Bridge 进程、Bridge 会话 680ed95851fd 保持。正常进入原 task 1 的自动恢复，并取得新动作 `dafe6042316e craft` 的真实成功回执，旧在途动作 ID 为 `3b5c134bcb04`。两项通过。 |
+| `agent3_20261204_stability_bridge_retry_03` | 单独停止在途 Bridge，原 task 1 显示 `disconnected`。新 Bridge PID 60724→46940，会话标识 39b03ba30df1→2426ba2301b1，Paper 和 Core 进程保持。同 task 1 自动恢复后，取得 `8f380cf63ad1 mine_collect` 的真实成功回执，旧在途动作 ID 为 `eac3094db23f`。分项通过。 |
+
+两轮 Paper 均正常保存三界，退出 0，源模板哈希一致。实机记录在 `stability-retry-v2/work/acceptance/` 的两个试验目录。原 600 秒行为的实机证据仍为 `long_stability_01`。
 
 ## DeepSeek 存档故障复现
 
