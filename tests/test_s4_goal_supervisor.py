@@ -771,6 +771,48 @@ async def test_supervisor_replans_guarded_diamond_search_from_verified_partial_s
     store.close()
 
 
+@pytest.mark.parametrize("diamonds_gained", [0, 1])
+@pytest.mark.asyncio
+async def test_s4_crafts_a_stone_pickaxe_after_a_confirmed_diamond_opening_tool_stop(tmp_path, diamonds_gained):
+    store, task = make_store_task(tmp_path)
+    state = s4_state(y=-12, surface_access={"sky_light": 0, "covered_footing": True})
+    state["inventory"]["cobbled_deepslate"] = 8
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            state["inventory"]["diamond"] = diamonds_gained
+            raise ActionError("钻矿开口需要补充普通镐", status="blocked", action_id=action_id,
+                              receipt_confirmed=True, data={
+                "observation": observation(state),
+                "phase": "safe_stop",
+                "reason": "diamond_pickaxe_needs_durability",
+            })
+        if tool == "craft":
+            assert arguments == {"item": "stone_pickaxe", "count": 1}
+            state["inventory"]["stone_pickaxe"] = 1
+            state["inventory"]["stick"] -= 2
+            return ActionResult(action_id, True, status="succeeded", data={"observation": observation(state)})
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: state)
+    store.save_goal_state(task.id, supervisor._new_state())
+    store.set_status(task.id, "active")
+    result = await supervisor.run(task.id, resume=True)
+
+    assert result["status"] == "unknown"
+    assert [tool for tool, _ in calls] == ["mine_collect", "craft", "mine_collect"]
+    assert all(args["dry_ore_approach"] for tool, args in calls if tool == "mine_collect")
+    assert state["inventory"]["diamond"] == diamonds_gained
+    assert state["inventory"]["iron_pickaxe"] == 1
+    searches = [event["payload"]["method_key"] for event in store.events(task.id)
+                if event["kind"] == "goal_action_started" and event["payload"]["tool"] == "mine_collect"]
+    assert len(searches) == 2 and searches[0] != searches[1]
+    store.close()
+
+
 @pytest.mark.asyncio
 async def test_supervisor_routes_confirmed_safe_stop_once_and_counts_physical_failure(tmp_path):
     store, task = make_store_task(tmp_path)
