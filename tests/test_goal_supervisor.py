@@ -15,7 +15,9 @@ from voxkin.agent.goal_supervisor import (
     choose_s3_preflight_action,
     choose_s3_resource_action,
 )
-from voxkin.agent.goals import GOALS, GoalBudget, evaluate_condition, method_for_goal
+from voxkin.agent.goals import GOALS, GoalBudget, evaluate_condition, goal_for_stage, method_for_goal
+from voxkin.agent.progress_budget import observe_progress
+from voxkin.agent.progress_monitor import initialize_monitor
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_monitor import initialize_monitor
 from voxkin.agent.run_manager import RunManager
@@ -94,6 +96,41 @@ async def test_s2_wool_recovery_uses_the_search_radius_and_keeps_the_task(tmp_pa
         if not run.done():
             supervisor.stop()
             await asyncio.wait_for(run, 2)
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hard_exhausted", [False, True])
+async def test_s2_wool_threat_holds_off_soft_review_for_night_shelter(tmp_path, hard_exhausted):
+    store = TaskStore(tmp_path / "s2-threat-at-night.db")
+    store.initialize()
+    task = store.create_task("准备过夜", "S2")
+    world = modern_state(revision=12, is_day=False, inventory={"cobblestone": 64},
+                         overworld_search_hostiles=[{"name": "creeper", "distance": 11}])
+    sent = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        sent.append(tool)
+        return ActionResult(action_id, False, status="unknown")
+
+    goal = goal_for_stage("S2", budget_mode="adaptive")
+    supervisor = GoalSupervisor(goal, store, dispatch, lambda: dict(world))
+    ledger = supervisor._new_state()
+    initialize_monitor(ledger)
+    observe_progress(ledger, {**world, "revision": 11, "is_day": True}, time.time())
+    actions = goal.budget.hard_actions if hard_exhausted else goal.budget.max_actions
+    ledger["counters"]["actions"] = actions
+    ledger["autonomy"].update(dispatches=actions, escalations=goal.budget.max_escalations, review_reason="STAGNATION")
+    ledger.update(s2_wool_threat_hold={"session": "world-1", "revision": 11, "retreat_action_id": "one-retreat"})
+    store.save_goal_state(task.id, ledger)
+    try:
+        result = await asyncio.wait_for(supervisor.run(task.id, resume=True), 2)
+        if hard_exhausted:
+            assert sent == [] and result["block_reason"] == "budget_hard_limit"
+        else:
+            assert sent == ["make_shelter"] and result["status"] == "unknown"
+            assert store.load_goal_state(task.id)["counters"]["actions"] == actions + 1
+    finally:
         store.close()
 
 
