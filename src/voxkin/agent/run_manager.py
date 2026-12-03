@@ -21,6 +21,7 @@ from voxkin.agent.goals import (
 from voxkin.agent.progress import is_complete, stage_by_id
 from voxkin.agent.progress_budget import s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import absolute_deadline
+from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.runner import StepSpec, TaskRunner, Verifier
 from voxkin.agent.tasks import TaskStore
@@ -679,7 +680,7 @@ class RunManager:
             return
         goal_state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "bridge_disconnected"})
         pending = goal_state.get("pending_action")
-        if isinstance(pending, dict):
+        if isinstance(pending, dict) and confirmed_blaze_safety_preemption(pending) is None:
             pending["status"] = "unknown"
         goal_state["status"] = "disconnected"
         goal_state["block_reason"] = "Bridge 断开；保留目标和在途 action_id，等待重连对账"

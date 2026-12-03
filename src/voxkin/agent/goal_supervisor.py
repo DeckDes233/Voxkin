@@ -30,6 +30,7 @@ from voxkin.agent.progress_budget import observe_progress, record_action_progres
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, review, site_method
 from voxkin.agent.recovery_evidence import SurfaceWoodEvidence, _fresh_terminal_observation, failure_reason, surface_wood_evidence
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
+from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption
 from voxkin.agent.goals import (
     GOAL_IMMUTABLE_STATES,
     GoalSpec,
@@ -2652,7 +2653,7 @@ class GoalSupervisor:
             )
         return True
 
-    def _record_observation(self, state: dict[str, Any]) -> None:
+    def _record_observation(self, state: dict[str, Any], *, save: bool = True) -> None:
         self._cached_state = dict(state)
         observe_progress(self.state, state, time.time())
         self.state["last_observation"] = {
@@ -2663,7 +2664,8 @@ class GoalSupervisor:
         recovery = self.state.setdefault("recovery", {})
         recovery["needs_reconcile"] = False
         recovery["reason"] = ""
-        self._save()
+        if save:
+            self._save()
 
     def _state_usable(self, state: dict[str, Any], *, after: tuple[str, int | None] | None = None) -> tuple[bool, str]:
         if not state:
@@ -2984,8 +2986,30 @@ class GoalSupervisor:
             self.store.set_status(self.task_id, self.state["status"])
         return None
 
+    def _hold_blaze_preemption(self, action: dict, current: dict) -> bool:
+        terminal = confirmed_blaze_safety_preemption(action)
+        threats = current.get("nether_mining_hostiles")
+        if (terminal is None or current.get("session_id") != terminal["session_id"]
+                or canonical_s5_portal_dimension(current.get("dimension")) != "minecraft:the_nether"
+                or not self._state_usable(current, after=(terminal["session_id"], terminal["revision"]))[0]
+                or not isinstance(threats, list)
+                or not any(isinstance(threat, dict) and threat.get("name") and self._finite_number(threat.get("distance"))
+                           for threat in threats)):
+            return False
+        # 将已核对的物资与近敌时的安全等待一起保存。
+        self._record_observation(current, save=False)
+        self.state["s5_fortress_safety_wait"] = {
+            "action_id": action["action_id"], "method_key": action["method_key"],
+            "session_id": current["session_id"], "revision": current["revision"],
+            "terminal_revision": terminal["revision"], "tool": action["tool"], "nether_mining_hostiles": threats,
+            "safety_action_id": action["result_data"]["safety_interruption"]["safety_action_id"],
+        }
+        return True
+
     async def _wait_after_safety(self) -> dict[str, Any] | None:
-        last = self.state.get("last_observation") or {}
+        pending = self.state.get("pending_action") or {}
+        terminal = confirmed_blaze_safety_preemption(pending)
+        last = terminal or self.state.get("last_observation") or {}
         baseline = (
             str(last.get("session_id") or ""),
             self._maybe_int(last.get("revision")),
@@ -3033,7 +3057,9 @@ class GoalSupervisor:
             return False
         deadline = time.monotonic() + MAX_ACTION_RECONCILE_S
         local_data = pending.get("result_data") or {}
-        if (pending.get("cognitive_terminal_saved") is True and pending.get("receipt_confirmed") is True
+        saved_blaze_preemption = confirmed_blaze_safety_preemption(pending)
+        if saved_blaze_preemption is not None or (
+                pending.get("cognitive_terminal_saved") is True and pending.get("receipt_confirmed") is True
                 and pending.get("status") in {"succeeded", "partial", "blocked", "failed"}
                 and _fresh_terminal_observation(pending, local_data)):
             result = ActionStatusResult(action_id, pending["status"], pending.get("result_detail", ""), local_data)
@@ -3053,6 +3079,12 @@ class GoalSupervisor:
             self._mark_reconciliation_active()
             return False
         if result.status in {"succeeded", "partial", "failed", "blocked", "cancelled", "preempted", "dead", "disconnected"}:
+            if result.status == "preempted" and saved_blaze_preemption is None:
+                confirmed = {**pending, "status": result.status, "receipt_confirmed": True,
+                             "result_detail": result.detail, "result_data": result.data}
+                if confirmed_blaze_safety_preemption(confirmed) is not None:
+                    pending.update(confirmed)
+                    self._save()
             current = dict(self.state_provider() or state)
             if self._terminal_reconciliation_requires_fresh_observation(
                 pending, current, result.data
@@ -5097,6 +5129,9 @@ class GoalSupervisor:
         recovery = self.state.setdefault("recovery", {})
 
         observed_recovery = self._late_action_recovery(history_item, current)
+        waiting_for_cover = self._hold_blaze_preemption(history_item, current)
+        resolved_status = "waiting" if waiting_for_cover else "active"
+        resolved_reason = FORTRESS_SAFETY_WAIT_REASON if waiting_for_cover else ""
         if verified or observed_recovery:
             evidence = {"action_id": action_id, "tool": tool, "status": status, "condition": reason,
                         "expected_condition": expected, "reconciled": True, "verified": verified,
@@ -5116,7 +5151,7 @@ class GoalSupervisor:
                 evidence["recovery_reason"] = observed_recovery
                 recovery.update(needs_reconcile=False, reason=observed_recovery)
                 event = "goal_action_recovered"
-            self.state.update(status="active", block_reason="")
+            self.state.update(status=resolved_status, block_reason=resolved_reason)
             self._save(action_outcome=(event, evidence))
             if verified and self.task_id is not None:
                 self._mark_reconciliation_active()
@@ -5124,8 +5159,7 @@ class GoalSupervisor:
 
         if s3_water or self._recover_s4_interrupted_mining(history_item, state) or self._recover_s4_mining_threat(history_item) or self._effect_class(tool, str(pending.get("effect_class") or "")) == "replan":
             recovery.update({"needs_reconcile": False, "reason": f"{status}_replanned_from_observation"})
-            self.state["status"] = "active"
-            self.state["block_reason"] = ""
+            self.state.update(status=resolved_status, block_reason=resolved_reason)
             self._save()
             if self.task_id is not None:
                 self._mark_reconciliation_active()

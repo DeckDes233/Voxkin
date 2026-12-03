@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from voxkin.agent.goals import inventory_count
+from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 
 
 def _fresh_terminal_observation(pending: dict[str, Any], data: dict[str, Any]) -> dict[str, Any] | None:
@@ -24,6 +24,27 @@ def _fresh_terminal_observation(pending: dict[str, Any], data: dict[str, Any]) -
     if not before_session or not observed_session or before_session != observed_session:
         return None
     return observation
+
+
+def confirmed_blaze_safety_preemption(action: dict) -> dict | None:
+    if (action.get("goal_id") != GOALS["S5"].goal_id or not action.get("action_id")
+            or action.get("tool") != "collect_blaze_rods" or action.get("status") != "preempted"
+            or action.get("receipt_confirmed") is not True):
+        return None
+    data = action.get("result_data")
+    if not isinstance(data, dict):
+        return None
+    safety, admission = data.get("safety_interruption"), data.get("admission")
+    if (data.get("preempt_cause") != "safety_priority"
+            or (isinstance(admission, dict) and admission.get("started") is False)
+            or not isinstance(safety, dict) or not safety.get("safety_action_id")):
+        return None
+    # Bridge 只会给正在执行的动作附上安全反射 token。
+    terminal = _fresh_terminal_observation(action, data)
+    if (terminal is not None and type(terminal.get("revision")) is int
+            and dimension_id(terminal.get("dimension")) == "minecraft:the_nether"):
+        return terminal
+    return None
 
 
 def failure_reason(row: dict) -> str | None:
