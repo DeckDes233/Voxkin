@@ -1889,6 +1889,87 @@ test('无弓时对十三格外可见的烈焰人先举盾，不直冲没有退�
   assert.ok(bot.usingHeldItem);
 });
 
+for (const crossfire of [false, true]) test(`已走完剑距路线后${crossfire ? '出现夹击先撤退' : '按目标小幅移动重新搜索相邻脚位'}`, async t => {
+  t.mock.timers.enable({apis: ['Date'], now: 10000});
+  const start = new Vec3(316.5, 56, 251.5), first = new Vec3(317, 56, 251), next = new Vec3(318, 56, 251);
+  const target = {id: 104, name: 'blaze', width: 0.6, height: 1.8, position: new Vec3(320.45, 56, 251.85)};
+  // _01 实机走完 x317 这一格时测到的猎物脚位。开局位置用于重现这次短距离变动。
+  const moved = new Vec3(320.9779225726602, 56, 251.92333109727863);
+  assert.ok(target.position.distanceTo(moved) < 3);
+  const controls = {}, plans = [];
+  let movedOnce = false, retreatRequested = false;
+  const sword = {name: 'iron_sword'};
+  const bot = Object.assign(new EventEmitter(), {
+    entity: {position: start.clone(), onGround: true}, entities: {104: target}, health: 20, game: {dimension: 'the_nether'},
+    heldItem: sword, inventory: {slots: {45: {name: 'shield'}}, items: () => [sword]},
+    blockAt(p) {
+      return p.y <= 55 ? {name: 'nether_bricks', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+    },
+    world: {raycast: () => null}, async lookAt() {},
+    setControlState(key, value) { controls[key] = value; },
+    activateItem() { bot.usingHeldItem = true; },
+    deactivateItem() { bot.usingHeldItem = false; },
+    attack(entity) {
+      assert.equal(entity, target);
+      assert.ok(bot.entity.position.floored().equals(next));
+      bot.emit('entityHurt', target, bot.entity);
+      target.isValid = false;
+    },
+  });
+  const ctx = {bot, findRangedWeapon: () => null, countItem: () => 0,
+    log(message, {end, steps} = {}) {
+      if (message === '已找到通向烈焰人剑距的干地路线') plans.push({end, steps});
+    },
+    async retreatFrom() { retreatRequested = true; return false; },
+    async sleep(ms) {
+      t.mock.timers.tick(ms);
+      if (!controls.forward) return;
+      assert.ok(bot.usingHeldItem);
+      bot.entity.position.x += 0.25;
+      if (movedOnce || bot.entity.position.x < 317.25) return;
+      assert.deepEqual(plans, [{end: first, steps: 1}]);
+      movedOnce = true;
+      target.position = moved;
+      if (crossfire) bot.entities[105] = {...target, id: 105, position: new Vec3(312.5, 56, 251.5)};
+    }};
+
+  await assert.rejects(skills.fight_blaze.handler({count: 1}, ctx), error => {
+    const combat = error.data.blaze_combat;
+    const visited = (crossfire ? [first] : [first, next]).map(({x, y, z}) => ({x, y, z}));
+    assert.deepEqual(combat.visited, visited);
+    assert.equal(combat.confirmed_hits, crossfire ? 0 : 1);
+    assert.equal(combat.confirmed_deaths, 0);
+    assert.equal(error.data.inventory.blaze_rod, 0);
+    if (crossfire) assert.equal(combat.stop, 'crossfire');
+    return true;
+  });
+  assert.equal(movedOnce, true);
+  assert.equal(retreatRequested, crossfire);
+  assert.deepEqual(plans, crossfire ? [{end: first, steps: 1}] : [{end: first, steps: 1}, {end: next, steps: 1}]);
+});
+
+test('原地尝试走向掩体失败时复用已经确认找不到剑距的路线', async t => {
+  t.mock.timers.enable({apis: ['Date'], now: 10000});
+  const {ctx, bot, target} = blazeCorner(false);
+  const searchStarts = new Set();
+  let stalls = 0;
+  bot.health = 20;
+  target.position = new Vec3(5.5, 72, 0.5);
+  bot.world.raycast = eye => eye.x >= 2.5 ? {name: 'nether_bricks'} : null;
+  bot.blockAt = p => {
+    // 这一格在短距离换掩体的查询范围外，只会被通向剑距的长路线搜索读取。
+    if (p.x === 14 && p.y === 64 && p.z === 0) searchStarts.add(Date.now());
+    return p.y <= 63 ? {name: 'nether_bricks', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'};
+  };
+  Object.assign(ctx, {countItem: () => 0, findRangedWeapon: () => null, retreatFrom: async () => false,
+    log(message) { if (message === '干地一步未到位') stalls++; },
+    async sleep(ms) { t.mock.timers.tick(ms); },
+  });
+  await assert.rejects(skills.fight_blaze.handler({count: 1}, ctx), /还差/);
+  assert.equal(stalls, 3);
+  assert.equal(searchStarts.size, 1);
+});
+
 test('外层剩余战斗预算耗尽，只回报已经观察到的证据', async t => {
   t.mock.timers.enable({apis: ['Date'], now: 10000});
   const bot = {entity: {position: new Vec3(1, 64, 1)}, entities: {}};
