@@ -668,7 +668,7 @@ function oreWorld(remaining, positions, terrain, {ore = 'coal_ore', item = 'coal
   bot.dig = async block => {
     assert.ok(bot.inventory.items().includes(bot.heldItem));
     opened.push(block);
-    pick.durabilityUsed++;
+    bot.heldItem.durabilityUsed++;
   };
   let inventory = owned;
   ctx.countItem = name => name === item ? inventory : 0;
@@ -819,6 +819,57 @@ test('钻矿工具或干地移动能力缺失时回报原因，并保留已有�
     });
     assert.deepEqual(fixture.opened, []);
   }
+});
+
+test('主世界短钻矿通道优先用仍可用的石镐或木镐清岩，保留铁镐采矿', async () => {
+  for (const name of ['stone_pickaxe', 'wooden_pickaxe']) {
+    const {ctx, bot, pick, opened} = diamondPocket(2);
+    const specification = bot.registry.itemsByName[name];
+    const backup = {name, slot: 37, type: specification.id, maxDurability: specification.maxDurability, durabilityUsed: 0};
+    const items = bot.inventory.items;
+    bot.inventory.items = () => [...items(), backup];
+    const dig = bot.dig, uses = [];
+    bot.dig = async block => {
+      uses.push([block.name, bot.heldItem.name]);
+      await dig(block);
+    };
+    await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+      assert.equal(error.data.resource_search.inventory_count, 2);
+      return true;
+    });
+    assert.ok(opened.length > 1);
+    assert.ok(uses.slice(0, -1).every(([block, tool]) => block === 'granite' && tool === name));
+    assert.deepEqual(uses.at(-1), ['deepslate_diamond_ore', 'iron_pickaxe']);
+    assert.equal(pick.maxDurability - pick.durabilityUsed, 1);
+  }
+});
+
+test('服务器还没同步用掉的耐久时，开钻矿通道仍保留待收钻石的镐耐久', async () => {
+  const ore = new Vec3(3, 61, 0);
+  const {ctx, bot, pick, opened} = oreWorld(3, [ore], p => {
+    if (p.z === 0 && p.x >= 1 && p.x <= 2 && (p.y === 61 || p.y === 62)) return 'granite';
+    return p.y <= 60 || p.y >= 64 || p.z !== 0 || p.x < 0 ? 'stone' : 'air';
+  }, {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe', owned: 1});
+  // 模拟本地先确认挖掘结束，服务器尚未送回扣耐久的槽位更新。
+  bot.dig = async block => { opened.push(block); };
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+    assert.equal(error.data.reason, 'diamond_pickaxe_needs_durability');
+    assert.equal(error.data.inventory_count, 1);
+    assert.equal(error.data.resource_search?.local_routes_exhausted, undefined);
+    return true;
+  });
+  assert.deepEqual(opened.map(block => block.name), ['granite']);
+  assert.equal(pick.maxDurability - pick.durabilityUsed, 3);
+});
+
+test('只有一点铁镐耐久时仍可直接采已看见的钻矿，以实际入包为准', async () => {
+  const position = new Vec3(2, 61, 0);
+  const {ctx, opened} = oreWorld(1, [position], p => p.y <= 60 ? 'stone' : 'air',
+    {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe', owned: 2});
+  const result = await skills.mine_collect.handler(dryDiamondArgs, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 3);
+  assert.deepEqual(opened.map(block => block.position), [position]);
 });
 
 test('局部钻矿达到最低库存后按实际入包成功，取消有独立回执', async () => {

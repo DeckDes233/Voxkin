@@ -1048,16 +1048,22 @@ function toolIsBroken(bot) {
   }
 }
 
-// 为钻石矿保留最后一把能采钻的镐。普通围岩可用随身石镐清除。
-function passagePick(bot, block) {
-  if (!PASSAGE_STONE.has(block.name) || !block.canHarvest || !bot.inventory?.items) return null;
+function remainingPickUses(tool) {
+  return tool?.maxDurability - tool?.durabilityUsed;
+}
+
+// 为钻石矿保留能采钻的镐。短钻矿通道也可用木镐清除普通围岩。
+function passagePick(bot, block, diamondApproach = false) {
+  if (!block?.canHarvest || !bot.inventory?.items ||
+      (!PASSAGE_STONE.has(block.name) && !(diamondApproach && block.name === 'dirt'))) return null;
   const items = bot.inventory.items();
-  const reserve = items.filter(i => ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(i.name));
-  if (reserve.length !== 1) return null;
-  const stone = items.find(i => i.name === 'stone_pickaxe' && block.canHarvest(i.type));
+  const reserve = items.filter(item => DIAMOND_PICKAXES.has(item.name));
+  if (!diamondApproach && reserve.length !== 1) return null;
+  const usable = item => block.canHarvest(item.type) && (!diamondApproach || remainingPickUses(item) > 0);
+  const stone = items.find(item => item.name === 'stone_pickaxe' && usable(item));
   if (stone) return stone;
-  if (reserve[0].maxDurability - reserve[0].durabilityUsed <= 24) {
-    return items.find(i => i.name === 'wooden_pickaxe' && block.canHarvest(i.type));
+  if (diamondApproach || remainingPickUses(reserve[0]) <= 24) {
+    return items.find(item => item.name === 'wooden_pickaxe' && usable(item));
   }
   return null;
 }
@@ -1111,6 +1117,9 @@ async function digAt(ctx, position, options = {}) {
   }
   if (typeof bot.canDigBlock === 'function' && !bot.canDigBlock(block)) {
     return { ok: false, reason: 'tool', block, message: '工具不对或者离得太远，挖不动' };
+  }
+  if (options.useTool && !options.useTool(bot.heldItem)) {
+    return {ok: false, reason: 'tool_limited', block, message: '保留采钻所需的可用镐或耐久'};
   }
   try {
     if (block.name === 'obsidian' && typeof bot.digTime === 'function') {
@@ -2072,7 +2081,7 @@ function safeDryOreOpening(bot, position) {
 }
 
 // 近处矿脉从可见的岩面逐格开短通道。仅清普通岩石，保留脚下支撑和挡水顶板。
-async function approachNearbyOre(ctx, target, orePick = null) {
+async function approachNearbyOre(ctx, target, opening = null) {
   const bot = ctx.bot;
   let opened = 0;
   let blocked = 'unreachable';
@@ -2086,23 +2095,27 @@ async function approachNearbyOre(ctx, target, orePick = null) {
     let tool;
     let expectName;
     let routeCheck;
-    if (orePick) {
+    let useTool;
+    if (opening) {
       if (opened >= 4) return false;
       const cover = bot.blockAt(p, false);
-      expectName = cover?.name;
-      tool = orePick(cover, 1);
+      if (!cover) return false;
+      expectName = cover.name;
+      tool = opening.pick(cover);
       if (!tool) {
         blocked = 'tool_limited';
         return false;
       }
+      if (opening.useTool) useTool = held => opening.useTool(held, cover);
       routeCheck = () => {
         const current = bot.blockAt(p, false);
         return current?.name === expectName && canMineOreFromDryGround(bot, current) && safeDryOreOpening(bot, p);
       };
     }
-    const result = await digAt(ctx, p, {expectName, tool, routeCheck});
+    const result = await digAt(ctx, p, {expectName, tool, routeCheck, useTool});
     if (result.ok) opened++;
-    else if (orePick && ['dig', 'tool'].includes(result.reason)) blocked = 'mining_unconfirmed';
+    else if (result.reason === 'tool_limited') blocked = result.reason;
+    else if (opening && ['dig', 'tool'].includes(result.reason)) blocked = 'mining_unconfirmed';
     return result.ok;
   };
   const center = target.offset(0.5, 0.5, 0.5);
@@ -2115,7 +2128,7 @@ async function approachNearbyOre(ctx, target, orePick = null) {
     const ray = center.minus(eye), length = ray.norm();
     if (length <= MINE_REACH) {
       const face = bot.world.raycast(eye, ray.scaled(1 / length), length + 0.1);
-      if (face?.position.equals(target)) return !orePick || canMineOreFromDryGround(bot, face) ? 'reached' : 'unreachable';
+      if (face?.position.equals(target)) return !opening || canMineOreFromDryGround(bot, face) ? 'reached' : 'unreachable';
       if (face && !face.position.equals(feet.offset(0, -1, 0)) && ordinary.has(face.name) && safe(face.position)) {
         if (!await open(face.position)) return blocked;
         continue;
@@ -2147,12 +2160,16 @@ async function approachNearbyOre(ctx, target, orePick = null) {
   return 'unreachable';
 }
 
+function orePickHarvests(item, diamond, block) {
+  const suitable = diamond ? DIAMOND_PICKAXES.has(item?.name) : item?.name?.endsWith('_pickaxe');
+  return suitable && !item.enchants?.some(({name}) => /^(?:minecraft:)?silk_touch$/.test(name)) &&
+    (!block?.canHarvest || block.canHarvest(item.type));
+}
+
 function dryOrePick(bot, diamond, block = null, keepDurability = 0) {
   return bot.inventory.items().find(item => {
-    const suitable = diamond ? DIAMOND_PICKAXES.has(item.name) : item.name?.endsWith('_pickaxe');
-    if (!suitable || item.enchants?.some(({name}) => /^(?:minecraft:)?silk_touch$/.test(name)) ||
-        (block?.canHarvest && !block.canHarvest(item.type))) return false;
-    const durability = item.maxDurability - item.durabilityUsed;
+    if (!orePickHarvests(item, diamond, block)) return false;
+    const durability = remainingPickUses(item);
     return Number.isFinite(durability) ? durability > keepDurability : !diamond && keepDurability === 0;
   });
 }
@@ -2287,6 +2304,25 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   const searchOrigin = {x, y: startY, z};
   const oreLabel = dryDiamond ? '钻石' : '煤炭';
   const orePick = (block, keepDurability) => dryOrePick(bot, dryDiamond, block, keepDurability);
+  let unspentDiamondUses = Infinity;
+  const availableDiamondUses = () => Math.min(unspentDiamondUses, bot.inventory.items().reduce((total, item) => {
+    const uses = remainingPickUses(item);
+    return total + (orePickHarvests(item, true) && Number.isFinite(uses) && uses > 0 ? uses : 0);
+  }, 0));
+  const roomForOpening = () => availableDiamondUses() > Math.max(1, minimum - countOwned());
+  const useDiamondPick = (tool, block) => {
+    const uses = remainingPickUses(tool);
+    if (!orePickHarvests(tool, true, block) || !Number.isFinite(uses) || uses <= 0) return false;
+    // Mineflayer 可在服务器同步工具槽前完成本地挖掘。已发出的这一次先从本动作的耐久上限扣除。
+    unspentDiamondUses = Math.max(0, availableDiamondUses() - 1);
+    return true;
+  };
+  const shortOpening = dryDiamond ? {
+    pick: cover => passagePick(bot, cover, true) ?? (roomForOpening() ? orePick(cover) : null),
+    useTool: (tool, cover) => ['stone_pickaxe', 'wooden_pickaxe'].includes(tool?.name)
+      ? remainingPickUses(tool) > 0 && cover.canHarvest?.(tool.type)
+      : roomForOpening() && useDiamondPick(tool, cover),
+  } : {pick: cover => orePick(cover, 1)};
   const oreStop = (reason, detail) => {
     const error = new Error(detail);
     error.data = {phase: 'safe_stop', reason, collected: countOwned() - owned, inventory_count: countOwned()};
@@ -2464,7 +2500,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
             const walked = await walkOreApproach(ctx, path, position);
             if (walked !== 'reached') return walked;
             if (seeOre(position)) return 'reached';
-            return approachNearbyOre(ctx, position, orePick);
+            return approachNearbyOre(ctx, position, shortOpening);
           }, {surfaceOnly: true});
           dryOreRoutes.terrainChanged();
         }
@@ -2566,14 +2602,15 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       if (reserveOnly()) break;
       throw missingOrePick();
     }
-    const dug = await digAt(ctx, position, {expectName: block.name, tool, routeCheck: dryOreRoutes
+    const dug = await digAt(ctx, position, {expectName: block.name, tool,
+      useTool: dryDiamond ? held => useDiamondPick(held, block) : undefined, routeCheck: dryOreRoutes
       ? () => blockAtPos(bot, position)?.name === block.name && seeOre(position) &&
         (dryDiamond ? safeDryOreOpening(bot, position) : safeStairOpening(bot, position))
       : undefined});
     checkInterrupted(ctx);
     if (!dug.ok) {
       failures.push(`${formatPosition(position)} ${dug.message}`);
-      if (dryDiamond && ['dig', 'tool'].includes(dug.reason)) diamondMiningUnconfirmed = true;
+      if (dryDiamond && ['dig', 'tool', 'tool_limited'].includes(dug.reason)) diamondMiningUnconfirmed = true;
       if (dug.reason === 'tool' && isDiamondOre(block.name)) break;
       continue;
     }
