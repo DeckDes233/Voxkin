@@ -3850,6 +3850,7 @@ function onDamaged(source) {
   if ((executor.active?.token?.managingDragonCombat && bot.health > 12 ||
       executor.active?.token?.evadingDragon && bot.health > 4) &&
       ['ender_dragon', 'dragon_fireball', 'area_effect_cloud'].includes(source?.name)) return;
+  closeThreatWatch.rememberBlazeHit(bot, sessionId, source, executor.active?.tool);
   reportReflexEvent('damage', {
     source_id: Number.isInteger(source?.id) ? source.id : null,
     source_type: String(source?.type || ''),
@@ -3922,6 +3923,7 @@ function survivalTick() {
 function detectCloseThreat(previous) {
   if (!INDEPENDENT && insideEmergencyPit()) return null;
   const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+  const blaze = closeThreatWatch.blazeRetreatTarget(bot, sessionId, () => canEatOutsideBlazeFire(bot));
   const name = dimension === 'the_nether' ? 'wither_skeleton' : dimension === 'overworld' ? 'creeper' : null;
   if (!name) return null;
   const feet = bot.entity.position;
@@ -3929,6 +3931,7 @@ function detectCloseThreat(previous) {
   let target = bot.nearestEntity(entity => entity.name === name && entity.isValid !== false &&
     entity.position && feet.distanceTo(entity.position) <= range && !hostileBehindCover(entity) &&
     (range === 7 || feet.distanceTo(entity.position) <= 7 || creeperHasLineOfSight(bot, entity, feet)));
+  target ??= blaze;
   if (!target && dimension === 'overworld' && (bot.health <= 10 || previous?.name === 'spider')) {
     target = bot.nearestEntity(entity => entity.name === 'spider' && entity.isValid !== false &&
       (bot.health <= 10 || entity === previous) && entity.position && feet.distanceTo(entity.position) <= SPIDER_PURSUIT_RANGE &&
@@ -3945,6 +3948,7 @@ function detectCloseThreat(previous) {
 
 function alertCloseThreat() {
   closeThreatWatch.poll(Date.now(), detectCloseThreat, target => {
+    if (target.name === 'blaze' && (!bot.entity.onGround || !dryMiningFooting(bot, bot.entity.position))) return;
     reportReflexEvent('hostile_nearby', {entity_id: target.id, entity_name: target.name,
       distance: bot.entity.position.distanceTo(target.position), health: bot.health, food: bot.food}, 1500);
   }, sendState);
