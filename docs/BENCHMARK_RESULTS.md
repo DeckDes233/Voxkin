@@ -648,3 +648,14 @@ Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次
 | `closed_corridor_05`／`0975ce1816a4` | HTTP 200，选择 `suspend_goal`，供应商记录 USD 0 | 2033.35 ms | 2192.81 ms | 772／22 |
 
 超时后真实 Bridge 的成功补查由本地选择，成功调用后执行的是挂起。两轮都未取得原目标物资。两次观测单列，不估计常态延迟或成功率。 [独立实机复核](evidence/HEADLESS_VALIDATION_20261203.md#封闭安全点的模型请求复验)
+
+### ebc8d3b 走廊受控复验
+
+两次使用完整候选 `ebc8d3b42c08e8816589fbc91adfeb015d275c48`、相同供应商及真实 Paper，两个布景及实际门时序见 [独立实机复核](evidence/HEADLESS_VALIDATION_20261203.md#ebc8d3b-双走廊模型与动态门时序)。每轮各一个请求。
+
+| 试验／请求 | 模型选择 | 首 token | 总时长 | 输入／输出 token |
+| --- | --- | ---: | ---: | ---: |
+| `branch_options_06`／`fe9e75e507dc` | HTTP 200，`suspend_goal` | 1888.02 ms | 2280.47 ms | 763／22 |
+| `dynamic_gates_07`／`31cd41ff48f9` | HTTP 200，`suspend_goal` | 2166.59 ms | 3142.84 ms | 775／22 |
+
+以上请求都挂起了原任务，未产生相关游戏移动或新增烈焰棒。双走廊场景较早的真实移动由本地选择。
