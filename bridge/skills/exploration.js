@@ -1,11 +1,35 @@
-import { dryMiningFooting, followDryGround, miningRouteExclusion, reachableDryGround } from '../dry_footing.js';
-import { waterLike } from '../water_escape.js';
+import {
+  dryMiningFooting, followDryGround, followDryGroundCells, miningRouteExclusion, reachableDryGround,
+  supportedDrySurfaceDrop, walkDryCell,
+} from '../dry_footing.js';
+import { surfaceSkyLight, waterLike } from '../water_escape.js';
 import { besideOpenWater, crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
 import { gatherRouteOres, leaveCoveredMiningSite } from './gather.js';
 import { setImmediate as yieldToGame } from 'node:timers/promises';
 export { dryMiningFooting, miningRouteExclusion } from '../dry_footing.js';
 const horizontal = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = (p) => ({ x: p.x, y: p.y, z: p.z });
+
+async function findDrySurfaceDropRoute(ctx, upper, radius, isNewSite, check) {
+  let tested = 0;
+  const seen = new Set();
+  for (const from of [upper.here, ...upper.points.slice(0, 63)]) {
+    check();
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const landing = from.offset(dx, -2, dz), key = landing.toString();
+      if (seen.has(key) || !supportedDrySurfaceDrop(ctx.bot, from, landing)) continue;
+      if (tested >= 6) return null;
+      tested++;
+      seen.add(key);
+      const lower = await reachableDryGround(ctx, 900, radius, false, true, -Infinity, false, landing);
+      check();
+      const target = lower.points.find(p => Math.abs(p.x - upper.here.x) + Math.abs(p.z - upper.here.z) <= radius
+        && isNewSite(p));
+      if (target) return {from, landing, target, parents: lower.parents};
+    }
+  }
+  return null;
+}
 
 // 只从已加载地形选落脚点，必须实际到达才算换矿区。
 export function miningSiteCandidates(bot, origin, minimum, avoid) {
@@ -40,12 +64,14 @@ async function exploreMiningSite(args, ctx) {
   const preferRiverbank = args.prefer_riverbank === true;
   const connectedRoute = preferRiverbank || args.connected_route === true;
   const surfaceRoute = preferRiverbank || args.surface_route === true;
+  const allowSupportedDrop = args.allow_supported_drop === true && connectedRoute && surfaceRoute && !preferRiverbank
+    && String(bot.game?.dimension).replace(/^minecraft:/, '') === 'overworld';
   const origin = bot.entity.position.clone(), attempted = [];
   const oreWork = {mined: 0};
   const oreReceipt = () => oreWork.orePickup ? {ore_pickup: oreWork.orePickup} : {};
-  let extent;
+  let extent, dryDrop;
   const relocation = () => ({origin: point(origin), min_distance: minimum, attempted_positions: attempted,
-    ...(Number.isFinite(extent) ? {dry_ground_extent: extent} : {})});
+    ...(Number.isFinite(extent) ? {dry_ground_extent: extent} : {}), ...(dryDrop ? {dry_drop: dryDrop} : {})});
   const arrival = actual => ({...relocation(), destination: point(actual),
     ...(preferRiverbank ? {riverbank: besideOpenWater(bot, actual.floored())} : {})});
   const fail = (detail, data = {}) => { const error = new Error(detail); error.data = { relocation: relocation(), ...data }; throw error; };
@@ -98,12 +124,42 @@ async function exploreMiningSite(args, ctx) {
     if (checkOres) await checkOres();
     let candidates, parents;
     if (connectedRoute) {
-      const ground = await reachableDryGround(ctx, 4000, Math.min(72, minimum + 32),
+      const radius = Math.min(72, minimum + 32);
+      const ground = await reachableDryGround(ctx, 4000, radius,
         String(bot.game?.dimension).endsWith('the_nether'), surfaceRoute);
       parents = ground.parents;
       extent = ground.points.reduce((d, p) => Math.max(d, horizontal(origin, p.offset(0.5, 0, 0.5))), 0);
-      candidates = ground.points.filter(p => horizontal(origin, p.offset(0.5, 0, 0.5)) >= minimum + 1
-        && avoid.every(previous => horizontal(previous, p.offset(0.5, 0, 0.5)) >= 9));
+      const isNewSite = p => {
+        const center = p.offset(0.5, 0, 0.5);
+        return horizontal(origin, center) >= minimum + 1 && avoid.every(previous => horizontal(previous, center) >= 9);
+      };
+      candidates = ground.points.filter(isNewSite);
+      if (!candidates.length && allowSupportedDrop && bot.entity.onGround === true && dryMiningFooting(bot, bot.entity.position)
+          && surfaceSkyLight(bot, bot.entity.position) >= 12) {
+        const route = await findDrySurfaceDropRoute(ctx, ground, radius, isNewSite, check);
+        if (route) {
+          const mayProceed = () => { check(); return true; };
+          attempted.push(point(route.target));
+          ctx.reportProgress?.('relocating', '已确认两格落差下有干地，并能继续走到新矿区', 0, {relocation: relocation()});
+          if (await followDryGroundCells(ctx, ground.parents, route.from, check, null, mayProceed) !== 'reached'
+              || await walkDryCell(ctx, route.from, 'overworld', false, null, mayProceed, {arrivalRadius: 0.17}) !== 'reached') {
+            fail('还未到达已观察的上缘干地，保留当前矿区');
+          }
+          check();
+          const departure = point(bot.entity.position);
+          const landed = await walkDryCell(ctx, route.landing, 'overworld', false, null, mayProceed, {supportedDrop: true});
+          check();
+          if (landed !== 'reached') fail('尚未确认从台沿落到干地，按实际脚位重新观察');
+          dryDrop = {departure, landing: point(bot.entity.position)};
+          const walked = await followDryGroundCells(ctx, route.parents, route.target, check, null, mayProceed);
+          const actual = bot.entity.position;
+          if (walked === 'reached' && horizontal(origin, actual) >= minimum && dryMiningFooting(bot, actual)
+              && avoid.every(previous => horizontal(actual, previous) >= 8)) {
+            return {status: 'succeeded', detail: '已从有支撑的台沿落到干地，并实走到新矿区', data: {relocation: arrival(actual)}};
+          }
+          fail('下台后尚未到达新矿区，按实际干地落点重新观察');
+        }
+      }
       const banks = new Set();
       if (preferRiverbank) {
         for (const [index, candidate] of candidates.entries()) {
@@ -198,6 +254,7 @@ export const skills = {
     parameters: [
       {name: 'covered_escape', type: 'boolean', required: false, default: false, description: '步行撤退失败后允许背离敌怪开挖干燥通道。'},
       {name: 'connected_route', type: 'boolean', required: false, default: false, description: '从脚下搜索连通干地，沿观察到的路点分段行走。'},
+      {name: 'allow_supported_drop', type: 'boolean', required: false, default: false, description: '主世界连通地表换区时，没有普通干路才可向已验实的相邻干地下降两格。'},
       {name: 'surface_route', type: 'boolean', required: false, default: false, description: '沿连通的露天干地换区，优先寻找远离旧点的草地。'},
       {name: 'search_surface_bank', type: 'boolean', required: false, default: false, description: '多处材料搜索失败后，可沿完整可见的水面前往未搜索的干岸。'},
       {name: 'prefer_riverbank', type: 'boolean', required: false, default: false, description: '只走连通露天干地，优先到附近静水河岸；没有观察到水边时继续探索干地。'},

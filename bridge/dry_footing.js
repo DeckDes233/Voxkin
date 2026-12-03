@@ -98,6 +98,21 @@ export function dryMiningFooting(bot, position) {
   return true;
 }
 
+export function supportedDrySurfaceDrop(bot, from, to) {
+  if (String(bot.game?.dimension).replace(/^minecraft:/, '') !== 'overworld'
+      || from.y - to.y !== 2 || Math.abs(from.x - to.x) + Math.abs(from.z - to.z) !== 1
+      || !dryMiningFooting(bot, from) || !dryMiningFooting(bot, to) || besideDrop(bot, to)
+      || surfaceSkyLight(bot, from) < 12 || surfaceSkyLight(bot, to) < 12) return false;
+  const floor = bot.blockAt(to.offset(0, -1, 0), false);
+  if (!floor?.shapes?.some(shape => shape.length === 6 &&
+      shape.every((value, index) => value === (index < 3 ? 0 : 1)))) return false;
+  // 检查下降全过程中的身体净空。只看落脚点会漏掉上缘的液体或碰撞。
+  return [0, 1, 2, 3].every(dy => {
+    const block = bot.blockAt(to.offset(0, dy, 0), false);
+    return block?.boundingBox === 'empty' && !waterLike(block) && !HAZARDS.has(block.name);
+  });
+}
+
 export function exposedMagmaCube(bot, p, cubes, retreatFrom = null) {
   const feet = p.offset(0.5, 0, 0.5);
   const previous = retreatFrom?.offset(0.5, 0, 0.5);
@@ -111,11 +126,18 @@ export function walkNetherCell(ctx, p, retreating = false, shieldAim = null) {
 }
 
 export async function walkDryCell(ctx, p, dimension, retreating = false, shieldAim = null, mayProceed = null,
-  {arrivalRadius = 0.28} = {}) {
+  {arrivalRadius = 0.28, supportedDrop = false} = {}) {
   const bot = ctx.bot, start = dryFootCell(bot, bot.entity.position);
   const nether = dimension === 'the_nether', health = bot.health;
   if (!nether && (dimension !== 'overworld' || !dryMiningFooting(bot, start))) return 'unreachable';
-  if (Math.abs(start.x - p.x) + Math.abs(start.z - p.z) > 1 || Math.abs(p.y - start.y) > 1) return 'unreachable';
+  if (supportedDrop) {
+    const position = bot.entity.position;
+    const lateral = start.x === p.x ? position.x - start.x - 0.5 : position.z - start.z - 0.5;
+    if (bot.entity.onGround !== true || Math.abs(position.y - start.y) > 0.05 || Math.abs(lateral) > 0.18
+        || !supportedDrySurfaceDrop(bot, start, p)) return 'unreachable';
+  } else if (Math.abs(start.x - p.x) + Math.abs(start.z - p.z) > 1 || Math.abs(p.y - start.y) > 1) {
+    return 'unreachable';
+  }
   if (bot.pathfinder?.goal) stopPathfinderAndClearGoal(bot.pathfinder);
   const ledge = nether && (besideDrop(bot, start) || besideDrop(bot, p));
   if (ledge && !dryMiningFooting(bot, start)) return 'unreachable';
@@ -127,6 +149,13 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
       const pos = bot.entity.position;
       if (String(bot.game?.dimension).replace(/^minecraft:/, '') !== dimension || bot.health <= 0 ||
           (!retreating && bot.health < health)) return 'unreachable';
+      if (supportedDrop) {
+        const actual = pos.floored();
+        const onRoute = (actual.x === start.x && actual.z === start.z) || (actual.x === p.x && actual.z === p.z);
+        if (!onRoute || pos.y < p.y - 0.05 || pos.y > start.y + 0.05 || !supportedDrySurfaceDrop(bot, start, p)) {
+          return 'unreachable';
+        }
+      }
       const safe = dryMiningFooting(bot, p);
       const hazard = nether ? netherRouteExclusion(bot, {position: p}) : miningRouteExclusion(bot, {position: p});
       const descending = ledge && p.y < start.y;

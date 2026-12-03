@@ -66,7 +66,10 @@ def _same_ground(a: dict, b: dict) -> bool:
     return abs(a["y"] - b["y"]) < 3 and math.hypot(a["x"] - b["x"], a["z"] - b["z"]) < 8
 
 
-def _dry_overworld_surface(state: dict) -> bool:
+SURFACE_IRON_RELOCATION = "surface_iron_relocation"
+
+
+def dry_overworld_surface(state: dict) -> bool:
     surface = state.get("surface_access") or {}
     sky = surface.get("sky_light")
     return (state.get("ready") is True and state.get("alive") is True
@@ -75,25 +78,61 @@ def _dry_overworld_surface(state: dict) -> bool:
             and type(sky) is int and sky >= 12)
 
 
+def _dry_surface_receipt_here(row: dict, data: dict, state: dict) -> dict | None:
+    admission = data.get("admission") or row.get("admission") or {}
+    if not row.get("action_id") or row.get("receipt_confirmed") is not True or admission.get("started") is False:
+        return None
+    end = _fresh_terminal_observation(row, data)
+    feet = state.get("position")
+    if (end is None or end.get("session_id") != state.get("session_id") or not dry_overworld_surface(end)
+            or not _position(feet) or not _position(end["position"]) or not _same_ground(end["position"], feet)):
+        return None
+    return end
+
+
+def surface_iron_relocation_tried(history: list[dict], state: dict) -> bool:
+    for row in reversed(history[-40:]):
+        if (row.get("tool") != "explore_mining_site"
+                or (row.get("expected_condition") or {}).get("site") != SURFACE_IRON_RELOCATION
+                or row.get("status") not in {"succeeded", "blocked", "failed"}):
+            continue
+        data = row.get("result_data") or {}
+        origin = (data.get("relocation") or {}).get("origin")
+        if (_position(origin) and _dry_surface_receipt_here(row, data, state)
+                and _same_ground(origin, state["position"])):
+            return True
+    return False
+
+
+def s3_surface_iron_stair_blocked(row: dict, state: dict) -> bool:
+    if (row.get("tool") != "strip_mine" or row.get("status") not in {"blocked", "failed"}
+            or (row.get("arguments") or {}).get("target") not in {"iron_ore", "deepslate_iron_ore"}):
+        return False
+    data = row.get("result_data") or {}
+    candidates = data.get("candidates")
+    if (data.get("reason") != "no_safe_stair" or not isinstance(candidates, list) or not candidates
+            or _dry_surface_receipt_here(row, data, state) is None):
+        return False
+    # 水、落块和未知区块仍沿已有脱险流程处理。
+    open_cells = {"air", "cave_air", "void_air", "short_grass", "tall_grass", "fern", "large_fern"}
+    return all(isinstance(candidate, dict) and candidate.get("loaded") is True
+               and candidate.get("reason") == "unsupported" and candidate.get("name") in open_cells
+               for candidate in candidates)
+
+
 def s4_surface_iron_avoid_positions(history: list[dict], state: dict) -> list[dict]:
     feet = state.get("position")
-    if not _position(feet) or not _dry_overworld_surface(state):
+    if not _position(feet) or not dry_overworld_surface(state):
         return []
     stock = inventory_count(state.get("inventory") or {}, "raw_iron")
     avoid = []
     for row in reversed(history[-40:]):
-        if (row.get("tool") != "mine_collect" or row.get("receipt_confirmed") is not True
-                or not row.get("action_id")
-                or not str(row.get("method_key") or "").startswith("s4:mine_collect:iron_ore:")
+        if (row.get("tool") != "mine_collect" or not str(row.get("method_key") or "").startswith("s4:mine_collect:iron_ore:")
                 or (row.get("arguments") or {}).get("block") != "iron_ore"):
             continue
         data = row.get("result_data") or {}
-        end = _fresh_terminal_observation(row, data)
-        if (end is None or end.get("session_id") != state.get("session_id") or not _dry_overworld_surface(end)
-                or not _position(end["position"]) or not _same_ground(end["position"], feet)):
-            continue
-        admission = data.get("admission") or row.get("admission") or {}
-        if admission.get("started") is False:
+        end = _dry_surface_receipt_here(row, data, state)
+        if end is None:
             continue
         collected = data.get("collected")
         # 已观察到原铁入包时，早先在同一区域受阻的候选可以重新检查。

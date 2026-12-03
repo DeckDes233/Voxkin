@@ -11,6 +11,7 @@ import WorldSync from 'prismarine-world/src/worldsync.js';
 import { findNetherGroundRoute, followDryGround, followDryGroundCells, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
 import {blockInReach} from '../pathfinder_control.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
+import { skills as explorationSkills } from '../skills/exploration.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
 import { deferBlazeMelee } from '../blaze_doorway.js';
@@ -39,6 +40,88 @@ function stairWorld(blockAt) {
   const ctx = {bot, sleep: async () => physics.simulatePlayer(new physicsModule.PlayerState(bot, controls), world).apply(bot)};
   return {ctx, bot, controls};
 }
+
+function surfaceDropFixture({end = 23, ordinary = false} = {}) {
+  const fixture = stairWorld(p => {
+    const upper = p.x === 0 && (p.z === 0 || (ordinary && p.z >= 0 && p.z <= 20));
+    const lower = p.x >= 1 && p.x <= end && Math.abs(p.z) <= 2;
+    return p.y <= (upper ? 62 : lower ? 60 : 54) ? 'stone' : 'air';
+  });
+  const {ctx, bot} = fixture, originalBlockAt = bot.blockAt;
+  bot.entity.position = new Vec3(0.5, 63, 0.5);
+  bot.pathfinder = {movements: {maxDropDown: 4}};
+  bot.blockAt = p => Object.assign(originalBlockAt(p), {skyLight: 15});
+  ctx.walkOnce = () => assert.fail('经检查的落差由物理步行完成');
+  return fixture;
+}
+
+const surfaceDropArgs = {min_distance: 16, connected_route: true, surface_route: true, allow_supported_drop: true};
+
+test('高处无普通干路时才走相邻两格落差，并从落地后继续达到换区距离', async () => {
+  const {ctx, bot, controls} = surfaceDropFixture();
+  const original = bot.entity.position.clone();
+  await assert.rejects(explorationSkills.explore_mining_site.handler(
+    {...surfaceDropArgs, allow_supported_drop: false}, ctx), error => {
+    assert.deepEqual(error.data.relocation.attempted_positions, []);
+    return true;
+  });
+  assert.deepEqual(bot.entity.position, original);
+  const result = await explorationSkills.explore_mining_site.handler(surfaceDropArgs, ctx);
+  const relocation = result.data.relocation;
+  assert.equal(result.status, 'succeeded');
+  assert.equal(relocation.dry_drop.departure.y, 63);
+  assert.equal(relocation.dry_drop.landing.y, 61);
+  assert.equal(Math.floor(relocation.dry_drop.landing.x), 1);
+  assert.ok(relocation.destination.x - relocation.origin.x >= 16);
+  assert.equal(bot.entity.onGround, true);
+  assert.equal(controls.forward || controls.jump, false);
+  assert.equal(bot.pathfinder.movements.maxDropDown, 4);
+});
+
+test('同时有普通连地时沿普通路线换区', async () => {
+  const {ctx, bot} = surfaceDropFixture({ordinary: true});
+  ctx.walkOnce = async (x, y, z) => {
+    assert.equal(x, 0);
+    assert.equal(y, 63);
+    bot.entity.position = new Vec3(x + 0.5, y, z + 0.5);
+    return 'reached';
+  };
+  const {data} = await explorationSkills.explore_mining_site.handler(surfaceDropArgs, ctx);
+  assert.equal(data.relocation.dry_drop, undefined);
+  assert.ok(data.relocation.destination.z - data.relocation.origin.z >= 16);
+});
+
+test('落点未加载或干路走不出原矿区时保留高处脚位', async () => {
+  for (const issue of ['unloaded', 'water', 'short']) {
+    const {ctx, bot, controls} = surfaceDropFixture({end: issue === 'short' ? 7 : 23});
+    const original = bot.entity.position.clone();
+    const originalBlockAt = bot.blockAt;
+    if (issue !== 'short') bot.blockAt = p => p.x === 1 && p.y === 63 && p.z === 0
+      ? issue === 'unloaded' ? null : {name: 'water', boundingBox: 'empty', skyLight: 15}
+      : originalBlockAt(p);
+    await assert.rejects(explorationSkills.explore_mining_site.handler(surfaceDropArgs, ctx), error => {
+      assert.deepEqual(error.data.relocation.attempted_positions, []);
+      return true;
+    });
+    assert.deepEqual(bot.entity.position, original);
+    assert.equal(controls.forward || controls.jump, false);
+  }
+});
+
+test('下降中实际出现近身敌怪时清空输入并保留未完成的换区', async () => {
+  const {ctx, bot, controls} = surfaceDropFixture();
+  const sleep = ctx.sleep;
+  let ticks = 0;
+  ctx.sleep = async () => { ticks++; await sleep(); };
+  ctx.nearbyHostiles = () => ticks >= 3 ? [{name: 'zombie'}] : [];
+  await assert.rejects(explorationSkills.explore_mining_site.handler(surfaceDropArgs, ctx), error => {
+    assert.equal(error.data.reason, 'nearby_hostiles');
+    assert.equal(error.data.relocation.dry_drop, undefined);
+    return true;
+  });
+  assert.ok(bot.entity.position.x < 1.5);
+  assert.equal(controls.forward || controls.jump, false);
+});
 
 test('角色靠近目标中心且仍在落下时不转身，落地后才确认抵达', async () => {
   const {ctx, bot, controls} = stairWorld(p => p.y <= 60 ? 'stone' : 'air');

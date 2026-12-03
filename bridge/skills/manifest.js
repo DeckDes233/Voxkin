@@ -1562,6 +1562,13 @@ module.exports = {
           description: "从脚下搜索连通干地，沿观察到的路点分段行走。",
         },
         {
+          name: 'allow_supported_drop',
+          type: 'boolean',
+          required: false,
+          default: false,
+          description: "主世界连通地表换区时，没有普通干路才可向已验实的相邻干地下降两格。",
+        },
+        {
           name: 'surface_route',
           type: 'boolean',
           required: false,

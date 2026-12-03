@@ -5,7 +5,14 @@ from dataclasses import replace
 from typing import Any
 
 from voxkin.agent.goals import inventory_count
-from voxkin.agent.recovery_evidence import _fresh_terminal_observation, s4_surface_iron_avoid_positions
+from voxkin.agent.recovery_evidence import (
+    SURFACE_IRON_RELOCATION,
+    _fresh_terminal_observation,
+    dry_overworld_surface,
+    s3_surface_iron_stair_blocked,
+    s4_surface_iron_avoid_positions,
+    surface_iron_relocation_tried,
+)
 from voxkin.agent.runner import StepSpec
 
 
@@ -1011,6 +1018,25 @@ def _s3_smelt_fuel_need(count: int, fuel_item: str) -> int:
     return total
 
 
+def _surface_iron_relocation(
+    stage: str, state: dict[str, Any], goal_state: dict[str, Any], avoid: list[dict]
+) -> StepSpec | None:
+    if (not dry_overworld_surface(state) or _danger_now(state) or state.get("overworld_mining_hostiles")
+            or (state.get("health") or 0) <= 10
+            or surface_iron_relocation_tried(goal_state.get("action_history") or [], state)):
+        return None
+    minimum = 16 if stage == "S3" else 12
+    verify_type = "s3_mining_relocation" if stage == "S3" else "s4_iron_relocation"
+    return _s3_action(
+        "沿已观察的干地离开受阻的采铁点",
+        "explore_mining_site",
+        {"min_distance": minimum, "avoid_positions": avoid, "connected_route": True, "surface_route": True,
+         "allow_supported_drop": True},
+        {"type": verify_type, "min_distance": minimum, "site": SURFACE_IRON_RELOCATION},
+        180.0 if stage == "S3" else 150.0,
+    )
+
+
 def _s3_relocate(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
     position = state.get("position") or {}
     try:
@@ -1141,6 +1167,14 @@ def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
                 candidates = failure_data.get("candidates") or []
                 water_blocked = (failure_data.get("reason") == "no_safe_stair" and bool(candidates)
                                  and all(isinstance(c, dict) and c.get("name") in {"water", "bubble_column"} for c in candidates))
+                if failure_data.get("reason") == "no_safe_stair":
+                    stop = next((row for row in reversed(goal_state.get("action_history") or [])
+                                 if row.get("action_id") == failure.get("action_id")), {})
+                    if s3_surface_iron_stair_blocked(stop, state):
+                        avoid = list(goal_state.get("s3_ore_avoid_positions") or [])[-128:]
+                        relocation = _surface_iron_relocation("S3", state, goal_state, avoid)
+                        if relocation is not None:
+                            return relocation
                 if exposed < S3_ORE_EXPOSE_MAX and math.isfinite(y) and not water_blocked:
                     no_stair = failure_data.get("reason") == "no_safe_stair"
                     descend = y > 16 and not no_stair
@@ -1946,6 +1980,10 @@ def _s4_ensure_mining_pickaxe(
         arguments = {"block": "iron_ore", "count": raw_target, "range": 64}
         avoid = s4_surface_iron_avoid_positions(goal_state.get("action_history") or [], state)
         if avoid:
+            if (state.get("surface_access") or {}).get("connected_land") is not True:
+                relocation = _surface_iron_relocation("S4", state, goal_state, avoid)
+                if relocation is not None:
+                    return relocation
             arguments["avoid_positions"] = avoid
         return _s3_action(
             "采集用于恢复铁镐的铁矿",
@@ -2015,6 +2053,8 @@ def s4_method_key(step: StepSpec, state: dict[str, Any], goal_state: dict[str, A
     if step.verify.get("site") == "s4_diamond_relocation":
         context = _s3_wood_search_context(state) or "unknown"
         return f"s4:diamond_relocation:{context}"
+    if step.verify.get("type") == "s4_iron_relocation":
+        return f"s4:iron_relocation:{_s3_wood_search_context(state) or 'unknown'}"
     if step.verify.get("type") == "s4_surface_relocation" and step.arguments.get("prefer_higher_ground"):
         stop = step.arguments["avoid_positions"][-1]
         return f"s4:relocate_uphill:{math.floor(stop['x'] / 16)}:{math.floor(stop['y'] / 4)}:{math.floor(stop['z'] / 16)}"

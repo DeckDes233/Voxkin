@@ -25,7 +25,14 @@ from voxkin.agent.late_game_methods import (
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, review, site_method
-from voxkin.agent.recovery_evidence import SurfaceWoodEvidence, _fresh_terminal_observation, failure_reason, surface_wood_evidence
+from voxkin.agent.recovery_evidence import (
+    SURFACE_IRON_RELOCATION,
+    SurfaceWoodEvidence,
+    _fresh_terminal_observation,
+    dry_overworld_surface,
+    failure_reason,
+    surface_wood_evidence,
+)
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.goals import (
     GOAL_IMMUTABLE_STATES,
@@ -1739,6 +1746,7 @@ class GoalSupervisor:
             ("S3", "s3_mining_relocation"), ("S3", "s3_wood_relocation"), ("S2", "s2_wool_relocation"), ("S2", "s3_wood_relocation"),
             ("S4", "s3_wood_relocation"), ("S5", "s3_wood_relocation"), ("S6", "s3_wood_relocation"),
             ("S2", "s2_threat_relocation"), ("S4", "s4_water_relocation"), ("S4", "s4_surface_relocation"), ("S4", "s4_threat_relocation"),
+            ("S4", "s4_iron_relocation"),
             ("S5", "s5_obsidian_relocation"), ("S5", "s5_portal_relocation"),
             ("S5", "late_threat_relocation"), ("S6", "late_threat_relocation"),
             ("S5", "late_material_relocation"), ("S6", "late_material_relocation"),
@@ -1746,6 +1754,8 @@ class GoalSupervisor:
             observation = _fresh_terminal_observation(pending, data)
             if status != "succeeded" or pending.get("receipt_confirmed") is not True or observation is None or not _fresh_terminal_state(pending, status, state):
                 return False, "换矿区缺少成功回执及同 session 新鲜观察"
+            if condition.get("site") == SURFACE_IRON_RELOCATION and not dry_overworld_surface(observation):
+                return False, "未在主世界确认新的干地采铁点"
             if condition.get("mining_threat") and observation.get("overworld_mining_hostiles") != []:
                 return False, "撤离后还未确认采矿警戒区清空"
             if condition.get("site") == "s5_supply_ascent_detour":
