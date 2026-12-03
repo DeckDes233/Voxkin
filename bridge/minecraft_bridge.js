@@ -25,7 +25,7 @@ import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEnd
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
-import { CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
+import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
@@ -2747,7 +2747,7 @@ async function approach(target) {
   }
 }
 
-async function retreatFrom(target) {
+async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
   if (!target || !target.position || retreatActive) return false;
   retreatActive = true;
   let movedAway = false;
@@ -2774,9 +2774,10 @@ async function retreatFrom(target) {
       log('沿干地避开了骷髅射线');
       return true;
     }
-    if (overworld && !archer && ['spider', 'cave_spider'].includes(target.name) && await takeSpiderDistance(ctx, target, readThreats)) {
-      log('已沿干地与蜘蛛拉开距离');
-      return true;
+    if (overworld && !archer && ['spider', 'cave_spider'].includes(target.name)) {
+      const moved = await takeSpiderDistance(ctx, target, readThreats, {pursuing: spiderPursuit, deadline});
+      if (moved) log(spiderPursuit ? '继续沿干地撤离蜘蛛' : '已沿干地与蜘蛛拉开距离');
+      if (moved || spiderPursuit) return moved;
     }
     if (ctx.interrupted || !bot?.entity) return false;
     const position = bot.entity.position;
@@ -3706,17 +3707,25 @@ async function runLocalSafety(event, data, token) {
     ? observed
     : findHostile(event === 'hostile_nearby' ? 12 : 8) || exposedOverworldArcher(bot) || exposedBlaze(bot);
   if (hostile) {
-    const playerOverworld = !INDEPENDENT && String(bot.game?.dimension).replace(/^minecraft:/, '') === 'overworld';
+    const overworld = String(bot.game?.dimension).replace(/^minecraft:/, '') === 'overworld';
+    const playerOverworld = !INDEPENDENT && overworld;
+    const lowHealthSpider = overworld && hostile.name === 'spider' && bot.health <= 10;
     const needsPursuitEscape = hostile.name === 'creeper' || bot.health <= 10 ||
       !combatEquipment(bot).combat_ready || nearbyHostiles(8, 2).length >= 2;
-    if (playerOverworld && hostile.name !== 'phantom' && needsPursuitEscape) {
+    if ((playerOverworld || lowHealthSpider) && hostile.name !== 'phantom' && needsPursuitEscape) {
       token.evadingOverworldPursuit = true;
       const ctx = buildSkillContext(null, token);
       try {
-        const outcome = await evadeOverworldPursuit(ctx, pursueThreat, async target => {
+        const threat = lowHealthSpider ? () => findHostile(SPIDER_PURSUIT_RANGE) || exposedOverworldArcher(bot) : pursueThreat;
+        const outcome = await evadeOverworldPursuit(ctx, threat, async (target, deadline) => {
           if (target.name === 'creeper' && await takeCreeperDistance(ctx, target)) return;
-          await retreatFrom(target);
-        }, () => sealPursuitShelter(ctx));
+          const spiderPursuit = lowHealthSpider && target.name === 'spider';
+          await retreatFrom(target, {spiderPursuit, deadline: spiderPursuit ? deadline : undefined});
+        }, () => playerOverworld && sealPursuitShelter(ctx));
+        if (lowHealthSpider && outcome === 'clear' &&
+            (!bot?.entity?.onGround || !dryMiningFooting(bot, bot.entity.position))) {
+          return {status: 'blocked', detail: '附近暂未见追兵，仍未确认干地落脚'};
+        }
         if (outcome === 'clear') log('持续撤离结束，已确认附近没有追兵');
         if (outcome === 'exposed') return {status: 'blocked', detail: '撤离未确认脱险，附近仍有威胁'};
         return;
@@ -3887,7 +3896,7 @@ function survivalTick() {
   }
 }
 
-function detectCloseThreat() {
+function detectCloseThreat(previous) {
   if (!INDEPENDENT && insideEmergencyPit()) return null;
   const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
   const name = dimension === 'the_nether' ? 'wither_skeleton' : dimension === 'overworld' ? 'creeper' : null;
@@ -3897,6 +3906,10 @@ function detectCloseThreat() {
   let target = bot.nearestEntity(entity => entity.name === name && entity.isValid !== false &&
     entity.position && feet.distanceTo(entity.position) <= range && !hostileBehindCover(entity) &&
     (range === 7 || feet.distanceTo(entity.position) <= 7 || creeperHasLineOfSight(bot, entity, feet)));
+  if (!target && dimension === 'overworld' && (bot.health <= 10 || previous?.name === 'spider')) {
+    target = bot.nearestEntity(entity => entity.name === 'spider' && entity.isValid !== false &&
+      (bot.health <= 10 || entity === previous) && entity.position && feet.distanceTo(entity.position) <= SPIDER_PURSUIT_RANGE);
+  }
   if (!target && !INDEPENDENT && dimension === 'overworld' && !insideEmergencyPit() &&
       !combatEquipment(bot).combat_ready) target = findHostile(8);
   if (!target && dimension === 'overworld' && !bot.time?.isDay && !lowOverheadCover(feet)) {

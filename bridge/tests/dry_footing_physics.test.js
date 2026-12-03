@@ -14,7 +14,7 @@ import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
 import { deferBlazeMelee } from '../blaze_doorway.js';
-import {exposedOverworldArcher, takeArcherCover, takeSpiderDistance} from '../local_reflex.js';
+import {evadeOverworldPursuit, exposedOverworldArcher, takeArcherCover, takeSpiderDistance} from '../local_reflex.js';
 import {planOldPillarStairs, returnToObsidianFooting} from '../obsidian_return.js';
 
 function stairWorld(blockAt) {
@@ -126,6 +126,97 @@ test('蜘蛛移动后占住下一步时撤销步行输入并保留未脱险状�
   assert.equal(bot.entity.position.floored().z, 0);
   assert.equal(controls.forward, false);
   assert.equal(controls.jump, false);
+});
+
+test('低血时三格间距只算前进，继续沿干地撤离移动的蜘蛛', async () => {
+  const {ctx, bot, controls} = stairWorld(p => {
+    if (p.z !== 0 || p.x < -2 || p.x > 40) return 'deepslate';
+    const floor = p.x <= 1 ? 60 : p.x === 2 ? 59 : 58;
+    return p.y <= floor || p.y >= floor + 5 ? 'deepslate' : 'air';
+  });
+  bot.health = 6;
+  bot.food = 20;
+  const spider = {name: 'spider', position: new Vec3(-0.85, 61, 0.5)};
+  const gap = () => bot.entity.position.distanceTo(spider.position);
+  const observeThreats = () => [{name: spider.name, entity: spider, distance: gap()}];
+  const tick = ctx.sleep;
+  ctx.sleep = async () => {
+    await tick();
+    const towards = bot.entity.position.minus(spider.position);
+    if (towards.norm() > 0.1) spider.position = spider.position.plus(towards.scaled(0.1 / towards.norm()));
+  };
+  const stages = [];
+  const result = await evadeOverworldPursuit(ctx, () => gap() <= 16 ? spider : null, async target => {
+    await takeSpiderDistance(ctx, target, observeThreats, {pursuing: true});
+    stages.push({position: bot.entity.position.clone(), gap: gap()});
+  }, () => false);
+  assert.equal(result, 'clear');
+  const stillChased = stages.find(stage => stage.gap >= 3 && stage.gap < 16);
+  assert.ok(stillChased && bot.entity.position.x > stillChased.position.x + 1);
+  assert.ok(gap() > 16 && bot.entity.onGround);
+  assert.equal(controls.sprint, false);
+  assert.equal(controls.forward, false);
+});
+
+test('低血蜘蛛挡住唯一的实地退路时仍然保持未脱险', async () => {
+  const {ctx, bot, controls, spider, observeThreats} = spiderStairway();
+  bot.food = 20;
+  const tick = ctx.sleep;
+  ctx.sleep = async () => {
+    await tick();
+    spider.position = new Vec3(0.5, 61, -0.5);
+  };
+  const result = await evadeOverworldPursuit(ctx, () => spider, target =>
+    takeSpiderDistance(ctx, target, observeThreats, {pursuing: true}), () => false);
+  assert.equal(result, 'exposed');
+  assert.equal(bot.entity.position.floored().z, 0);
+  assert.equal(controls.sprint, false);
+  assert.equal(controls.forward, false);
+});
+
+test('蜘蛛追击撤离遵守同一个行动截止时间', async () => {
+  const {ctx, bot, controls, spider, observeThreats} = spiderStairway();
+  const start = bot.entity.position.clone();
+  assert.equal(await takeSpiderDistance(ctx, spider, observeThreats, {pursuing: true, deadline: Date.now()}), false);
+  assert.ok(bot.entity.position.equals(start));
+  assert.equal(controls.forward, false);
+});
+
+test('低血持续撤离越过北侧死巷岔口，选择向西连通的退路', async () => {
+  const run = async westOpen => {
+    const floors = new Map([['1,0', 61], ['0,0', 61], ['0,-1', 60], ['0,-2', 59], ['0,-3', 58],
+      ['0,-4', 57], ['0,-5', 56]]);
+    if (westOpen) {
+      for (let x = -1; x >= -28; x--) floors.set(`${x},-2`, 59 + Math.min(-x, 3));
+    }
+    const {ctx, bot} = stairWorld(p => {
+      const floor = floors.get(`${p.x},${p.z}`);
+      return floor === undefined || p.y <= floor || p.y > floor + 4 ? 'deepslate' : 'air';
+    });
+    bot.entity.position = new Vec3(0.5, 60, -1.52);
+    bot.health = 6;
+    bot.food = 20;
+    const spider = {name: 'spider', position: new Vec3(1.7, 62, 0.7433)};
+    const gap = () => bot.entity.position.distanceTo(spider.position);
+    const tick = ctx.sleep;
+    ctx.sleep = async () => {
+      await tick();
+      const ray = bot.entity.position.minus(spider.position);
+      if (ray.norm() <= 0.1) return;
+      const next = spider.position.plus(ray.scaled(0.1 / ray.norm()));
+      if (bot.blockAt(next).boundingBox === 'empty') spider.position = next;
+    };
+    const result = await evadeOverworldPursuit(ctx, () => gap() <= 16 ? spider : null, target =>
+      takeSpiderDistance(ctx, target, () => [{name: spider.name, entity: spider, distance: gap()}], {pursuing: true}),
+    () => false);
+    return {result, feet: bot.entity.position, gap: gap()};
+  };
+  const deadEnd = await run(false);
+  assert.equal(deadEnd.result, 'exposed');
+  assert.ok(deadEnd.gap > 3 && deadEnd.feet.z <= -4);
+  const west = await run(true);
+  assert.equal(west.result, 'clear', JSON.stringify(west));
+  assert.ok(west.feet.x < -12 && west.gap > 16);
 });
 
 for (const y of [61, 63]) {

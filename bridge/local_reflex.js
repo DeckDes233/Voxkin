@@ -2,18 +2,21 @@ import {besideDrop, dryFootCell, dryMiningFooting, miningRouteExclusion, reachab
 import {HOSTILE_MOBS, retreatSafetyScore} from './combat_encounter.js';
 
 const archers = new Set(['skeleton', 'stray', 'bogged']);
+export const SPIDER_PURSUIT_RANGE = 16;
 
 export class CloseThreatWatch {
   blocked = false;
   nextCheckAt = 0;
+  target = null;
 
   poll(now, detect, onThreat, onClear) {
     if (now < this.nextCheckAt) return;
     this.nextCheckAt = now + 125;
-    const target = detect();
+    const target = detect(this.target);
     const wasBlocked = this.blocked;
     // 反射技能退出仅代表本次动作结束。下一次感知确认脱险后才交还执行权。
     this.blocked = Boolean(target);
+    this.target = target;
     if (target) onThreat(target);
     else if (wasBlocked) onClear();
   }
@@ -149,11 +152,20 @@ export async function takeCreeperDistance(ctx, creeper) {
   }
 }
 
-export async function takeSpiderDistance(ctx, spider, observeThreats) {
+export async function takeSpiderDistance(ctx, spider, observeThreats, {pursuing = false, deadline = Infinity} = {}) {
   const {bot} = ctx;
+  const stopped = () => ctx.interrupted || !bot.entity || bot.health <= 0 || Date.now() >= deadline;
+  if (pursuing) {
+    // 上一步因威胁变化松开按键时可能还在落下，接着读真实落脚帧再决定能否迈步。
+    for (let tick = 0; tick < 12 && !bot.entity?.onGround; tick++) {
+      if (stopped() || bot.entity.isInWater || bot.entity.isInLava) return false;
+      await ctx.sleep(50);
+    }
+  }
+  if (stopped()) return false;
   const start = bot.entity.position.clone(), usefulGap = 3;
   if (!spider?.position || spider.isValid === false || !bot.entity.onGround ||
-      !dryMiningFooting(bot, start) || spider.position.distanceTo(start) > 6) return false;
+      !dryMiningFooting(bot, start) || spider.position.distanceTo(start) > (pursuing ? SPIDER_PURSUIT_RANGE : 6)) return false;
   const center = p => p.offset(0.5, 0, 0.5);
   const clear = p => {
     const block = bot.blockAt(p, false);
@@ -166,35 +178,69 @@ export async function takeSpiderDistance(ctx, spider, observeThreats) {
     const stepHead = (from.y < to.y ? from : to).offset(0, 2, 0);
     return clear(stepHead) && !miningRouteExclusion(bot, {position: stepHead});
   };
-  const keepsDistance = (from, to, threats) => threats.length > 0 &&
-    retreatSafetyScore(to, threats) >= retreatSafetyScore(from, threats) && threats.every(entry => {
-      const at = entry.entity.position;
-      const limit = entry.name === 'creeper' ? (entry.fusing ? 12 : 7) : usefulGap;
-      return at.distanceTo(to) >= Math.min(at.distanceTo(from), limit);
-    });
-  const provedSafer = (at, threats) => threats.length > 0 && at.distanceTo(start) > 0.5 &&
-    retreatSafetyScore(at, threats) > retreatSafetyScore(start, threats) + 0.5 &&
+  const enoughGap = (from, to, threats) => threats.length > 0 && threats.every(entry => {
+    const at = entry.entity.position;
+    const limit = entry.name === 'creeper' ? (entry.fusing ? 12 : 7) : usefulGap;
+    return at.distanceTo(to) >= Math.min(at.distanceTo(from), limit);
+  });
+  const keepsDistance = (from, to, threats) => enoughGap(from, to, threats) &&
+    retreatSafetyScore(to, threats) >= retreatSafetyScore(from, threats);
+  const scoreGain = (at, threats) => threats.length > 0 ? retreatSafetyScore(at, threats) - retreatSafetyScore(start, threats) : 0;
+  const provedSafer = (at, threats) => at.distanceTo(start) > 0.5 && scoreGain(at, threats) > 0.5 &&
     threats.every(entry => entry.entity.position.distanceTo(at) >= usefulGap);
 
   const threats = observeThreats();
   const origin = dryFootCell(bot, start);
-  const {points, parents} = await reachableDryGround(ctx, 72, 5, false, false, -Infinity, false, start, true,
+  const {points, parents} = await reachableDryGround(ctx, pursuing ? 240 : 72, pursuing ? SPIDER_PURSUIT_RANGE : 5,
+    false, false, -Infinity, false, start, true,
     {allowStep: (from, to) => safeStep(from, to) && keepsDistance(from.equals(origin) ? start : center(from), center(to), threats)});
-  const target = points.find(p => provedSafer(center(p), threats));
-  if (!target || !dryFootCell(bot, bot.entity.position).equals(origin)) return false;
+  let target;
+  if (pursuing) {
+    let best = 0.5;
+    for (const point of points) {
+      const feet = center(point);
+      const gain = scoreGain(feet, threats);
+      if (gain > 0.5 && threats.every(({entity}) => entity.position.distanceTo(feet) >= SPIDER_PURSUIT_RANGE)) {
+        target = point;
+        break;
+      }
+      if (gain > best) { target = point; best = gain; }
+    }
+  } else {
+    target = points.find(p => provedSafer(center(p), threats));
+  }
+  if (!target || stopped() || !dryFootCell(bot, bot.entity.position).equals(origin)) return false;
   const steps = [];
   for (let p = target; parents.has(p.toString()); p = parents.get(p.toString())) steps.unshift(p);
-  for (const step of steps) {
-    const from = bot.entity.position.clone();
-    const previous = dryFootCell(bot, from);
-    const mayProceed = () => safeStep(previous, step) && keepsDistance(from, center(step), observeThreats());
-    if (ctx.interrupted || !bot.entity.onGround || !mayProceed() ||
-        await walkDryCell(ctx, step, 'overworld', true, null, mayProceed) !== 'reached') return false;
-    if (ctx.interrupted) return false;
-    const at = bot.entity.position;
-    if (bot.entity.onGround && dryMiningFooting(bot, at) && !exposedOverworldArcher(bot, at) && provedSafer(at, observeThreats())) return true;
+  if (pursuing) bot.setControlState('sprint', bot.food > 6);
+  try {
+    for (const step of steps) {
+      const from = bot.entity.position.clone();
+      const previous = dryFootCell(bot, from);
+      const settledFrom = pursuing ? center(previous) : from;
+      const next = center(step);
+      const mayProceed = () => {
+        if (stopped()) return false;
+        const threats = observeThreats();
+        if (!safeStep(previous, step)) return false;
+        if (!pursuing) return keepsDistance(from, next, threats);
+        const actual = bot.entity.position;
+        const leaving = bot.entity.onGround && dryFootCell(bot, actual).equals(previous);
+        // 跨级途中从实时脚位判断贴身风险，避免用已经离开的上一级台阶作为基准。
+        return enoughGap(actual, next, threats) && (!leaving || keepsDistance(settledFrom, next, threats));
+      };
+      if (stopped() || !bot.entity.onGround || !mayProceed() ||
+          await walkDryCell(ctx, step, 'overworld', true, null, mayProceed, pursuing ? {arrivalRadius: 0.18} : undefined) !== 'reached') return false;
+      if (stopped()) return false;
+      const at = bot.entity.position;
+      if (!pursuing && bot.entity.onGround && dryMiningFooting(bot, at) && !exposedOverworldArcher(bot, at) &&
+          provedSafer(at, observeThreats())) return true;
+    }
+    return pursuing && bot.entity.onGround && dryMiningFooting(bot, bot.entity.position) &&
+      bot.entity.position.distanceTo(start) > 0.5;
+  } finally {
+    if (pursuing) bot.setControlState('sprint', false);
   }
-  return false;
 }
 
 const PIT_SOIL = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium']);
@@ -257,7 +303,8 @@ export async function evadeOverworldPursuit(ctx, threat, withdraw, cover) {
     const target = threat();
     if (!target) {
       await ctx.sleep(600);
-      if (!threat()) return 'clear';
+      if (ctx.interrupted || ctx.bot.health <= 0) break;
+      if (Date.now() < deadline && !threat()) return 'clear';
       continue;
     }
     const start = ctx.bot.entity.position.clone();
@@ -265,10 +312,11 @@ export async function evadeOverworldPursuit(ctx, threat, withdraw, cover) {
     const column = start.floored().toString();
     if ((stalled > 0 || ctx.bot.health <= 10) && column !== lastCoverColumn) {
       lastCoverColumn = column;
-      if (await cover()) return 'sheltered';
+      if (await cover() && !ctx.interrupted && ctx.bot.health > 0) return 'sheltered';
       if (ctx.interrupted) break;
     }
-    await withdraw(target);
+    await withdraw(target, deadline);
+    if (ctx.interrupted || ctx.bot.health <= 0 || !ctx.bot.entity) break;
     const displaced = ctx.bot.entity.position.distanceTo(start);
     const nearest = threat();
     const gap = nearest ? ctx.bot.entity.position.distanceTo(nearest.position) : Infinity;
