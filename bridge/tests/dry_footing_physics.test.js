@@ -286,16 +286,17 @@ test('圆石最低数量达标后连续三次落空才停止，期间实际入�
   assert.equal(removed.length, 12);
 });
 
-function coalWorld(remaining, positions, terrain) {
+function oreWorld(remaining, positions, terrain, {ore = 'coal_ore', item = 'coal', pickaxe = 'stone_pickaxe', owned = 0} = {}) {
   const registry = minecraftData('1.21.1');
   const opened = [];
   const {ctx, bot} = stairWorld(p => {
     if (opened.some(block => block.position.equals(p))) return 'air';
-    if (positions.some(q => q.equals(p))) return 'coal_ore';
+    if (positions.some(q => q.equals(p))) return ore;
     return terrain(p);
   });
-  const pick = {name: 'stone_pickaxe', slot: 36, type: registry.itemsByName.stone_pickaxe.id, maxDurability: 131,
-    durabilityUsed: 131 - remaining};
+  const specification = registry.itemsByName[pickaxe];
+  const pick = {name: pickaxe, slot: 36, type: specification.id, maxDurability: specification.maxDurability,
+    durabilityUsed: specification.maxDurability - remaining};
   bot.registry = registry;
   bot.inventory = {slots: [], items: () => pick.durabilityUsed < pick.maxDurability ? [pick] : []};
   bot.world = {getBlock: bot.blockAt, raycast: WorldSync.prototype.raycast};
@@ -307,21 +308,22 @@ function coalWorld(remaining, positions, terrain) {
     opened.push(block);
     pick.durabilityUsed++;
   };
-  let coal = 0;
-  ctx.countItem = name => name === 'coal' ? coal : 0;
-  ctx.collectDrops = async (_radius, name) => {
+  let inventory = owned;
+  ctx.countItem = name => name === item ? inventory : 0;
+  ctx.collectDrops = async (_radius, name, options) => {
     assert.equal(bot.pathfinder.movements.canDig, false);
-    if (name === 'coal') coal++;
+    if (name === 'diamond') assert.equal(typeof options?.walkToDrop, 'function');
+    if (name === item) inventory++;
   };
-  ctx.walkOnce = () => assert.fail('已检查的煤矿干地应使用实体脚步');
-  ctx.travelToBlock = () => assert.fail('普通煤矿不应逐格执行会挖路的全局寻路');
+  ctx.walkOnce = () => assert.fail('已检查的矿区干地应使用实体脚步');
+  ctx.travelToBlock = () => assert.fail('已检查的矿区干地不应用会挖路的全局寻路');
   return {ctx, bot, pick, opened};
 }
 
 function coalTunnel(remaining) {
   const cluster = [new Vec3(2, 61, 0), new Vec3(3, 61, 0)], alternate = new Vec3(9, 61, 0);
   const rocks = [new Vec3(1, 61, 0), new Vec3(1, 62, 0)];
-  const world = coalWorld(remaining, [...cluster, alternate], p => {
+  const world = oreWorld(remaining, [...cluster, alternate], p => {
     if (rocks.some(q => q.equals(p))) return 'granite';
     return p.y <= 60 || p.y >= 64 || p.z !== 0 || p.x < 0 || (p.x >= 4 && p.x < 8) ? 'stone' : 'air';
   });
@@ -369,7 +371,7 @@ test('没有能产出煤炭的镐时回报真实工具缺口，不启动路线',
 
 test('准星够得到脚下煤块时保留承重，沿干地移开后再采', async () => {
   const target = new Vec3(0, 60, 0);
-  const {ctx, bot, opened} = coalWorld(2, [target], p => p.y <= 60 ? 'stone' : 'air');
+  const {ctx, bot, opened} = oreWorld(2, [target], p => p.y <= 60 ? 'stone' : 'air');
   const start = bot.entity.position.clone();
   assert.ok(blockInReach(bot, bot.blockAt(target)));
   await assert.rejects(skills.mine_collect.handler({block: 'coal_ore', count: 1, within_reach: true}, ctx));
@@ -384,7 +386,7 @@ test('准星够得到脚下煤块时保留承重，沿干地移开后再采', as
 
 test('等换镐时被移到煤块上，开挖前重新核对承重', async () => {
   const target = new Vec3(0, 60, 0);
-  const {ctx, bot, opened} = coalWorld(2, [target], p => p.y <= 60 ? 'stone' : 'air');
+  const {ctx, bot, opened} = oreWorld(2, [target], p => p.y <= 60 ? 'stone' : 'air');
   bot.entity.position = new Vec3(1.5, 61, 0.5);
   const equip = bot.equip;
   bot.equip = async item => {
@@ -394,6 +396,95 @@ test('等换镐时被移到煤块上，开挖前重新核对承重', async () =>
   await assert.rejects(skills.mine_collect.handler({block: 'coal_ore', count: 1, within_reach: true}, ctx), /落脚点/);
   assert.equal(opened.length, 0);
   assert.equal(ctx.countItem('coal'), 0);
+});
+
+function diamondPocket(remaining, {gravel = false, pickaxe = 'iron_pickaxe', owned = 1, loadNear = true} = {}) {
+  const near = new Vec3(2, 61, 0);
+  const far = [new Vec3(24, 54, 0), new Vec3(24, 54, 1)];
+  const cliffCover = new Vec3(1, 63, 0);
+  const matches = loadNear ? [near, ...far] : [];
+  const world = oreWorld(remaining, matches, p => {
+    if (p.equals(cliffCover) && gravel) return 'gravel';
+    if (p.x === 1 && p.z === 0 && (p.y === 61 || p.y === 62)) return 'granite';
+    return p.y <= 60 || p.y >= 64 || p.z !== 0 || p.x < 0 || p.x >= 4 ? 'stone' : 'air';
+  }, {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe, owned});
+  world.ctx.exploreResource = () => assert.fail('局部钻矿耗尽后应交还阶段规划');
+  return {...world, near, far};
+}
+
+const dryDiamondArgs = {block: 'diamond_ore', count: 6, minimum_count: 3, range: 64, dry_ore_approach: true};
+
+test('局部钻矿用短干通道采到一颗，隔绝钻矿簇不重复全局寻路', async () => {
+  const {ctx, opened, near, far} = diamondPocket(6);
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+    assert.equal(error.data.collected, 1);
+    const search = error.data.resource_search;
+    assert.equal(search.local_routes_exhausted, true);
+    assert.equal(search.resource, 'diamond_ore');
+    assert.equal(search.inventory_count, 2);
+    assert.equal(search.failed_positions.length, 1);
+    assert.equal(search.failed_positions[0].x, far[0].x);
+    return true;
+  });
+  assert.ok(opened.at(-1).position.equals(near));
+  assert.ok(opened.slice(0, -1).length <= 4 && opened.slice(0, -1).every(block => block.name === 'granite'));
+});
+
+test('局部钻矿保留砂砾下的挡岩，无已加载矿也回报局部耗尽', async () => {
+  for (const settings of [{gravel: true}, {loadNear: false}]) {
+    const {ctx, opened} = diamondPocket(6, settings);
+    await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+      assert.equal(error.data.resource_search.local_routes_exhausted, true);
+      assert.equal(error.data.resource_search.inventory_count, 1);
+      return true;
+    });
+    assert.deepEqual(opened, []);
+  }
+});
+
+test('钻矿工具或干地移动能力缺失时回报原因，并保留已有库存', async () => {
+  const stone = diamondPocket(6, {pickaxe: 'stone_pickaxe'});
+  const fragile = diamondPocket(1);
+  const missingControls = diamondPocket(6);
+  delete missingControls.bot.look;
+  for (const [fixture, reason] of [[stone, 'diamond_pickaxe_missing'], [fragile, 'diamond_pickaxe_needs_durability'],
+    [missingControls, 'ore_route_unavailable']]) {
+    await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, fixture.ctx), error => {
+      assert.equal(error.data.reason, reason);
+      assert.equal(error.data.inventory_count, 1);
+      assert.equal(error.data.resource_search?.local_routes_exhausted, undefined);
+      return true;
+    });
+    assert.deepEqual(fixture.opened, []);
+  }
+});
+
+test('局部钻矿达到最低库存后按实际入包成功，取消有独立回执', async () => {
+  const success = diamondPocket(6, {owned: 2});
+  const result = await skills.mine_collect.handler(dryDiamondArgs, success.ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 3);
+  const cancelled = diamondPocket(6, {loadNear: false});
+  cancelled.bot.findBlocks = () => {
+    cancelled.ctx.interrupted = true;
+    return [];
+  };
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, cancelled.ctx), error => {
+    assert.match(error.message, /取消/);
+    assert.equal(error.data?.resource_search?.local_routes_exhausted, undefined);
+    return true;
+  });
+});
+
+test('钻矿开挖未得到服务端确认，不能用扫完候选证明路线耗尽', async () => {
+  const {ctx, bot, opened} = diamondPocket(6);
+  bot.dig = async () => { throw new Error('没有收到开挖确认'); };
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+    assert.equal(error.data.resource_search?.local_routes_exhausted, undefined);
+    assert.equal(error.data.resource_search?.inventory_count, 1);
+    return true;
+  });
+  assert.deepEqual(opened, []);
 });
 
 function shallowRockPocket(openSurface = true) {
