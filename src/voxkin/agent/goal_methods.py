@@ -1353,6 +1353,10 @@ def choose_s4_preflight_action(
     goal_state.pop("s4_preflight_wait_reason", None)
     goal_state.pop("s4_preflight_block_reason", None)
 
+    if (is_overworld and 0 < health <= S4_MIN_HEALTH and state.get("overworld_mining_hostiles")
+            and not (shelter.get("inside") is True and shelter.get("sealed") is True)):
+        return wait("附近仍有敌怪，先由本地安全控制撤离，再进食回血")
+
     if goal_state.get("s4_threat_position") and is_overworld and health > S4_MIN_HEALTH:
         return True, None
     if needs_diamond_mining and not isinstance(shelter.get("inside"), bool):
