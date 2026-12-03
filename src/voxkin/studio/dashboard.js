@@ -12,6 +12,10 @@ const itemNames = {
 };
 const groupLabels = {
   goal_action_started: ['action', 'Core 派发'],
+  goal_action_progress: ['action', '已记录动作进度'],
+  goal_action_terminal_failure_replanned: ['action', '动作失败后重新规划'],
+  goal_action_terminal_s4_safe_stop_replanned: ['action', '安全停止后重新规划'],
+  pending_action_reconciled: ['action', '动作已核对'],
   goal_action_finished: ['action', '动作已验收'],
   goal_action_recovered: ['action', '动作已对账'],
   goal_method_condition_missing: ['action', '动作未达条件'],
@@ -193,7 +197,7 @@ export function createDashboard() {
   function insertEvent(key, kind, payload, at, taskId) {
     if (entries.has(key)) return;
     const [group, label] = groupLabels[kind] ?? (kind.startsWith('cognitive_') ? ['cognitive', kind] : ['task', kind]);
-    const subject = [payload.tool || payload.skill_id, payload.fault || payload.event, payload.status || payload.outcome,
+    const subject = [payload.tool || payload.skill_id, payload.fault || payload.event, payload.status || payload.outcome || payload.phase,
       payload.candidate || payload.reason || payload.detail || payload.condition || payload.action_id,
       taskId != null ? '任务 #' + taskId : ''].filter(Boolean).join(' · ');
     const raw = JSON.stringify(payload, null, 2);
