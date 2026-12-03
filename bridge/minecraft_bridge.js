@@ -39,7 +39,7 @@ import { createRetreatTrail, retreatAlongTrail } from './retreat_route.js';
 import { retainTemporaryTable, shouldRecoverTemporaryTable, ownedTableNearby } from './workstation_lifecycle.js';
 import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
-import { BlockReachGoal, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
+import { BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
 import { dryStationAlcove, inspectSupportedPlacementTargets, visiblePlacementSupport } from './placement.js';
 import {coveredWorkFooting, openStationSite, pinnedStation} from './stationary_station.js';
@@ -4127,41 +4127,6 @@ function findBlockPosition(name, range) {
   return positions[0];
 }
 
-class LiveFollowGoal {
-  constructor(entity, range) {
-    this.entity = entity;
-    this.range = range;
-    this.anchor = entity.position.clone();
-  }
-
-  heuristic(node) {
-    const position = this.entity.position;
-    const dx = Math.abs(position.x - node.x);
-    const dy = Math.abs(position.y - node.y);
-    const dz = Math.abs(position.z - node.z);
-    return Math.max(dx, dz) + dy;
-  }
-
-  isEnd(node) {
-    if (!this.entity) return true;
-    return this.entity.position.distanceTo(vec(node.x, node.y, node.z)) <= this.range;
-  }
-
-  hasChanged() {
-    if (!this.entity) return false;
-    const position = this.entity.position;
-    if (position.distanceTo(this.anchor) >= 2) {
-      this.anchor = position.clone();
-      return true;
-    }
-    return false;
-  }
-
-  isValid() {
-    return this.entity != null && this.entity.isValid !== false;
-  }
-}
-
 function startFollow(player, distance) {
   const session = {
     name: player.username,
@@ -4193,47 +4158,33 @@ function startFollow(player, distance) {
 async function runFollow(session, token) {
   const {name, distance} = session;
   const startedAt = Date.now();
+  const actor = bot;
+  const motion = session.motion = new FollowMotion(actor, distance);
   log('开始跟随', name, `距离 ${distance}`);
   try {
-    while (followSession === session && !token.cancelled && Date.now() - startedAt < 5 * 60 * 1000) {
-      const target = bot.players[name]?.entity;
+    while (followSession === session && bot === actor && !token.cancelled && Date.now() - startedAt < 5 * 60 * 1000) {
+      const target = actor.players[name]?.entity;
       if (!target || target.isValid === false) throw new Error(`玩家 ${name} 已离开视野，停止跟随`);
-      const gap = bot.entity.position.distanceTo(target.position);
-      if (gap <= distance + 0.2) {
-        bot.setControlState('sprint', false);
-        await bot.lookAt(target.position.offset(0, 1.6, 0), true);
-        await token.wait(250);
-        continue;
-      }
-      if (bot.pathfinder.movements) bot.pathfinder.movements.allowSprinting = gap > distance + 8;
-      try {
-        await gotoWithDeadline(new LiveFollowGoal(target, distance), 30000, '跟随寻路超时');
-      } catch (error) {
-        if (token.cancelled || interrupted) throw error;
-        log('跟随寻路未完成，稍后重试', error.message);
-        await token.wait(500);
-      }
+      await motion.update(target);
+      await token.wait(100);
     }
     if (!token.cancelled && Date.now() - startedAt >= 5 * 60 * 1000) {
       throw new Error('跟随超过 5 分钟，自动停止');
     }
   } finally {
     if (followSession === session) stopFollow();
+    else motion.stop();
   }
 }
 
 function stopFollow() {
-  if (followSession) {
-    log('已停止跟随', followSession.name);
-  }
+  const session = followSession;
   followSession = null;
-  // 服务器断开时 bot 可能还没加载 pathfinder 插件，这里必须容错，否则整个桥接进程会退出。
-  if (bot && bot.pathfinder) {
+  if (session) {
+    log('已停止跟随', session.name);
+    session.motion?.stop();
+  } else if (bot?.pathfinder) {
     stopPathfinding();
-    if (bot.pathfinder.movements) {
-      bot.pathfinder.movements.allowSprinting = true;
-    }
-    bot.setControlState('sprint', false);
     bot.clearControlStates();
   }
 }
@@ -4255,10 +4206,7 @@ function cancelActiveWorldWork(reason, status, token) {
     }
   }
   if (bot) {
-    if (bot.pathfinder) {
-      bot.pathfinder.setGoal(null);
-      bot.pathfinder.stop();
-    }
+    stopPathfinding();
     bot.stopDigging();
     bot.clearControlStates();
   }
@@ -4707,8 +4655,7 @@ process.on('SIGINT', () => {
 process.on('uncaughtException', (error) => {
   log('Bridge 未捕获异常', error?.stack || error?.message || String(error));
   if (bot?.pathfinder) {
-    bot.pathfinder.setGoal(null);
-    bot.pathfinder.stop();
+    stopPathfinding();
     bot.clearControlStates();
   }
   if (socket?.readyState === WebSocket.OPEN) {

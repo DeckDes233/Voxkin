@@ -3,6 +3,7 @@
 // 本模块只使用 ctx 上的能力，不 import 任何运行时依赖；ctx 里没有的可选能力一律 typeof 判断后再调用。
 
 import { shaftFlowBarrier, shallowSurfaceExit, waterLike } from '../water_escape.js';
+import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
 
 /* ============================ 纯逻辑：可以单独测试 ============================ */
 
@@ -1659,7 +1660,7 @@ export const skills = {
       }
       // 先停追击：把寻路和移动控制都松掉。
       try {
-        if (bot.pathfinder && typeof bot.pathfinder.stop === 'function') bot.pathfinder.stop();
+        stopPathfinderAndClearGoal(bot.pathfinder);
         if (typeof bot.clearControlStates === 'function') bot.clearControlStates();
       } catch (error) {
         logOf(ctx, '停下追击失败', error.message);
