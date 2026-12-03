@@ -470,6 +470,78 @@ def test_death_recovery_skips_completed_collect_step_and_continues(tmp_path: Pat
     asyncio.run(scenario())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("death_source", ["current", "old_revision", "other_session", "stopped"])
+async def test_s5_safety_handoff_retains_task_ownership_until_respawn(tmp_path: Path, death_source: str) -> None:
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    state = modern_state({"iron_sword": 1, "shield": 1, "iron_pickaxe": 1, "cooked_beef": 1}, revision=81)
+    state.update(food=10, health=12, time=6000)
+    recovered = asyncio.Event()
+    calls = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        calls.append((tool, state["session_id"], state["revision"]))
+        if len(calls) == 1:
+            state.update(revision=86, ready=False, health=8,
+                         executor={**state["executor"], "safety_handoff_pending": True})
+            raise ActionError("等待安全执行权", status="blocked", action_id=action_id, receipt_confirmed=True,
+                              data={"observation": dict(state),
+                                    "admission": {"started": False, "retryable": True,
+                                                  "reason": "stale_observation", "source": "bridge"}})
+        recovered.set()
+        await asyncio.Event().wait()
+
+    manager = RunManager(dispatch, lambda: state, lambda _: asyncio.sleep(0), store, runs_dir=tmp_path / "runs")
+    try:
+        task_id = (await manager.start("S5", budget_mode="adaptive"))["task_id"]
+        await manager.wait()
+        assert not manager.running
+        parked = store.load_goal_state(task_id)
+        assert parked["status"] == "waiting"
+        assert parked["recovery"]["reason"] == "safety_handoff"
+        assert parked["recovery"]["baseline_revision"] == 86
+        assert calls == [("eat_if_hungry", "world-1", 81)]
+
+        if death_source == "stopped":
+            manager.request_stop()
+        death = {**state, "alive": False, "health": 0, "lifecycle_id": "skeleton-death",
+                 "revision": 85 if death_source == "old_revision" else 86,
+                 "session_id": "old-world" if death_source == "other_session" else "world-1"}
+        manager.on_death(death)
+        if death_source != "current":
+            goal = store.load_goal_state(task_id)
+            assert goal["status"] == ("paused_by_user" if death_source == "stopped" else "waiting")
+            assert "pending_respawn" not in goal
+            assert not any(event["kind"] == "player_death" for event in store.events(task_id))
+            return
+
+        manager.on_death(death)
+        dead = store.load_goal_state(task_id)
+        assert dead["status"] == store.get_task(task_id).status == "dead"
+        assert dead["pending_respawn"] == {"lifecycle_id": "skeleton-death", "session_id": "world-1", "revision": 86}
+        assert dead["last_death_at_action"] == parked["counters"]["actions"]
+        assert dead["budget"] == parked["budget"] and dead["counters"] == parked["counters"]
+        assert dead["autonomy"] == parked["autonomy"]
+        assert sum(event["kind"] == "player_death" for event in store.events(task_id)) == 1
+
+        state.update(modern_state(revision=8), session_id="world-2", time=6000, food=20, ready=False)
+        manager.on_respawn({**state, "lifecycle_id": "skeleton-death"})
+        assert not manager.running
+        state.update(ready=True, revision=9)
+        assert manager.on_state_update(state)
+        await asyncio.wait_for(recovered.wait(), timeout=2)
+        assert manager.current_task_id == task_id
+        assert calls[-1] == ("hunt_animal", "world-2", 9)
+        rebuilt = store.load_goal_state(task_id)
+        assert rebuilt["s5_rebuilding_field_gear"] is True
+        assert rebuilt["last_respawn_lifecycle_id"] == "skeleton-death"
+        assert store.get_task(task_id).status == "active"
+    finally:
+        await manager.close()
+        store.close()
+
+
 def test_duplicate_death_lifecycle_events_are_ignored(tmp_path: Path) -> None:
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()
