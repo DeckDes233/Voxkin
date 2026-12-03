@@ -35,7 +35,7 @@ import { syncWindowWithLease, writeWindowClickWithLease } from './window_sync.js
 import { placeBedAt } from './bed_placement.js';
 import { hasCarriedArmor, installArmorManagerApi } from './armor_manager.js';
 import { cleanupCraftWindowForSafety, craftReturnSlot, isUrgentSafetyPreemption } from './craft_window_cleanup.js';
-import { createRetreatTrail, retreatAlongTrail } from './retreat_route.js';
+import { createRetreatFailures, createRetreatTrail, isRetreatPathFailure, retreatAlongTrail } from './retreat_route.js';
 import { retainTemporaryTable, shouldRecoverTemporaryTable, ownedTableNearby } from './workstation_lifecycle.js';
 import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
@@ -284,6 +284,7 @@ let currentActionId = '';
 let currentGoalId = '';
 let temporaryCraftingTable = null;
 const retreatTrail = createRetreatTrail();
+const retreatFailures = createRetreatFailures();
 let interrupted = false;
 let followSession = null;
 let actionBusy = false;
@@ -2749,6 +2750,13 @@ async function retreatFrom(target) {
     });
   }
   const destination = chooseRetreatDestination(origin, threats, { stepDistance: 12 });
+  const failureScope = {
+    dimension: String(bot.game.dimension),
+    danger: threats.map(({entity, name, fusing}) => {
+      const pos = entity?.position;
+      return pos ? `${entity.id ?? name}:${Math.floor(pos.x / 2)},${Math.floor(pos.y)},${Math.floor(pos.z / 2)}:${Boolean(fusing)}` : name;
+    }).sort().join('|'),
+  };
   const safetyBefore = retreatSafetyScore(origin, threats);
   let movedAway = false;
   const movements = bot.pathfinder.movements;
@@ -2800,7 +2808,10 @@ async function retreatFrom(target) {
       trail: retreatTrail.snapshot(bot.game?.dimension),
       currentPosition: () => bot?.entity?.position,
       makeGoal: (point) => new goals.GoalNear(point.x, point.y, point.z, 1),
-      gotoWaypoint: (goal, timeout) => gotoWithTimeout(bot.pathfinder, goal, timeout, '沿来路撤退超时'),
+      gotoWaypoint: (goal, timeout) => gotoWithTimeout(bot.pathfinder, goal, timeout, '沿来路撤退超时',
+        () => pathfinderGoalPosition(bot, goal)),
+      failures: retreatFailures,
+      scope: failureScope,
       safetyScore: (point) => retreatSafetyScore(point, threats),
       isSafe: (point) => {
         if (executor.active?.token?.cancelled || !bot?.entity) return false;
@@ -2823,6 +2834,7 @@ async function retreatFrom(target) {
       return true;
     }
     if (!destination || executor.active?.token?.cancelled) return false;
+    const from = bot.entity.position.clone();
     let goal = new goals.GoalXZ(destination.x, destination.z);
     if (coast) {
       const heading = Math.atan2(destination.z - position.z, destination.x - position.x);
@@ -2832,7 +2844,8 @@ async function retreatFrom(target) {
                                                  Math.round(distance * Math.sin(heading + angle)));
         const stand = [0, 1, -1, 2, -2, 3].map(dy => column.offset(0, dy, 0)).find(p =>
           dryMiningFooting(bot, p) && !besideDrop(bot, p));
-        if (stand && retreatSafetyScore(stand, threats) > safetyBefore) candidates.push(stand);
+        if (stand && retreatSafetyScore(stand, threats) > safetyBefore &&
+            !retreatFailures.has(from, stand, failureScope)) candidates.push(stand);
       }
       candidates.sort((a, b) => retreatSafetyScore(b, threats) - retreatSafetyScore(a, threats));
       if (!candidates.length) return false;
@@ -2841,11 +2854,21 @@ async function retreatFrom(target) {
     } else if (nether) {
       const column = vec(Math.floor(destination.x), Math.floor(position.y), Math.floor(destination.z));
       const safe = [0, 1, -1, 2, -2].map(dy => column.offset(0, dy, 0)).find(p =>
-        dryMiningFooting(bot, p) && !netherRouteExclusion(bot, {position: p}) && !besideDrop(bot, p));
+        dryMiningFooting(bot, p) && !netherRouteExclusion(bot, {position: p}) && !besideDrop(bot, p) &&
+        !retreatFailures.has(from, p, failureScope));
       if (!safe) return false;
       goal = new goals.GoalBlock(safe.x, safe.y, safe.z);
     }
-    await gotoWithTimeout(bot.pathfinder, goal, 4000, '后撤超时');
+    const waypoint = vec(goal.x, goal.y ?? from.y, goal.z);
+    if (retreatFailures.has(from, waypoint, failureScope)) return false;
+    try {
+      await gotoWithTimeout(bot.pathfinder, goal, 4000, '后撤超时', () => pathfinderGoalPosition(bot, goal));
+    } catch (error) {
+      if (isRetreatPathFailure(error) && bot.entity.position.floored().equals(from.floored())) {
+        retreatFailures.remember(from, waypoint, failureScope);
+      }
+      throw error;
+    }
     const current = bot.entity.position;
     const actuallyMoved = current.distanceTo(origin) > 0.5;
     const safetyAfter = retreatSafetyScore(current, threats);
@@ -2858,7 +2881,7 @@ async function retreatFrom(target) {
     log('后撤失败', error.message);
   } finally {
     // stop() 单独调用会把 stopPathing 留给下一个 setGoal/resetPath；同步清目标，避免下一条 goto 被 path_stop 打断。
-    if (!interrupted) stopPathfinding();
+    if (!interrupted && bot.pathfinder?.goal) stopPathfinding();
     if (previous) Object.assign(movements, previous);
     retreatActive = false;
   }
@@ -4227,6 +4250,7 @@ function isStopIntent(text) {
 function createBot() {
   applyProtocol767ItemFormat();
   retreatTrail.clear();
+  retreatFailures.clear();
   if (INDEPENDENT) {
     log('独立模式已启用：不向玩家索要坐标，不跟随玩家');
   }
@@ -4246,6 +4270,11 @@ function createBot() {
   });
   bot.once('login', () => correctMiningMaterials(bot.registry));
   bot.loadPlugin(pathfinder);
+  bot.on('blockUpdate', (oldBlock, newBlock) => {
+    if (oldBlock && newBlock && oldBlock.stateId !== newBlock.stateId) {
+      retreatFailures.invalidate(newBlock.position, String(bot.game?.dimension || ''));
+    }
+  });
   installNavigationTelemetry(bot, {
     trace: TRACE_NAVIGATION ? frame => log('NAV_TRACE', JSON.stringify({...frame, session_id: sessionId,
       action_id: currentActionId, tool: currentTool})) : undefined,

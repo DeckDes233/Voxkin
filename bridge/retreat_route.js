@@ -11,6 +11,45 @@ function distance(a, b) {
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 }
 
+function cell(point) {
+  return [point.x, point.y, point.z].map(Math.floor).join(',');
+}
+
+export function createRetreatFailures({now = Date.now, retryMs = 5000} = {}) {
+  const entries = new Map();
+  const keyOf = (from, to, scope) => `${scope.dimension}:${scope.danger}:${cell(from)}:${cell(to)}`;
+
+  return {
+    has(from, to, scope) {
+      if (!from || !to) return false;
+      const key = keyOf(from, to, scope);
+      const entry = entries.get(key);
+      if (entry && now() < entry.expiresAt) return true;
+      entries.delete(key);
+      return false;
+    },
+    remember(from, to, scope) {
+      if (!from || !to) return;
+      const key = keyOf(from, to, scope);
+      entries.delete(key);
+      entries.set(key, {from: {...from}, to: {...to}, dimension: scope.dimension, expiresAt: now() + retryMs});
+      if (entries.size > 96) entries.delete(entries.keys().next().value);
+    },
+    invalidate(position, dimension) {
+      for (const [key, {from, to, dimension: oldDimension}] of entries) {
+        if (dimension === oldDimension && ['x', 'y', 'z'].every(axis =>
+          position[axis] >= Math.min(from[axis], to[axis]) - 2 &&
+          position[axis] <= Math.max(from[axis], to[axis]) + 2)) entries.delete(key);
+      }
+    },
+    clear() { entries.clear(); },
+  };
+}
+
+export function isRetreatPathFailure(error) {
+  return ['NoPath', 'Timeout', 'CollectTimeout'].includes(error?.name);
+}
+
 // 记录已走过的落脚位置，切换维度时清空，避免沿旧世界坐标盲走。
 export function createRetreatTrail({ maxPoints = DEFAULT_MAX_POINTS, minDistance = DEFAULT_MIN_DISTANCE } = {}) {
   const limit = Math.max(2, Math.floor(Number(maxPoints) || DEFAULT_MAX_POINTS));
@@ -69,6 +108,8 @@ export async function retreatAlongTrail({
   gotoWaypoint,
   safetyScore,
   isSafe = () => true,
+  failures,
+  scope,
   minDistance = 1.5,
   maxWaypoints = 12,
   timeoutMs = 5000,
@@ -80,15 +121,22 @@ export async function retreatAlongTrail({
   const initialSafety = typeof safetyScore === 'function' ? Number(safetyScore(origin)) : NaN;
   for (const waypoint of retreatWaypoints(trail, origin, { minDistance, maxWaypoints })) {
     if (!isSafe(waypoint)) continue;
+    const from = pointOf(typeof currentPosition === 'function' ? currentPosition() : currentPosition);
+    if (failures?.has(from, waypoint, scope)) continue;
     try {
       const goal = makeGoal(waypoint);
       if (typeof gotoWaypoint === 'function') await gotoWaypoint(goal, timeoutMs);
       else await pathfinder.goto(goal);
-    } catch {
+    } catch (error) {
+      const current = pointOf(typeof currentPosition === 'function' ? currentPosition() : currentPosition);
+      if (isRetreatPathFailure(error) && current && from && cell(current) === cell(from)) failures?.remember(from, waypoint, scope);
       continue;
     }
     const current = pointOf(typeof currentPosition === 'function' ? currentPosition() : currentPosition);
-    if (!current || distance(origin, current) < minDistance) continue;
+    if (!current || distance(origin, current) < minDistance) {
+      if (current && from && distance(from, current) < 0.3) failures?.remember(from, waypoint, scope);
+      continue;
+    }
     if (typeof safetyScore !== 'function') return true;
     const resultingSafety = Number(safetyScore(current));
     if (Number.isFinite(initialSafety) && Number.isFinite(resultingSafety) && resultingSafety > initialSafety) return true;

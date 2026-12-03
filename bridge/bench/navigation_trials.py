@@ -6,6 +6,8 @@ import json
 import math
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -48,7 +50,7 @@ SCENES = (
     Scene("stairs_up", goal=(26, 214, 0), blocks=STAIRS),
     Scene("stairs_down", start=(26.5, 214, 0.5), goal=(0, Y, 0), blocks=STAIRS),
     Scene("narrow_tunnel", blocks=("fill -1 212 -1 28 214 1 stone", "fill -1 212 0 28 213 0 air")),
-    Scene("water_detour", blocks=("fill 8 212 -2 13 212 2 water",)),
+    Scene("water_detour", blocks=("fill 8 210 -2 13 210 2 stone", "fill 8 211 -2 13 211 2 water")),
     Scene("large_building", blocks=("fill 8 212 -3 19 217 5 stone",)),
     Scene("equal_routes", blocks=("fill 10 212 -4 12 214 4 stone",)),
     Scene("dynamic_wall", event="wall"),
@@ -70,7 +72,7 @@ class Bridge:
 
     async def endpoint(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
-        if self.ws and not self.ws.closed:
+        if self.ws is not None and not self.ws.closed:
             raise web.HTTPConflict()
         await ws.prepare(request)
         self.ws = ws
@@ -100,7 +102,7 @@ class Bridge:
         async def wait_for_state() -> dict:
             while not self.state.get("ready") or not predicate(self.state):
                 self.activity.clear()
-                if self.ws and not self.ws.closed:
+                if self.ws is not None and not self.ws.closed:
                     await self.ws.send_json({"type": "state_request"})
                 try:
                     await asyncio.wait_for(self.activity.wait(), timeout=0.3)
@@ -110,7 +112,7 @@ class Bridge:
         return await asyncio.wait_for(wait_for_state(), timeout=timeout)
 
     async def action(self, identifier: str, tool: str, arguments: dict, timeout: float = 20) -> dict:
-        if not self.ws or self.ws.closed:
+        if self.ws is None or self.ws.closed:
             return {"status": "disconnected"}
         self.results[identifier] = result = asyncio.get_running_loop().create_future()
         try:
@@ -118,7 +120,7 @@ class Bridge:
                                      "arguments": arguments, "timeout_s": timeout, "session_id": self.state["session_id"]})
             return await asyncio.wait_for(result, timeout=timeout + 2)
         except asyncio.TimeoutError:
-            if self.ws and not self.ws.closed:
+            if self.ws is not None and not self.ws.closed:
                 await self.ws.send_json({"type": "action_cancel", "action_id": identifier})
             return {"status": "fixture_receipt_timeout"}
         finally:
@@ -131,6 +133,48 @@ def stamp() -> int:
 
 def position(value: dict) -> tuple[float, ...]:
     return tuple(value[axis] for axis in "xyz")
+
+
+def prepare_fixture_server(args: argparse.Namespace) -> None:
+    paper.validate_isolated_ports(args.isolate_port, args.isolate_rcon_port, args.isolate_studio_port)
+    source, target = paper.validate_isolated_paths(args.isolate_from, args.isolate_target)
+    if not all((source / name).is_file() for name in ("paper.jar", "eula.txt", "server.properties")):
+        raise SystemExit("隔离模板缺少已同意 EULA 的 Paper 安装")
+    args.natural_seed = paper.read_natural_seed(source, args.node)
+    target.mkdir(parents=True)
+    for name in ("paper.jar", "eula.txt", "cache", "libraries", "versions"):
+        entry = source / name
+        if entry.is_dir():
+            shutil.copytree(entry, target / name)
+        elif entry.is_file():
+            shutil.copy2(entry, target / name)
+    (target / "server.properties").touch()
+    args.rcon_password = secrets.token_urlsafe(24)
+    args.server_dir = str(target)
+    args.port = args.isolate_port
+    args.rcon_port = args.isolate_rcon_port
+    args.isolated_mode = True
+    paper.configure_server_properties(target, args.port, args.rcon_port, args.rcon_password, natural_seed=args.natural_seed)
+    with (target / "server.properties").open("a", encoding="utf-8") as properties:
+        properties.write("level-type=minecraft:flat\nview-distance=6\nsimulation-distance=6\n")
+
+
+def wait_for_paper(args: argparse.Namespace, process: subprocess.Popen) -> str:
+    deadline = time.monotonic() + args.server_timeout
+    console = Path(args.server_dir) / "logs/run_stage_console.log"
+    prefix = "This server is running Paper version "
+    while time.monotonic() < deadline and process.poll() is None:
+        try:
+            response = paper.rcon(HOST, args.rcon_port, args.rcon_password, "list", timeout=2)
+            banner = next((line.split(prefix, 1)[1] for line in console.read_text(
+                encoding="utf-8", errors="replace").splitlines() if prefix in line), None)
+        except OSError:
+            time.sleep(0.5)
+            continue
+        if response and banner:
+            return "Paper " + banner
+        time.sleep(0.5)
+    raise RuntimeError("Paper 游戏端口已开放，但未同时收到启动版本和 RCON 回执")
 
 
 def traces(path: Path) -> list[dict]:
@@ -275,11 +319,17 @@ async def benchmark(args: argparse.Namespace, folder: Path, revision: str, scene
             process = subprocess.Popen([args.node, *args.node_arg, "bridge/minecraft_bridge.js"],
                                        cwd=args.checkout, env=env, stdout=stream, stderr=subprocess.STDOUT)
             await harness.ready(lambda state: True, 55)
+            probe = await harness.action("navigation-fixture-probe", "inventory", {}, 5)
+            if probe.get("status") != "succeeded":
+                raise RuntimeError(f"未收到真实 Bridge 探测回执：{probe.get('status')}")
             if any(scene.event in {"follow", "alternate"} for scene in scenes):
-                client = ("const bot=require('mineflayer').createBot({host:'127.0.0.1',"
+                client = ("import mineflayer from 'mineflayer'; "
+                          "import {applyProtocol767ItemFormat} from './protocol_767.js'; "
+                          "applyProtocol767ItemFormat(); const bot=mineflayer.createBot({host:'127.0.0.1',"
                           "port:Number(process.env.MC_PORT),username:'NavTarget',auth:'offline',version:'1.21.1'});"
                           "bot.on('end',()=>process.exit(0));")
-                leader = subprocess.Popen([args.node, *args.node_arg, "-e", client], cwd=Path(args.checkout) / "bridge",
+                leader = subprocess.Popen([args.node, *args.node_arg, "--input-type=module", "-e", client],
+                                          cwd=Path(args.checkout) / "bridge",
                                           env=env, stdout=stream, stderr=subprocess.STDOUT)
                 await harness.ready(lambda state: LEADER in [p["name"] for p in state.get("players", [])])
             for trial, scene in enumerate(scenes, 1):
@@ -293,7 +343,7 @@ async def benchmark(args: argparse.Namespace, folder: Path, revision: str, scene
         finally:
             paper.stop_process(leader)
             paper.stop_process(process)
-            if harness.ws:
+            if harness.ws is not None:
                 await harness.ws.close()
             await runner.cleanup()
     frames = traces(logs)
@@ -339,17 +389,16 @@ def main() -> None:
     args.host = HOST
     args.natural_start = True
     args.isolate_target = ROOT / "work/mc" / f"navigation-{args.id}"
-    args.rcon_password = "voxkin"
     args.server_timeout = 75
     folder = ROOT / "work" / "navigation" / args.id
     folder.mkdir(parents=True, exist_ok=False)
     scenes = [scene for scene in SCENES if not args.scene or scene.name in args.scene]
     with paper.natural_launch_claim(args):
-        paper.prepare_isolated(args)
+        prepare_fixture_server(args)
         try:
-            paper.start_server(args)
-            version = paper.rcon(HOST, args.rcon_port, args.rcon_password, "version")
-            if "Paper" not in version or not re.search(r"\b1\.21\.1\b(?!\.)", version):
+            process = paper.start_server(args)
+            version = wait_for_paper(args, process)
+            if "Paper" not in version or not re.search(r"\b1\.21\.1(?:\b|[-_])(?!(?:\.\d))", version):
                 raise RuntimeError(f"需要 Paper Java 1.21.1：{version}")
             args.difficulty = "peaceful"
             paper.apply_world_rules(args)
