@@ -7,8 +7,8 @@ import pytest
 from aiohttp import web
 
 from voxkin.agent.cognitive_recovery import (
-    EXPERIENCE_VERSION, fortress_move_verified, interrupt_plan, record_fortress_routes, record_original_attempt,
-    remember_outcome, terminal_failure,
+    EXPERIENCE_VERSION, fortress_move_verified, interrupt_plan, next_fortress_recovery_survey, record_fortress_routes,
+    record_original_attempt, remember_outcome, terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.goal_supervisor import GoalSupervisor
@@ -824,4 +824,89 @@ async def test_model_observation_survives_passive_healing_at_same_safe_fortress_
         assert confirmed["verified"] is True and supervisor.state["status"] != "done"
     finally:
         await brain.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["stale_then_success", "stale_cap", "other_footing", "other_session",
+                                     "nearby_hostile", "started_failed", "local_rejection"])
+async def test_unstarted_fortress_survey_releases_only_its_own_site_until_admission_cap(tmp_path, outcome):
+    # 按真实 c51ad7df5fc9 记录的脚位、观察版本和启动前拒绝重演。没有连接 Paper。
+    foot = {"x": 271, "y": 57, "z": 249}
+    pos = {"x": 271.68116905876974, "y": 57, "z": 249.41096517229803}
+    state = {**world(), "dimension": "the_nether", "revision": 172, "health": 17.658214569091797, "food": 20,
+             "nether_footing": foot, "position": pos, "nether_mining_hostiles": [], "on_fire": False}
+    attempts = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        assert tool == "raid_fortress" and args == {"recovery_survey_only": True}
+        attempts.append(action_id)
+        state.update(revision=172 + 2 * len(attempts), health=17.724882125854492)
+        if outcome == "started_failed":
+            return ActionResult(action_id, False, status="failed", data={
+                "reason": "fortress_survey_footing_changed", "observation": deepcopy(state),
+            })
+        if outcome == "stale_then_success" and len(attempts) == 2:
+            return ActionResult(action_id, True, status="succeeded", data={
+                "observation": deepcopy(state), "fortress_recovery": {"origin": foot, "targets": []},
+            })
+        if outcome == "other_footing":
+            moved = {**foot, "x": 272}
+            state.update(position=moved, nether_footing=moved)
+        elif outcome == "other_session":
+            state["session_id"] = "new-paper"
+        elif outcome == "nearby_hostile":
+            state["nether_mining_hostiles"] = [{"name": "blaze"}]
+        admission = {"started": False, "retryable": True, "reason": "stale_observation"}
+        if outcome == "local_rejection":
+            admission["source"] = "core"
+        return ActionResult(action_id, False, status="blocked", data={
+            "admission": admission, "observation": deepcopy(state),
+        })
+
+    store = TaskStore(tmp_path / "fortress-survey-admission.db")
+    store.initialize()
+    goal = goal_for_stage("S5", budget_mode="adaptive")
+    try:
+        supervisor = GoalSupervisor(goal, store, dispatch, lambda: deepcopy(state))
+        supervisor.task_id = store.create_task("要塞侦察", "S5").id
+        supervisor.state = ledger = supervisor._new_state()
+        initialize_monitor(ledger)
+        observe_progress(ledger, state, ledger["created_at"])
+        previous_sites = [["paper", x, 56, 240] for x in range(230, 262)]
+        ledger["s5_recovery_survey_sites"] = deepcopy(previous_sites)
+        method = "s5:fortress_recovery_survey"
+        survey = next_fortress_recovery_survey(state, ledger)
+        assert survey is not None
+        await supervisor._execute_step(survey, method, None)
+        if outcome in {"stale_then_success", "stale_cap"}:
+            saved = store.load_goal_state(supervisor.task_id)
+            assert saved["s5_recovery_survey_sites"] == previous_sites
+            assert saved["action_history"][-1]["survey_reservation_released"] is True
+            assert saved["counters"]["actions"] == 0 and saved["counters"]["admission_retries"][method] == 1
+            supervisor.state = ledger = saved
+            assert next_fortress_recovery_survey(state, ledger) == survey
+            await supervisor._execute_step(survey, method, None)
+            if outcome == "stale_cap":
+                assert next_fortress_recovery_survey(state, ledger) == survey
+                await supervisor._execute_step(survey, method, None)
+
+        confirmed = store.load_goal_state(supervisor.task_id)
+        assert confirmed["s5_recovery_survey_sites"] == [*previous_sites[1:], ["paper", *foot.values()]]
+        observed_rejections = [e["payload"] for e in store.events(supervisor.task_id)
+                               if e["kind"] == "action_rejected_before_start"]
+        if outcome == "stale_then_success":
+            assert confirmed["s5_cognitive_survey"]["action_id"] == attempts[-1]
+            assert confirmed["counters"]["actions"] == 1
+            assert confirmed["counters"]["admission_retries"][method] == 0
+            assert [e.get("survey_retry_available") for e in observed_rejections] == [True]
+        elif outcome == "stale_cap":
+            assert confirmed["counters"]["actions"] == 0 and len(attempts) == 3
+            assert [e.get("survey_retry_available") for e in observed_rejections] == [True, True, None]
+        else:
+            assert len(attempts) == 1
+            assert not any(e.get("survey_retry_available") for e in observed_rejections)
+        assert next_fortress_recovery_survey({**state, "position": pos, "nether_footing": foot,
+                                             "session_id": "paper", "nether_mining_hostiles": []}, confirmed) is None
+    finally:
         store.close()
