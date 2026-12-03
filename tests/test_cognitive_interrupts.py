@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 from aiohttp import web
 
+from voxkin.agent.actions import ActionDispatcher
 from voxkin.agent.cognitive_recovery import (
     EXPERIENCE_VERSION, FORTRESS_PASSAGE, diagnosis_ready, fortress_move_verified, interrupt_plan, next_fortress_recovery_survey,
     record_fortress_routes, record_original_attempt, remember_outcome, terminal_failure,
@@ -883,6 +884,125 @@ async def test_recheck_paid_fortress_recovery_after_confirmed_stale_admission(tm
         assert store.cognitive_usage(supervisor.task_id)["calls"] == 0
         disposition, _ = review(ledger, state, ledger["created_at"] + 1)
         assert disposition == "interrupt" and ledger["autonomy"]["escalations"] == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["collected", "stale_again", "safety", "footing", "inventory",
+                                     "session", "expired", "candidate", "damage", "hostile", "hard_limit"])
+async def test_original_fortress_collection_gets_one_strict_readmission_after_verified_move(tmp_path, outcome, monkeypatch):
+    # 重演 88c29e9 已封存的走位落点与准入回执。WebSocket 对端和后继采棒回执使用测试替身。
+    foot = {"x": 263, "y": 56, "z": 250}
+    inventory = {"iron_sword": 1, "shield": 1, "cobblestone": 157, "diamond_pickaxe": 1}
+    state = {**world(), "revision": 51, "dimension": "the_nether", "health": 19.2, "food": 20,
+             "position": {"x": 263.51059841276407, "y": 56, "z": 250.62222809463324},
+             "nether_footing": foot, "nether_mining_hostiles": [], "inventory": inventory, "on_fire": False}
+    state["executor"].update(epoch=30, safety_handoff_pending=False)
+    safe_receipt = {**state, "revision": 55, "health": 20, "food": 19,
+                    "position": {"x": 263.5192045123238, "y": 56, "z": 250.36776319418547}}
+    action = StepSpec("采棒", "collect_blaze_rods", {"count": 2, "radius": 48, "timeout_s": 300},
+                      {"type": "inventory", "items": {"blaze_rod": 2}}, timeout_s=310, effect_class="replan")
+    method = "s5:collect_blaze_rods:stock:2:area:8:7"
+    recovery_action = "d1a6b583b7eb"
+    dispatcher = ActionDispatcher(require_protocol=True)
+    sent = []
+
+    async def bridge(message):
+        assert message["tool"] == action.tool and message["arguments"] == action.arguments
+        sent.append((message["action_id"], message["state_revision"]))
+        if len(sent) == 1:
+            latest = deepcopy(safe_receipt)
+            assert message["state_revision"] == 51
+            result = ActionResult(message["action_id"], False, status="blocked", data={
+                "requested_revision": 51, "expected_revision": 54, "observation": latest,
+                "admission": {"started": False, "retryable": True, "reason": "stale_observation"},
+            })
+        elif outcome == "stale_again":
+            assert message["state_revision"] == 55
+            result = ActionResult(message["action_id"], False, status="blocked", data={
+                "requested_revision": 55, "expected_revision": 56, "observation": {**safe_receipt, "revision": 57},
+                "admission": {"started": False, "retryable": True, "reason": "stale_observation"},
+            })
+        else:
+            assert outcome == "collected" and message["state_revision"] == 55
+            result = ActionResult(message["action_id"], True, status="succeeded", data={
+                "observation": {**safe_receipt, "revision": 57, "inventory": {**inventory, "blaze_rod": 2}},
+            })
+        dispatcher.resolve(result)
+
+    dispatcher.attach(bridge)
+    assert dispatcher.update_state(deepcopy(state))
+    store = TaskStore(tmp_path / "original-collect-admission.db")
+    store.initialize()
+    goal = goal_for_stage("S5", budget_mode="adaptive")
+    try:
+        supervisor = GoalSupervisor(goal, store, dispatcher.dispatch_result, dispatcher.state_snapshot)
+        supervisor.task_id = store.create_task("烈焰棒", "S5").id
+        supervisor.state = ledger = supervisor._new_state()
+        initialize_monitor(ledger)
+        observe_progress(ledger, state, ledger["created_at"])
+        ledger["autonomy"].update(escalations=1, dispatches=11, phase="STAGNATING")
+        ledger["counters"].update(actions=3, admission_retries={method: 3}, admission_rejections_total={method: 6})
+        ledger["budget"]["hard_actions"] = 12 if outcome == "hard_limit" else 13
+        ledger["cognitive_followup"] = {
+            "action_id": recovery_action, "context": "same-s5-fortress", "candidate": "survey_corridor",
+            "resource": "blaze_rod", "verified_at": time.time(), "stock_after_recovery": 0,
+            "evidence": {"goal": goal.goal_id, "original_method": method, "session_id": state["session_id"],
+                         "dimension": state["dimension"], "revision": 51, "after": dict(state["position"]),
+                         "accepted_condition": {"type": "cognitive_fortress_move", "target": foot},
+                         "source": "local", "event_key": "L2:fortress:move", "request_id": None},
+        }
+        assert await supervisor._execute_step(action, method, None) == "retry"
+        saved = store.load_goal_state(supervisor.task_id)
+        assert saved["counters"]["actions"] == 3 and saved["autonomy"]["dispatches"] == 12
+        assert saved["counters"]["admission_rejections_total"][method] == 7
+        assert saved["s5_original_blaze_admission_retry"]["revision"] == 55
+        assert saved["autonomy"]["escalations"] == 1 and not saved.get("cognitive_signal")
+
+        if outcome not in {"collected", "stale_again"}:
+            supervisor.state = saved
+            latest = {**deepcopy(safe_receipt), "revision": 56}
+            if outcome == "safety":
+                latest["executor"]["safety_active"] = True
+            elif outcome == "footing":
+                latest.update(nether_footing={**foot, "z": 249}, position={**foot, "z": 249})
+            elif outcome == "inventory":
+                latest["inventory"].pop("shield")
+            elif outcome == "session":
+                latest["session_id"] = "different-session"
+            elif outcome == "expired":
+                saved["s5_original_blaze_admission_retry"]["expires_at"] = time.time() - 1
+            elif outcome == "candidate":
+                saved["cognitive_followup"]["candidate"] = "regroup_waypoint"
+            elif outcome == "damage":
+                latest["health"] = 19
+            elif outcome == "hostile":
+                latest["nether_mining_hostiles"] = [{"name": "blaze", "distance": 1.5}]
+            assert supervisor._retry_original_blaze_admission(latest) is None
+            assert len(sent) == 1 and saved["autonomy"]["dispatches"] == 12
+            assert saved["block_reason"] == ("budget_hard_limit" if outcome == "hard_limit" else
+                                              "blaze_admission_context_changed")
+            return
+
+        async def choose_again(*args, **kwargs):
+            pytest.fail("重新准入原采棒时不应再次选择恢复动作")
+
+        monkeypatch.setattr(supervisor, "_select_strategy", choose_again)
+        result = await asyncio.wait_for(supervisor.run(supervisor.task_id, resume=True), 3)
+        saved = store.load_goal_state(supervisor.task_id)
+        assert [revision for _, revision in sent] == [51, 55]
+        assert sent[0][0] != sent[1][0] and saved["autonomy"]["dispatches"] == 13
+        assert saved["autonomy"]["escalations"] == 1
+        assert store.cognitive_usage(supervisor.task_id)["calls"] == 0
+        records = store.recovery_experiences("same-s5-fortress", EXPERIENCE_VERSION)
+        if outcome == "collected":
+            assert result["block_reason"] == "budget_hard_limit"
+            assert saved["counters"]["actions"] == 4
+            assert [(row["outcome"], row["evidence"]["original_action_id"]) for row in records] == [("success", sent[1][0])]
+        else:
+            assert result["block_reason"] == "budget_admission_retries"
+            assert saved["counters"]["actions"] == 3 and not records
     finally:
         store.close()
 
