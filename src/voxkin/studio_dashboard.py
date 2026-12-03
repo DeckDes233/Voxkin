@@ -12,9 +12,13 @@ def fields(source: Any, *keys: str) -> dict:
 
 
 def action_data(data: Any) -> dict:
-    return fields(data, "item", "dropped", "inventory_free_slots", "left_drop_site", "output",
-                  "count", "produced", "smelted", "crafted", "furnace_batches", "reason",
-                  "position", "target", "distance", "progress", "phase")
+    projected = fields(data, "item", "dropped", "inventory_free_slots", "left_drop_site", "output",
+                       "count", "produced", "smelted", "crafted", "furnace_batches", "reason",
+                       "position", "target", "distance", "progress", "phase", "expected_revision",
+                       "requested_revision")
+    if isinstance(data, dict) and isinstance(data.get("admission"), dict):
+        projected["admission"] = fields(data["admission"], "started", "retryable", "reason")
+    return projected
 
 
 def navigation_data(data: Any) -> dict | None:
@@ -59,7 +63,8 @@ def _event(row: dict) -> dict:
     payload = fields(row["payload"], "action_id", "request_id", "task_id", "goal_id", "tool", "method_key",
                      "status", "detail", "reason", "condition", "fault", "layer", "event", "event_key",
                      "interrupt", "source", "candidate", "candidates", "mode", "verified", "scope", "cursor",
-                     "session_id", "revision", "provider", "model", "http_status", "elapsed_ms", "ttft_ms")
+                     "session_id", "revision", "provider", "model", "http_status", "elapsed_ms", "ttft_ms",
+                     "diagnosis_request_id", "diagnosis_action_id")
     payload.update(fields(row["payload"], "arguments"))
     if row["kind"] in {"goal_done", "goal_event"}:
         payload["evidence"] = _observation(row["payload"].get("evidence"))
