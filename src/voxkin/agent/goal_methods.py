@@ -1592,13 +1592,24 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
         return _s3_action(
             "从当前新鲜观察位置采集钻石总目标",
             "mine_collect",
-            {"block": "diamond_ore", "count": S4_DIAMOND_TARGET, "range": 64},
+            {"block": "diamond_ore", "count": S4_DIAMOND_TARGET, "range": 64, "dry_ore_approach": True},
             {"type": "inventory", "items": {"diamond": S4_DIAMOND_TARGET}},
             300.0,
         )
 
     segments = int(goal_state.get("s4_descent_segments", 0))
     if y <= S4_TARGET_Y or segments >= S4_MAX_DESCENT_SEGMENTS:
+        last_search = goal_state.get("s4_last_diamond_search") or {}
+        site = last_search.get("position")
+        if (last_search.get("local_routes_exhausted") is True and isinstance(site, dict)
+                and all(type(site.get(axis)) in (int, float) and math.isfinite(site[axis]) for axis in "xyz")):
+            avoid = [*(goal_state.get("s4_surface_stops") or []), dict(site)]
+            return _s3_action(
+                "离开已查完的钻石矿区，到新的干地继续找矿", "explore_mining_site",
+                {"min_distance": 12, "avoid_positions": avoid[-12:], "connected_route": True},
+                {"type": "s4_surface_relocation", "min_distance": 12, "site": "s4_diamond_relocation"},
+                150,
+            )
         goal_state["s4_resource_block_reason"] = (
             f"已达到有界 S4 下探范围（Y={y:g}, descent_segments={segments}），仍缺少 {S4_DIAMOND_TARGET - diamonds} 颗钻石"
         )
@@ -1625,18 +1636,27 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
 def record_s4_diamond_outcome(
     goal_state: dict[str, Any], pending: dict[str, Any], state: dict[str, Any], status: str
 ) -> bool:
-    if pending.get("tool") != "mine_collect" or (pending.get("arguments") or {}).get("block") != "diamond_ore":
+    arguments = pending.get("arguments") or {}
+    if pending.get("tool") != "mine_collect" or arguments.get("block") != "diamond_ore":
         return False
     if not _fresh_terminal_state(pending, status, state):
         return False
     before = int(pending.get("baseline_diamond_count", 0))
     after = inventory_count(state.get("inventory") or {}, "diamond")
-    goal_state["s4_diamond_no_progress"] = 0 if after > before else int(goal_state.get("s4_diamond_no_progress", 0)) + 1
+    search = (pending.get("result_data") or {}).get("resource_search")
+    exhausted = (arguments.get("dry_ore_approach") is True and isinstance(search, dict)
+                 and search.get("resource") == "diamond_ore" and search.get("local_routes_exhausted") is True
+                 and type(search.get("inventory_count")) is int and search["inventory_count"] == after)
+    gained_and_can_continue = after > before and not exhausted
+    goal_state["s4_diamond_no_progress"] = (
+        0 if gained_and_can_continue else int(goal_state.get("s4_diamond_no_progress", 0)) + 1
+    )
     goal_state["s4_last_diamond_search"] = {
         "action_id": pending.get("action_id"),
         "baseline": before,
         "observed": after,
         "position": state.get("position"),
+        "local_routes_exhausted": exhausted,
     }
     return True
 
@@ -1923,6 +1943,9 @@ def s4_method_key(step: StepSpec, state: dict[str, Any], goal_state: dict[str, A
     if step.verify.get("type") == "s4_threat_relocation":
         pos = step.arguments["avoid_positions"][0]
         return f"s4:retreat:{math.floor(pos['x'] / 16)}:{math.floor(pos['y'] / 8)}:{math.floor(pos['z'] / 16)}"
+    if step.verify.get("site") == "s4_diamond_relocation":
+        context = _s3_wood_search_context(state) or "unknown"
+        return f"s4:diamond_relocation:{context}"
     if step.verify.get("type") == "s4_surface_relocation" and step.arguments.get("prefer_higher_ground"):
         stop = step.arguments["avoid_positions"][-1]
         return f"s4:relocate_uphill:{math.floor(stop['x'] / 16)}:{math.floor(stop['y'] / 4)}:{math.floor(stop['z'] / 16)}"

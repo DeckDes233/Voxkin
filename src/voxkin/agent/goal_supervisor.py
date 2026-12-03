@@ -1938,6 +1938,7 @@ class GoalSupervisor:
     ) -> None:
         if self._method_stage != "S4" or not str(pending.get("action_id") or ""):
             return
+        pending = {**pending, "result_data": data}
         observation = self._s4_fresh_terminal_observation(pending, status, state, data)
         if observation is None:
             return

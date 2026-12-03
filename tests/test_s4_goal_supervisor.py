@@ -728,6 +728,49 @@ async def test_supervisor_records_only_fresh_verified_descent_then_searches_diam
     store.close()
 
 
+@pytest.mark.parametrize(("y", "reported_stock", "next_tool"), [
+    (6, 1, "strip_mine"),
+    (-56, 1, "explore_mining_site"),
+    (6, 2, "mine_collect"),
+])
+@pytest.mark.asyncio
+async def test_supervisor_replans_guarded_diamond_search_from_verified_partial_stock(tmp_path, y, reported_stock, next_tool):
+    store, task = make_store_task(tmp_path)
+    state = s4_state(y=y, surface_access={"sky_light": 0, "covered_footing": True})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        if len(calls) == 1:
+            state["inventory"]["diamond"] = 1
+            state["revision"] += 1
+            raise ActionError("矿口没有更多安全路线", action_id=action_id, receipt_confirmed=True, data={
+                "observation": observation(state),
+                "resource_search": {
+                    "resource": "diamond_ore", "local_routes_exhausted": True, "inventory_count": reported_stock,
+                },
+            })
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: state)
+    store.save_goal_state(task.id, supervisor._new_state())
+    store.set_status(task.id, "active")
+
+    result = await supervisor.run(task.id, resume=True)
+    assert result["status"] == "unknown"
+    assert [tool for tool, _ in calls] == ["mine_collect", next_tool]
+    assert calls[0][1]["dry_ore_approach"] is True
+    if next_tool == "strip_mine":
+        assert calls[1][1]["shaft"] == 12
+    elif next_tool == "explore_mining_site":
+        assert calls[1][1]["connected_route"] is True
+        assert calls[1][1]["avoid_positions"] == [state["position"]]
+    last = store.load_goal_state(task.id)["s4_last_diamond_search"]
+    assert last["observed"] == 1
+    assert last["local_routes_exhausted"] is (reported_stock == 1)
+    store.close()
+
+
 @pytest.mark.asyncio
 async def test_supervisor_routes_confirmed_safe_stop_once_and_counts_physical_failure(tmp_path):
     store, task = make_store_task(tmp_path)
