@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 
 from voxkin.agent.goal_methods import S3_OVERWORLD_WOOD_LOGS, _danger_now, _s3_food_count, normalize_s5_portal_transition
-from voxkin.agent.goals import inventory_count
+from voxkin.agent.goals import dimension_id, inventory_count
 from voxkin.agent.late_game_methods import s5_supply_ascent_detour
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation, _position, failure_reason
 from voxkin.agent.runner import StepSpec
@@ -130,9 +130,15 @@ def record_fortress_routes(ledger, pending, data):
     scout_position = dict(zip("xyz", foot)) if foot else (
         {axis: math.floor(position[axis]) for axis in "xyz"} if _position(position) else None)
     blaze = data.get("blaze_evidence")
+    visible_blaze = bool(blaze) if isinstance(blaze, list) else None
+    # 普通要塞侦察用单个位置对象回报近处烈焰人。
+    if (isinstance(blaze, dict) and _position(blaze.get("position")) and _on_observed_foot(fresh)
+            and (origin is None or origin == foot)
+            and dimension_id(blaze.get("dimension")) == dimension_id(fresh.get("dimension")) == "minecraft:the_nether"):
+        visible_blaze = True
     exposed = routes.get("exposed") if isinstance(routes, dict) else None
     ledger["s5_last_scout"] = {"action_id": pending["action_id"], "session": fresh["session_id"], "revision": fresh["revision"],
-        "visible_blaze": bool(blaze) if isinstance(blaze, list) else None, "surveyed": isinstance(routes, dict),
+        "visible_blaze": visible_blaze, "surveyed": isinstance(routes, dict),
         "exposed": exposed if type(exposed) is bool else None,
         "position": scout_position,
         "measured_targets": len(routes["targets"]) if isinstance(routes, dict) and isinstance(routes.get("targets"), list) else None}

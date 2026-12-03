@@ -8,8 +8,8 @@ import pytest
 from aiohttp import web
 
 from voxkin.agent.cognitive_recovery import (
-    EXPERIENCE_VERSION, FORTRESS_PASSAGE, fortress_move_verified, interrupt_plan, next_fortress_recovery_survey, record_fortress_routes,
-    record_original_attempt, remember_outcome, terminal_failure,
+    EXPERIENCE_VERSION, FORTRESS_PASSAGE, diagnosis_ready, fortress_move_verified, interrupt_plan, next_fortress_recovery_survey,
+    record_fortress_routes, record_original_attempt, remember_outcome, terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.goal_supervisor import GoalSupervisor
@@ -96,6 +96,43 @@ def test_new_scout_invalidates_prior_routes_and_a_late_old_receipt_cannot_restor
     record_fortress_routes(ledger, record, original)
     assert "s5_cognitive_survey" not in ledger and ledger["s5_last_scout"]["action_id"] == "next"
     assert ledger["s5_last_scout"]["measured_targets"] == {"exposed": 0, "missing_survey": None}.get(changed, 1)
+
+
+@pytest.mark.parametrize("shape,visible", [("object", True), ("list", True), ("empty", False),
+                                           ("invalid_position", None), ("wrong_dimension", None), ("unconfirmed_foot", None)])
+def test_fortress_scout_records_confirmed_blaze_object_at_its_footing(shape, visible):
+    # _10 的普通侦察在近敌简表为空时实际看见了约 10 格外的烈焰人。
+    foot = {"x": 266, "y": 56, "z": 250}
+    sample = dict(world(), dimension="the_nether", nether_mining_hostiles=[], nether_footing=foot, revision=43,
+                  position={"x": 266.494, "y": 56, "z": 250.695})
+    enemy = {"dimension": "minecraft:the_nether", "position": {"x": 256, "y": 59, "z": 251}}
+    evidence = {"object": enemy, "list": [{"position": enemy["position"]}], "empty": [],
+                "invalid_position": {**enemy, "position": {"x": float("nan"), "y": 59, "z": 251}},
+                "wrong_dimension": {**enemy, "dimension": "minecraft:overworld"}, "unconfirmed_foot": enemy}[shape]
+    if shape == "unconfirmed_foot":
+        sample["nether_footing"] = {**foot, "x": 267}
+    pending = {"tool": "raid_fortress", "status": "succeeded", "receipt_confirmed": True,
+               "session_id": "paper", "action_id": "4e4918eb1ebc", "revision": 39}
+    data = {"observation": sample, "blaze_evidence": evidence}
+    ledger = {}
+    record_fortress_routes(ledger, pending, data)
+    assert ledger["s5_last_scout"]["visible_blaze"] is visible
+    assert ledger["s5_last_scout"]["exposed"] is None
+    if visible is not True:
+        return
+
+    assert not diagnosis_ready(sample, ledger)
+    assert diagnosis_ready(dict(sample, session_id="next-session"), ledger)
+    next_foot = {**foot, "x": 268}
+    assert diagnosis_ready(dict(sample, position=next_foot, nether_footing=next_foot), ledger)
+    fireline = dict(sample, revision=49)
+    record_fortress_routes(ledger, dict(pending, action_id="362d466f2a05", status="failed", revision=45),
+                           {"observation": fireline, "reason": "fortress_fireline_blocked",
+                            "fortress_recovery": {"origin": foot, "exposed": True, "targets": []}})
+    record_fortress_routes(ledger, pending, data)
+    assert ledger["s5_last_scout"]["action_id"] == "362d466f2a05"
+    assert ledger["s5_last_scout"]["visible_blaze"] is None and ledger["s5_last_scout"]["exposed"] is True
+    assert not diagnosis_ready(fireline, ledger)
 
 
 def test_confirmed_exposure_clears_old_survey_with_optional_model_interrupts_disabled(tmp_path):
