@@ -13,7 +13,7 @@
 
 import { besideDrop, dryFootCell, dryMiningFooting, followDryGround, miningRouteExclusion, reachableDryGround, withDryGroundMovement } from '../dry_footing.js';
 import { waterLike } from '../water_escape.js';
-import { dragonHealth } from '../world_observation.js';
+import { dragonHealth, dragonPhase } from '../world_observation.js';
 import { CORRIDOR_SEGMENT_STEPS, exploreStrongholdCorridor, seeStrongholdMasonry, validCorridor } from '../stronghold_corridor.js';
 import { findObservedBlocks } from '../loaded_block_scan.js';
 
@@ -140,8 +140,7 @@ export function frameHasEye(block) {
 // 末影龙停在中央祭坛附近时才会落下，允许一点垂直误差。
 export function isDragonPerched(entity, bot) {
   if (!entity || !entity.position || !bot || !bot.entity || !bot.entity.position) return false;
-  const phaseIndex = bot.registry?.entitiesByName?.ender_dragon?.metadataKeys?.indexOf('phase');
-  const phase = entity.metadata?.[phaseIndex];
+  const phase = dragonPhase(bot, entity);
   if (Number.isInteger(phase)) return phase >= 5 && phase <= 7;
   const dragon = entity.position;
   const me = bot.entity.position;
@@ -245,7 +244,7 @@ export function dragonCloudThreatens(cloud, feet, bot, buffer = 1.2) {
   return Math.hypot(feet.x - cloud.position.x, feet.z - cloud.position.z) < extent + buffer;
 }
 
-function dragonThreat(ctx) {
+export function dragonThreat(ctx) {
   const bot = botOf(ctx), feet = bot.entity.position;
   const cloud = findEntities(ctx, 'area_effect_cloud', 11).find(entity => dragonCloudThreatens(entity, feet, bot));
   if (cloud) return cloud;
@@ -1828,6 +1827,8 @@ async function fightDragon(args, ctx) {
   let lastDetail = '';
   let lastHealth = dragonHealth(bot, dragon);
   const startingHealth = lastHealth;
+  const dragonId = dragon.id;
+  let sameDragon = Number.isSafeInteger(dragonId) && dragonId > 0;
   let lastPerched;
   let perchAttackUntil = null;
   let perchHits = 0;
@@ -1839,6 +1840,7 @@ async function fightDragon(args, ctx) {
     if (!isEndDimension(currentDimension(ctx))) throw new Error('战斗期间离开末地，需要重新观察战场');
     dragon = findEntity(ctx, DRAGON_ENTITY, radius);
     if (dragon) {
+      sameDragon &&= dragon.id === dragonId;
       lastHealth = dragonHealth(bot, dragon);
       if (Number.isFinite(lastHealth) && lastHealth <= 0) {
         return {
@@ -1973,6 +1975,7 @@ async function fightDragon(args, ctx) {
     if (!dragonThreat(ctx)) await sleepMs(ctx, 350);
   }
 
+  throwIfInterrupted(ctx, '末地战斗终态');
   if (!Number.isFinite(lastHealth)) throw new Error('战斗结束时没有观察到龙的生命值或新出现的返回门');
   const remaining = Math.max(1, Math.ceil(lastHealth));
   const error = new Error(
@@ -1982,6 +1985,17 @@ async function fightDragon(args, ctx) {
   );
   if (Number.isFinite(startingHealth) && lastHealth > 0 && startingHealth - lastHealth >= 1) {
     error.data = { dragon_progress: { started_health: startingHealth, remaining_health: lastHealth } };
+  }
+  const terminalDragon = findEntity(ctx, DRAGON_ENTITY, radius);
+  const terminalHealth = dragonHealth(bot, terminalDragon);
+  if (sameDragon && terminalDragon?.id === dragonId && startingHealth > 0 && terminalHealth > 0) {
+    error.data = {
+      ...error.data,
+      dragon_window: {
+        outcome: 'combat_window_elapsed', entity_id: dragonId, duration_s: timeoutMs / 1000,
+        started_health: startingHealth, remaining_health: terminalHealth,
+      },
+    };
   }
   throw error;
 }

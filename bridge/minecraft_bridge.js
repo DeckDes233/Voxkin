@@ -22,7 +22,7 @@ import armorManager from 'mineflayer-armor-manager';
 import toolModule from 'mineflayer-tool';
 import { loadSkills } from './skills/registry.js';
 import { insideShelterRoom, timeAdvanced } from './skills/survival.js';
-import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEndDimension } from './skills/end.js';
+import { dragonCloudThreatens, dragonProjectileThreatens, dragonThreat, isDragonPerched, isEndDimension } from './skills/end.js';
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
@@ -4631,6 +4631,8 @@ function buildStateObservation() {
   const furnace = furnaceWorkSafe(bot) ? nearbyOwnedFurnace(bot) : null;
   return createObservation(bot, {
     sessionId,
+    endDragonHazard: bot?.entity?.position && terrainReady && isEndDimension(bot.game?.dimension)
+      ? Boolean(dragonThreat({bot})) : undefined,
     revision: stateRevision,
     ready: ordinaryActionReady(),
     executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() || waterEscapeRequired },
