@@ -1083,9 +1083,9 @@ async function digAt(ctx, position, options = {}) {
     return {ok: false, reason: 'hazard', position, message: '开挖会暴露流体、落块或未知地形'};
   }
   try {
-    const pick = passagePick(bot, block);
+    const pick = options.tool ?? passagePick(bot, block);
     if (pick) {
-      if (bot.heldItem?.slot !== pick.slot) await bot.equip(pick, 'hand');
+      if (bot.heldItem?.slot !== pick.slot || bot.heldItem?.type !== pick.type) await bot.equip(pick, 'hand');
     } else {
       await ctx.equipToolFor(block);
     }
@@ -1094,6 +1094,9 @@ async function digAt(ctx, position, options = {}) {
     return { ok: false, reason: 'tool', message: `换工具失败：${error.message}` };
   }
   checkInterrupted(ctx);
+  if (options.routeCheck && !options.routeCheck()) {
+    return {ok: false, reason: 'face_changed', block, message: '顺路采矿的落脚点、工具或背包已变化'};
+  }
   const passageStone = options.clearByHand && (PASSAGE_STONE.has(block.name)
     || ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension) && NETHER_PASSAGE_STONE.has(block.name));
   if (!passageStone && typeof block.canHarvest === 'function' && !block.canHarvest(bot.heldItem?.type ?? null)) {
@@ -1241,12 +1244,42 @@ async function recoverMiningDrops(ctx, state, clearedOres, lowHealth = LOW_HEALT
   clearedOres.clear();
 }
 
-async function gatherNearbyOres(ctx, state, lowHealth = LOW_HEALTH) {
+function routeOreTool(bot, anchor, position, block) {
+  // 只采脚边可回收的矿面，避免让掉落物掉到低层、水里或悬崖下。
+  if (position.y !== anchor.y || besideDrop(bot, anchor) ||
+      !AIR_NAMES.has(bot.blockAt(position.offset(0, 1, 0), false)?.name)) return null;
+  const support = bot.blockAt(position.offset(0, -1, 0), false);
+  if (!support || isHazardBlock(support) || waterLike(support) || !support.shapes?.some(
+    ([x0, y0, z0, x1, y1, z1]) => x0 === 0 && y0 === 0 && z0 === 0 && x1 === 1 && y1 === 1 && z1 === 1)) return null;
+  const item = PASSAGE_ORE_DROPS.get(block?.name);
+  if (!item || typeof block.canHarvest !== 'function') return null;
+  const inventory = bot.inventory.items();
+  const space = inventory.reduce((total, slot) => slot.name === item && !slot.nbt && !slot.components?.length
+    ? total + Math.max(0, 64 - slot.count) : total, 0) + 64 * bot.inventory.emptySlotCount();
+  const qualifies = tool => {
+    if (!block.canHarvest(tool.type) || !(tool.maxDurability - tool.durabilityUsed > 1)) return false;
+    const enchants = tool.enchants ?? [];
+    if (enchants.some(({name}) => String(name).replace(/^minecraft:/, '') === 'silk_touch')) return false;
+    const fortune = enchants.find(({name}) => String(name).replace(/^minecraft:/, '') === 'fortune');
+    return space >= 1 + (Number(fortune?.lvl) || 0);
+  };
+  return (qualifies(bot.heldItem ?? {}) && bot.heldItem) || inventory.find(qualifies) || null;
+}
+
+export async function gatherRouteOres(ctx, state) {
+  const {bot} = ctx;
+  if (!bot?.inventory?.items || !bot.inventory.emptySlotCount || !bot.equip ||
+      typeof ctx.collectDrops !== 'function' || typeof ctx.countItem !== 'function') return;
+  await gatherNearbyOres(ctx, state, 10, true);
+}
+
+async function gatherNearbyOres(ctx, state, lowHealth = LOW_HEALTH, alongRoute = false) {
   const bot = ctx.bot;
   if (!overworldOrePickup(bot) || bot.entity.onGround === false || !bot.world?.raycast ||
       !bot.findBlocks || !dryMiningFooting(bot, bot.entity.position)) return;
   state.oreAttempts ??= new Set();
-  if (state.oreAttempts.size >= NEARBY_ORE_BUDGET) return;
+  const budget = alongRoute ? 2 : NEARBY_ORE_BUDGET;
+  if (state.oreAttempts.size >= budget) return;
   const ores = [...PASSAGE_ORE_DROPS.keys()].map(name => registryOf(ctx)?.blocksByName?.[name]).filter(Boolean);
   if (!ores.length) return;
   const anchor = dryFootCell(bot, bot.entity.position);
@@ -1262,11 +1295,12 @@ async function gatherNearbyOres(ctx, state, lowHealth = LOW_HEALTH) {
         dryMiningFooting(bot, pos.offset(0, 1, 0))) return false;
     const block = bot.blockAt(pos);
     const below = bot.blockAt(pos.offset(0, -1, 0));
+    if (alongRoute) return Boolean(routeOreTool(bot, anchor, pos, block));
     return below && !isHazardBlock(below) && !waterLike(below) && PASSAGE_ORE_DROPS.has(block?.name) &&
       (typeof block.canHarvest !== 'function' || block.canHarvest(bot.heldItem?.type ?? null) ||
         bot.inventory?.items?.().some(tool => block.canHarvest(tool.type)));
   };
-  while (state.oreAttempts.size < NEARBY_ORE_BUDGET) {
+  while (state.oreAttempts.size < budget) {
     let candidate;
     if (bot.world.getColumn && ores.every(ore => Number.isInteger(ore.minStateId) && Number.isInteger(ore.maxStateId))) {
       const scan = scanLoadedBlockStates(bot, ores, radius, 1, -Infinity, Infinity, visible);
@@ -1283,9 +1317,19 @@ async function gatherNearbyOres(ctx, state, lowHealth = LOW_HEALTH) {
     if (!candidate) break;
     checkHealth(ctx, lowHealth);
     checkNearbyHostiles(ctx);
+    const routeCheck = alongRoute ? () => {
+      checkHealth(ctx, lowHealth);
+      checkNearbyHostiles(ctx);
+      return dryFootCell(bot, bot.entity.position).equals(anchor) && dryMiningFooting(bot, anchor) &&
+        routeOreTool(bot, anchor, candidate, bot.blockAt(candidate));
+    } : null;
+    const tool = routeCheck?.();
+    if (alongRoute && !tool) break;
     state.oreAttempts.add(candidate.toString());
-    const result = await digMiningBlock(ctx, candidate, clearedOres, {passage: true, visibleReach: NEARBY_ORE_REACH});
+    const result = await digMiningBlock(ctx, candidate, clearedOres, {passage: true, visibleReach: NEARBY_ORE_REACH,
+      ...(alongRoute ? {tool, routeCheck} : {})});
     if (result.ok) state.mined++;
+    if (alongRoute) await recoverMiningDrops(ctx, state, clearedOres, lowHealth);
   }
   await recoverMiningDrops(ctx, state, clearedOres, lowHealth);
 }

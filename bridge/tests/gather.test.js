@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Vec3 } from 'vec3';
 import WorldSync from 'prismarine-world/src/worldsync.js';
 
-import { directionFromYaw, findGravelWorksite, findObsidianMold, observeNetherPassages, skills, surfaceWoodRoute } from '../skills/gather.js';
+import { directionFromYaw, findGravelWorksite, findObsidianMold, gatherRouteOres, observeNetherPassages, skills, surfaceWoodRoute } from '../skills/gather.js';
 import { facingFromYaw } from '../skills/nether.js';
 import { scanSurfaceLogs } from '../surface_wood_scan.js';
 import { reachableDryGround } from '../dry_footing.js';
@@ -2074,6 +2074,48 @@ test('开巷道顺手采露出的铁矿并捡入背包，隐藏矿、脚下支�
   assert.deepEqual(walked, [[0, 10, 0], [1, 10, 0]]);
   assert.equal(ctx.countItem('raw_iron'), 2);
 });
+
+for (const mode of ['iron', 'diamond', 'wrong_pick', 'full', 'fall', 'lava']) {
+  test(`换矿区顺路开采须核实镐、容量、落点和真实掉落 (${mode})`, async () => {
+    const ctx = makeContext({position: {x: .5, y: 10, z: .5}});
+    const p = new Vec3(1, 10, 0);
+    const name = ['diamond', 'wrong_pick'].includes(mode) ? 'diamond_ore' : 'iron_ore';
+    observedIronWorld(ctx, cell => {
+      if (cell.equals(p)) return name;
+      if (cell.equals(p.offset(0, -1, 0)) && mode === 'fall') return 'air';
+      if (cell.equals(p.offset(0, -1, 0)) && mode === 'lava') return 'lava';
+      return [10, 11].includes(cell.y) ? 'air' : 'stone';
+    });
+    const previousBlockAt = ctx.bot.blockAt;
+    ctx.bot.blockAt = position => {
+      const block = previousBlockAt(position);
+      if (block.name === name) block.canHarvest = type => type >= (name === 'diamond_ore' ? 2 : 1);
+      return block;
+    };
+    ctx.bot.entity.onGround = true;
+    const tool = {type: mode === 'diamond' ? 2 : 1, slot: 36, maxDurability: 100, durabilityUsed: 0};
+    ctx.bot.inventory = {items: () => [tool], emptySlotCount: () => mode === 'full' ? 0 : 1};
+    ctx.bot.equip = async held => { ctx.bot.heldItem = held; };
+    ctx.bot.findBlocks = () => ctx.bot.blockAt(p).name === name ? [p] : [];
+    ctx.collectDrops = async (range, item, {accept, exact}) => {
+      assert.equal(range, 3);
+      assert.equal(exact, true);
+      assert.ok(accept({position: p.offset(.5, .1, .5)}));
+      ctx.inventory[item] = 1;
+      ctx.bot.entity.position = p.offset(.5, 0, .5);
+    };
+    const state = {mined: 0};
+    await gatherRouteOres(ctx, state);
+    if (['iron', 'diamond'].includes(mode)) {
+      assert.deepEqual(ctx.digs, [{x: 1, y: 10, z: 0}]);
+      assert.ok(ctx.bot.entity.position.floored().equals(new Vec3(0, 10, 0)));
+      assert.deepEqual(state.orePickup, {picked: {[mode === 'iron' ? 'raw_iron' : 'diamond']: 1}, missed: []});
+    } else {
+      assert.deepEqual(ctx.digs, []);
+      assert.equal(state.orePickup, undefined);
+    }
+  });
+}
 
 test('下阶梯碰到钻矿会尝试拾取，只按实际新增背包数量核对', async () => {
   const ctx = makeContext({position: {x: .5, y: 10, z: .5}});

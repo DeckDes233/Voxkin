@@ -294,7 +294,7 @@ export function reachableNetherGround(ctx, limit = 320, radius = 24, minimumY = 
   return reachableDryGround(ctx, limit, radius, true, false, minimumY, retreating);
 }
 
-export async function followDryGround(ctx, parents, target, check) {
+export async function followDryGround(ctx, parents, target, check, atWaypoint) {
   const path = [];
   let start = target;
   while (parents.has(start.toString())) {
@@ -315,6 +315,7 @@ export async function followDryGround(ctx, parents, target, check) {
     const p = path[end];
     const outcome = await ctx.walkOnce(p.x, p.y, p.z, 0, 5000 + (end - first) * 400);
     if (outcome !== 'reached') return outcome;
+    if (atWaypoint) await atWaypoint();
     first = end + 1;
   }
   return 'reached';
