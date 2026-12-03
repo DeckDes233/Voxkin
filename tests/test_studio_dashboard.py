@@ -279,6 +279,46 @@ async def test_studio_dashboard_in_browser(studio):
                     "event_key": suspend_event, "request_id": suspend_request, "candidate": "suspend_goal", "source": "llm",
                 }
 
+                # 后续本地选中同名策略，也不能占用模型请求自己的回执位置。
+                route_request = "model-route-test"
+                route_event = "verified-route-incident"
+                route_action = "verified-model-goto"
+                stage_ledger = TaskStore(Path("data/tasks.db"))
+                try:
+                    assert stage_ledger.admit_cognitive_call(task_id, route_request, "L2", "NAV_LIVELOCK",
+                                                            route_event, BrainConfig(max_calls_per_task=8)) == "admitted"
+                    stage_ledger.finish_cognitive_call(route_request, "completed", {"prompt_tokens": 110, "completion_tokens": 8})
+                    stage_ledger._connection.execute("update cognitive_calls set candidate_id=? where request_id=?",
+                                                      ("survey_corridor", route_request))
+                    trace = {"request_id": route_request, "event_key": route_event}
+                    stage_ledger.log_event(task_id, "cognitive_recovery_selected", {
+                        **trace, "source": "llm", "candidate": "survey_corridor", "action_id": "older-path-failure",
+                    })
+                    stage_ledger.log_event(task_id, "goal_action_started", {
+                        **trace, "action_id": route_action, "tool": "goto", "arguments": {"x": 276, "y": 57, "z": 247},
+                    })
+                    stage_ledger.log_event(task_id, "cognitive_resume_original", {
+                        **trace, "action_id": route_action, "verified": True,
+                    })
+                    stage_ledger.log_event(task_id, "goal_action_finished", {
+                        **trace, "action_id": route_action, "tool": "goto", "status": "succeeded",
+                    })
+                    stage_ledger.log_event(task_id, "cognitive_call_skipped", {
+                        "request_id": None, "event_key": "local-followup", "reason": "single_candidate",
+                    })
+                    stage_ledger.log_event(task_id, "cognitive_recovery_selected", {
+                        "request_id": None, "event_key": "local-followup", "source": "local", "candidate": "survey_corridor",
+                    })
+                finally:
+                    stage_ledger.close()
+                await expect(page.locator("#cognitionModel")).to_contain_text("completed · 后续事件未调用")
+                await expect(page.locator("#cognitionSuggestion")).to_have_text(
+                    "survey_corridor · goto 目标 (276, 57, 247) 已核验，随后续跑原目标")
+                await expect(page.locator("#cognitionOutcome")).to_have_text("survey_corridor · 本地选择 · 等待可核对结果")
+                record = await (await client.get("/api/run/status?view=dashboard")).json()
+                assert record["goal"]["status"] == "blocked"
+                await expect(page.locator("#stageList button[data-stage=S3]")).to_contain_text("Ⅱ 已挂起")
+
                 await page.locator("#feedFilter").select_option("")
                 await page.locator("#feedSearch").fill("")
                 for index in range(165):

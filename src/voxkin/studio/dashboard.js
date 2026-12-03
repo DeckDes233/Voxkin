@@ -442,7 +442,8 @@ export function createDashboard() {
     else if (cognition.usage) modelStatus = signal || checkpoint.fault ? '未记录请求 · 原因缺测' : '本任务尚无请求';
     if (skipIsLatest) {
       const reason = noCallReasons[lastSkip.payload.reason] || lastSkip.payload.reason || '原因缺测';
-      modelStatus = sameOccurrence ? modelStatus + ' · 未再次调用 · ' + reason : '本次未调用 · ' + reason;
+      modelStatus = latest ? modelStatus + (sameOccurrence ? ' · 未再次调用 · ' : ' · 后续事件未调用 · ') + reason
+        : '本次未调用 · ' + reason;
     }
     text('cognitionModel', modelStatus);
     text('cognitionUsage', latest ? '总 ' + ms(latest.elapsed_ms) + ' / 首字 ' + ms(latest.ttft_ms)
@@ -452,13 +453,25 @@ export function createDashboard() {
     const modelSelection = requestEvents.findLast((row) => isChoice(row) && row.payload.source === 'llm');
     const modelInvalidation = requestEvents.findLast((row) => row.kind === 'cognitive_recovery_invalidated');
     const modelCandidate = latest?.candidate_id || modelSelection?.payload.candidate;
+    const modelResume = modelSelection && requestEvents.findLast((row) =>
+      row.kind === 'cognitive_resume_original' && row.payload.verified === true && row.payload.action_id
+      && row.created_at >= modelSelection.created_at && row.payload.event_key === modelSelection.payload.event_key);
+    const matchesModelAction = (row) => modelResume && row.payload.action_id === modelResume.payload.action_id;
+    const modelReceipt = requestEvents.findLast((row) => row.kind === 'goal_action_finished'
+      && row.payload.status === 'succeeded' && matchesModelAction(row));
+    const modelDispatch = requestEvents.findLast((row) => row.kind === 'goal_action_started' && matchesModelAction(row));
+    const modelTarget = modelDispatch?.payload.arguments;
+    const verifiedModelAction = modelReceipt?.payload.tool === 'goto' && isPoint(modelTarget)
+      ? 'goto 目标 (' + [modelTarget.x, modelTarget.y, modelTarget.z].join(', ') + ') 已核验'
+      : modelReceipt?.payload.tool ? modelReceipt.payload.tool + ' 回执已核验' : '恢复动作已核验';
     const invalidationReason = modelInvalidation?.payload.reason;
     const modelSuspended = suspendedByDecision && latest?.request_id === diagnosis.request_id
       && modelSelection?.id === lastChoice.id;
     const modelDecision = invalidationReason === 'observation_changed' ? '观察变化，方案作废，未派发'
       : invalidationReason === 'admission_context_changed' ? '准入条件变化，已取消重试'
       : modelInvalidation ? '方案作废' : modelSuspended ? 'Runtime 已采纳，原目标已挂起'
-      : modelSelection ? 'Runtime 已选用，执行结果见下方' : '等待 Runtime 确认';
+      : modelResume ? verifiedModelAction + '，随后续跑原目标'
+      : modelSelection ? 'Runtime 已选用，等待同请求回执' : '等待 Runtime 确认';
     text('cognitionSuggestion', modelCandidate || modelInvalidation
       ? [modelCandidate, modelDecision].filter(Boolean).join(' · ') : unknown);
 

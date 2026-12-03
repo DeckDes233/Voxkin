@@ -113,7 +113,7 @@ def task_dashboard(store: TaskStore, task_id: int | None, goal: dict | None) -> 
     cognitive_events = store.dashboard_events(task_id, limit=16, cognitive=True) if task_id is not None else []
     calls = store.dashboard_calls(task_id) if task_id is not None else []
     latest_request_events = (
-        store.dashboard_events(task_id, limit=8, cognitive=True, request_id=calls[0]["request_id"])
+        store.dashboard_events(task_id, limit=16, request_id=calls[0]["request_id"])
         if task_id is not None and calls else []
     )
     return {
