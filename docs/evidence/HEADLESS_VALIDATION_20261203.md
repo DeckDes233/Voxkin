@@ -46,6 +46,12 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 
 本机证据位于 `integration/work/acceptance/idle_v1/` 的 `result.json` 和 `observations.jsonl`。下一轮需在候选版本上用真实玩家确认接管动作有实际回执，再检查同一任务续跑和避险释放。
 
+### 实际走向玩家的跟进试验
+
+`handoff_fresh_observation_02` 使用 `6e7487b825b48746e36febefffbb82ac9119d96d` 和真实游戏内聊天，主动开始 S0，单独验证接手。玩家拒绝时 task 1 继续。23:48:07，第一次接近派发 `e421493f74` 因旧 revision 未执行；同一次确认重新派发 `73b787ee52` 后，真实 Bridge 回执 `succeeded`，距离玩家 1.4 格。此次接近功能通过。
+
+23:53:08，确认后空闲时标到 301.6 秒，任务 1 恢复到 `recovering`，累计次数仍 1。观察到 23:54:53 清理为止，未取得续跑后的新成功动作回执，继续保持该项未验收。Paper 保存结束并退出 0。证据在 `handoff-live/work/acceptance/handoff_v2/observations.jsonl` 与同目录结果文件。
+
 ## DeepSeek 存档故障复现
 
 以下三轮均运行冻结候选 `7610737208033747fea0c325b2159848d605444a`，Paper Java 1.21.1 与真实 Bridge，模型配置为 DeepSeek V4.1 Flash。每轮从原位置复制三界并新建单独 S5 任务，未注入地形、坐标或物资。这不是自然空背包通关数据。
@@ -63,6 +69,8 @@ S1 的九次真实 `craft stone_pickaxe` 均报告“附近没有地方放工作
 `60a97c3490393a418f95d39153f61c2827180dfd` 加入准入重验改动。用未布景的 `_22` 起点观察到真实 `NAV_LIVELOCK` 后，因要塞敌情记为 `unsafe_context`，调用 0。
 
 `agent3_20261203_retry_cognition_29_controlled_01` 在副本中用 Paper 命令把两处真实刷怪笼首次刷新延后 1800 tick，移除原场景 16 格内现存的 17 只烈焰人；清理旧掉落的指令返回附近没有物品实体。角色库存、方块、难度及后续刷新规则保持原值。之后从相同脚位用真 Bridge 新开 S5，239.8 秒后挂起。真回执确认两次因旧 revision 未开始的恢复动作被新观察重验：`d5e7e5e70c2b → 965bc205a32f → 7841772eaa2c` 使用同一事件键。之后该键指派的实际动作 `d5837ae4859c` 为 `partial`。两次重验能复用已选的本地候选，实际模型请求数为 0，原目标仍未恢复。该试验报告 `fixture_setup` 保留四条 Paper 回执。Paper 退出码 0，保存三界，来源玩家 NBT 哈希保持一致。
+
+另用 `60a97c3` 从旧稀木 `nov27_full_1145` 原位复制，开始实际 S2 缺木对照 `agent3_20261203_cognition_s2_wood_01`。从 (139.35,64,225.35) 实走到 (198.5,65,337.5)，已产生若干真实采集和换地回执，两次认知升级让位于 `local_safety_priority`，实际请求数 0。任务最终 `budget_recovery_exhausted`，S2 未通过。选择阶段和世界副本均明确单列，不合计进自然通关。
 
 ## 固定导航与浏览器
 
