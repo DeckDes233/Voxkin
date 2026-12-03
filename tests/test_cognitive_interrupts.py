@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from copy import deepcopy
 from dataclasses import replace
 
@@ -17,6 +18,7 @@ from voxkin.agent.goals import GOALS, goal_for_stage
 from voxkin.agent.progress_budget import observe_progress
 from voxkin.agent.progress_monitor import initialize_monitor, review
 from voxkin.agent.runner import StepSpec
+from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult
 from voxkin.config import BrainConfig, LLMConfig
@@ -685,6 +687,104 @@ async def test_diagnosis_preserves_safety_when_scout_confirms_current_fire_line(
         assert supervisor.state["cognitive_checkpoint"]["original_goal"] == GOALS["S5"].goal_id
     finally:
         await brain.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker", ["live", "timeout", "restart", "stop", "expired"])
+async def test_fortress_scout_rejection_waits_until_fresh_and_safe(tmp_path, monkeypatch, worker):
+    # 独立实机 _12 的 rev36→44 由替身复现。后续安全帧用于检查恢复合同。
+    if worker == "timeout":
+        monkeypatch.setattr("voxkin.agent.goal_supervisor.MAX_READY_WAIT_S", 0.08)
+    foot = {"x": 254, "y": 59, "z": 250}
+    observed = {**world(), "revision": 36, "dimension": "the_nether", "position": foot,
+                "nether_footing": foot, "food": 20, "nether_mining_hostiles": [], "on_fire": False,
+                "inventory": {"diamond_pickaxe": 1, "iron_sword": 1, "shield": 1, "bread": 8}}
+    threats = [{"name": "blaze", "distance": dist} for dist in (0.50, 1.40, 3.36, 3.61)]
+    rejected, continued = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        assert tool == "raid_fortress" and args["scout_only"] is True
+        requests.append((action_id, observed["revision"]))
+        if len(requests) == 1:
+            observed.update(revision=44, health=18.33, nether_mining_hostiles=threats)
+            rejected.set()
+            return ActionResult(action_id, False, status="blocked", data={
+                "admission": {"started": False, "retryable": True, "reason": "stale_observation",
+                              "requested_revision": 36, "expected_revision": 43},
+                "observation": deepcopy(observed),
+            })
+        continued.set()
+        return ActionResult(action_id, False, status="unknown")
+
+    async def announce(_):
+        pass
+
+    path = tmp_path / "fortress-safety.db"
+    store = TaskStore(path)
+    store.initialize()
+    manager = RunManager(dispatch, lambda: deepcopy(observed), announce, store,
+                         runs_dir=tmp_path / "runs", interrupts_enabled=False)
+    try:
+        start = await manager.start("S5", budget_mode="adaptive")
+        task_id = start["task_id"]
+        await asyncio.wait_for(rejected.wait(), 1)
+        ledger = store.load_goal_state(task_id)
+        hard_deadline = ledger["autonomy"]["hard_deadline_at"]
+        assert ledger["status"] == "waiting" and ledger["pending_action"] is None
+        assert ledger["s5_fortress_safety_wait"]["revision"] == 44
+        assert ledger["counters"]["actions"] == ledger["autonomy"]["escalations"] == 0
+        if worker == "timeout":
+            assert (await asyncio.wait_for(manager.wait(), 2))["result"]["status"] == "waiting"
+        elif worker in {"restart", "stop", "expired"}:
+            await manager.close()
+            store.close()
+            store = TaskStore(path)
+            store.initialize()
+            manager = RunManager(dispatch, lambda: deepcopy(observed), announce, store,
+                                 runs_dir=tmp_path / "runs", interrupts_enabled=False)
+            assert not manager.on_state_update(observed) and manager.current_task_id is None
+            if worker == "stop":
+                manager.request_stop()
+                assert store.load_goal_state(task_id)["status"] == "paused_by_user"
+                assert store.get_task(task_id).status == "cancelled"
+                observed.update(revision=47, nether_mining_hostiles=[])
+                assert not manager.on_state_update(observed) and len(requests) == 1
+                return
+            if worker == "expired":
+                parked = store.load_goal_state(task_id)
+                parked["autonomy"]["hard_deadline_at"] = time.time() - 1
+                store.save_goal_state(task_id, parked)
+                observed.update(ready=False, executor={"safety_active": True, "active_action_id": None})
+                assert manager.on_state_update(observed)
+                final = await asyncio.wait_for(manager.wait(), 2)
+                assert final["result"]["block_reason"] == "budget_hard_limit"
+                assert store.get_task(task_id).status == "blocked" and len(requests) == 1
+                return
+        # 拒绝回执同一帧即使看起来安全也不能恢复。下一帧仍近敌时亦须等。
+        observed["nether_mining_hostiles"] = []
+        assert not manager.on_state_update(observed)
+        await asyncio.sleep(0)
+        observed.update(revision=45, nether_mining_hostiles=threats)
+        assert not manager.on_state_update(observed)
+        await asyncio.sleep(0)
+        observed.update(revision=46, nether_mining_hostiles=[], nether_footing=None)
+        assert not manager.on_state_update(observed)
+        await asyncio.sleep(0)
+        assert len(requests) == 1 and store.cognitive_usage(task_id)["calls"] == 0
+
+        observed.update(revision=47, nether_footing=foot)
+        manager.on_state_update(observed)
+        await asyncio.wait_for(continued.wait(), 2)
+        assert manager.current_task_id == task_id and [rev for _, rev in requests] == [36, 47]
+        ledger = store.load_goal_state(task_id)
+        assert "s5_fortress_safety_wait" not in ledger
+        assert ledger["autonomy"]["hard_deadline_at"] == hard_deadline and ledger["autonomy"]["escalations"] == 0
+        assert [event["payload"]["safe_revision"] for event in store.events(task_id)
+                if event["kind"] == "fortress_safety_wait_resolved"] == [47]
+    finally:
+        await manager.close()
         store.close()
 
 

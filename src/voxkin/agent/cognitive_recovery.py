@@ -23,6 +23,7 @@ _FORTRESS_MOVES = {"approach_spawner", "survey_corridor", "survey_side_passage",
 _COLLECT = {"collect_blocks", "mine_collect", "hunt_material", "collect_flint", "collect_blaze_rods", "hunt_enderman"}
 FORTRESS_PASSAGE = "s5_fortress_passage"
 FORTRESS_RECOVERY_SURVEY = "fortress_recovery_survey"
+FORTRESS_SAFETY_WAIT_REASON = "等待要塞附近的更新安全观察"
 COGNITIVE_OBSERVATION = "cognitive_observation"
 
 _FAILURE_CLASSES = {
@@ -393,6 +394,16 @@ def diagnosis_ready(world: dict, ledger: dict) -> bool:
             and surface.get("in_water") is not True
             and (surface.get("dry_footing") is True or surface.get("connected_land") is True
                  or surface.get("covered_footing") is True and occupied == []))
+
+
+def fortress_safety_wait_ready(world: dict, ledger: dict) -> bool:
+    waiting = ledger.get("s5_fortress_safety_wait")
+    if not waiting:
+        return True
+    session, revision = world.get("session_id"), world.get("revision")
+    return (bool(session) and type(revision) is int
+            and (session != waiting["session_id"] or revision > waiting["revision"])
+            and diagnosis_ready(world, ledger))
 
 
 def recovery_diagnoses(plan: Interrupt, world: dict, ledger: dict) -> dict[str, StepSpec]:
