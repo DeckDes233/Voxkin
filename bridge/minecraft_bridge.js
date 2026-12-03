@@ -27,6 +27,7 @@ import { ExecutionController } from './execution_controller.js';
 import { CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
+import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
 import { HUNTABLE, nearbyFoodAnimal } from './skills/combat.js';
 import { collectedEntityLabel, droppedItemName, inspectResourceSites } from './resource_sites.js';
@@ -303,6 +304,7 @@ let wanderActionId = '';
 let armorTimer = null;
 let sessionId = randomUUID();
 let stateRevision = 0;
+let lastStateSentAt = 0;
 let rememberedShelter = null;
 const reflexSentAt = new Map();
 
@@ -354,6 +356,7 @@ let emergencyPit = null;
 const FAR_DISTANCE = Number(process.env.VOXKIN_FAR_DISTANCE || 128);
 const DISTANCE_ASK_COOLDOWN_MS = 180000;
 const INDEPENDENT = process.env.VOXKIN_INDEPENDENT === '1';
+const TRACE_NAVIGATION = process.env.VOXKIN_NAV_TRACE === '1';
 
 function log(...args) {
   console.log(new Date().toISOString(), '[bridge]', ...args);
@@ -4296,6 +4299,10 @@ function createBot() {
   });
   bot.once('login', () => correctMiningMaterials(bot.registry));
   bot.loadPlugin(pathfinder);
+  installNavigationTelemetry(bot, {
+    trace: TRACE_NAVIGATION ? frame => log('NAV_TRACE', JSON.stringify({...frame, session_id: sessionId,
+      action_id: currentActionId, tool: currentTool})) : undefined,
+  });
   installArmorManagerApi(bot, armorManager);
   bot.loadPlugin(toolModule.plugin || toolModule);
   let knockedUpInEnd = false;
@@ -4400,7 +4407,11 @@ function createBot() {
     }
     bot.pathfinder.setMovements(movements);
     if (!armorTimer) armorTimer = setInterval(queueArmorMaintenance, 15000);
-    const stateTimer = setInterval(sendState, 5000);
+    const stateTimer = setInterval(() => {
+      if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 64 * 1024) return;
+      const minimumInterval = navigationActive(bot) ? 1000 : 5000;
+      if (Date.now() - lastStateSentAt >= minimumInterval) sendState();
+    }, 1000);
     bot.once('end', () => clearInterval(stateTimer));
     startTerrainReadinessCheck('spawn');
     sendState();
@@ -4551,6 +4562,7 @@ function buildStateObservation() {
     revision: stateRevision,
     ready: ordinaryActionReady(),
     executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() },
+    navigation: navigationSnapshot(bot),
     nearbyOwnedCraftingTable: Boolean(ownedTableNearby(bot, temporaryCraftingTable)),
     nearbyOwnedFurnace: Boolean(nearbyOwnedFurnace(bot) && furnaceWorkSafe(bot)),
     nearbyFoodAnimal: Boolean(terrainReady && nearbyFoodAnimal(bot)),
@@ -4661,6 +4673,7 @@ function sendState() {
   const observation = buildStateObservation();
   if (observation && socket?.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: 'state', data: observation }));
+    lastStateSentAt = Date.now();
   }
   return observation;
 }
