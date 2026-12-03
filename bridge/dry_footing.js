@@ -328,7 +328,7 @@ export async function followDryGround(ctx, parents, target, check, atWaypoint) {
 }
 
 // 高差路沿用已检查的每个相邻脚位，避免子目标的 A* 另选一条跨落差的路径。
-export async function followDryGroundCells(ctx, parents, target, check, onStep) {
+export async function followDryGroundCells(ctx, parents, target, check, onStep, mayProceed) {
   const {bot} = ctx;
   const {start, path} = dryGroundPath(parents, target);
   if (!dryFootCell(bot, bot.entity.position).equals(start)) return 'unreachable';
@@ -336,7 +336,7 @@ export async function followDryGroundCells(ctx, parents, target, check, onStep) 
   let from = start;
   for (const to of path) {
     check();
-    const status = await walkDryCell(ctx, to, dimension);
+    const status = await walkDryCell(ctx, to, dimension, false, null, mayProceed && (() => mayProceed(from, to)));
     check();
     onStep?.(from, to, status);
     if (status !== 'reached') return status;

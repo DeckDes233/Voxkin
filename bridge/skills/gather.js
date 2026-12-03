@@ -1138,13 +1138,13 @@ async function digAt(ctx, position, options = {}) {
 }
 
 // 捡掉落物：优先用 ctx.collectDrops（它会真的走过去并核对背包）。
-async function collectDrop(ctx, name) {
+async function collectDrop(ctx, name, options) {
   const before = ctx.countItem(name);
   let missed = [];
   if (typeof ctx.collectDrops === 'function') {
-    const result = await ctx.collectDrops(COLLECT_DROP_RANGE, name);
+    const result = await ctx.collectDrops(COLLECT_DROP_RANGE, name, options);
     missed = result?.missed || [];
-  } else if (typeof ctx.pickupItems === 'function') {
+  } else if (!options && typeof ctx.pickupItems === 'function') {
     try {
       await ctx.pickupItems({ range: COLLECT_DROP_RANGE });
     } catch {
@@ -1173,6 +1173,36 @@ function findDropEntities(bot, position, range) {
 
 function overworldOrePickup(bot) {
   return ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension);
+}
+
+function fullDryMiningSupport(block) {
+  return Boolean(block && !isHazardBlock(block) && !waterLike(block) && block.shapes?.some(
+    ([x0, y0, z0, x1, y1, z1]) => x0 === 0 && y0 === 0 && z0 === 0 && x1 === 1 && y1 === 1 && z1 === 1));
+}
+
+function reserveStoneFooting(bot, foot) {
+  return dryMiningFooting(bot, foot) && !besideDrop(bot, foot) && fullDryMiningSupport(bot.blockAt(foot.offset(0, -1, 0), false));
+}
+
+function reserveStonePickup(ctx, position, anchor) {
+  const {bot} = ctx;
+  const safeCell = foot => foot.y === anchor.y && reserveStoneFooting(bot, foot);
+  const accept = item => item?.isValid !== false && item?.position &&
+    distanceBetween(item.position, position) <= 2 && safeCell(dryFootCell(bot, item.position));
+  return {accept, timeoutMs: 3000, walkToDrop: async (item, done) => {
+    const check = () => {
+      checkInterrupted(ctx);
+      checkHealth(ctx);
+      checkNearbyHostiles(ctx);
+    };
+    if (done() || !bot.entity.onGround || !safeCell(dryFootCell(bot, bot.entity.position)) || !accept(item)) return 'unreachable';
+    const {here, parents} = await reachableDryGround(ctx, 100, 6, false, false, -Infinity, false, null, true,
+      {allowStep: (_from, to) => safeCell(to)});
+    const destination = dryFootCell(bot, item.position);
+    if (!here.equals(destination) && !parents.has(destination.toString())) return 'unreachable';
+    const mayProceed = (_from, to) => !done() && accept(item) && safeCell(to);
+    return followDryGroundCells(ctx, parents, destination, check, null, mayProceed);
+  }};
 }
 
 async function digMiningBlock(ctx, position, clearedOres, options) {
@@ -1250,8 +1280,7 @@ function routeOreTool(bot, anchor, position, block) {
   if (position.y !== anchor.y || besideDrop(bot, anchor) ||
       !AIR_NAMES.has(bot.blockAt(position.offset(0, 1, 0), false)?.name)) return null;
   const support = bot.blockAt(position.offset(0, -1, 0), false);
-  if (!support || isHazardBlock(support) || waterLike(support) || !support.shapes?.some(
-    ([x0, y0, z0, x1, y1, z1]) => x0 === 0 && y0 === 0 && z0 === 0 && x1 === 1 && y1 === 1 && z1 === 1)) return null;
+  if (!fullDryMiningSupport(support)) return null;
   const item = PASSAGE_ORE_DROPS.get(block?.name);
   if (!item || typeof block.canHarvest !== 'function') return null;
   const inventory = bot.inventory.items();
@@ -2161,6 +2190,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   // 满足硬需求后只取手边的储备，把远程寻路的时间留给下一步。
   const reserveOnly = () => minimum < want && countOwned() >= minimum;
   const withinReach = () => args.within_reach === true || reserveOnly();
+  const stoneReserve = () => blockName === 'stone' && overworldOrePickup(bot) && reserveOnly();
   const wood = blockName === 'wood_log' || OVERWORLD_LOGS.includes(blockName);
   const surfaceWood = args.surface_wood === true && wood;
   const ordinaryWood = wood && !surfaceWood;
@@ -2357,6 +2387,12 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     checkHealth(ctx, netherForaging ? 2 : LOW_HEALTH);
     checkNearbyHostiles(ctx);
     const feet = floorPos(bot.entity.position);
+    const reserveAnchor = stoneReserve() ? dryFootCell(bot, bot.entity.position) : null;
+    if (reserveAnchor) {
+      // 最低圆石已入包，只补同层、下有完整干支撑的石料，保留深洞和水体的顶板。
+      if (bot.entity.onGround !== true || !reserveStoneFooting(bot, reserveAnchor)) break;
+      if (position.y !== reserveAnchor.y || !fullDryMiningSupport(blockAtPos(bot, offsetPos(position, 0, -1, 0)))) continue;
+    }
     if ((localVein || PASSAGE_STONE.has(block.name) || /(?:iron|diamond)_ore$/.test(block.name)) && !safeStairOpening(bot, position)) {
       failures.push(`${formatPosition(position)} 邻接流体、未知空间或不稳定顶板，保留矿壁`);
       continue;
@@ -2382,7 +2418,8 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     mined += 1;
     ironRoutes?.terrainChanged();
     lastMinedPosition = { x: position.x, y: position.y, z: position.z };
-    const dropped = await collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name));
+    const pickup = reserveAnchor ? reserveStonePickup(ctx, position, reserveAnchor) : undefined;
+    const dropped = await collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name), pickup);
     checkInterrupted(ctx);
     const collected = countOwned() - owned;
     ctx.reportProgress?.('running', `已采集 ${collected}/${need} ${label}`, Math.min(1, collected / need), {

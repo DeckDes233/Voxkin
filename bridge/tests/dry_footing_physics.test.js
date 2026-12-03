@@ -171,6 +171,93 @@ test('普通采木用已加载干地走到可见树根并核对实际掉落数',
   assert.equal(drops, 1);
 });
 
+function stoneReserveWorld(initial) {
+  const registry = minecraftData('1.21.1');
+  const required = [new Vec3(1, 61, 0), new Vec3(0, 61, 1), new Vec3(-1, 61, 0)];
+  const stock = new Vec3(2, 61, 2), cap = new Vec3(2, 60, 0), wallAboveWater = new Vec3(2, 61, -2);
+  const candidates = initial ? [stock, wallAboveWater, cap] : [...required, stock, wallAboveWater, cap];
+  const removed = [];
+  const {ctx, bot, controls} = stairWorld(p => {
+    if (removed.some(q => q.equals(p))) return 'air';
+    if (candidates.some(q => q.equals(p))) return 'stone';
+    if (p.x === 2 && ((p.z === 0 && p.y <= 59) || (p.z === -2 && p.y <= 60))) return 'water';
+    return p.y <= 60 ? 'stone' : 'air';
+  });
+  let cobblestone = initial;
+  bot.registry = registry;
+  bot.heldItem = {type: registry.itemsByName.wooden_pickaxe.id};
+  bot.entity.isInWater = false;
+  bot.findBlocks = () => candidates;
+  bot.dig = async block => { removed.push(block.position); };
+  ctx.equipToolFor = async () => {};
+  ctx.countItem = name => name === 'cobblestone' ? cobblestone : 0;
+  ctx.travelToBlock = () => assert.fail('储备采石不应发起通用长距离寻路');
+  ctx.pickupItems = () => assert.fail('未确认干地时不可回落到无约束拾取');
+  return {ctx, bot, controls, required, stock, cap, wallAboveWater, removed, addDrop: () => { cobblestone++; }};
+}
+
+test('先按现有流程实收最低圆石，余量只挖采同层的干石和走连通干地拾取', async () => {
+  const {ctx, bot, required, stock, cap, wallAboveWater, removed, addDrop} = stoneReserveWorld(0);
+  const pickupOptions = [];
+  ctx.collectDrops = async (range, name, options) => {
+    assert.equal(name, 'cobblestone');
+    pickupOptions.push(options);
+    if (options) {
+      const dry = {position: stock.offset(0.5, 0, 0.5)};
+      assert.equal(range, 6);
+      assert.ok(options.accept(dry));
+      assert.equal(Boolean(options.accept({position: cap.offset(0.5, -1, 0.5)})), false);
+      assert.equal(await options.walkToDrop(dry, () => false), 'reached');
+      assert.ok(bot.entity.position.floored().equals(stock));
+      assert.equal(bot.entity.isInWater, false);
+    }
+    addDrop();
+  };
+  const result = await skills.mine_collect.handler({block: 'stone', count: 32, range: 48, minimum_count: 3}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.minimum_met, true);
+  assert.equal(result.data.reserve_met, false);
+  assert.equal(result.data.inventory_count, 4);
+  assert.deepEqual(pickupOptions.slice(0, 3), [undefined, undefined, undefined]);
+  assert.equal(pickupOptions.length, 4);
+  assert.ok(required.every(p => removed.some(q => q.equals(p))));
+  assert.ok(removed[3].equals(stock));
+  for (const p of [cap, wallAboveWater]) assert.equal(bot.blockAt(p).name, 'stone');
+});
+
+test('脚边剩余石料只盖着水穴时，保留顶板，不消耗可选拾取时间', async () => {
+  const {ctx, bot, cap, wallAboveWater, removed} = stoneReserveWorld(3);
+  bot.findBlocks = () => [cap, wallAboveWater];
+  ctx.collectDrops = () => assert.fail('不应先挖水穴顶板');
+  const result = await skills.mine_collect.handler({block: 'stone', count: 32, range: 48, minimum_count: 3}, ctx);
+  assert.deepEqual(removed, []);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 3);
+});
+
+test('可选圆石在拾取途中掉到低处时停止追赶，并保留已有最低入包数', async () => {
+  const {ctx, bot, controls, stock, cap} = stoneReserveWorld(3);
+  const item = {position: stock.offset(0.5, 0, 0.5)};
+  const tick = ctx.sleep;
+  ctx.sleep = async () => {
+    await tick();
+    item.position = cap.offset(0.5, -1, 0.5);
+  };
+  ctx.collectDrops = async (_range, name, options) => {
+    assert.equal(name, 'cobblestone');
+    assert.ok(options.accept(item));
+    assert.equal(await options.walkToDrop(item, () => false), 'unreachable');
+    assert.equal(Boolean(options.accept(item)), false);
+  };
+  const result = await skills.mine_collect.handler({block: 'stone', count: 32, range: 48, minimum_count: 3}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.inventory_count, 3);
+  assert.equal(controls.forward, false);
+  assert.equal(controls.jump, false);
+  assert.ok(bot.entity.position.floored().equals(new Vec3(0, 61, 0)));
+  assert.equal(bot.entity.isInWater, false);
+});
+
 function shallowRockPocket(openSurface = true) {
   const dug = [];
   const removed = new Set();
