@@ -56,6 +56,114 @@ export function stopPathfinderAndClearGoal(pathfinder) {
   return true;
 }
 
+class FollowGoal {
+  constructor(bot, entity, range) {
+    this.bot = bot;
+    this.entity = entity;
+    this.anchor = entity.position.clone();
+    // A* 验算格中心，物理帧可以在中心前约半格结束。
+    this.range = Math.max(0.75, range - 0.5);
+    this.rangeSq = this.range ** 2;
+    this.terrainChanged = false;
+  }
+
+  distance(node) {
+    return Math.hypot(this.anchor.x - node.x - 0.5, this.anchor.y - node.y, this.anchor.z - node.z - 0.5);
+  }
+
+  heuristic(node) {
+    return Math.max(0, this.distance(node) - this.range);
+  }
+
+  isEnd(node) {
+    return this.distance(node) <= this.range;
+  }
+
+  hasChanged() {
+    const minimum = this.bot.pathfinder.isMoving() ? 2 : 0.5;
+    if (!this.terrainChanged && this.entity.position.distanceTo(this.anchor) < minimum) return false;
+    this.terrainChanged = false;
+    this.anchor = this.entity.position.clone();
+    return true;
+  }
+
+  isValid() {
+    return this.entity.isValid !== false && Boolean(this.entity.position);
+  }
+}
+
+const shortestTurn = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
+const limitTurn = (turn, maximum) => Math.max(-maximum, Math.min(maximum, turn));
+
+// 由独占的跟随任务持有。走路让 Pathfinder 控制；停下来才追踪玩家视角。
+export class FollowMotion {
+  constructor(bot, distance) {
+    this.bot = bot;
+    this.distance = distance;
+    this.goal = null;
+    this.sprintSetting = null;
+    this.lastAimAt = null;
+    this.onBlockUpdate = (previous, current) => {
+      if (!this.goal || bot.pathfinder.goal !== this.goal || bot.pathfinder.isMoving() || !previous || !current ||
+          previous.type === current.type || current.position.distanceTo(bot.entity.position) > 6) return;
+      this.goal.terrainChanged = true;
+    };
+  }
+
+  stop() {
+    const pathfinder = this.bot.pathfinder;
+    this.bot.removeListener('blockUpdate', this.onBlockUpdate);
+    if (this.goal && pathfinder.goal === this.goal) stopPathfinderAndClearGoal(pathfinder);
+    if (this.sprintSetting && !pathfinder.goal) {
+      const {movements, allowSprinting} = this.sprintSetting;
+      movements.allowSprinting = allowSprinting;
+    }
+    this.goal = null;
+    this.sprintSetting = null;
+    this.lastAimAt = null;
+  }
+
+  async update(target, now = performance.now()) {
+    const {bot} = this;
+    const pathfinder = bot.pathfinder;
+    if (this.goal && (this.goal.entity !== target || pathfinder.goal !== this.goal)) this.stop();
+    if (pathfinder.goal && pathfinder.goal !== this.goal) return;
+
+    const position = bot.entity.position;
+    const gap = position.distanceTo(target.position);
+    if (this.goal && gap <= this.distance + 0.2) this.stop();
+    if (this.goal) return;
+    // 在停止和重新开走之间留出约半格，避免跟随目标的细小移动打断站位。
+    if (gap > this.distance + 0.75) {
+      const movements = pathfinder.movements;
+      if (movements) {
+        this.sprintSetting = {movements, allowSprinting: movements.allowSprinting};
+        movements.allowSprinting = gap > this.distance + 8;
+      }
+      this.goal = new FollowGoal(bot, target, this.distance);
+      this.lastAimAt = null;
+      bot.on('blockUpdate', this.onBlockUpdate);
+      pathfinder.setGoal(this.goal, true);
+      return;
+    }
+
+    const dx = target.position.x - position.x;
+    const dz = target.position.z - position.z;
+    const dy = target.position.y + 1.6 - position.y - (bot.entity.eyeHeight ?? 1.62);
+    const horizontal = Math.hypot(dx, dz);
+    if (horizontal < 0.05) return;
+    const yaw = bot.entity.yaw;
+    const pitch = bot.entity.pitch;
+    const yawError = shortestTurn(yaw, Math.atan2(-dx, -dz));
+    const pitchError = Math.atan2(dy, horizontal) - pitch;
+    const elapsed = this.lastAimAt === null ? 0.1 : Math.min(0.1, Math.max(0, now - this.lastAimAt) / 1000);
+    this.lastAimAt = now;
+    if (![yawError, pitchError].every(Number.isFinite) || (Math.abs(yawError) < 0.035 && Math.abs(pitchError) < 0.035)) return;
+    await bot.look(yaw + limitTurn(yawError, elapsed * 150 * Math.PI / 180),
+      pitch + limitTurn(pitchError, elapsed * 120 * Math.PI / 180), true);
+  }
+}
+
 export function pathfinderGoalPosition(bot, goal) {
   const {position, onGround} = bot.entity;
   const feet = position.floored();
