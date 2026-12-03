@@ -40,7 +40,7 @@ export function ironApproaches(ctx, range) {
     return path.reverse();
   }
 
-  function bestStand(map, target, keepSupport) {
+  function bestStand(map, target, keepSupport, failedStands) {
     const ore = target.offset(.5,.5,.5);
     let best = null, score = Infinity;
     for (const stand of [map.here,...map.points]) {
@@ -49,8 +49,8 @@ export function ironApproaches(ctx, range) {
       const ray = ore.minus(eye), reach = ray.norm();
       if (reach > 15 || stand.distanceTo(target) > 16) continue;
       const inSight = reach <= 4.5 && ironFaceInReach(bot,target,stand.offset(.5,0,.5));
-      if (!inSight && failedFaces.get(stand.toString())?.some(ore =>
-        Math.max(Math.abs(ore.x-target.x),Math.abs(ore.y-target.y),Math.abs(ore.z-target.z)) <= 1)) continue;
+      if (!inSight && (failedStands?.has(stand.toString()) || failedFaces.get(stand.toString())?.some(ore =>
+        Math.max(Math.abs(ore.x-target.x),Math.abs(ore.y-target.y),Math.abs(ore.z-target.z)) <= 1))) continue;
       const cost = (inSight ? 0 : 20 + reach * 2) + stand.distanceTo(map.here) / 8;
       if (cost < score) { score = cost; best = stand; }
     }
@@ -87,10 +87,10 @@ export function ironApproaches(ctx, range) {
     return null;
   }
 
-  async function pathTo(target, {keepSupport = false} = {}) {
+  async function pathTo(target, {keepSupport = false, failedStands = null} = {}) {
     const map = await observedGround();
     if (!map) return null;
-    let path = bestStand(map, target, keepSupport);
+    let path = bestStand(map, target, keepSupport, failedStands);
     if (path || ground.points.length < 899) return path;
     // 空旷地形中近邻展开可能先用完预算。保留朝远矿脉搜索过的真实落点，
     // 相邻矿块换面也逐个验视线，不因一块矿不可采就宣判整脉不可用。
@@ -102,7 +102,7 @@ export function ironApproaches(ctx, range) {
       batch = {target,map};
       extra.push(batch);
     }
-    path = bestStand(batch.map, target, keepSupport);
+    path = bestStand(batch.map, target, keepSupport, failedStands);
     return path;
   }
   return {
