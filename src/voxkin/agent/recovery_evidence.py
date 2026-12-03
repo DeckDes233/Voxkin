@@ -66,6 +66,59 @@ def _same_ground(a: dict, b: dict) -> bool:
     return abs(a["y"] - b["y"]) < 3 and math.hypot(a["x"] - b["x"], a["z"] - b["z"]) < 8
 
 
+def _dry_overworld_surface(state: dict) -> bool:
+    surface = state.get("surface_access") or {}
+    sky = surface.get("sky_light")
+    return (state.get("ready") is True and state.get("alive") is True
+            and str(state.get("dimension")).removeprefix("minecraft:") == "overworld"
+            and surface.get("dry_footing") is True and not surface.get("in_water")
+            and type(sky) is int and sky >= 12)
+
+
+def s4_surface_iron_avoid_positions(history: list[dict], state: dict) -> list[dict]:
+    feet = state.get("position")
+    if not _position(feet) or not _dry_overworld_surface(state):
+        return []
+    stock = inventory_count(state.get("inventory") or {}, "raw_iron")
+    avoid = []
+    for row in reversed(history[-40:]):
+        if (row.get("tool") != "mine_collect" or row.get("receipt_confirmed") is not True
+                or not row.get("action_id")
+                or not str(row.get("method_key") or "").startswith("s4:mine_collect:iron_ore:")
+                or (row.get("arguments") or {}).get("block") != "iron_ore"):
+            continue
+        data = row.get("result_data") or {}
+        end = _fresh_terminal_observation(row, data)
+        if (end is None or end.get("session_id") != state.get("session_id") or not _dry_overworld_surface(end)
+                or not _position(end["position"]) or not _same_ground(end["position"], feet)):
+            continue
+        admission = data.get("admission") or row.get("admission") or {}
+        if admission.get("started") is False:
+            continue
+        collected = data.get("collected")
+        # 已观察到原铁入包时，早先在同一区域受阻的候选可以重新检查。
+        if row.get("status") == "succeeded" or (type(collected) is int and collected > 0):
+            break
+        search = data.get("resource_search")
+        if (failure_reason(row) != "ore_route_stalled" or row.get("status") not in {"blocked", "failed"}
+                or type(collected) is not int or collected != 0 or not isinstance(search, dict)):
+            continue
+        if (search.get("resource") != "iron_ore" or not _position(search.get("origin")) or not _same_ground(search["origin"], feet)
+                or type(search.get("inventory_count")) is not int or search["inventory_count"] != stock
+                or inventory_count(end.get("inventory") or {}, "raw_iron") != stock
+                or type(search.get("attempted")) is not int or search["attempted"] < 1
+                or type(search.get("route_scans")) is not int or search["route_scans"] < 1):
+            continue
+        failed = search.get("failed_positions")
+        if isinstance(failed, list):
+            for target in failed[:32]:
+                if _position(target) and target not in avoid:
+                    avoid.append({axis: target[axis] for axis in "xyz"})
+            if len(avoid) >= 128:
+                break
+    return avoid[:128]
+
+
 @dataclass
 class SurfaceWoodEvidence:
     trunks: list[dict] = field(default_factory=list)

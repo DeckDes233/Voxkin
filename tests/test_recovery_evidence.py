@@ -5,7 +5,7 @@ import pytest
 from voxkin.agent.actions import ActionError
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.goals import GOALS
-from voxkin.agent.recovery_evidence import failure_reason, surface_wood_evidence
+from voxkin.agent.recovery_evidence import failure_reason, s4_surface_iron_avoid_positions, surface_wood_evidence
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.strategy_choices import major_fork
 from voxkin.agent.tasks import TaskStore
@@ -31,6 +31,37 @@ def empty_search(radius):
             "attempted": 0, "failed_positions": [], "inventory_count": 0,
         }},
     }
+
+
+@pytest.mark.parametrize("missing_evidence", ["start", "receipt", "session", "stock", "scan"])
+def test_s4_iron_ignores_incomplete_or_conflicting_route_evidence(missing_evidence):
+    state, end = world(32.2), world(32.1)
+    for snapshot in (state, end):
+        snapshot["inventory"]["raw_iron"] = 1
+        snapshot["surface_access"]["dry_footing"] = True
+    candidate = {"x": 32, "y": 58, "z": -2}
+    search = {"resource": "iron_ore", "inventory_count": 1, "attempted": 1,
+              "route_scans": 1, "origin": world(31.8)["position"], "failed_positions": [candidate]}
+    data = {"reason": "ore_route_stalled", "collected": 0, "observation": end, "resource_search": search}
+    row = {
+        "action_id": "iron", "method_key": "s4:mine_collect:iron_ore:have0:target3",
+        "tool": "mine_collect", "arguments": {"block": "iron_ore"},
+        "session_id": end["session_id"], "revision": 4, "status": "blocked",
+        "receipt_confirmed": True, "result_data": data,
+    }
+    assert s4_surface_iron_avoid_positions([row], state) == [candidate]
+
+    if missing_evidence == "start":
+        data["admission"] = {"started": False}
+    elif missing_evidence == "receipt":
+        row["receipt_confirmed"] = False
+    elif missing_evidence == "session":
+        state["session_id"] = "different"
+    elif missing_evidence == "stock":
+        search["inventory_count"] = 2
+    else:
+        search["route_scans"] = 0
+    assert s4_surface_iron_avoid_positions([row], state) == []
 
 
 @pytest.mark.parametrize("stage", ["S2", "S3", "S4", "S5", "S6"])

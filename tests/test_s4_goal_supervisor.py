@@ -813,6 +813,54 @@ async def test_s4_crafts_a_stone_pickaxe_after_a_confirmed_diamond_opening_tool_
     store.close()
 
 
+@pytest.mark.parametrize("same_ground", [True, False])
+@pytest.mark.asyncio
+async def test_s4_replenishment_iron_avoids_confirmed_stalls_only_on_the_same_ground(tmp_path, same_ground):
+    store, task = make_store_task(tmp_path)
+    state = s4_state(
+        position={"x": -72.47, "y": 74, "z": 217.5},
+        surface_access={"sky_light": 15, "dry_footing": True},
+        inventory={"diamond": 1, "stone_pickaxe": 1, "raw_iron": 1, "stick": 4, "crafting_table": 1,
+                   "furnace": 1, "coal": 2, "cooked_porkchop": 6},
+    )
+    failed = [{"x": -77, "y": 67, "z": 221}, {"x": -78, "y": 68, "z": 222}]
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            origin = state["position"]
+            state["position"] = {"x": -70.50, "y": 75, "z": 219.70}
+            end = observation(state)
+            if not same_ground:
+                state["position"] = {"x": -57.50, "y": 75, "z": 219.70}
+                state["revision"] += 1
+            raise ActionError("找不到可用的采铁脚位", status="blocked", action_id=action_id, receipt_confirmed=True, data={
+                "reason": "ore_route_stalled", "collected": 0, "observation": end,
+                "resource_search": {"resource": "iron_ore", "origin": origin, "range": 64, "attempted": 512,
+                                    "route_scans": 6, "inventory_count": 1, "failed_positions": failed},
+            })
+        if tool == "mine_collect":
+            state["inventory"]["raw_iron"] = 3
+            return ActionResult(action_id, True, status="succeeded", data={"observation": observation(state)})
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: state)
+    store.save_goal_state(task.id, saved_s4_state(supervisor))
+    store.set_status(task.id, "active")
+    result = await supervisor.run(task.id, resume=True)
+
+    assert result["status"] == "unknown"
+    assert [tool for tool, _ in calls] == ["mine_collect", "mine_collect", "smelt_batch"]
+    original = calls[0][1]
+    assert original == {"block": "iron_ore", "count": 3, "range": 64}
+    assert "avoid_positions" not in original
+    assert calls[1][1] == ({**original, "avoid_positions": failed} if same_ground else original)
+    assert state["inventory"]["raw_iron"] == 3
+    store.close()
+
+
 @pytest.mark.asyncio
 async def test_supervisor_routes_confirmed_safe_stop_once_and_counts_physical_failure(tmp_path):
     store, task = make_store_task(tmp_path)
