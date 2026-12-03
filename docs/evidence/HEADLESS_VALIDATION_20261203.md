@@ -10,7 +10,7 @@
 | 高 | DeepSeek 实际执行恢复策略 | `fcba5c3` 已凭同一真实模型请求验证走位及续回原 S5，随后实际采棒仍为 0。解除条件还包括真实库存增加或相关阶段验收。 |
 | 高 | Studio 实时证据 | 已实测阶段、下界、轨迹、真模型请求、两次确认走位和回到原任务采集。`_09` 实时浏览器仍显示烈焰棒为 0。 |
 | 高 | 导航反复折返和避险 | 固定地图的基础移动与顺路拾取已通过。单目标折返和自然敌情退避需要可复核的同场实机证据。 |
-| 高 | Core 重启续跑 | `e087d818` 恢复了原 Paper 与 Bridge 会话。120 秒内原任务未派发并核验新动作。解除需同一任务的自动恢复与真实新动作，另一次只重启 Bridge 的分项尚未运行。 |
+| 已通过专项 | 重启续跑 | `e087d818` 的 Core 重启曾只恢复连接。`3b9839f` 两个新世界分别核验只重启 Core 和只重启 Bridge，均自动续回同一任务并有新的实机回执。 |
 | 已通过专项 | G2 玩家拒绝、确认接近及续跑 | `6a6c9a2` 在真实聊天中验证拒绝、接近、同任务恢复及新实物。长稳轮 `e087d818` 另验 600 秒的自然起跑。 |
 
 ## 自然通关基线
@@ -200,6 +200,17 @@ S4 的 `b21ec4db26a5` 用真实铁镐取得 1 钻，后续钻矿目标多次未�
 同任务从正常 Studio 入口暂停 10 秒。期间持续收到同会话新鲜观察，没有新的目标派发。正常续跑接口恢复后，同 task 1 真实制作工作台，动作 `8232a13c87cd` 经持久化账本和 Studio WebSocket 双核。暂停续跑分项通过。
 
 下一动作 `e5c5fc99f5d9` 已派发后，只重启 Core。原 HTTP 入口确实停止，新 Core PID 从 45716 更为 48708，Paper、Bridge 进程与 Bridge 会话均保持。恢复连接时 task 1 仍显示旧 checkpoint `goal_status=active` 和旧 pending，`running=false`，最终 SQLite 任务状态为 `cancelled`。120 秒内未出现恢复事件或新物理动作，最后的账本事件仍是重启前事件 16。Core 重启分项未通过，Bridge 单独重连分项因本轮运行器转入清理而未启动。Paper 保存三界、退出 0，源模板哈希一致。运行器的成功动作 `status=succeeded` 覆盖了分项标签 `passed`，前两项由独立结果和实机回执判定。本机证据在 `long-stability-live/work/acceptance/agent3_20261204_long_stability_01/`。
+
+### 3b9839f Core 与 Bridge 真实重启复验
+
+对 `3b9839ff1b75886b9794d671fc1101c402a691b5` 另建两个种子 20261022 的真实 Paper 新世界。两个专项通过正常入口主动开始 S0，以便扰动已派发的真动作。两次都检查同任务的后续动作、世界观察、SQLite 与 Studio WebSocket。
+
+| 试验 | 扰动与实机结果 |
+| --- | --- |
+| `agent3_20261204_stability_core_retry_02` | 暂停保持同一 task 1 和会话，期间没有派发；恢复后 `4617f37f08f0` 实际采木。专项随后停止在途 Core，原 HTTP 入口临时不可用，Core PID 47284→54088，Paper 与 Bridge 进程、Bridge 会话 680ed95851fd 保持。正常进入原 task 1 的自动恢复，并取得新动作 `dafe6042316e craft` 的真实成功回执，旧在途动作 ID 为 `3b5c134bcb04`。两项通过。 |
+| `agent3_20261204_stability_bridge_retry_03` | 单独停止在途 Bridge，原 task 1 显示 `disconnected`。新 Bridge PID 60724→46940，会话标识 39b03ba30df1→2426ba2301b1，Paper 和 Core 进程保持。同 task 1 自动恢复后，取得 `8f380cf63ad1 mine_collect` 的真实成功回执，旧在途动作 ID 为 `eac3094db23f`。分项通过。 |
+
+两轮 Paper 均正常保存三界，退出 0，源模板哈希一致。实机记录在 `stability-retry-v2/work/acceptance/` 的两个试验目录。原 600 秒行为的实机证据仍为 `long_stability_01`。
 
 ## DeepSeek 存档故障复现
 
