@@ -183,3 +183,33 @@ def test_stage_ledger_only_counts_distinct_verified_collection_progress():
     assert result == {"goal_id": "stage:s3", "recorded_at": 5, "revision": 14, "inventory": {"coal": 2}}
     assert gains == {"coal": 2}
     assert stage_ledger_evidence(None) == (None, None)
+
+
+def test_report_preserves_diagnosis_links_without_attributing_local_moves_to_llm(tmp_path):
+    from scripts.report_runtime_trials import stage_accounting
+
+    database = tmp_path / "tasks.db"
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            create table events(id integer primary key, task_id int, created_at real, kind text, payload text);
+            create table cognitive_calls(task_id int, started real, tokens int, cost_usd real, outcome text, request_id text);
+            create table recovery_experiences(task_id int, recorded real, outcome text, evidence text, action_id text);
+        """)
+        db.execute("insert into cognitive_calls values(4,20,30,null,'completed','request')")
+        payload = {"request_id": "request", "verified": True, "action_id": "probe", "snapshot": {"unneeded": "data"}}
+        db.execute("insert into events values(1,4,21,'cognitive_diagnosis_observed',?)", (json.dumps(payload),))
+        evidence = {"source": "local", "diagnosis_request_id": "request", "scope": "action"}
+        db.execute("insert into recovery_experiences values(4,23,'action_verified',?,'move')", (json.dumps(evidence),))
+        db.commit()
+
+    observed = stage_accounting(database, 4, 10, 20, {}, 30)
+    assert observed["cognitive_trace"] == [{
+        "event": "cognitive_diagnosis_observed", "recorded_at": 21,
+        "request_id": "request", "action_id": "probe", "verified": True,
+    }]
+    calls = observed["cognitive_usage_in_window"]
+    assert calls["calls_detail"][0]["request_id"] == "request"
+    assert calls["llm_recovery_action_outcomes"] == {}
+    assert calls["recovery_evidence"] == [{
+        "recorded_at": 23, "outcome": "action_verified", "action_id": "move", **evidence,
+    }]
