@@ -433,7 +433,7 @@ function preparedShoreTarget(feet) {
 export async function reachShore(bot, { token = null, timeoutMs = 25000, radius = 12, connected = false, placeLanding = null,
   dryBreathingConfirmed = false, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now } = {}) {
   const deadline = now() + timeoutMs;
-  const searchRadius = Math.max(1, Math.min(12, Math.floor(radius)));
+  const searchRadius = Math.max(1, Math.min(connected ? 16 : 12, Math.floor(radius)));
   const excluded = new Set();
   const inspectedAirPockets = new Set();
   const workByColumn = new Map();

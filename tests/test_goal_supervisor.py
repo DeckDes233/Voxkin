@@ -4169,6 +4169,8 @@ async def test_s2_exhausted_sheep_search_relocates_before_new_region_retry(tmp_p
     await supervisor.run(task.id, resume=True)
     expected = ["explore_mining_site", "hunt_material"]
     assert [tool for tool, _ in calls] == (["swim_out", *expected] if in_water else expected)
+    if in_water:
+        assert calls[0][1] == {"shallow_exit": True, "radius": 16, "timeout": 35}
     persisted = store.load_goal_state(task.id)
     assert persisted["s2_wool_search_region"] == 1
     assert persisted["counters"]["method_failures"]["s2:hunt_material:wool"] == 3
