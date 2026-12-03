@@ -2166,10 +2166,10 @@ function orePickHarvests(item, diamond, block) {
     (!block?.canHarvest || block.canHarvest(item.type));
 }
 
-function dryOrePick(bot, diamond, block = null, keepDurability = 0) {
+function dryOrePick(bot, diamond, block = null, keepDurability = 0, usesLeft = remainingPickUses) {
   return bot.inventory.items().find(item => {
     if (!orePickHarvests(item, diamond, block)) return false;
-    const durability = remainingPickUses(item);
+    const durability = usesLeft(item);
     return Number.isFinite(durability) ? durability > keepDurability : !diamond && keepDurability === 0;
   });
 }
@@ -2303,18 +2303,22 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   const {x, y: startY, z} = bot.entity.position;
   const searchOrigin = {x, y: startY, z};
   const oreLabel = dryDiamond ? '钻石' : '煤炭';
-  const orePick = (block, keepDurability) => dryOrePick(bot, dryDiamond, block, keepDurability);
   let unspentDiamondUses = Infinity;
+  const unspentByPick = new WeakMap();
+  const diamondUsesLeft = item => Math.min(remainingPickUses(item), unspentByPick.get(item) ?? Infinity);
   const availableDiamondUses = () => Math.min(unspentDiamondUses, bot.inventory.items().reduce((total, item) => {
-    const uses = remainingPickUses(item);
+    const uses = diamondUsesLeft(item);
     return total + (orePickHarvests(item, true) && Number.isFinite(uses) && uses > 0 ? uses : 0);
   }, 0));
+  const orePick = (block, keepDurability) => dryDiamond && availableDiamondUses() <= 0 ? null
+    : dryOrePick(bot, dryDiamond, block, keepDurability, dryDiamond ? diamondUsesLeft : remainingPickUses);
   const roomForOpening = () => availableDiamondUses() > Math.max(1, minimum - countOwned());
   const useDiamondPick = (tool, block) => {
-    const uses = remainingPickUses(tool);
-    if (!orePickHarvests(tool, true, block) || !Number.isFinite(uses) || uses <= 0) return false;
-    // Mineflayer 可在服务器同步工具槽前完成本地挖掘。已发出的这一次先从本动作的耐久上限扣除。
-    unspentDiamondUses = Math.max(0, availableDiamondUses() - 1);
+    const uses = diamondUsesLeft(tool), total = availableDiamondUses();
+    if (!orePickHarvests(tool, true, block) || !Number.isFinite(uses) || uses <= 0 || total <= 0) return false;
+    // 本地挖掘可能先于槽位同步。一次开挖同时扣除动作总量和当时实际持有的库存对象。
+    unspentDiamondUses = total - 1;
+    unspentByPick.set(tool, uses - 1);
     return true;
   };
   const shortOpening = dryDiamond ? {
