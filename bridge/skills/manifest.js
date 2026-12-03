@@ -2888,6 +2888,13 @@ module.exports = {
           description: "只沿有支撑的干地向上开挖台阶，最多 8 层。",
         },
         {
+          name: 'prefer_connected_surface',
+          type: 'boolean',
+          required: false,
+          default: false,
+          description: "主世界上行时选可连通至少 8 格干地且少开挖的方向，并核对实际落点。",
+        },
+        {
           name: 'fill_gaps',
           type: 'boolean',
           required: false,
