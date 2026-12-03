@@ -8,7 +8,7 @@ import {
   blazeMeleeAim, currentBlazeGallery, galleryGhastFireball, ghastBehindGalleryCover, skeletonBehindGalleryCover,
 } from '../blaze_gallery.js';
 import { behindBlazeScreen, blazeDoorway, blazeMeleeDeferred, blazeScreen, completeBlazeDoorway, deferBlazeMelee, insideBlazeShieldAngle, shelteredBlazeApproach, tuckBehindBlazeScreen, turnBlazeCorner } from '../blaze_doorway.js';
-import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followNetherPath, netherRouteExclusion, reachableNetherGround, shelteredNetherEdge, supportedInwardDescent, walkDryCell, walkNetherCell, withDryGroundMovement } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followNetherPath, netherRouteExclusion, reachableNetherGround, shelteredNetherEdge, supportedInwardDescent, walkDryCell, withDryGroundMovement } from '../dry_footing.js';
 //
 // 约束（见 docs/plans/SKILL_MODULE_CONTRACT.md）：
 // - 只用 ctx 提供的能力，不 import 任何运行时依赖；bot 从 ctx.bot 取。
@@ -1164,10 +1164,14 @@ export async function retreatFromZombifiedPiglin(ctx, attacker) {
   if (!attackerIsCurrent()) return false;
 
   const center = p => p.offset(0.5, 0, 0.5);
-  const safeStep = (from, to, feet = center(from)) => {
-    const distance = feet.distanceTo(attacker.position);
-    return shelteredNetherEdge(bot, here, from, to, point =>
-      point.distanceTo(attacker.position) < distance || exposedBlaze(bot, point));
+  const safeStep = (from, to, startFeet = center(from), currentFeet = startFeet) => {
+    const distance = startFeet.distanceTo(attacker.position);
+    const heading = center(to).minus(startFeet);
+    return shelteredNetherEdge(bot, here, from, to, point => {
+      // 距离始终从起步脚位比较，只检查尚未走过的部分。
+      const ahead = point.minus(currentFeet).dot(heading) > 0;
+      return (ahead && point.distanceTo(attacker.position) < distance) || exposedBlaze(bot, point);
+    });
   };
   const safeLanding = (feet, clearance = MELEE_RANGE) => {
     const distance = feet.distanceTo(attacker.position);
@@ -1193,8 +1197,17 @@ export async function retreatFromZombifiedPiglin(ctx, attacker) {
   for (let point = destination; !point.equals(here); point = parents.get(point.toString())) route.push(point);
   let from = here;
   for (const point of route.reverse()) {
-    if (!attackerIsCurrent() || !safeStep(from, point, bot.entity.position) ||
-        await walkNetherCell(ctx, point, true) !== 'reached') return false;
+    const stepStart = bot.entity.position.clone();
+    let inCover = false;
+    const mayProceed = () => {
+      if (!attackerIsCurrent() || !safeStep(from, point, stepStart, bot.entity.position)) return false;
+      const covered = !exposedBlaze(bot);
+      if (inCover && !covered) return false;
+      inCover = covered;
+      return true;
+    };
+    if (!mayProceed() || await walkDryCell(ctx, point, 'the_nether', true, null, mayProceed) !== 'reached' ||
+        !mayProceed()) return false;
     from = point;
   }
   const feet = bot.entity.position;

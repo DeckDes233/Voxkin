@@ -21,7 +21,7 @@ const fortress = {
     '#...##......', '#...##......', '#...##......', '#...###.....', '#...###.....'],
 };
 
-function encounter({closeHall = false, afterTick = () => {}} = {}) {
+function encounter({closeHall = false, afterTick = () => {}, start} = {}) {
   const registry = minecraftData('1.21.1'), Block = blockFactory('1.21.1');
   const world = {raycast: WorldSync.prototype.raycast, getBlock(point) {
     const p = point.floored();
@@ -32,7 +32,7 @@ function encounter({closeHall = false, afterTick = () => {}} = {}) {
     block.position = p;
     return block;
   }};
-  const origin = new Vec3(269.5031398132366, 56, 251.45397655178536);
+  const origin = start ?? new Vec3(269.5031398132366, 56, 251.45397655178536);
   // 只知道两只猪灵当时都距玩家约 0.6 格。这里给它们同侧近似坐标。
   const attacker = {id: 120, name: 'zombified_piglin', position: origin.offset(-0.6, 0, 0), isValid: true};
   const bystander = {id: 200, name: 'zombified_piglin', position: origin.offset(-0.58, 0, 0.15), isValid: true};
@@ -49,7 +49,8 @@ function encounter({closeHall = false, afterTick = () => {}} = {}) {
   };
   const path = [];
   const physics = physicsModule.Physics(registry, world);
-  const ctx = {bot, async sleep() {
+  const actionToken = {cancelled: false};
+  const ctx = {bot, actionToken, get interrupted() { return actionToken.cancelled; }, async sleep() {
     physics.simulatePlayer(new physicsModule.PlayerState(bot, controls), world).apply(bot);
     path.push(bot.entity.position.clone());
     afterTick(bot, attacker);
@@ -88,22 +89,61 @@ test('猪灵跟上时有净位移但未离开有效剑距，仍返回受阻', as
   assert.ok(ctx.bot.entity.position.distanceTo(attacker.position) < 3);
 });
 
-test('行走途中出现新的真实火线时停在下一步之前', async () => {
-  const {ctx, attacker, path} = encounter({afterTick(bot) {
-    if (bot.entity.position.x > 270 && !bot.entities[194]) {
+test('同一撤退令牌在单格走到一半前遇到新火线，当格就停止', async () => {
+  let exposure, ticksAfterExposure = 0;
+  const {ctx, attacker} = encounter({afterTick(bot) {
+    if (exposure) {
+      ticksAfterExposure++;
+    } else if (bot.entity.position.x > 269.55) {
+      exposure = bot.entity.position.clone();
       bot.entities[194] = {id: 194, name: 'blaze', position: new Vec3(273.5, 56, 251.5), isValid: true};
     }
   }});
+  const token = ctx.actionToken;
   assert.equal(await retreatFromZombifiedPiglin(ctx, attacker), false);
-  assert.ok(path.some(point => point.x > 270));
-  assert.ok(path.every(point => point.x < 271));
+  assert.ok(exposure.x < 270);
+  assert.equal(exposedBlaze(ctx.bot, exposure), ctx.bot.entities[194]);
+  assert.equal(ctx.actionToken, token);
+  assert.equal(token.cancelled, false);
+  assert.equal(ticksAfterExposure, 0);
+  assert.deepEqual(ctx.bot.entity.position, exposure);
 });
 
-test('伤害来源的实体对象失效时停步，不沿同编号替身继续撤退', async () => {
-  const {ctx, attacker, path} = encounter({afterTick(bot, source) {
-    if (bot.entity.position.x > 270 && bot.entities[120] === source) bot.entities[120] = {...source};
+test('行走时只有当前脚位出现新火线，当格停止', async () => {
+  let exposure;
+  const {ctx, attacker} = encounter({afterTick(bot) {
+    if (!exposure && bot.entity.position.x > 269.55) {
+      exposure = bot.entity.position.clone();
+      bot.entities[194] = {id: 194, name: 'blaze', position: new Vec3(266.5, 56, 253.8), isValid: true};
+    }
   }});
   assert.equal(await retreatFromZombifiedPiglin(ctx, attacker), false);
+  assert.equal(exposedBlaze(ctx.bot, exposure), ctx.bot.entities[194]);
+  assert.equal(exposedBlaze(ctx.bot, new Vec3(270, 56, 251.5)), null);
+  assert.equal(exposedBlaze(ctx.bot, new Vec3(270.5, 56, 251.5)), null);
+  assert.deepEqual(ctx.bot.entity.position, exposure);
+});
+
+test('同一格内伤源实体被换掉，当格停止', async () => {
+  let replacedAt;
+  const {ctx, attacker} = encounter({afterTick(bot, source) {
+    if (bot.entity.position.x > 269.55 && bot.entities[120] === source) {
+      replacedAt = bot.entity.position.clone();
+      bot.entities[120] = {...source};
+    }
+  }});
+  assert.equal(await retreatFromZombifiedPiglin(ctx, attacker), false);
+  assert.ok(replacedAt.x < 270);
+  assert.deepEqual(ctx.bot.entity.position, replacedAt);
+});
+
+test('起步时已在火线内，脚步中点和落点有墙遮挡就可离开', async () => {
+  const {ctx, attacker, blaze, origin, path} = encounter({start: new Vec3(269.02, 56, 251.45)});
+  assert.equal(exposedBlaze(ctx.bot, origin), blaze);
+  assert.equal(exposedBlaze(ctx.bot, new Vec3(270, 56, 251.5)), null);
+  assert.equal(exposedBlaze(ctx.bot, new Vec3(270.5, 56, 251.5)), null);
+
+  assert.equal(await retreatFromZombifiedPiglin(ctx, attacker), true);
   assert.ok(path.some(point => point.x > 270));
-  assert.ok(path.every(point => point.x < 271));
+  assert.equal(exposedBlaze(ctx.bot), null);
 });
