@@ -813,13 +813,14 @@ async def test_s4_crafts_a_stone_pickaxe_after_a_confirmed_diamond_opening_tool_
     store.close()
 
 
-@pytest.mark.parametrize("same_ground", [True, False])
+@pytest.mark.parametrize("ground", ["same", "moved", "ledge", "ledge_blocked"])
 @pytest.mark.asyncio
-async def test_s4_replenishment_iron_avoids_confirmed_stalls_only_on_the_same_ground(tmp_path, same_ground):
+async def test_s4_replenishment_uses_local_iron_evidence_to_change_search_or_site(tmp_path, ground):
     store, task = make_store_task(tmp_path)
+    on_ledge = ground.startswith("ledge")
     state = s4_state(
         position={"x": -72.47, "y": 74, "z": 217.5},
-        surface_access={"sky_light": 15, "dry_footing": True},
+        surface_access={"sky_light": 15, "dry_footing": True, "connected_land": not on_ledge},
         inventory={"diamond": 1, "stone_pickaxe": 1, "raw_iron": 1, "stick": 4, "crafting_table": 1,
                    "furnace": 1, "coal": 2, "cooked_porkchop": 6},
     )
@@ -833,7 +834,7 @@ async def test_s4_replenishment_iron_avoids_confirmed_stalls_only_on_the_same_gr
             origin = state["position"]
             state["position"] = {"x": -70.50, "y": 75, "z": 219.70}
             end = observation(state)
-            if not same_ground:
+            if ground == "moved":
                 state["position"] = {"x": -57.50, "y": 75, "z": 219.70}
                 state["revision"] += 1
             raise ActionError("找不到可用的采铁脚位", status="blocked", action_id=action_id, receipt_confirmed=True, data={
@@ -841,6 +842,17 @@ async def test_s4_replenishment_iron_avoids_confirmed_stalls_only_on_the_same_gr
                 "resource_search": {"resource": "iron_ore", "origin": origin, "range": 64, "attempted": 512,
                                     "route_scans": 6, "inventory_count": 1, "failed_positions": failed},
             })
+        if tool == "explore_mining_site":
+            origin = dict(state["position"])
+            result = {"origin": origin, "attempted_positions": []}
+            if ground == "ledge_blocked":
+                raise ActionError("未找到有支撑的干路", status="blocked", action_id=action_id, receipt_confirmed=True,
+                                  data={"relocation": result, "observation": observation(state)})
+            state["position"] = {"x": -87.5, "y": 72, "z": 217.5}
+            state["surface_access"]["connected_land"] = True
+            result["destination"] = state["position"]
+            return ActionResult(action_id, True, status="succeeded",
+                                data={"relocation": result, "observation": observation(state)})
         if tool == "mine_collect":
             state["inventory"]["raw_iron"] = 3
             return ActionResult(action_id, True, status="succeeded", data={"observation": observation(state)})
@@ -852,11 +864,14 @@ async def test_s4_replenishment_iron_avoids_confirmed_stalls_only_on_the_same_gr
     result = await supervisor.run(task.id, resume=True)
 
     assert result["status"] == "unknown"
-    assert [tool for tool, _ in calls] == ["mine_collect", "mine_collect", "smelt_batch"]
+    relocation_tools = ["explore_mining_site"] if on_ledge else []
+    assert [tool for tool, _ in calls] == ["mine_collect", *relocation_tools, "mine_collect", "smelt_batch"]
     original = calls[0][1]
     assert original == {"block": "iron_ore", "count": 3, "range": 64}
-    assert "avoid_positions" not in original
-    assert calls[1][1] == ({**original, "avoid_positions": failed} if same_ground else original)
+    if on_ledge:
+        assert calls[1][1] == {"min_distance": 12, "avoid_positions": failed, "connected_route": True,
+                               "surface_route": True, "allow_supported_drop": True}
+    assert calls[-2][1] == ({**original, "avoid_positions": failed} if ground in {"same", "ledge_blocked"} else original)
     assert state["inventory"]["raw_iron"] == 3
     store.close()
 
