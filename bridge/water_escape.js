@@ -7,6 +7,24 @@ export function waterLike(block) {
 export function breathable(block) {
   return !!block && /^(air|cave_air|void_air|bubble_column)$/.test(block.name);
 }
+
+export function touchesWater(bot) {
+  const feet = bot?.entity?.position;
+  return Boolean(feet && [0, 1, bot.entity.eyeHeight ?? 1.62]
+    .some(height => waterLike(bot.blockAt(feet.offset(0, height, 0), false))));
+}
+
+export function requiresDryWorksite(tool) {
+  return tool === 'craft' || tool === 'smelt' || tool === 'smelt_batch';
+}
+
+export function waterRecoveryCanRelease(bot) {
+  const feet = bot?.entity?.position;
+  if (!feet || bot.entity.onGround !== true || bot.oxygenLevel < 19 || !Number.isFinite(bot.oxygenLevel)) return false;
+  const eye = bot.blockAt(feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0), false);
+  return breathable(eye) && eye.name !== 'bubble_column' &&
+    dryStandingSpot(bot, Math.floor(feet.x), Math.floor(feet.y), Math.floor(feet.z), feet);
+}
 export function avoidWaterScaffolding(bot, block) {
   if (!block?.position || waterLike(block)) return 1000;
   const below = bot.blockAt(block.position.offset(0, -1, 0));
@@ -309,7 +327,7 @@ async function digShoreBlocks(bot, blocks, token, deadline, now) {
 }
 
 async function openShoreStep(bot, pos, token, deadline, now) {
-  if (!bot.canDigBlock || !bot.dig || !bot.pathfinder?.bestHarvestTool || bot.oxygenLevel < 19) return false;
+  if (!bot.canDigBlock || !bot.dig || !bot.pathfinder?.bestHarvestTool || bot.oxygenLevel < 19) return null;
   const origin = pos.floored();
   for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
     const feet = origin.offset(dx, 1, dz);
@@ -329,9 +347,13 @@ async function openShoreStep(bot, pos, token, deadline, now) {
     if (!cells.every(b => breathable(b) || (shoreRock.test(b?.name) && bot.canDigBlock(b)))) continue;
     const wall = cells.filter(b => !breathable(b));
     if (!wall.length) continue;
-    if (wall.every(b => safeShoreOpening(bot, b))) return digShoreBlocks(bot, wall, token, deadline, now);
+    if (!wall.every(b => safeShoreOpening(bot, b))) continue;
+    if (!await digShoreBlocks(bot, wall, token, deadline, now) ||
+        !dryStandingSpot(bot, feet.x, feet.y, feet.z, pos)) return null;
+    return { x: feet.x + 0.5, y: feet.y, z: feet.z + 0.5,
+      key: `${feet.x},${feet.y},${feet.z}`, prepared: true };
   }
-  return false;
+  return null;
 }
 
 export async function reachShore(bot, { token = null, timeoutMs = 25000, radius = 12, connected = false, placeLanding = null,
@@ -349,7 +371,9 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
       const pos = bot.entity.position;
       if (await leaveHotCurrent(bot, pos, token, sleep)) { target = null; path = []; continue; }
       const x = Math.floor(pos.x), y = Math.floor(pos.y), z = Math.floor(pos.z);
-      if (suitableBank(bot, x, y, z, pos, connected)) return true;
+      if (suitableBank(bot, x, y, z, pos, connected) && (!target?.prepared || bot.entity.onGround !== false)) return true;
+      if (connected && target?.prepared && target.key === `${x},${y},${z}` && bot.entity.onGround === true &&
+          suitableBank(bot, x, y, z, pos, false)) return false;
       const eye = bot.blockAt(pos.offset(0, bot.entity.eyeHeight ?? 1.62, 0));
       if (!triedHeadroom && breathable(eye) && bot.oxygenLevel >= 19 && bot.pathfinder?.bestHarvestTool && bot.dig) {
         const roof = shoreHeadroomBlock(bot);
@@ -366,7 +390,8 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
         await sleep(400);
         continue;
       }
-      if (previous && Math.hypot(pos.x - previous.x, pos.y - previous.y, pos.z - previous.z) < 0.12) still += 1;
+      // 波动的水位高度不会让一个横向没移动的旧岸点一直占着导航。
+      if (previous && Math.hypot(pos.x - previous.x, pos.z - previous.z) < 0.12) still += 1;
       else still = 0;
       previous = pos.clone();
       if (target && still >= 5) { excluded.add(target.key); target = null; path = []; still = 0; }
@@ -394,7 +419,15 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
           triedStep = true;
           bot.setControlState('forward', false);
           bot.setControlState('jump', true);
-          if (await openShoreStep(bot, pos, token, deadline, now)) continue;
+          const prepared = await openShoreStep(bot, pos, token, deadline, now);
+          if (prepared) {
+            // 刚挖出的落脚点已逐格检查，别让旧的高岸候选把它覆盖掉。
+            target = prepared;
+            path = [];
+            previous = null;
+            still = 0;
+            continue;
+          }
         }
       }
       bot.setControlState('jump', true);
