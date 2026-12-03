@@ -358,9 +358,56 @@ export async function digEmergencyPit(ctx, canDigHere) {
   return {origin, roof, cap, bottom: cuts[2]};
 }
 
-export async function evadeOverworldPursuit(ctx, threat, withdraw, cover) {
+export async function holdShieldAgainstSpider(ctx, spider, deadline, hasSingleThreat) {
+  const {bot} = ctx;
+  if (spider?.name !== 'spider' || !bot.entity || typeof bot.lookAt !== 'function' ||
+      typeof bot.activateItem !== 'function' || typeof bot.deactivateItem !== 'function') return;
+  const origin = dryFootCell(bot, bot.entity.position);
+  const canHold = () => {
+    const body = bot.entity;
+    const shield = bot.inventory?.slots?.[45];
+    return !ctx.interrupted && Date.now() < deadline && bot.health > 0 &&
+      ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) &&
+      body?.onGround && !body.isInWater && !body.isInLava && !body.isInWeb &&
+      dryFootCell(bot, body.position).equals(origin) && dryMiningFooting(bot, body.position) && !besideDrop(bot, origin) &&
+      shield?.name === 'shield' && Number.isFinite(shield.durabilityUsed) && shield.durabilityUsed < shield.maxDurability &&
+      spider.isValid !== false && spider.position && body.position.distanceTo(spider.position) <= SPIDER_PURSUIT_RANGE &&
+      hasSingleThreat();
+  };
+  if (!canHold() || bot.usingHeldItem) return;
+  let raised = false;
+  const aim = () => spider.position.offset(0, (spider.height ?? 0.9) / 2, 0);
+  const onBlock = packet => {
+    // Java 1.21.1 的 EntityEvent.ATTACK_BLOCKED 是服务端对格挡的确认。
+    if (raised && packet.entityStatus === 29 && packet.entityId === bot.entity?.id) {
+      ctx.log?.('服务端确认副手盾格挡', {spider: spider.id, health: bot.health});
+    }
+  };
+  try {
+    await bot.lookAt(aim(), true);
+    if (!canHold()) return;
+    bot._client?.on('entity_status', onBlock);
+    raised = true;
+    bot.activateItem(true);
+    ctx.log?.('干地退路受阻，面向普通蜘蛛举副手盾', {spider: spider.id, position: origin});
+    while (canHold() && bot.usingHeldItem) {
+      await ctx.sleep(50);
+      if (canHold() && bot.usingHeldItem) await bot.lookAt(aim(), true);
+    }
+  } catch (error) {
+    if (!ctx.interrupted && bot.health > 0) ctx.log?.('未能继续持盾', error.message);
+  } finally {
+    bot._client?.removeListener('entity_status', onBlock);
+    if (raised && bot.usingHeldItem) {
+      try { bot.deactivateItem(); } catch (error) { ctx.log?.('未能收盾', error.message); }
+    }
+  }
+}
+
+export async function evadeOverworldPursuit(ctx, threat, withdraw, cover, {guardWhenStalled} = {}) {
   const deadline = Date.now() + 26000;
   let stalled = 0;
+  let stationary = 0;
   let lastCoverColumn = '';
   while (!ctx.interrupted && ctx.bot.health > 0 && Date.now() < deadline) {
     const target = threat();
@@ -383,8 +430,12 @@ export async function evadeOverworldPursuit(ctx, threat, withdraw, cover) {
     const displaced = ctx.bot.entity.position.distanceTo(start);
     const nearest = threat();
     const gap = nearest ? ctx.bot.entity.position.distanceTo(nearest.position) : Infinity;
-    stalled = displaced < 0.6 || (gap < 7 && gap < priorGap + 0.25) ? stalled + 1 : 0;
-    if (stalled >= 3) break;
+    stationary = displaced < 0.6 ? stationary + 1 : 0;
+    stalled = stationary > 0 || (gap < 7 && gap < priorGap + 0.25) ? stalled + 1 : 0;
+    if (stalled >= 3) {
+      if (stationary >= 3 && nearest && Date.now() < deadline) await guardWhenStalled?.(nearest, deadline);
+      break;
+    }
   }
   return ctx.interrupted ? 'cancelled' : 'exposed';
 }
