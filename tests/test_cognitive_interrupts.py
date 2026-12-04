@@ -619,7 +619,9 @@ async def test_empty_local_routes_probe_once_and_keep_checkpoint(tmp_path, provi
         return ActionResult(action_id=kwargs["action_id"], ok=True, status="succeeded", data={"observation": deepcopy(state)})
 
     path = tmp_path / "cave.db"
-    brain = DecisionBrain(Diagnose(), BrainConfig(timeout_s=.05))
+    # 只有超时分支缩短时限；成功分支不把机器调度耗时当模型失败。
+    config = BrainConfig(timeout_s=.05) if provider_outcome == "timed_out" else BrainConfig()
+    brain = DecisionBrain(Diagnose(), config)
     store = TaskStore(path)
     store.initialize()
     task_id = store.create_task("继续找铁", "S5").id
