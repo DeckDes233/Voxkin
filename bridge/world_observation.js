@@ -232,6 +232,22 @@ export function inspectShelter(bot, remembered, makeVec = (x, y, z) => ({ x, y, 
   return inspectShelterDetails(bot, remembered, makeVec).observation;
 }
 
+export function shelterScreensExternalThreat(bot, remembered, target, makeVec) {
+  const position = target?.position;
+  const dimension = bot?.game?.dimension;
+  if (!dimension || remembered?.dimension !== dimension || !position ||
+      ![position.x, position.y, position.z].every(Number.isFinite) || target.name === 'creeper') return false;
+  const shelter = inspectShelter(bot, remembered, makeVec);
+  if (!shelter.sealed || !shelter.inside) return false;
+  const {min, max} = shelter.bounds;
+  const radius = Number.isFinite(target.width) && target.width > 0 ? target.width / 2 : 1;
+  const height = Number.isFinite(target.height) && target.height > 0 ? target.height : 2;
+  // 只有敌怪身体完全在房间外，墙顶地均经重新观察，才留在原处。
+  return position.x + radius <= min.x + 1 || position.x - radius >= max.x ||
+    position.z + radius <= min.z + 1 || position.z - radius >= max.z ||
+    position.y + height <= min.y + 1 || position.y >= max.y;
+}
+
 export function createObservation(bot, options) {
   const {
     sessionId,

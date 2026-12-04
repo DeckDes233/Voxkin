@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Vec3 } from 'vec3';
 
-import { createObservation, inspectShelter } from '../world_observation.js';
+import { createObservation, inspectShelter, shelterScreensExternalThreat } from '../world_observation.js';
 import { findObservedBlocks } from '../loaded_block_scan.js';
 
 function makeWorld() {
@@ -365,6 +365,18 @@ test('shelter observation rechecks every wall and roof block on each snapshot', 
   unloaded.blocks.delete('0,0,0');
   unloaded.bot.blockAt = (point) => unloaded.blocks.get(`${point.x},${point.y},${point.z}`) || null;
   assert.equal(Object.hasOwn(inspectShelter(unloaded.bot, shelter), 'missing_blocks'), false);
+});
+
+test('an intact shelter screens an exterior spider until the wall opens', () => {
+  const {bot, blocks} = makeWorld();
+  const shelter = {position: {x: 0, y: 0, z: 0}, size: 4, dimension: bot.game.dimension};
+  const spider = {name: 'spider', position: new Vec3(2.5, 1, 0.5), height: 0.9, width: 1.4};
+  assert.equal(shelterScreensExternalThreat(bot, shelter, spider), true);
+  assert.equal(shelterScreensExternalThreat(bot, shelter, {...spider, position: new Vec3(0.5, 1, 0.5)}), false);
+  assert.equal(shelterScreensExternalThreat(bot, shelter, {...spider, name: 'creeper'}), false);
+  assert.equal(shelterScreensExternalThreat(bot, {...shelter, dimension: 'the_nether'}, spider), false);
+  blocks.set('1,1,0', {name: 'air', boundingBox: 'empty'});
+  assert.equal(shelterScreensExternalThreat(bot, shelter, spider), false);
 });
 
 test('player standing in the roof block is not reported inside the shelter', () => {

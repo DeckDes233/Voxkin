@@ -29,7 +29,7 @@ import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
 import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
-import { createObservation } from './world_observation.js';
+import { createObservation, shelterScreensExternalThreat } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
 import { HUNTABLE, nearbyFoodAnimal, retreatFromZombifiedPiglin } from './skills/combat.js';
@@ -3382,7 +3382,14 @@ function waterTick() {
   }
 }
 
+function threatOutsideIntactShelter(target) {
+  return rememberedShelter?.dimension === bot?.game?.dimension &&
+    insideShelterRoom(bot?.entity?.position, rememberedShelter) &&
+    shelterScreensExternalThreat(bot, rememberedShelter, target, (x, y, z) => new Vec3(x, y, z));
+}
+
 function reportReflexEvent(event, data, cooldownMs = 3000, damageSource) {
+  if (event === 'hostile_nearby' && threatOutsideIntactShelter(bot?.entities?.[data?.entity_id])) return false;
   if (bot?.entity?.position) data = { ...data, position: { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z } };
   const now = Date.now();
   const key = `${event}:${data?.source_id ?? data?.entity_id ?? ''}`;
@@ -3711,6 +3718,7 @@ function watchEmergencyPit() {
 
 async function runLocalSafety(event, data, token) {
   if (token.cancelled) throw new Error(token.cancelReason || '安全动作已取消');
+  if (event === 'hostile_nearby' && threatOutsideIntactShelter(bot?.entities?.[data?.entity_id])) return;
   if (event === 'end_knockback') {
     const pearl = bot.inventory.items().find(item => item.name === 'ender_pearl');
     if (!pearl || bot.health <= 6 || bot.entity.onGround) return;
@@ -4003,7 +4011,7 @@ function detectCloseThreat(previous) {
     target = bot.nearestEntity(entity => entity.name === 'phantom' && entity.isValid !== false &&
       entity.position && feet.distanceTo(entity.position) <= 12);
   }
-  return target;
+  return threatOutsideIntactShelter(target) ? null : target;
 }
 
 function alertCloseThreat() {
