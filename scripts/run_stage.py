@@ -1,7 +1,8 @@
 # 在固定 seed 的评测服务器上重复跑一个阶段，统计成功率与用时。
 # 用法：.\.venv\Scripts\python.exe scripts\run_stage.py --stage S0 --runs 10
 # 脚本重置评测世界、重启 Paper、按难度设置世界规则，然后通过 /api/run/start
-# 触发阶段并轮询 /api/run/status 直到结束。每次运行的原始 JSONL 留在 runs/，
+# 触发阶段并轮询 /api/run/status。自然自适应连跑由 Studio 的连续生存入口调度。
+# 每次运行的原始 JSONL 留在 runs/，
 # 汇总写到 runs/registry/。
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ BRIDGE_RESTART_BASE_BACKOFF_S = 0.5
 BRIDGE_RESTART_MAX_BACKOFF_S = 5.0
 NATURAL_CLAIM = "natural_stage_run"
 STAGE_FINISH_GRACE_S = 30.0
+SURVIVAL_STATUS_PATH = "/api/run/status?view=survival"
+SURVIVAL_STAGES = tuple(f"S{i}" for i in range(7))
 
 
 def rcon(host: str, port: int, password: str, command: str, timeout: float = 10.0) -> str:
@@ -222,7 +225,8 @@ def read_natural_seed(source: Path, node: str) -> str:
 
 
 def create_isolated_studio_config(
-    studio_dir: Path, studio_port: int, runtime_dir: Path | None = None, *, natural: bool = False
+    studio_dir: Path, studio_port: int, runtime_dir: Path | None = None, *,
+    natural: bool = False, player_idle: bool = False,
 ) -> Path:
     source = ROOT / "config/voxkin.yaml"
     if natural and not source.is_file():
@@ -248,6 +252,8 @@ def create_isolated_studio_config(
     if natural:
         tts = {"engine": "silent", "manage_service": False}
         config["tts"] = tts
+    if player_idle:
+        config.setdefault("interaction", {})["player_idle_enabled"] = True
     if isinstance(tts, dict):
         reference = tts.get("reference_audio")
         if reference and not Path(reference).is_absolute():
@@ -416,6 +422,13 @@ def uses_natural_harness(args: argparse.Namespace) -> bool:
                 or getattr(args, "saved_world_fixture", False))
 
 
+def uses_survival_scheduler(args: argparse.Namespace) -> bool:
+    return getattr(args, "budget_mode", "acceptance") == "adaptive" and (
+        getattr(args, "natural_resume", None) is not None
+        or (getattr(args, "natural_start", False) and getattr(args, "chain_s0_s6", False))
+    )
+
+
 def validate_continuation_source(args: argparse.Namespace) -> None:
     source = rooted_path(Path(args.isolate_from)).resolve()
     if (source / ".voxkin-studio/data/tasks.db-wal").exists():
@@ -487,7 +500,7 @@ def prepare_isolated(args: argparse.Namespace) -> None:
                 raise SystemExit("续跑复制前后来源或副本不一致")
         staging_studio_dir = staging / ".voxkin-studio"
         create_isolated_studio_config(staging_studio_dir, studio_port, target / ".voxkin-studio",
-                                      natural=uses_natural_harness(args))
+                                      natural=uses_natural_harness(args), player_idle=uses_survival_scheduler(args))
         configure_server_properties(staging, game_port, rcon_port, args.rcon_password, natural_seed=seed)
         staging.rename(target)
     except BaseException:
@@ -659,6 +672,14 @@ def _status_allows_bridge_restart(
 ) -> bool:
     if status.get("explicit_stop"):
         return False
+    survival = status.get("survival")
+    if uses_survival_scheduler(args) and isinstance(survival, dict):
+        if survival.get("phase") == "complete":
+            return False
+        if survival.get("phase") == "survival_paused" and survival.get("survival_requested") is False:
+            return (phase == "startup_wait" and getattr(args, "natural_resume", None) is not None
+                    and status.get("task_id") == args.natural_resume)
+        return survival.get("survival_requested") is True or survival.get("phase") == "waiting"
     if is_schema2_goal_status(status):
         goal_status = str((status.get("goal") or {}).get("status") or "")
         if goal_status in GOAL_RECOVERABLE_STATUSES:
@@ -674,16 +695,20 @@ def _status_allows_bridge_restart(
 
 
 def _current_run_status(args: argparse.Namespace) -> dict:
+    path = SURVIVAL_STATUS_PATH if uses_survival_scheduler(args) else "/api/run/status"
     try:
-        return http_json(f"{args.studio}/api/run/status", timeout=5.0)
+        status = http_json(f"{args.studio}{path}", timeout=5.0)
     except (urllib.error.URLError, OSError, json.JSONDecodeError):
         return {}
+    return status if isinstance(status, dict) else {}
 
 
 def restart_exited_owned_bridge(
     args: argparse.Namespace,
     status: dict,
     phase: str,
+    *,
+    bridge_info: dict | None = None,
 ) -> bool:
     """只重启本运行器拥有且异常退出的隔离 Bridge。"""
     if not getattr(args, "isolated_mode", False):
@@ -694,7 +719,7 @@ def restart_exited_owned_bridge(
         return False
     exitcode = process.poll()
     if exitcode is None:
-        _remember_owned_bridge_session(args, bridge_state(args.studio))
+        _remember_owned_bridge_session(args, bridge_state(args.studio) if bridge_info is None else bridge_info)
         return False
     observed = getattr(args, "_observed_bridge_exits", None)
     if observed is None:
@@ -735,7 +760,8 @@ def restart_exited_owned_bridge(
         observed.add(id(process))
         event["decision"] = "goal_not_recoverable"
     else:
-        bridge_info = bridge_state(args.studio)
+        if bridge_info is None:
+            bridge_info = bridge_state(args.studio)
         if "connected" not in bridge_info:
             waiting = getattr(args, "_bridge_disconnect_wait_logged", None)
             if waiting is None:
@@ -1420,6 +1446,144 @@ def prepare_fault_fixture(args: argparse.Namespace) -> list[dict]:
     return journal
 
 
+def _survival_stage_record(
+    stage: str, row: dict, manager: dict, outer_timeout: float | None, *, resume_id: int | None,
+) -> dict:
+    goal = manager.get("goal") or {}
+    result = manager.get("result") or {}
+    complete = (row["status"] == "done" and row.get("stage_complete") is True
+                and (resume_id is None or row["task_id"] == resume_id))
+    return {
+        "stage": stage,
+        "task_id": row["task_id"],
+        "status": row["status"],
+        "goal_status": row["status"],
+        "goal_id": goal.get("goal_id"),
+        "ok": complete,
+        "stage_complete": complete,
+        "detail": row.get("detail") or row.get("block_reason"),
+        "block_reason": row.get("block_reason"),
+        "actions": row.get("actions"),
+        "duration_s": row.get("elapsed_s"),
+        "outer_timeout_s": outer_timeout,
+        "stage_started_at": row.get("started_at"),
+        "stage_finished_at": row.get("finished_at"),
+        "steps_done": result.get("steps_done", result.get("method_index", result.get("cursor"))),
+        "steps_total": result.get("steps_total"),
+        "final_goal_state": goal,
+        "final_observation": goal.get("last_observation"),
+    }
+
+
+def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observation: dict | None) -> dict:
+    stages = stages_for(args)
+    budgets = {stage: stage_outer_timeout(args, stage) for stage in stages}
+    required = set(stages)
+    resume_id = getattr(args, "natural_resume", None)
+    started_at = time.monotonic()
+    poll_interval = max(0.0, float(getattr(args, "poll_interval_s", 2.0)))
+    reconnect_timeout = float(getattr(args, "server_timeout", 120.0))
+    http_json(f"{args.studio}/api/run/survival/start", {"task_id": resume_id} if resume_id else {}, timeout=15.0)
+
+    current_goals: dict[str, dict] = {}
+    managers_by_task: dict[int, dict] = {}
+    history: list[dict] = []
+    last_state: dict = {}
+    disconnected_at: float | None = None
+    while time.monotonic() - started_at < sum(budgets.values()):
+        status = _current_run_status(args)
+        survival = status.get("survival")
+        valid_status = isinstance(survival, dict) and isinstance(survival.get("goals"), dict)
+        if valid_status:
+            goals = {
+                stage: goal for stage, goal in survival["goals"].items()
+                if stage in SURVIVAL_STAGES and isinstance(goal, dict) and type(goal.get("task_id")) is int
+                and goal["task_id"] > 0 and isinstance(goal.get("status"), str)
+            }
+            for stage in survival.get("required_stages") or ():
+                if stage not in SURVIVAL_STAGES or stage in required:
+                    continue
+                required.add(stage)
+                goal = goals.get(stage) or {}
+                if goal.get("status") != "done" or goal.get("stage_complete") is not True:
+                    budgets[stage] = stage_outer_timeout(args, stage)
+            for stage, goal in goals.items():
+                if stage in required:
+                    current_goals[stage] = goal
+                    if status.get("task_id") == goal["task_id"] and status.get("stage") == stage:
+                        managers_by_task[goal["task_id"]] = status
+
+            phase = survival.get("phase")
+            requested = survival.get("survival_requested")
+            state = {
+                "phase": phase,
+                "survival_requested": requested,
+                "survival_stage": survival.get("survival_stage"),
+                "survival_task_id": survival.get("survival_task_id"),
+                "goals": {stage: {key: goal.get(key) for key in ("task_id", "status", "block_reason", "stage_complete")}
+                          for stage, goal in current_goals.items()},
+            }
+            if state != last_state:
+                history.append({"ts": time.time(), **state})
+                print(json.dumps({"survival": history[-1]}, ensure_ascii=False), flush=True)
+                last_state = state
+
+            if phase == "complete":
+                complete = all((goal := goals.get(stage) or {}).get("status") == "done"
+                               and goal.get("stage_complete") is True for stage in required)
+                original_task = not resume_id or (goals.get(stages[0]) or {}).get("task_id") == resume_id
+                outcome, detail = ("done", "已完成连续生存目标") if complete and original_task else (
+                    "invalid_survival_result", "连续生存结束时缺少原任务验收回执")
+                break
+            if phase == "survival_paused" and requested is False:
+                outcome, detail = "stopped", "玩家已停止连续生存"
+                break
+
+        bridge = bridge_state(args.studio)
+        restarted = valid_status and restart_exited_owned_bridge(args, status, "survival_poll", bridge_info=bridge)
+        restart_block = getattr(args, "_bridge_restart_blocked", None)
+        if restart_block is not None:
+            outcome, detail = "bridge_unavailable", bridge_restart_failure_detail(restart_block)
+            break
+        now = time.monotonic()
+        if restarted or (valid_status and bridge.get("connected") is True):
+            disconnected_at = None
+        elif disconnected_at is None:
+            disconnected_at = now
+        elif now - disconnected_at >= reconnect_timeout:
+            outcome = "bridge_unavailable" if valid_status else "studio_unavailable"
+            detail = "Minecraft 桥接未能重连" if valid_status else "未能读取连续生存状态"
+            break
+        time.sleep(min(poll_interval, max(0.0, sum(budgets.values()) - (now - started_at))))
+    else:
+        _request_stage_stop_once(args)
+        outcome, detail = "timeout", "连续生存达到运行器墙钟上限"
+
+    stage_records = [
+        _survival_stage_record(stage, current_goals[stage], managers_by_task.get(current_goals[stage]["task_id"], {}),
+                               budgets.get(stage), resume_id=resume_id if stage == stages[0] else None)
+        for stage in sorted(current_goals)
+    ]
+    record = {
+        "index": index,
+        "stage": "→".join(stages) + ("（自然续跑）" if resume_id else ""),
+        "difficulty": args.difficulty,
+        "status": outcome,
+        "ok": outcome == "done",
+        "paper_started": True,
+        "duration_s": round(time.monotonic() - started_at, 1),
+        "detail": detail,
+        "stages": stage_records,
+        "outer_timeout_s": sum(budgets.values()),
+        "initial_observation": initial_observation,
+        "required_stages": sorted(required),
+        "stages_not_started": sorted(required - current_goals.keys()),
+        "survival_history": history,
+    }
+    print(f"[{time.strftime('%H:%M:%S')}] [{index}/{args.runs}] {detail}", flush=True)
+    return record
+
+
 def run_once(args: argparse.Namespace, index: int) -> dict:
     ensure_runtime_marker_allows_launch(getattr(args, "_natural_run_token", None))
     ensure_studio(args)
@@ -1466,6 +1630,8 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
             "detail": bridge_restart_failure_detail(restart_block)
             if restart_block is not None else "桥接未连接",
         }
+    if uses_survival_scheduler(args):
+        return run_adaptive_survival(args, index, natural_observation(args.studio))
     fixture_setup = prepare_fault_fixture(args)
     stages = stages_for(args)
     stage_records = []
@@ -1561,11 +1727,11 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
 
 def stages_for(args: argparse.Namespace) -> tuple[str, ...]:
     if getattr(args, "natural_resume", None):
-        return tuple(f"S{stage}" for stage in range(int(args._source_continuation_manifest["stage"][1:]), 7))
+        return SURVIVAL_STAGES[SURVIVAL_STAGES.index(args._source_continuation_manifest["stage"]):]
     if getattr(args, "continue_task", None):
         return ("S3", "S4")
     if getattr(args, "chain_s0_s6", False):
-        return tuple(f"S{stage}" for stage in range(7))
+        return SURVIVAL_STAGES
     if getattr(args, "chain_s0_s4", False):
         return tuple(f"S{stage}" for stage in range(5))
     return (
@@ -1663,7 +1829,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chain-s0-s6",
         action="store_true",
-        help="仅隔离模式：同一世界从 S0 连续执行到 S6；任一阶段失败即停止",
+        help="仅隔离模式：同一世界从 S0 连续执行到 S6；自然自适应模式由连续生存入口调度",
     )
     parser.add_argument("--output", type=Path, default=None, help="汇总 JSON 输出路径")
     return parser
@@ -1892,6 +2058,8 @@ def run_configured_stages(args: argparse.Namespace) -> int:
         "records": records,
         **({"evidence": natural_trial_evidence(args, started_at, before)} if natural else {}),
     }
+    if natural and records and "required_stages" in records[0]:
+        summary["evidence"]["planned_stages"] = records[0]["required_stages"]
     natural_resume = getattr(args, "natural_resume", None)
     resume_id = natural_resume or getattr(args, "continue_task", None)
     if resume_id:

@@ -1118,10 +1118,17 @@ def test_natural_resume_copies_exact_ledger_and_reaches_s6_without_world_changes
         monkeypatch.setattr(run_stage, name, lambda *_a, **_k: pytest.fail("不得注入世界动作"))
     calls = []
     monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_a, **_k: True)
-    monkeypatch.setattr(run_stage, "http_json", lambda url, payload, **_k: calls.append((url.rsplit("/", 1)[-1], payload)))
+    completed = survival_status("complete", {"S5": survival_goal(4, "done"), "S6": survival_goal(5, "done")},
+                                "S6", requested=False, required=("S5", "S6"))
+
+    def http(url, payload=None, **_kwargs):
+        calls.append((url.rsplit("/", 1)[-1], payload))
+        return completed if payload is None else {}
+
+    monkeypatch.setattr(run_stage, "http_json", http)
     monkeypatch.setattr(run_stage, "natural_observation", lambda *_a: None)
-    monkeypatch.setattr(run_stage, "wait_for_stage_result", lambda *_a: (
-        {"ok": True}, [], {"stage_complete": True, "task_id": 3 + len(calls)}))
+    monkeypatch.setattr(run_stage, "wait_for_stage_result",
+                        lambda *_a: pytest.fail("自适应续跑不能使用旧逐阶段调度"))
     assert run_stage.main() == 0
     summary = json.loads(args.output.read_text(encoding="utf-8"))
     assert summary["budget_mode"] == "adaptive"
@@ -1136,7 +1143,9 @@ def test_natural_resume_copies_exact_ledger_and_reaches_s6_without_world_changes
     assert run_stage.continuation_manifest(target, 4, natural=True) == args._source_continuation_manifest
     assert not (target / ".voxkin-studio/private.yaml").exists()
     assert not (target / "logs/latest.log").exists()
-    assert calls == [("resume", {"task_id": 4}), ("start", {"stage": "S6", "budget_mode": "adaptive"})]
+    config = run_stage.yaml.safe_load((target / ".voxkin-studio/voxkin.yaml").read_text(encoding="utf-8"))
+    assert config["interaction"]["player_idle_enabled"] is True
+    assert calls == [("start", {"task_id": 4}), ("status?view=survival", None)]
 
 
 @pytest.mark.parametrize(("failure", "message"), [
@@ -1314,6 +1323,206 @@ def test_natural_chain_stops_if_stage_result_lacks_acceptance(tmp_path, monkeypa
     assert len(calls) == 1 and calls[0][1] == {"stage": "S0"}
     assert result["stages"][0]["stage_complete"] is False
     assert result["stages_not_started"] == ["S1", "S2", "S3", "S4", "S5", "S6"]
+
+
+def survival_goal(task_id, status, *, actions=0, block_reason=None):
+    return {"task_id": task_id, "status": status, "stage_complete": status == "done",
+            "actions": actions, "block_reason": block_reason, "elapsed_s": 5.5,
+            "started_at": 100.0, "finished_at": 105.5 if status == "done" else None}
+
+
+def survival_status(phase, goals, stage, *, requested=True, required=()):
+    focused = goals.get(stage) or {}
+    task_id = focused.get("task_id")
+    return {
+        "stage": stage,
+        "task_id": task_id,
+        "running": focused.get("status") == "active",
+        "goal": {"schema_version": 2, "status": focused.get("status"), "pending_action": {
+            "action_id": "iron-mine", "tool": "mine_collect",
+        }} if stage == "S3" and focused.get("status") == "active" else {},
+        "survival": {"phase": phase, "survival_requested": requested, "goals": goals,
+                     "survival_stage": stage, "survival_task_id": task_id, "required_stages": list(required)},
+    }
+
+
+def survival_args():
+    args = run_stage.build_parser().parse_args([
+        "--natural-start", "--chain-s0-s6", "--budget-mode", "adaptive", "--stage-timeout", "10", "--runs", "1",
+    ])
+    args.poll_interval_s = 0
+    return args
+
+
+def test_adaptive_natural_chain_keeps_paper_after_s2_defers_and_observes_s3(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    lifecycle = []
+    for name in ("ensure_studio", "ensure_bridge", "stop_server", "start_server"):
+        monkeypatch.setattr(run_stage, name, lambda _args, name=name: lifecycle.append(name))
+    monkeypatch.setattr(run_stage, "wait_for_bridge", lambda *_a, **_k: True)
+    monkeypatch.setattr(run_stage, "natural_observation", lambda _url: {"alive": True, "inventory": {}})
+    monkeypatch.setattr(run_stage, "bridge_state", lambda _url: {"connected": True})
+    monkeypatch.setattr(run_stage, "wait_for_stage_result",
+                        lambda *_args: pytest.fail("自适应连跑不能用旧逐阶段调度"))
+    monkeypatch.setattr(run_stage.time, "sleep", lambda _seconds: None)
+    early = {"S0": survival_goal(1, "done"), "S1": survival_goal(2, "done")}
+    deferred = {**early, "S2": survival_goal(3, "deferred", actions=20, block_reason="wool_not_found")}
+    later = {**deferred, "S3": survival_goal(4, "active", actions=2)}
+    delivered = {**deferred, "S3": survival_goal(4, "done", actions=7)}
+    statuses = iter([
+        survival_status("survival", {**early, "S2": survival_goal(3, "active")}, "S2"),
+        survival_status("survival_blocked", deferred, "S2"),
+        survival_status("survival", later, "S3"),
+        survival_status("survival_paused", delivered, "S3", requested=False),
+    ])
+    requests = []
+
+    def http(url, payload=None, **_kwargs):
+        requests.append((url.split("/api", 1)[1], payload))
+        return next(statuses) if payload is None else {}
+
+    monkeypatch.setattr(run_stage, "http_json", http)
+    record = run_stage.run_once(survival_args(), 1)
+    assert requests == [("/run/survival/start", {})] + [("/run/status?view=survival", None)] * 4
+    assert lifecycle == ["ensure_studio", "ensure_bridge", "stop_server", "start_server"]
+    assert record["status"] == "stopped" and record["ok"] is False
+    assert record["stages_not_started"] == ["S4", "S5", "S6"]
+    stages = {stage["stage"]: stage for stage in record["stages"]}
+    assert stages["S2"]["status"] == "deferred" and stages["S2"]["task_id"] == 3
+    assert stages["S2"]["ok"] is False and stages["S2"]["stage_complete"] is False
+    assert stages["S3"]["ok"] is True and stages["S3"]["actions"] == 7
+    assert stages["S3"]["stage_finished_at"] == 105.5
+    blocked, active = record["survival_history"][1:3]
+    assert blocked["phase"] == "survival_blocked"
+    assert active["survival_stage"] == "S3" and active["goals"]["S3"]["status"] == "active"
+    assert active["goals"]["S2"]["status"] == "deferred"
+
+
+@pytest.mark.parametrize("s2", ["done", "deferred", "missing_acceptance"])
+def test_adaptive_chain_requires_every_stage_acceptance(s2, monkeypatch):
+    finished = {f"S{number}": survival_goal(number + 1, "done") for number in range(7)}
+    if s2 == "deferred":
+        finished["S2"] = survival_goal(3, "deferred")
+    elif s2 == "missing_acceptance":
+        del finished["S2"]["stage_complete"]
+    terminal = survival_status("complete", finished, "S6", requested=False)
+    monkeypatch.setattr(run_stage, "http_json", lambda _url, payload=None, **_kwargs: terminal if payload is None else {})
+    monkeypatch.setattr(run_stage, "bridge_state",
+                        lambda _url: pytest.fail("连续生存终态无需再检查桥接"))
+    record = run_stage.run_adaptive_survival(survival_args(), 1, None)
+    assert record["ok"] is (s2 == "done")
+    assert record["stages"][2]["ok"] is (s2 == "done")
+    assert sum(row["ok"] for row in record["stages"]) == (7 if s2 == "done" else 6)
+
+
+@pytest.mark.parametrize("original_task", [True, False])
+def test_adaptive_resume_preserves_task_and_earlier_deferred_stage(original_task, monkeypatch):
+    args = survival_args()
+    args.natural_start = args.chain_s0_s6 = False
+    args.natural_resume = 9
+    args._source_continuation_manifest = {"stage": "S5", "goal_status": "paused_by_user",
+                                         "paused_at": 100, "hard_deadline_at": 150}
+    returned_id = 9 if original_task else 11
+    goals = {"S2": survival_goal(3, "deferred"), "S5": survival_goal(returned_id, "active")}
+    statuses = iter([
+        survival_status("survival", goals, "S5", required=("S2", "S5", "S6")),
+        survival_status("complete", {"S2": survival_goal(3, "done"), "S5": survival_goal(returned_id, "done"),
+                                     "S6": survival_goal(12, "done")},
+                        "S6", requested=False, required=("S2", "S5", "S6")),
+    ])
+    calls = []
+
+    def http(url, payload=None, **_kwargs):
+        calls.append((url.split("/api", 1)[1], payload))
+        return next(statuses) if payload is None else {}
+
+    monkeypatch.setattr(run_stage, "http_json", http)
+    monkeypatch.setattr(run_stage, "bridge_state", lambda _url: {"connected": True})
+    monkeypatch.setattr(run_stage.time, "sleep", lambda _seconds: None)
+    record = run_stage.run_adaptive_survival(args, 1, None)
+    assert calls[0] == ("/run/survival/start", {"task_id": 9})
+    assert record["required_stages"] == ["S2", "S5", "S6"]
+    assert record["outer_timeout_s"] == 30
+    assert record["ok"] is original_task and record["stages"][1]["ok"] is original_task
+    assert record["stages"][0]["task_id"] == 3 and record["stages"][0]["ok"] is True
+
+
+def test_adaptive_survival_blocked_uses_runner_wall_limit_and_explicitly_stops_once(monkeypatch):
+    args = survival_args()
+    args.poll_interval_s = 1
+    args.stage_timeout = 1
+    now = [0.0]
+    monkeypatch.setattr(run_stage.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(run_stage.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(run_stage, "bridge_state", lambda _url: {"connected": True, "ready": False})
+    calls = []
+
+    def http(url, payload=None, **_kwargs):
+        if payload is not None:
+            calls.append((url.split("/api", 1)[1], payload, now[0]))
+            return {}
+        return survival_status("survival_blocked", {"S2": survival_goal(3, "deferred")}, "S2")
+
+    monkeypatch.setattr(run_stage, "http_json", http)
+    record = run_stage.run_adaptive_survival(args, 1, None)
+    assert calls == [("/run/survival/start", {}, 0.0), ("/run/stop", {}, 7.0)]
+    assert record["status"] == "timeout" and record["duration_s"] == 7.0
+    assert record["stages"][0]["stage_complete"] is False
+
+
+@pytest.mark.parametrize("restart_budget", [0, 1])
+def test_adaptive_survival_handles_owned_bridge_exit_while_goal_is_blocked(tmp_path, monkeypatch, restart_budget):
+    old = FakeProcess(1, exitcode=17)
+    replacement = FakeProcess(2)
+    args = restart_args(tmp_path, old, budget=restart_budget)
+    args.__dict__.update(vars(survival_args()))
+    args.bridge_restarts = restart_budget
+    blocked = survival_status("survival_blocked", {"S2": survival_goal(3, "deferred")}, "S2")
+    paused = survival_status("survival_paused", {"S2": survival_goal(3, "deferred")}, "S2", requested=False)
+    states = iter([blocked, blocked, paused])
+    calls = []
+
+    def http(url, payload=None, **_kwargs):
+        calls.append((url.split("/api", 1)[1], payload))
+        if payload is not None:
+            return {}
+        if len(calls) == 2 and restart_budget:
+            raise OSError("Core temporarily unavailable")
+        return next(states)
+
+    bridge = iter([{"connected": False}, {"connected": False}, {"connected": True}])
+    monkeypatch.setattr(run_stage, "http_json", http)
+    monkeypatch.setattr(run_stage, "bridge_state", lambda _url: next(bridge))
+    monkeypatch.setattr(run_stage.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(run_stage, "node_version", lambda _node: "v24.test")
+    monkeypatch.setattr(run_stage.subprocess, "Popen", lambda *_a, **_kw: replacement)
+
+    record = run_stage.run_adaptive_survival(args, 1, None)
+
+    assert record["status"] == ("stopped" if restart_budget else "bridge_unavailable")
+    assert record["stages"][0]["status"] == "deferred"
+    assert args._bridge_restart_history[0]["restarted"] is bool(restart_budget)
+    assert all(path != "/run/stop" for path, _payload in calls)
+
+
+@pytest.mark.parametrize(("flags", "uses_player_idle"), [
+    (["--natural-start", "--chain-s0-s6", "--budget-mode", "adaptive"], True),
+    (["--natural-resume", "5", "--budget-mode", "adaptive"], True),
+    (["--natural-start", "--chain-s0-s6"], False),
+    (["--natural-resume", "5"], False),
+    (["--natural-start", "--stage", "S5", "--budget-mode", "adaptive"], False),
+    (["--saved-world-fixture", "--stage", "S5", "--budget-mode", "adaptive"], False),
+    (["--chain-s0-s6", "--budget-mode", "adaptive"], False),
+])
+def test_player_idle_enabled_for_adaptive_natural_chain_only(tmp_path, monkeypatch, flags, uses_player_idle):
+    monkeypatch.setattr(run_stage, "ROOT", tmp_path)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/voxkin.yaml").write_text("interaction:\n  player_idle_enabled: false\n", encoding="utf-8")
+    args = run_stage.build_parser().parse_args(flags)
+    config = run_stage.create_isolated_studio_config(tmp_path / "studio", 8766,
+                                                     player_idle=run_stage.uses_survival_scheduler(args))
+    isolated = run_stage.yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert isolated["interaction"]["player_idle_enabled"] is uses_player_idle
 
 
 def test_saved_world_fixture_copies_dimensions_without_reusing_the_task_ledger(natural_resume, monkeypatch):
