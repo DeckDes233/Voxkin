@@ -223,6 +223,7 @@ module.exports = {
         {name: 'nether_safe', type: 'boolean', required: false, default: false, description: '只沿已连通的下界干地回到附近路标。'},
         {name: 'nether_toward', type: 'boolean', required: false, default: false, description: '配合 nether_safe，只沿当前已加载干地向目标靠近一段。'},
         {name: 'nether_retreat', type: 'boolean', required: false, default: false, description: '配合 nether_safe 走短程退路，逐格检查支撑、崖边和烈焰人火线。'},
+        {name: 'nether_route_target', type: 'boolean', required: false, default: false, description: '配合 nether_safe 确认抵达选定走廊，先落到掩体时继续检查余下安全路段。'},
         {name: 'nether_avoid', type: 'array', required: false, default: null, description: '配合 nether_safe 绕路，按已加载干地选一个避开已试坐标的落脚点。',
           items: {type: 'object', properties: {x: {type: 'number'}, y: {type: 'number'}, z: {type: 'number'}}, required: ['x', 'y', 'z']}},
         {name: 'nether_column', type: 'boolean', required: false, default: false, description: '沿脚下同列的已观察开口垫脚回到干燥上层，最多升到给定 y。'},

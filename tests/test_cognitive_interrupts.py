@@ -619,7 +619,9 @@ async def test_empty_local_routes_probe_once_and_keep_checkpoint(tmp_path, provi
         return ActionResult(action_id=kwargs["action_id"], ok=True, status="succeeded", data={"observation": deepcopy(state)})
 
     path = tmp_path / "cave.db"
-    brain = DecisionBrain(Diagnose(), BrainConfig(timeout_s=.05))
+    # 只有超时分支缩短时限；成功分支不把机器调度耗时当模型失败。
+    config = BrainConfig(timeout_s=.05) if provider_outcome == "timed_out" else BrainConfig()
+    brain = DecisionBrain(Diagnose(), config)
     store = TaskStore(path)
     store.initialize()
     task_id = store.create_task("继续找铁", "S5").id
@@ -1340,6 +1342,71 @@ async def test_unstarted_fortress_survey_releases_only_its_own_site_until_admiss
             assert not any(e.get("survey_retry_available") for e in observed_rejections)
         assert next_fortress_recovery_survey({**state, "position": pos, "nether_footing": foot,
                                              "session_id": "paper", "nether_mining_hostiles": []}, confirmed) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["same_site", "changed_site", "second_stale"])
+async def test_reuses_model_survey_once_when_bridge_never_started_it(tmp_path, later):
+    foot = {"x": 258, "y": 56, "z": 249}
+    state = {**world(), "dimension": "the_nether", "revision": 53, "on_fire": False,
+             "position": {"x": 258.410, "y": 56, "z": 249.5}, "nether_footing": foot,
+             "executor": {"epoch": 23, "safety_active": False, "active_action_id": None},
+             "nether_mining_hostiles": [], "food": 20, "inventory": {"shield": 1, "iron_sword": 1}}
+    actions = []
+
+    async def dispatch(tool, arguments, timeout, *, action_id, **kwargs):
+        assert tool == "raid_fortress" and arguments == {"recovery_survey_only": True}
+        actions.append(action_id)
+        state["revision"] += 2
+        if len(actions) == 1 or later == "second_stale":
+            return ActionResult(action_id, False, status="blocked", data={
+                "admission": {"started": False, "retryable": True, "reason": "stale_observation"},
+                "observation": deepcopy(state),
+            })
+        return ActionResult(action_id, True, status="succeeded", data={
+            "observation": deepcopy(state), "fortress_recovery": {"origin": foot, "targets": []},
+        })
+
+    store = TaskStore(tmp_path / "model-survey-admission.db")
+    store.initialize()
+    try:
+        supervisor = GoalSupervisor(goal_for_stage("S5", budget_mode="adaptive"), store, dispatch, lambda: deepcopy(state))
+        supervisor.task_id = store.create_task("继续采棒", "S5").id
+        supervisor.state = ledger = supervisor._new_state()
+        initialize_monitor(ledger)
+        observe_progress(ledger, state, ledger["created_at"])
+        supervisor.request_cognitive_interrupt("RECOVERY_FAILED")
+        rods = StepSpec("补烈焰棒", "collect_blaze_rods", {"count": 2}, {"type": "inventory", "items": {"blaze_rod": 2}})
+        plan = interrupt_plan("S5", state, ledger, rods, "original_rods")
+        assert plan.facts["fortress_recovery_status"] == "no_current_survey"
+        survey = next_fortress_recovery_survey(state, ledger)
+        method = f"l2:{plan.fault}:survey_routes"
+        checkpoint = {"diagnosis_attempt": {"method_key": method, "event_key": plan.key,
+                                             "candidate": "survey_routes", "request_id": "model-selection",
+                                             "session_id": state["session_id"], "fault": plan.fault}}
+        ledger["cognitive_checkpoint"] = checkpoint
+
+        await supervisor._execute_step(survey, method, None)
+        assert ledger["counters"]["actions"] == 0 and ledger["autonomy"]["dispatches"] == 1
+        if later == "changed_site":
+            state.update(revision=56, position={**state["position"], "x": 260.5}, nether_footing={**foot, "x": 260})
+        selection = await supervisor._select_recovery_diagnosis(plan, rods, "original_rods", state, checkpoint)
+        if later == "changed_site":
+            assert selection is None and len(actions) == 1
+        else:
+            assert selection == (survey, method, None)
+            await supervisor._execute_step(survey, method, None)
+            assert len(set(actions)) == 2 and ledger["autonomy"]["dispatches"] == 2
+            if later == "second_stale":
+                assert await supervisor._select_recovery_diagnosis(plan, rods, "original_rods", state, checkpoint) is None
+                assert ledger["counters"]["actions"] == 0 and len(actions) == 2
+            else:
+                assert ledger["s5_cognitive_survey"]["action_id"] == actions[-1]
+                assert ledger["counters"]["actions"] == 1
+            event, = [e for e in store.events(supervisor.task_id) if e["kind"] == "cognitive_diagnosis_resumed"]
+            assert event["payload"]["request_id"] == "model-selection" and event["payload"]["action_id"] == actions[0]
     finally:
         store.close()
 

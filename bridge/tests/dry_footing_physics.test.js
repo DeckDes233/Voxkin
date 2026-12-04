@@ -982,6 +982,55 @@ test('短钻矿路线的原落脚格仍可用于后来实际露出的矿面', as
   assert.deepEqual((await routes.visiblePath([ore])).path, []);
 });
 
+test('短钻矿缺普通镐时不会在两处已试过的原生站位之间反复来回', async () => {
+  // 主种 _03 的两处矿、脚格和挡岩，使用碰撞替身复现同一种工具缺口。
+  const ores = [new Vec3(-26, -6, 22), new Vec3(-27, -16, 8)];
+  const a = new Vec3(-18, -2, 16), b = new Vec3(-17, -8, 8);
+  const covers = [new Vec3(-19, -2, 16), new Vec3(-18, -7, 8)];
+  const {ctx, bot, pick, opened} = oreWorld(3, ores, p => {
+    if (covers.some(cover => p.equals(cover))) return 'deepslate';
+    if (p.equals(covers[0].offset(0, 1, 0)) || p.equals(covers[1].offset(0, -1, 0))) return 'air';
+    const floor = p.x === a.x && p.z === a.z ? a.y :
+      p.x === b.x && p.z >= b.z && p.z <= a.z ? b.y + Math.min(6, p.z - b.z) : Infinity;
+    return p.y >= floor && p.y <= floor + 2 ? 'air' : 'obsidian';
+  }, {ore: 'deepslate_diamond_ore', item: 'diamond', pickaxe: 'iron_pickaxe'});
+  bot.entity.position = a.offset(0.5, 0, 0.5);
+  const attempted = new Set();
+  ctx.log = (message, ore, _label, stand) => {
+    if (!message.startsWith('沿已检查的干地靠近')) return;
+    const key = ore + stand.match(/-?\d+(?:\.\d+)?/g).map(n => Math.floor(Number(n))).join(',');
+    assert.ok(!attempted.has(key), `工具未变化，重复前往 ${ore} 的 ${stand}`);
+    attempted.add(key);
+  };
+  await assert.rejects(skills.mine_collect.handler(dryDiamondArgs, ctx), error => {
+    assert.equal(error.data?.reason, 'diamond_pickaxe_needs_durability', error.message);
+    assert.equal(error.data?.inventory_count, 0);
+    assert.equal(error.data?.resource_search?.local_routes_exhausted, undefined);
+    return true;
+  });
+  assert.ok(attempted.has('(-26, -6, 22)-18,-2,16'));
+  assert.ok(attempted.has('(-27, -16, 8)-17,-8,8'));
+  assert.equal(pick.maxDurability - pick.durabilityUsed, 3);
+  assert.deepEqual(opened, []);
+});
+
+test('同次采钻拿到普通镐后允许重新尝试原来缺工具的脚格', async () => {
+  const {ctx, bot, opened, near} = diamondPocket(1, {owned: 0});
+  const stone = {name: 'stone_pickaxe', slot: 37, type: bot.registry.itemsByName.stone_pickaxe.id,
+    maxDurability: 131, durabilityUsed: 0};
+  const items = bot.inventory.items;
+  let toolAvailable = false;
+  bot.inventory.items = () => toolAvailable ? [...items(), stone] : items();
+  ctx.log = message => {
+    if (message.includes('路线未验实')) toolAvailable = true;
+  };
+  const result = await skills.mine_collect.handler({...dryDiamondArgs, count: 1, minimum_count: 1}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(ctx.countItem('diamond'), 1);
+  assert.ok(toolAvailable && stone.durabilityUsed > 0);
+  assert.ok(opened.at(-1).position.equals(near));
+});
+
 test('局部钻矿保留砂砾下的挡岩，无已加载矿也回报局部耗尽', async () => {
   for (const settings of [{gravel: true}, {loadNear: false}]) {
     const {ctx, opened} = diamondPocket(6, settings);
@@ -1585,6 +1634,32 @@ test('短撤能从居中护墙格下一格回到宽阔砖面，火线阻断时�
     {exposedAt: () => ({name:'blaze'}),takeCover: () => {coverAttempts++;return false;}}), /遮挡/);
   assert.equal(coverAttempts, 1);
   assert.ok(underFire.bot.entity.position.floored().equals(new Vec3(0,61,0)));
+});
+
+test('走廊有固定终点时，短撤到掩体后只沿重新确认的干地继续走', async () => {
+  for (const targetExposed of [false, true]) {
+    const {ctx, bot} = stairWorld(p => p.y <= 60 && Math.abs(p.z) <= 2 ? 'nether_bricks' : 'air');
+    bot.game.dimension = 'the_nether';
+    const target = new Vec3(8, 61, 0);
+    let tookCover = false;
+    const guard = {
+      exposedAt: p => (!tookCover || (targetExposed && p.x >= 5)) ? {name: 'blaze'} : null,
+      takeCover: async () => {
+        tookCover = true;
+        bot.entity.position = new Vec3(2.5, 61, 0.5);
+        return true;
+      },
+    };
+    const route = returnToNetherWaypoint(ctx, target, true, null, guard, true);
+    if (targetExposed) {
+      await assert.rejects(route, error => error.data?.reason === 'nether_route_stopped_short');
+      assert.equal(Math.floor(bot.entity.position.x), 2);
+    } else {
+      await route;
+      assert.ok(bot.entity.position.floored().equals(target));
+    }
+    assert.ok(tookCover && bot.entity.onGround);
+  }
 });
 
 test('旧下界存档沿连通干地靠近远处门址，在途中遇到的门前停下', async () => {

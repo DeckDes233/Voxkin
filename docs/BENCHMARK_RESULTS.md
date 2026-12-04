@@ -735,6 +735,22 @@ Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次
 
 Paper Java 1.21.1 实机试验 `agent3_20261204_cognition_native_exits_13` 只发送一次真实 OpenCode Go `deepseek-v4.1-flash` 请求。`3b6f1e86a3a5` 返回 HTTP 200，SQLite 实测首 token 1765.02 ms、完成响应 1872.23 ms、输入 846 token、输出 26 token，供应商账本 USD 0。模型选择 `survey_corridor` 后，真实 Bridge `2af30429ab35` 在 2.477 秒核验走位成功。原任务另一次实际采棒 `5b17c6e6b4a5` 的真实库存 0→0，恢复证据为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#0a2f675-真实模型再次改道原任务物资为零)
 
+### 8901de9 提前开门的真实模型复验
+
+Paper Java 1.21.1 实机试验 `agent3_20261204_cognition_native_exits_14` 与 `agent3_20261204_cognition_native_exits_15` 的 SQLite `cognitive_calls` 有三条真实 OpenCode Go `deepseek-v4.1-flash` 响应，均返回 HTTP 200，供应商账本均为 USD 0。
+
+| 试验 | 请求 | 首 token | 总时长 | 输入／输出 token | 实际结果 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `_14` | `68d6b2beab86` | 1367.22 ms | 1471.79 ms | 847／23 | 选择 `suspend_goal`，无物理动作。 |
+| `_15` | `1dd39134db08` | 2375.40 ms | 2463.12 ms | 922／21 | 同请求实际走约 1.90 格，未到所选走廊，Core 拒绝核验。 |
+| `_15` | `956810bb5fb0` | 1416.86 ms | 1529.41 ms | 929／20 | 选择 `survey_routes`，补查在启动前被 Bridge 拒绝。 |
+
+两轮烈焰棒库存均为 0。 [独立世界和动作证据](evidence/HEADLESS_VALIDATION_20261203.md#8901de9-提前开门的真实模型复验)
+
+### cdc9223 模型到达实际走廊的真实请求
+
+Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_16` 的真实 OpenCode Go `deepseek-v4.1-flash` 请求 `fd6c4d756cf1` 返回 HTTP 200。SQLite 核验首 token 1653.54 ms、总时长 1773.54 ms、输入／输出 844／23 token，供应商账本 USD 0。真实动作 `acf7f3c6e027` 从派发到持久化成功回执约 2.549 秒，实际到达模型选中的干地。原 S5 后继同请求采棒 0→0，原物资恢复证据为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#cdc9223-模型选中的走廊真实到达接续采棒仍为零)
+
 ### 6fbfe6e 两侧原生出口的模型重验
 
 真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。

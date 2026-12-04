@@ -2349,6 +2349,11 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   const orePick = (block, keepDurability) => dryDiamond && availableDiamondUses() <= 0 ? null
     : dryOrePick(bot, dryDiamond, block, keepDurability, dryDiamond ? diamondUsesLeft : remainingPickUses);
   const roomForOpening = () => availableDiamondUses() > Math.max(1, minimum - countOwned());
+  const openingToolState = () => {
+    const tools = bot.inventory.items();
+    return [roomForOpening(), ...['stone_pickaxe', 'wooden_pickaxe'].map(name =>
+      tools.some(item => item.name === name && remainingPickUses(item) > 0))].join(',');
+  };
   const useDiamondPick = (tool, block) => {
     const uses = diamondUsesLeft(tool), total = availableDiamondUses();
     if (!orePickHarvests(tool, true, block) || !Number.isFinite(uses) || uses <= 0 || total <= 0) return false;
@@ -2377,7 +2382,6 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   if (dryDiamond && !hasDryFooting()) throw oreStop('ore_route_footing_unconfirmed', '当前没有已确认的干燥落脚点');
   if (dryOreRoutes && !orePick() && !reserveOnly()) throw missingOrePick();
   let localDiamondRoutesExhausted = false;
-  let diamondOpeningNeedsTool = false;
   let diamondMiningUnconfirmed = false;
   const failedTrunks = new Set();
   const blockedLogSpans = new Map();
@@ -2394,12 +2398,6 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       surfaceSkyLight(bot, position.offset(x, 0, z)) > 0);
   const allowedSite = p => !avoided.some(danger => Math.hypot(p.x - danger.x, p.z - danger.z) < 8);
   const seeOre = p => canMineOreFromDryGround(bot, blockAtPos(bot, p));
-  const allowedDryOre = p => {
-    const here = bot.entity.position;
-    const sameApproach = failedDryOre.some(({anchor, cluster}) => cluster.has(p.toString()) &&
-      Math.abs(here.y - anchor.y) <= 1 && Math.hypot(here.x - anchor.x, here.z - anchor.z) <= 2);
-    return !sameApproach || seeOre(p);
-  };
   const allowedLog = p => {
     const approaches = blockedLogSpans.get(`${p.x},${p.z}`);
     const sameApproach = approaches?.some(({bottom, top, feet}) => p.y >= bottom && p.y <= top &&
@@ -2408,11 +2406,21 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
   };
   const scan = async (excludedCount, excluded) => {
     const nearby = withinReach();
+    const tools = dryDiamond ? openingToolState() : null;
+    const allowedDryOre = p => {
+      const here = bot.entity.position;
+      const sameApproach = failedDryOre.some(({anchor, cluster, failedForTools}) =>
+        (!failedForTools || failedForTools === tools) && cluster.has(p.toString()) &&
+        Math.abs(here.y - anchor.y) <= 1 && Math.hypot(here.x - anchor.x, here.z - anchor.z) <= 2);
+      return !sameApproach || seeOre(p);
+    };
     for (const failure of failedDryOre) {
-      if (failure.reconsidered || !allowedDryOre(failure.position)) continue;
+      const alreadyReconsidered = failure.reconsidered && (!failure.failedForTools || failure.reconsideredWithTools === tools);
+      if (alreadyReconsidered || !allowedDryOre(failure.position)) continue;
       const {x, y, z} = failure.position;
       excluded.delete(`${x},${y},${z}`);
       failure.reconsidered = true;
+      failure.reconsideredWithTools = tools;
     }
     // 同一立足点只扫描一批树干。地形可能发生变化，使用前仍检查实际方块和天空光。
     const origin = bot.entity.position;
@@ -2529,9 +2537,13 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     if (shortMine || outOfReach || dryWoodApproach) {
       if (withinReach()) continue;
       let outcome;
+      let failedForTools = null;
       if (dryOreRoutes) {
         const oreKey = dryDiamond ? position.toString() : null;
-        const failedStands = oreKey ? failedDiamondStands.get(oreKey) : undefined;
+        const triedStands = oreKey ? failedDiamondStands.get(oreKey) : null;
+        const tools = triedStands ? openingToolState() : null;
+        const failedStands = triedStands && new Set([...triedStands]
+          .filter(([, failure]) => failure === null || failure === tools).map(([stand]) => stand));
         // 近处矿面被挡时，从已站稳的当前位置开短口，避免走到几何距离更近却被隔住的一侧。
         const shortFromHere = dryDiamond && distance <= MINE_REACH && !supportsMiningFooting(bot, position) &&
           !failedStands?.has(dryFootCell(bot, bot.entity.position).toString());
@@ -2546,15 +2558,18 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
             if (seeOre(position)) return 'reached';
             const stand = dryDiamond && hasDryFooting() ? dryFootCell(bot, bot.entity.position).toString() : null;
             const result = await approachNearbyOre(ctx, position, shortOpening);
-            if (stand && result === 'unreachable') {
-              // 从别处重算时仍要记住已实际试过的短口。新落脚格或重新可见的矿面照常检查。
-              const triedStands = failedStands ?? new Set();
-              triedStands.add(stand);
-              failedDiamondStands.set(oreKey, triedStands);
+            if (dryDiamond && result === 'tool_limited') failedForTools = openingToolState();
+            if (stand && (result === 'unreachable' || failedForTools)) {
+              // 同一开口缺工具时保留实测站位。补到可用工具后允许重试，露出的矿面照常检查。
+              const attempts = triedStands ?? new Map();
+              attempts.set(stand, failedForTools);
+              failedDiamondStands.set(oreKey, attempts);
             }
             return result;
           }, {surfaceOnly: true});
           dryOreRoutes.terrainChanged();
+        } else if (triedStands && [...triedStands.values()].includes(tools)) {
+          failedForTools = tools;
         }
       } else if (ironRoutes && !localVein) {
         const path = ironFaceInReach(bot,position) ? [] : await ironRoutes.pathTo(position);
@@ -2599,8 +2614,7 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
         if (dryOreRoutes) {
           const anchor = bot.entity.position.clone();
           const cluster = observedOreCluster(bot, position, acceptedBlockNames);
-          failedDryOre.push({anchor, cluster, position});
-          if (dryDiamond && outcome === 'tool_limited') diamondOpeningNeedsTool = true;
+          failedDryOre.push({anchor, cluster, position, failedForTools});
           if (dryDiamond && outcome === 'mining_unconfirmed') diamondMiningUnconfirmed = true;
           ctx.log?.(`当前站位${blockLabel}路线未验实，继续查找其他候选`,
             {target: floorPos(position), position: anchor, known_ore_blocks: cluster.size});
@@ -2706,7 +2720,10 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
     checkHealth(ctx);
     checkNearbyHostiles(ctx);
     if (!orePick()) throw missingOrePick();
-    if (diamondOpeningNeedsTool) throw oreStop('diamond_pickaxe_needs_durability', '可用镐的耐久不足以安全打开短钻矿通道');
+    const tools = openingToolState();
+    if (failedDryOre.some(failure => failure.failedForTools === tools)) {
+      throw oreStop('diamond_pickaxe_needs_durability', '可用镐的耐久不足以安全打开短钻矿通道');
+    }
     if (!hasDryFooting()) throw oreStop('ore_route_footing_unconfirmed', '无法确认最后到达的钻矿落脚点');
     if (diamondMiningUnconfirmed) localDiamondRoutesExhausted = false;
   }
@@ -2966,6 +2983,12 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, p
     let moved = false;
     const candidates = preferConnectedSurface ? await connectedSurfaceAscents(ctx, feet, headings, visited)
       : headings.map(heading => ({heading, rise: 1}));
+    if (clearByHand && !nether && !preferConnectedSurface) {
+      // 空手每挖一格都会停很久。先试原矿道里需要清理方块最少的上行台阶。
+      const excavation = ({heading, rise}) => stairOpening(feet, offsetPos(feet, heading.x, rise, heading.z), rise)
+        .filter(cell => !isPassableBlock(blockAtPos(bot, cell))).length;
+      candidates.sort((a, b) => excavation(a) - excavation(b));
+    }
     if (!preferConnectedSurface && lateral < 8) {
       const preferredSide = !nether && await findDryStairDetour(ctx, feet, headings, 8 - lateral, visited);
       const sides = preferredSide ? [preferredSide, ...headings.filter(heading => heading !== preferredSide)] : headings;

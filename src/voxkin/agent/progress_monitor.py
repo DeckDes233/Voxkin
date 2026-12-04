@@ -7,10 +7,13 @@ from voxkin.agent.cognitive_recovery import (
     COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY, fortress_move_verified, next_fortress_recovery_survey,
     unspent_fortress_recovery,
 )
+from voxkin.agent.goal_methods import FOOD_ITEMS
 from voxkin.agent.goals import dimension_id
+from voxkin.agent.recovery_evidence import _fresh_terminal_observation
 from voxkin.agent.resource_policy import choose_supply_opportunity
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.strategy_choices import safe_to_deliberate
+from voxkin.bridge.protocol import safety_holds_executor
 
 
 NAVIGATION = {"goto", "explore_mining_site", "raid_fortress", "collect_blaze_rods", "hunt_material"}
@@ -73,6 +76,143 @@ def nether_site(world: dict) -> list | None:
     return [world.get("session_id"), foot["x"], foot["y"], foot["z"]]
 
 
+def _s4_dry_retreat_footing(world: dict) -> bool:
+    surface = world.get("surface_access") or {}
+    executor = world.get("executor") or {}
+    return (dimension_id(world.get("dimension")) == "minecraft:overworld" and bool(_cell(world.get("position")))
+            and world.get("ready") is True and world.get("alive") is True
+            and world.get("overworld_mining_hostiles") == [] and world.get("on_fire") is False
+            and executor.get("safety_active") is False and "active_action_id" in executor and not executor["active_action_id"]
+            and not safety_holds_executor(world) and surface.get("in_water") is not True
+            and (surface.get("covered_footing") is True or surface.get("dry_footing") is True))
+
+
+def _s4_prior_retreat_failure(state: dict, started: dict) -> dict | None:
+    monitor = state["autonomy"]
+    args = started.get("arguments") or {}
+    failed_id = monitor.get("failed_action_id")
+    goal_id = state.get("goal_id")
+    if (state.get("stage") != "S4" or not goal_id or started.get("goal_id") != goal_id
+            or started.get("tool") != "explore_mining_site" or args.get("connected_route") is not True
+            or args.get("covered_escape") is not True or not args.get("avoid_positions") or not failed_id):
+        return None
+    failed = next((row for row in reversed(state.get("action_history") or []) if row.get("action_id") == failed_id), {})
+    if (failed.get("receipt_confirmed") is not True or failed.get("status") not in {"blocked", "failed"}
+            or failed.get("goal_id") != started.get("goal_id")
+            or (failed.get("expected_condition") or {}).get("type") != "s4_threat_relocation"
+            or (failed.get("arguments") or {}).get("avoid_positions") != args["avoid_positions"]):
+        return None
+    terminal = _fresh_terminal_observation(failed, {})
+    if (terminal and terminal.get("session_id") == started.get("session_id") == monitor.get("route_session")
+            and dimension_id(terminal.get("dimension")) == "minecraft:overworld"
+            and type(started.get("revision")) is int and type(terminal.get("revision")) is int
+            and terminal["revision"] <= started["revision"]):
+        return failed
+    return None
+
+
+def _consume_s4_retreat_failures(state: dict, session: str) -> None:
+    monitor = state["autonomy"]
+    # 变更旧失败窗的归属，动作、物资和恢复额度保留原账。
+    monitor["reviewed_failures"] = {"session_id": session, "through": monitor["ineffective_actions"]}
+    monitor.update(failed_action_id="", failed_tool="", failed_streak=0)
+    if monitor.get("review_reason") == "REPEATED_FAILURE":
+        monitor["review_reason"] = ""
+    if state.get("cognitive_signal") == "REPEATED_FAILURE":
+        state.pop("cognitive_signal")
+
+
+def _s4_resume_inventory_matches(previous: dict, world: dict, events: list[dict], goal_id: str) -> bool:
+    original, current = previous.get("inventory"), world.get("inventory")
+    if not isinstance(original, dict) or not isinstance(current, dict):
+        return False
+    if original == current:
+        return True
+    changed = [item for item in original.keys() | current.keys() if original.get(item, 0) != current.get(item, 0)]
+    if len(changed) != 1 or changed[0] not in FOOD_ITEMS or world.get("food") != previous.get("food"):
+        return False
+    item = changed[0]
+    before, after = original.get(item, 0), current.get(item, 0)
+    if type(before) is not int or type(after) is not int or after < 0 or before != after + 1:
+        return False
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if event["kind"] != "goal_action_started":
+            continue
+        started = event["payload"]
+        action_id, revision = started.get("action_id"), started.get("revision")
+        if (started.get("tool") != "eat_if_hungry" or started.get("goal_id") != goal_id or not action_id
+                or started.get("session_id") != previous.get("session_id")
+                or type(revision) is not int or revision >= previous["revision"]
+                or (started.get("arguments") or {}).get("item") not in (None, item)):
+            return False
+        # 旧版进食回执验收饥饿值，最后一份食物的扣减可能比这一帧晚到。
+        return any(r["kind"] == "goal_action_finished" and r["payload"].get("action_id") == action_id
+                   and r["payload"].get("tool") == "eat_if_hungry" and r["payload"].get("status") == "succeeded"
+                   for r in events[index + 1:])
+    return False
+
+
+def restore_s4_retreat_window(state: dict, world: dict, events: list[dict]) -> None:
+    monitor = state.get("autonomy") or {}
+    checkpoint = state.get("cognitive_checkpoint") or {}
+    facts = checkpoint.get("facts") or {}
+    previous = state.get("last_observation") or {}
+    old_surface = (facts.get("observations") or {}).get("surface_access") or {}
+    old_session, old_revision = previous.get("session_id"), previous.get("revision")
+    old_feet, feet = previous.get("position"), world.get("position")
+    session, revision = world.get("session_id"), world.get("revision")
+    if (monitor.get("reason") != "budget_recovery_exhausted" or monitor.get("review_reason") != "REPEATED_FAILURE"
+            or facts.get("interrupt") != "REPEATED_FAILURE" or facts.get("failed_actions") != []
+            or facts.get("original_goal") != state.get("goal_id") or not old_session
+            or facts.get("session_id") != old_session or facts.get("revision") != old_revision
+            or facts.get("failed_action_id") != monitor.get("failed_action_id")
+            or old_surface.get("covered_footing") is not True
+            or monitor.get("last_review_action") != (state.get("counters") or {}).get("actions")
+            or not session or type(revision) is not int or type(old_revision) is not int
+            or (session == old_session and revision <= old_revision)
+            or previous.get("ready") is not True or previous.get("alive") is not True
+            or dimension_id(previous.get("dimension")) != "minecraft:overworld"
+            or not _cell(old_feet) or not _s4_dry_retreat_footing(world)):
+        return
+    old_cell = {axis: math.floor(old_feet[axis]) for axis in "xyz"}
+    if facts.get("position") != old_cell or any(math.floor(feet[axis]) != old_cell[axis] for axis in "xyz"):
+        return
+    # 旧账本只存撤离进度和最终验收。这里的 skip 证明原帧已通过有顶干地的诊断安全检查。
+    diagnosis = next((i for i, event in enumerate(events)
+                      if event["kind"] == "cognitive_call_skipped" and event["payload"].get("reason") == "missing_brain"
+                      and event["payload"].get("fault") == checkpoint.get("fault")
+                      and event["payload"].get("session_id") == old_session and event["payload"].get("revision") == old_revision
+                      and event["payload"].get("action_id") == facts.get("failed_action_id")), None)
+    if diagnosis is None:
+        return
+    events = events[:diagnosis]
+    for index, event in enumerate(events):
+        started = event["payload"]
+        action_id = started.get("action_id")
+        if (event["kind"] != "goal_action_started" or not action_id or started.get("session_id") != old_session
+                or not _s4_prior_retreat_failure(state, started) or started["revision"] >= old_revision):
+            continue
+        route = {}
+        for reply in events[index + 1:]:
+            payload = reply["payload"]
+            if payload.get("action_id") != action_id:
+                continue
+            if reply["kind"] == "goal_action_progress":
+                route = (payload.get("data") or {}).get("relocation") or route
+            if reply["kind"] != "goal_action_finished":
+                continue
+            destination = (route.get("attempted_positions") or [None])[-1]
+            origin = route.get("origin")
+            if (payload.get("status") == "succeeded" and payload.get("condition") == "已在新鲜观察中确认换矿区"
+                    and destination == old_cell and _cell(origin)
+                    and math.hypot(feet["x"] - origin["x"], feet["z"] - origin["z"]) >= 12
+                    and _s4_resume_inventory_matches(previous, world, events[index + 1:], state["goal_id"])):
+                _consume_s4_retreat_failures(state, session)
+                return
+            break
+
+
 def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *, verified: bool, now: float) -> None:
     monitor = state.get("autonomy")
     if monitor is None:
@@ -121,6 +261,10 @@ def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *
     monitor["health"] = observation.get("health")
     monitor["food"] = observation.get("food")
     monitor["free_slots"] = observation.get("inventory_free_slots")
+    if (verified and condition == "s4_threat_relocation" and pending.get("receipt_confirmed") is True
+            and observation.get("session_id") == pending.get("session_id") and _s4_dry_retreat_footing(observation)
+            and _s4_prior_retreat_failure(state, pending)):
+        _consume_s4_retreat_failures(state, observation["session_id"])
     phase = pending.get("budget_phase")
     if (verified and phase == "ESCALATING" and monitor["escalations"] > 0
             and condition == "cognitive_fortress_move" and fortress_move_verified(pending, data)):

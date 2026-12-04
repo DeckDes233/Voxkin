@@ -27,8 +27,10 @@ from voxkin.agent.late_game_methods import (
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
-from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, review, site_method
+from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method
 from voxkin.agent.recovery_evidence import (
+    S4_SURFACE_SUPPLY_ASCENT,
+    S4_SURFACE_SUPPLY_EXIT,
     SURFACE_IRON_RELOCATION,
     SurfaceWoodEvidence,
     _fresh_terminal_observation,
@@ -395,6 +397,22 @@ class GoalSupervisor:
             if await self._resample_fortress_footing(checkpoint, world) or time.time() >= absolute_deadline(self.state):
                 return None
         options = recovery_diagnoses(plan, world, self.state)
+        attempt = checkpoint.get("diagnosis_attempt") or {}
+        retry = attempt.pop("survey_admission_retry", None)
+        survey = options.get("survey_routes")
+        if (retry and survey and self._state_usable(world)[0]
+                and fortress_survey_site(world) == retry["site"] and type(world.get("revision")) is int
+                and world["revision"] >= retry["revision"]
+                and (world.get("executor") or {}).get("epoch") == retry["epoch"]
+                and world.get("inventory") == retry["inventory"] and world["health"] >= retry["health"]
+                and time.time() < min(self.state["deadline_at"], absolute_deadline(self.state))):
+            attempt["survey_retry_used"] = True
+            self.store.log_event(self.task_id, "cognitive_diagnosis_resumed", {
+                "request_id": attempt.get("request_id"), "event_key": attempt["event_key"],
+                "action_id": retry["action_id"], "session_id": world["session_id"], "revision": world["revision"],
+            })
+            self._save()
+            return survey, attempt["method_key"], None
         if not options:
             skip = "unsafe_context"
         elif checkpoint.get("diagnosis_attempt"):
@@ -708,6 +726,48 @@ class GoalSupervisor:
             return None
         return replace(step, verify={**step.verify, "furnace_incident": failed_id}), key
 
+    def _s4_supply_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        if self.goal.stage != "S4" or self.task_id is None:
+            return None
+        now = time.time()
+        budget = self.state["budget"]
+        used = self.state["counters"]["actions"]
+        window = (self.state.get("progress_watchdog") or {}).get("action_limit", budget["max_actions"])
+        due = now >= self.state["deadline_at"] or used >= window or monitor.get("review_reason") == "STAGNATION"
+        access = world.get("surface_access") or {}
+        feet, target = world.get("position"), access.get("exit")
+        if (not due or max(used, monitor["dispatches"]) >= budget["hard_actions"] or now >= absolute_deadline(self.state)
+                or dimension_id(world.get("dimension")) != "minecraft:overworld" or world.get("is_day") is not True
+                or world.get("on_fire") is not False or _danger_now(world) or (world.get("health") or 0) <= 12
+                or world.get("overworld_search_hostiles") != [] or access.get("covered_footing") is not True
+                or access.get("in_water") or not self._finite_position(feet) or not self._finite_position(target)
+                or not 3 <= target["y"] - feet["y"] <= 12 or math.hypot(target["x"] - feet["x"], target["z"] - feet["z"]) > 6):
+            return None
+        events = self.store.events(self.task_id, limit=40)
+        done = next((row["payload"] for row in reversed(events) if row["kind"] == "goal_action_finished"), {})
+        started = next((row["payload"] for row in reversed(events) if row["kind"] == "goal_action_started"
+                        and row["payload"].get("action_id") == done.get("action_id")), {})
+        waypoint = started.get("arguments")
+        if (done.get("status") != "succeeded" or done.get("tool") != "goto" or not started.get("action_id")
+                or not str(started.get("method_key") or "").startswith("s4:return_stair:")
+                or not self._finite_position(waypoint) or math.dist([feet[a] for a in "xyz"], [waypoint[a] for a in "xyz"]) > 2):
+            return None
+        key = f"s4:surface_supply_exit:{started['action_id']}"
+        if any(row["kind"] == "goal_action_started" and row["payload"].get("method_key") == key for row in events):
+            blocked = next((row for row in reversed(self.state.get("action_history") or [])
+                            if row.get("method_key") == key and row.get("receipt_confirmed") is True), {})
+            if blocked.get("status") != "failed" or failure_reason(blocked) != "coordinate_unreachable":
+                return None
+            ascent, ascent_key = self._surface_ascent(world, key, target)
+            if ascent.tool != "strip_mine" or any(row["kind"] == "goal_action_started"
+                                                   and row["payload"].get("method_key") == ascent_key for row in events):
+                return None
+            return replace(ascent, verify={**ascent.verify, "site": S4_SURFACE_SUPPLY_ASCENT}), ascent_key
+        destination = dict(target)
+        return StepSpec("沿已走的矿道到现场看见的露天出口", "goto", {**destination, "dry_only": True},
+                        {"type": "position", "target": destination, "radius": 1.5, "site": S4_SURFACE_SUPPLY_EXIT},
+                        retries=0, timeout_s=60, effect_class="replan"), key
+
     def stop(self, reason: str = "user_stop") -> None:
         self.invalidate_decision()
         persisted = self.store.load_goal_state(self.task_id) if self.task_id is not None else None
@@ -801,8 +861,12 @@ class GoalSupervisor:
 
     async def run(self, task_id: int, *, resume: bool = False) -> dict[str, Any]:
         self.task_id = task_id
-        task_was_dead = self.store.get_task(task_id).status == "dead"
+        task_status = self.store.get_task(task_id).status
+        task_was_dead = task_status == "dead"
         saved = self.store.load_goal_state(task_id) if resume or task_was_dead else None
+        # Studio 的手动恢复先将任务总表标为 active，原恢复请求保存在目标账本中。
+        explicit_resume = (saved and saved.get("status") == "recovering"
+                           and (saved.get("recovery") or {}).get("reason") == "explicit_resume")
         if saved and task_was_dead and not saved.get("pending_respawn"):
             # 旧存档可能已继续行动，唯独任务总表仍为 dead。只在恢复这类存档时读取死亡事件。
             death = self.store.last_death_observation(task_id) or saved.get("last_observation") or {}
@@ -949,6 +1013,10 @@ class GoalSupervisor:
                 recovered = await self._reconcile_pending(state)
                 if not recovered:
                     return self._result(False, str(self.state.get("status") or "unknown"), str(self.state.get("block_reason") or "动作结果待对账"))
+            if (resume and self.goal.stage == "S4" and (explicit_resume or task_status in {"blocked", "cancelled"})
+                    and not has_pending_action
+                    and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"):
+                restore_s4_retreat_window(self.state, state, self.store.events(task_id, limit=64))
             if has_pending_action and time.time() >= float(self.state.get("deadline_at") or 0):
                 self._record_observation(state)
             if time.time() >= absolute_deadline(self.state):
@@ -1035,8 +1103,9 @@ class GoalSupervisor:
                         self._save()
                     await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
                     continue
-                local_repair = admission_retry or wood_probe or wool_recovery or (
-                    furnace_repair or (self._flint_surface_before_review(state, monitor) if monitor is not None else None))
+                stage_repair = (self._s4_supply_exit_before_review(state, monitor)
+                                or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
+                local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
@@ -1777,7 +1846,9 @@ class GoalSupervisor:
             monitor["dispatches"] = max(0, monitor["dispatches"] - 1)
         if not safety and retry_count < MAX_ADMISSION_RETRIES:
             self._hold_fortress_admission(pending, data)
-            self._release_unstarted_fortress_survey(pending, data)
+            survey_retry_revision = self._release_unstarted_fortress_survey(pending, data)
+            if survey_retry_revision is not None:
+                baseline_revision = survey_retry_revision - 1
 
         recovery = self.state.setdefault("recovery", {})
         recovery.update(
@@ -1913,21 +1984,35 @@ class GoalSupervisor:
             return None
         return StepSpec(**retry["step"]), retry["method_key"]
 
-    def _release_unstarted_fortress_survey(self, pending: dict, data: dict) -> None:
+    def _release_unstarted_fortress_survey(self, pending: dict, data: dict) -> int | None:
         reserved = pending.get("fortress_survey_reservation")
         admission = data["admission"]
         if (not reserved or pending.get("receipt_confirmed") is not True
                 or admission.get("source") not in (None, "bridge") or admission["started"] is not False
                 or admission["reason"] != "stale_observation"):
-            return
+            return None
         observed = _fresh_terminal_observation(pending, data) or {}
         if fortress_survey_site(observed) != reserved or not diagnosis_ready(observed, self.state):
-            return
+            return None
         surveyed = self.state.get("s5_recovery_survey_sites") or []
-        if reserved in surveyed:
-            surveyed.remove(reserved)
-            surveyed[:0] = pending.get("fortress_survey_trimmed", [])
-            pending["survey_reservation_released"] = True
+        if reserved not in surveyed:
+            return None
+        surveyed.remove(reserved)
+        surveyed[:0] = pending.get("fortress_survey_trimmed", [])
+        pending["survey_reservation_released"] = True
+        probe = pending.get("cognitive_probe") or {}
+        attempt = (self.state.get("cognitive_checkpoint") or {}).get("diagnosis_attempt") or {}
+        epoch = (observed.get("executor") or {}).get("epoch")
+        if (probe and attempt.get("candidate") == "survey_routes" and not attempt.get("survey_retry_used")
+                and all(probe.get(key) == attempt.get(key) for key in ("method_key", "event_key", "request_id"))
+                and type(epoch) is int and type(observed.get("revision")) is int and isinstance(observed.get("inventory"), dict)):
+            # Bridge 还未执行选中的补查。保留原决策，仅允许在同一安全上下文再准入一次。
+            attempt["survey_admission_retry"] = {
+                "action_id": pending["action_id"], "site": reserved, "revision": observed["revision"],
+                "epoch": epoch, "inventory": dict(observed["inventory"]), "health": observed["health"],
+            }
+            return observed["revision"]
+        return None
 
     def _hold_fortress_admission(self, pending: dict, data: dict) -> None:
         tag = pending.get("cognitive_recovery") or {}
@@ -2171,6 +2256,17 @@ class GoalSupervisor:
         status: str,
         data: dict[str, Any],
     ) -> tuple[bool, str]:
+        if condition.get("site") in {S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT}:
+            observation = _fresh_terminal_observation(pending, data) or {}
+            access = observation.get("surface_access") or {}
+            safe_footing = dry_overworld_surface(observation) or (condition["site"] == S4_SURFACE_SUPPLY_ASCENT
+                and access.get("covered_footing") is True and not access.get("in_water"))
+            if (status != "succeeded" or pending.get("receipt_confirmed") is not True
+                    or not _fresh_terminal_state(pending, status, state) or not safe_footing
+                    or dimension_id(observation.get("dimension")) != "minecraft:overworld"
+                    or observation.get("overworld_search_hostiles") != []):
+                return False, "返程后尚未确认计划高度上的安全干地"
+            return self.verifier.check(condition, observation, data)
         if condition.get("site") == _S5_FLINT_SURFACE and condition.get("leg") != "gravel":
             observation = _fresh_terminal_observation(pending, data)
             access = (observation or {}).get("surface_access") or {}
