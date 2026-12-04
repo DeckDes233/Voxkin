@@ -339,7 +339,7 @@ function dryGroundPath(parents, target) {
   return {start, path: path.reverse()};
 }
 
-export async function followDryGround(ctx, parents, target, check, atWaypoint) {
+export async function followDryGround(ctx, parents, target, check, atWaypoint, {walkElevationChanges = false} = {}) {
   const {start, path} = dryGroundPath(parents, target);
   if (!dryFootCell(ctx.bot, ctx.bot.entity.position).equals(start)) return 'unreachable';
   for (let first = 0; first < path.length;) {
@@ -351,9 +351,22 @@ export async function followDryGround(ctx, parents, target, check, atWaypoint) {
     for (let i = first; i <= end; i++) {
       if (!dryMiningFooting(ctx.bot, path[i])) return 'unreachable';
     }
-    const p = path[end];
-    const outcome = await ctx.walkOnce(p.x, p.y, p.z, 0, 5000 + (end - first) * 400);
-    if (outcome !== 'reached') return outcome;
+    if (walkElevationChanges && heading.y !== 0) {
+      // 高差段保持已经验证的相邻落脚点，避免寻路器对连续台阶重选路线。
+      for (let i = first; i <= end; i++) {
+        const from = i === first ? previous : path[i - 1];
+        if (!dryFootCell(ctx.bot, ctx.bot.entity.position).equals(from)) return 'unreachable';
+        const outcome = await walkDryCell(ctx, path[i], 'overworld', false, null, () => {
+          check();
+          return true;
+        });
+        if (outcome !== 'reached') return outcome;
+      }
+    } else {
+      const p = path[end];
+      const outcome = await ctx.walkOnce(p.x, p.y, p.z, 0, 5000 + (end - first) * 400);
+      if (outcome !== 'reached') return outcome;
+    }
     if (atWaypoint) await atWaypoint();
     first = end + 1;
   }
