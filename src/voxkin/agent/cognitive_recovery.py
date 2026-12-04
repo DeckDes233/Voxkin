@@ -227,7 +227,8 @@ def _fortress_options(world, ledger, step):
         if p is None:
             return
         dest = dict(zip("xyz", p))
-        options[name] = StepSpec(label, "goto", {**dest, "nether_safe": True, "nether_toward": True, "nether_retreat": True},
+        options[name] = StepSpec(label, "goto", {**dest, "nether_safe": True, "nether_toward": True, "nether_retreat": True,
+                                                "nether_route_target": True},
                                  {"type": "cognitive_fortress_move", "target": dest}, timeout_s=30, effect_class="replan")
         for nearby in [c for c in candidates if math.dist(c, p) < 2]:
             del candidates[nearby]
