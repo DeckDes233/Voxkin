@@ -27,7 +27,7 @@ from voxkin.agent.late_game_methods import (
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import (
-    SURVIVAL_SHELTER_READY, _extend, observe_progress, observe_s5_rebuild_baseline, record_action_progress,
+    S5_WOOD_FRONTIER_PROBE, SURVIVAL_SHELTER_READY, _extend, observe_progress, observe_s5_rebuild_baseline, record_action_progress,
 )
 from voxkin.agent.progress_monitor import (
     _open_recovery_window, absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method,
@@ -734,6 +734,56 @@ class GoalSupervisor:
         step = batch_resource_step("S3", step, world)
         return (replace(step, arguments={**step.arguments, "range": 128, "surface_wood": True}),
                 f"s3:wood_after_relocation:{move}")
+
+    def _s5_wood_frontier_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        budget = self.state["budget"]
+        feet = world.get("position")
+        if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
+                or not self.state.get("s5_rebuilding_field_gear") or not self._finite_position(feet)
+                or str(monitor.get("last_method") or "").endswith(":wide")
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)
+                or not dry_overworld_surface(world) or not safe_to_deliberate(world)
+                or world.get("overworld_search_hostiles") != [] or safety_holds_executor(world)):
+            return None
+        history = (self.state.get("action_history") or [])[-20:]
+        failed_id = monitor.get("failed_action_id")
+        narrow = next((row for row in reversed(history) if failed_id and row.get("action_id") == failed_id), {})
+        data = narrow.get("result_data") or {}
+        search = data.get("resource_search") or {}
+        miss = _fresh_terminal_observation(narrow, data) or {}
+        here = miss.get("position")
+        if (narrow.get("goal_id") != self.goal.goal_id or narrow.get("tool") != "mine_collect"
+                or narrow.get("receipt_confirmed") is not True or narrow.get("status") != "blocked"
+                or data.get("reason") != "resource_not_found" or search.get("resource") != "wood_log"
+                or search.get("range") != 64 or search.get("attempted") != 0 or search.get("inventory_count") != 0
+                or miss.get("day") != world.get("day") or not self._finite_position(here)
+                or math.dist([feet[a] for a in "xyz"], [here[a] for a in "xyz"]) > 2):
+            return None
+        for row in reversed(history):
+            data = row.get("result_data") or {}
+            survey = data.get("resource_search") or {}
+            target = survey.get("frontier_trunk")
+            old = _fresh_terminal_observation(row, data) or {}
+            if (row.get("goal_id") != self.goal.goal_id or row.get("receipt_confirmed") is not True
+                    or row.get("tool") != "mine_collect" or row.get("status") != "blocked"
+                    or data.get("reason") != "resource_not_found" or survey.get("resource") != "wood_log"
+                    or survey.get("range") != 128 or old.get("day") != world.get("day")
+                    or old.get("session_id") != miss.get("session_id") or not self._finite_position(target)):
+                continue
+            distance = math.dist([feet[a] for a in "xyz"], [target[a] for a in "xyz"])
+            if 64 < distance <= 127:
+                break
+        else:
+            return None
+        step, _ = choose_s5_action(world, dict(self.state))
+        key = f"{narrow['method_key']}:wide"
+        if (step is None or step.tool != "mine_collect" or step.arguments.get("block") != "wood_log"
+                or step.arguments.get("within_reach") or self._method_failure_count(key)):
+            return None
+        step = replace(step, arguments={**step.arguments, "range": 128, "surface_wood": True},
+                       verify={**step.verify, "site": S5_WOOD_FRONTIER_PROBE})
+        return step, key
 
     def _flint_surface_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         if (self.goal.stage != "S5" or self.task_id is None
@@ -1452,6 +1502,7 @@ class GoalSupervisor:
                                 or s5_exit
                                 or self._s5_surface_retreat_before_review(state, monitor)
                                 or self._carried_kelp_before_review(state, monitor)
+                                or self._s5_wood_frontier_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if local_repair:
