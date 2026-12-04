@@ -707,6 +707,17 @@ Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_17` 的真实 O
 
 同请求的实际 Bridge `fde6e8c9cc5c goto` 在派发后 2.434 秒取得持久化成功回执，到了模型选择的脚格。原任务接续的真采棒 `93a0e232a3e1` 部分完成，烈焰棒库存 0→0，该请求的原物资恢复为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#29ec150-实际模型改道复验)
 
+### 29ec150 原 S4 恢复的真实模型复验
+
+两轮均为真实 Paper Java 1.21.1 和真实 OpenCode Go `deepseek-v4.1-flash`，每轮各一条 SQLite 供应商请求。两次均返回 HTTP 200，供应商账本费用均为 USD 0。
+
+| 试验／请求 | 层级和选择 | 首 token | 总时长 | 输入／输出 token | 实机结果 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `_20`／`4fbc3efc728f` | L2 `observe_here` | 1993.52 ms | 2166.48 ms | 623／23 | 同请求真实补查通过，原铁库存不变。 |
+| `_21`／`b898d7e3376b` | L3 `eat_before_travel` | 2290.34 ms | 2464.59 ms | 255／24 | 实际派发，旧观察使 Bridge 在动作开始前拒绝。 |
+
+两轮均未完成 S4。 `_20` 的 15 根橡木在调用模型之前已经由本地策略取得。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#29ec150-原-s4-补木及模型分岔复验)
+
 ### 6fbfe6e 两侧原生出口的模型重验
 
 真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
