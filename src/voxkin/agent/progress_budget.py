@@ -21,6 +21,7 @@ from voxkin.bridge.protocol import safety_holds_executor
 
 SURVIVAL_SHELTER_READY = "survival_shelter_ready"
 S5_WOOD_FRONTIER_PROBE = "s5_wood_frontier_probe"
+S5_WOOD_LEDGE_ASCENT = "s5_wood_ledge_ascent"
 
 
 # 物资按阶段需求封顶；丢下再捡、反复合成同一个工具不能刷新窗口。
@@ -314,8 +315,9 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
                 state.pop("cognitive_signal", None)
                 state.pop("cognitive_checkpoint", None)
             _extend(state, "s5_carried_kelp", now)
-        if (state["stage"] == "S5" and verified and supply_site == S5_WOOD_FRONTIER_PROBE
-                and pending["tool"] == "mine_collect"
+        if (state["stage"] == "S5" and verified
+                and ((supply_site == S5_WOOD_FRONTIER_PROBE and pending["tool"] == "mine_collect")
+                     or (supply_site == S5_WOOD_LEDGE_ASCENT and pending["tool"] == "strip_mine"))
                 and (monitor["verified_progress"] > progress_before or stage_progress(state, "wood_log"))):
             checkpoint = state.get("cognitive_checkpoint") or {}
             if str(checkpoint.get("original_method") or "").startswith("s5:mine_collect:wood_log:"):

@@ -27,7 +27,8 @@ from voxkin.agent.late_game_methods import (
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import (
-    S5_WOOD_FRONTIER_PROBE, SURVIVAL_SHELTER_READY, _extend, observe_progress, observe_s5_rebuild_baseline, record_action_progress,
+    S5_WOOD_FRONTIER_PROBE, S5_WOOD_LEDGE_ASCENT, SURVIVAL_SHELTER_READY, _extend,
+    observe_progress, observe_s5_rebuild_baseline, record_action_progress,
 )
 from voxkin.agent.progress_monitor import (
     _open_recovery_window, absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method,
@@ -734,6 +735,45 @@ class GoalSupervisor:
         step = batch_resource_step("S3", step, world)
         return (replace(step, arguments={**step.arguments, "range": 128, "surface_wood": True}),
                 f"s3:wood_after_relocation:{move}")
+
+    def _s5_wood_ledge_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        budget = self.state["budget"]
+        bag, feet = world.get("inventory") or {}, world.get("position")
+        if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
+                or not self.state.get("s5_rebuilding_field_gear") or inventory_count(bag, "wood_log")
+                or not self._finite_position(feet) or not dry_overworld_surface(world)
+                or not safe_to_deliberate(world) or world.get("overworld_search_hostiles") != []
+                or safety_holds_executor(world) or (world.get("health") or 0) < 16
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            return None
+        failed = monitor.get("failed_action_id")
+        history = (self.state.get("action_history") or [])[-20:]
+        row = next((row for row in reversed(history) if failed and row.get("action_id") == failed), {})
+        data = row.get("result_data") or {}
+        last = _fresh_terminal_observation(row, data) or {}
+        trunk, end = data.get("surface_trunk"), last.get("position")
+        if (row.get("goal_id") != self.goal.goal_id or row.get("tool") != "mine_collect"
+                or row.get("status") != "blocked" or row.get("receipt_confirmed") is not True
+                or data.get("reason") != "surface_route_stalled" or (row.get("arguments") or {}).get("block") != "wood_log"
+                or not self._finite_position(trunk) or not self._finite_position(end)
+                or math.dist([feet[a] for a in "xyz"], [end[a] for a in "xyz"]) > 2
+                or math.hypot(feet["x"] - trunk["x"], feet["z"] - trunk["z"]) > 8
+                or not 4 <= trunk["y"] - feet["y"] <= 10):
+            return None
+        meal, _ = choose_s5_action(world, dict(self.state))
+        if meal and meal.tool == "eat_if_hungry":
+            meal_key = late_method_key("S5", meal)
+            return (meal, meal_key) if not self._method_failure_count(meal_key) else None
+        if world["food"] < 16:
+            return None
+        stair, key = self._surface_ascent(world, f"s5:wood_ledge:{trunk['x']}:{trunk['z']}", trunk)
+        if stair.tool != "strip_mine" or self._method_failure_count(key):
+            return None
+        rise = min(3, max(1, math.floor(trunk["y"] - feet["y"]) - 3))
+        return replace(stair, description="从树下开短台阶，站近后再取木",
+                       arguments={**stair.arguments, "rise": rise},
+                       verify={**stair.verify, "y": math.floor(feet["y"]) + rise, "site": S5_WOOD_LEDGE_ASCENT}), key
 
     def _s5_wood_frontier_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         budget = self.state["budget"]
@@ -1502,6 +1542,7 @@ class GoalSupervisor:
                                 or s5_exit
                                 or self._s5_surface_retreat_before_review(state, monitor)
                                 or self._carried_kelp_before_review(state, monitor)
+                                or self._s5_wood_ledge_before_review(state, monitor)
                                 or self._s5_wood_frontier_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
