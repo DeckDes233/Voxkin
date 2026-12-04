@@ -265,6 +265,38 @@ def create_isolated_studio_config(
 
 
 
+def _latest_survival_plan_contains(connection: sqlite3.Connection, stage: str, task_id: int) -> bool:
+    if not any(column[1] == "updated_at" for column in connection.execute("PRAGMA table_info(tasks)")):
+        return False
+    latest = connection.execute(
+        "SELECT tasks.id, tasks.stage, goal_states.payload FROM tasks "
+        "LEFT JOIN goal_states ON goal_states.task_id = tasks.id "
+        "WHERE tasks.status NOT IN ('queued', 'queue_cancelled') "
+        "ORDER BY tasks.updated_at DESC, tasks.id DESC LIMIT 1"
+    ).fetchone()
+    if latest is None:
+        return False
+    latest_id, latest_stage, payload = latest
+    try:
+        goal = json.loads(payload) if payload is not None else None
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if (not isinstance(goal, dict) or latest_stage not in SURVIVAL_STAGES
+            or goal.get("goal_id") != f"stage:{latest_stage.lower()}"):
+        return False
+    plan = goal.get("survival_plan")
+    if not isinstance(plan, dict) or plan.get("start_stage") not in SURVIVAL_STAGES:
+        return False
+    tasks = plan.get("tasks")
+    if not isinstance(tasks, dict):
+        return False
+    active_id = tasks.get(latest_stage, latest_id)
+    if type(active_id) is not int or active_id != latest_id:
+        return False
+    planned_id = tasks.get(stage, latest_id if stage == latest_stage else None)
+    return type(planned_id) is int and planned_id == task_id
+
+
 def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) -> dict:
     db = server / ".voxkin-studio/data/tasks.db"
     world = server / "world"
@@ -287,6 +319,7 @@ def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) 
         if not row or row[0] not in stages or not goal_row:
             raise SystemExit("续跑 task 必须是来源中已有的阶段目标")
         goal = json.loads(goal_row[0])
+        budget_mode = (goal.get("budget") or {}).get("mode", "acceptance")
         resumable = {"paused_by_user", "disconnected", "preempted", "recovering", "waiting"}
         if natural:
             resumable.add("active")
@@ -308,8 +341,9 @@ def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) 
             raise SystemExit("目标状态不允许隔离续跑")
         if natural:
             current_task = connection.execute("SELECT max(id) FROM tasks").fetchone()[0]
-            if current_task != task_id:
-                raise SystemExit("自然续跑必须使用该世界最后一个任务")
+            if current_task != task_id and (budget_mode != "adaptive" or
+                                            not _latest_survival_plan_contains(connection, row[0], task_id)):
+                raise SystemExit("自然续跑必须使用该世界最后一个任务，或由最新自适应生存计划确认同一任务")
         if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise SystemExit("续跑任务数据库校验失败")
     finally:
@@ -332,7 +366,7 @@ def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) 
     return {"task_id": task_id, "task_status": row[1], "goal_status": goal.get("status"),
             "deadline_at": goal.get("deadline_at"), "counters": goal.get("counters"),
             "pending_action": goal.get("pending_action"), "files": files,
-            **({"stage": row[0], "budget_mode": (goal.get("budget") or {}).get("mode", "acceptance"),
+            **({"stage": row[0], "budget_mode": budget_mode,
                 "action_budget": goal.get("budget"), "autonomy_dispatches": (goal.get("autonomy") or {}).get("dispatches", 0),
                 "hard_deadline_at": (goal.get("autonomy") or {}).get("hard_deadline_at"),
                 "paused_at": goal.get("paused_at", goal.get("updated_at"))} if natural else {})}
@@ -677,8 +711,9 @@ def _status_allows_bridge_restart(
         if survival.get("phase") == "complete":
             return False
         if survival.get("phase") == "survival_paused" and survival.get("survival_requested") is False:
-            return (phase == "startup_wait" and getattr(args, "natural_resume", None) is not None
-                    and status.get("task_id") == args.natural_resume)
+            chosen = getattr(args, "natural_resume", None)
+            return (phase == "startup_wait" and chosen is not None
+                    and chosen == getattr(args, "_planned_resume_task_id", None))
         return survival.get("survival_requested") is True or survival.get("phase") == "waiting"
     if is_schema2_goal_status(status):
         goal_status = str((status.get("goal") or {}).get("status") or "")

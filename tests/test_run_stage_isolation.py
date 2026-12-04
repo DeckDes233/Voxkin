@@ -1148,6 +1148,56 @@ def test_natural_resume_copies_exact_ledger_and_reaches_s6_without_world_changes
     assert calls == [("start", {"task_id": 4}), ("status?view=survival", None)]
 
 
+@pytest.mark.parametrize(("case", "allowed"), [
+    ("current_plan", True),
+    ("current_task_inferred", True),
+    ("outdated_plan", False),
+    ("different_task", False),
+    ("fixed_acceptance", False),
+    ("hard_limit", False),
+])
+def test_natural_resume_of_older_s2_requires_membership_in_latest_adaptive_plan(natural_resume, case, allowed):
+    import sqlite3
+    _, database, args = natural_resume
+    with sqlite3.connect(database) as connection:
+        current = json.loads(connection.execute("SELECT payload FROM goal_states WHERE task_id=4").fetchone()[0])
+        plan_tasks = {"S2": 99} if case == "different_task" else {"S2": 4}
+        plan = {"start_stage": "S0", "tasks": plan_tasks}
+        current["goal_id"] = "stage:s2"
+        if case == "current_task_inferred":
+            current["survival_plan"] = {"start_stage": "S0", "tasks": {"S3": 7}}
+        if case == "fixed_acceptance":
+            current["budget"]["mode"] = "acceptance"
+        if case == "hard_limit":
+            current["autonomy"]["hard_deadline_at"] = current["paused_at"]
+        connection.execute("ALTER TABLE tasks ADD COLUMN updated_at REAL")
+        connection.execute("UPDATE tasks SET stage='S2', updated_at=? WHERE id=4",
+                           (40 if case == "current_task_inferred" else 10,))
+        connection.execute("UPDATE goal_states SET payload=? WHERE task_id=4", (json.dumps(current),))
+        connection.execute("INSERT INTO tasks VALUES (7, 'S3', 'done', 20)")
+        connection.execute("INSERT INTO goal_states VALUES (7, ?)", (json.dumps({
+            "goal_id": "stage:s3", "status": "done", "survival_plan": plan,
+        }),))
+        connection.execute("INSERT INTO tasks VALUES (9, 'S4', 'queued', 50)")
+        if case == "outdated_plan":
+            connection.execute("INSERT INTO tasks VALUES (6, 'S3', 'done', 30)")
+            connection.execute("INSERT INTO goal_states VALUES (6, ?)",
+                               (json.dumps({"goal_id": "stage:s3", "status": "done"}),))
+
+    if not allowed:
+        reason = "剩余预算" if case == "hard_limit" else "最新自适应生存计划"
+        with pytest.raises(SystemExit, match=reason):
+            run_stage.validate_natural_resume_source(args)
+        return
+
+    run_stage.validate_natural_resume_source(args)
+    run_stage.prepare_isolated(args)
+    manifest = args._source_continuation_manifest
+    assert manifest["stage"] == "S2" and manifest["task_id"] == 4
+    assert manifest["counters"]["actions"] == 4
+    assert run_stage.continuation_manifest(Path(args.server_dir), 4, natural=True) == manifest
+
+
 @pytest.mark.parametrize(("failure", "message"), [
     ("detached", "同目录"), ("running", "仍在监听"), ("unclean", "正常关服"),
     ("wal", "检查点"), ("expired", "剩余预算"), ("blocked", "状态不允许"),
