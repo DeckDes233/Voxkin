@@ -5035,7 +5035,7 @@ def test_s5_covered_exit_requires_a_new_clear_footing_after_retreat_fails(tmp_pa
     assert waiting is None and reason
     step, _ = supervisor._s5_covered_exit_before_review(world, monitor)
     assert (step.tool, step.arguments, step.verify) == (
-        "strip_mine", {"rise": 6}, {"type": "min_height", "y": 27, "site": "s5_covered_exit_ascent"},
+        "strip_mine", {"rise": 3}, {"type": "min_height", "y": 24, "site": "s5_covered_exit_ascent"},
     )
     store.close()
 

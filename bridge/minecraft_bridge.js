@@ -22,6 +22,7 @@ import armorManager from 'mineflayer-armor-manager';
 import toolModule from 'mineflayer-tool';
 import { loadSkills } from './skills/registry.js';
 import { insideShelterRoom, timeAdvanced } from './skills/survival.js';
+import {leaveCoveredMiningSite} from './skills/gather.js';
 import { dragonCloudThreatens, dragonProjectileThreatens, dragonThreat, isDragonPerched, isEndDimension } from './skills/end.js';
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
@@ -2792,6 +2793,28 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
     const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game.dimension);
     const overworld = ['overworld', 'minecraft:overworld'].includes(bot.game.dimension);
     const archer = exposedOverworldArcher(bot);
+    const tryCoveredExit = async () => {
+      if (!INDEPENDENT || !overworld || !executor.safetyActive || ctx.interrupted || bot.health < 14
+          || bot.food < 10 || !coveredWorkFooting(bot) || exposedOverworldArcher(bot)
+          || readThreats().some(({distance, fusing}) => distance < 4 || (fusing && distance < 8))
+          || !bot.inventory.items().some(item => item.name.endsWith('_pickaxe'))) return false;
+      const start = bot.entity.position.clone();
+      const scope = {dimension: String(bot.game.dimension), danger: 'covered_excavation'};
+      if (retreatFailures.has(start, start, scope)) return false;
+      retreatFailures.remember(start, start, scope);
+      stopPathfinding();
+      try {
+        await leaveCoveredMiningSite(ctx, target, start, 6, [], false, 8, true);
+        const foot = bot.entity.position;
+        if (Math.hypot(foot.x - start.x, foot.z - start.z) >= 6 && !nearbyHostiles(8).length) {
+          log('步行退路不可达，已挖出干燥通道并撤离');
+          return true;
+        }
+      } catch (error) {
+        log('干地开挖撤退还未完成', error.message);
+      }
+      return false;
+    };
     if (archer && (dryMiningFooting(bot, bot.entity.position) || ['drowned', 'creeper'].includes(target.name)) &&
         await takeArcherCover(ctx, archer)) {
       log('沿干地避开了骷髅射线');
@@ -2893,7 +2916,7 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
             !retreatFailures.has(from, stand, failureScope)) candidates.push(stand);
       }
       candidates.sort((a, b) => retreatSafetyScore(b, threats) - retreatSafetyScore(a, threats));
-      if (!candidates.length) return false;
+      if (!candidates.length) return await tryCoveredExit();
       const safe = candidates[0];
       goal = new goals.GoalBlock(safe.x, safe.y, safe.z);
     } else if (nether) {
@@ -2905,12 +2928,13 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
       goal = new goals.GoalBlock(safe.x, safe.y, safe.z);
     }
     const waypoint = vec(goal.x, goal.y ?? from.y, goal.z);
-    if (retreatFailures.has(from, waypoint, failureScope)) return false;
+    if (retreatFailures.has(from, waypoint, failureScope)) return await tryCoveredExit();
     try {
       await gotoWithTimeout(bot.pathfinder, goal, 4000, '后撤超时', () => pathfinderGoalPosition(bot, goal));
     } catch (error) {
       if (isRetreatPathFailure(error) && bot.entity.position.floored().equals(from.floored())) {
         retreatFailures.remember(from, waypoint, failureScope);
+        if (await tryCoveredExit()) return true;
       }
       throw error;
     }

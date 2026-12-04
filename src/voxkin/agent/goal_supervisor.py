@@ -815,7 +815,7 @@ class GoalSupervisor:
         if (row.get("tool") != "explore_mining_site"
                 or not (data.get("relocation") or {}).get("attempted_positions")
                 or not self._finite_position(feet) or not self._finite_position(old_feet)
-                or math.dist([feet[a] for a in "xyz"], [old_feet[a] for a in "xyz"]) > 2):
+                or math.dist([feet[a] for a in "xyz"], [old_feet[a] for a in "xyz"]) > 24):
             return None
         exit_point = surface.get("exit")
         near_opening = self._finite_position(exit_point) and exit_point["y"] - feet["y"] <= 8
@@ -825,7 +825,9 @@ class GoalSupervisor:
         step, key = self._surface_ascent(world, "s5:covered_exit")
         if step.tool != "strip_mine" or self._method_failure_count(key) >= 2:
             return None
-        return replace(step, verify={**step.verify, "site": S5_COVERED_EXIT_ASCENT}), key
+        rise = min(3, step.arguments["rise"])
+        return replace(step, arguments={**step.arguments, "rise": rise},
+                       verify={**step.verify, "y": math.floor(feet["y"]) + rise, "site": S5_COVERED_EXIT_ASCENT}), key
 
     def _s4_portable_table_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         if self.goal.stage != "S4":
