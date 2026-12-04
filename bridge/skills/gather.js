@@ -2241,7 +2241,7 @@ async function walkOreApproach(ctx, path, oreFace = null) {
   return 'reached';
 }
 
-async function withDryMiningMovement(ctx, action, { surfaceOnly = false } = {}) {
+async function withDryMiningMovement(ctx, action, { surfaceOnly = false, noScaffolding = false } = {}) {
   const movements = ctx.bot.pathfinder?.movements;
   if (!movements) return action();
   const previous = {
@@ -2260,6 +2260,10 @@ async function withDryMiningMovement(ctx, action, { surfaceOnly = false } = {}) 
   movements.maxDropDown = Math.min(previous.maxDropDown ?? 2, 2);
   movements.infiniteLiquidDropdownDistance = false;
   if (surfaceOnly) movements.canDig = false;
+  if (noScaffolding) {
+    previous.scafoldingBlocks = movements.scafoldingBlocks;
+    movements.scafoldingBlocks = [];
+  }
   movements.exclusionAreasStep = [...(previous.exclusionAreasStep || []), block => miningRouteExclusion(ctx.bot, block)];
   try {
     return await action();
@@ -2688,7 +2692,9 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
       ? dryGroundDropPickup(ctx, position, foot => foot.y === reserveAnchor.y && reserveStoneFooting(bot, foot), {timeoutMs: 3000})
       : dryDiamond ? dryGroundDropPickup(ctx, position, foot => dryMiningFooting(bot, foot), {opening: shortOpening}) : undefined;
     const collect = () => collectDrop(ctx, dropItemName(registry, registry.blocksByName[block.name], block.name), pickup);
-    const dropped = dryOreRoutes ? await withDryMiningMovement(ctx, collect, {surfaceOnly: true}) : await collect();
+    const dropped = dryOreRoutes || surfaceWood
+      ? await withDryMiningMovement(ctx, collect, {surfaceOnly: true, noScaffolding: surfaceWood})
+      : await collect();
     checkInterrupted(ctx);
     const previouslyCollected = collected;
     collected = countOwned() - owned;

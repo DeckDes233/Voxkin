@@ -316,6 +316,49 @@ test('脚底五格以上的近处树干可从眼高触及，不为采木寻找�
   assert.deepEqual(ctx.digs, [{x: 0, y: 70, z: 0}]);
 });
 
+test('地表原木拾取禁止垫高，任何退出方式都恢复寻路设置', async () => {
+  for (const outcome of ['picked', 'unreachable', 'cancelled', 'error']) {
+    const ctx = makeContext({position: {x: 0.5, y: 65, z: 0.5}});
+    const trunk = new Vec3(0, 70, 0);
+    ctx.registry.blocksByName.oak_log = {id: 20, name: 'oak_log', drops: [40]};
+    ctx.registry.items[40] = {id: 40, name: 'oak_log'};
+    ctx.blocks.set('0,70,0', {name: 'oak_log', position: trunk, boundingBox: 'block'});
+    ctx.bot.findBlocks = () => [trunk];
+    ctx.bot.canSeeBlock = () => true;
+    const original = {canDig: true, allow1by1towers: true, allowParkour: true,
+      maxDropDown: 4, infiniteLiquidDropdownDistance: true, exclusionAreasStep: [], scafoldingBlocks: [1, 2]};
+    const movements = {...original};
+    ctx.bot.pathfinder = {movements, tickTimeout: 40};
+    ctx.collectDrops = async (_range, name) => {
+      assert.equal(name, 'oak_log');
+      assert.equal(movements.allow1by1towers, false);
+      assert.equal(movements.canDig, false);
+      assert.equal(movements.allowParkour, false);
+      assert.deepEqual(movements.scafoldingBlocks, []);
+      if (outcome === 'picked') ctx.inventory.oak_log = 1;
+      if (outcome === 'cancelled') ctx.interrupted = true;
+      if (outcome === 'error') throw new Error('掉落物拾取异常');
+      return {missed: outcome === 'picked' ? [] : ['oak_log']};
+    };
+
+    const action = skills.mine_collect.handler({block: 'wood_log', count: 1, surface_wood: true}, ctx);
+    if (outcome === 'picked') {
+      assert.equal((await action).status, 'succeeded');
+      assert.equal(ctx.inventory.oak_log, 1);
+    } else if (outcome === 'unreachable') {
+      await assert.rejects(action, error => error.data?.reason === 'resource_uncollected' &&
+        error.data.resource_search.inventory_count === 0);
+    } else if (outcome === 'cancelled') {
+      await assert.rejects(action, /挖矿被取消/);
+    } else {
+      await assert.rejects(action, /掉落物拾取异常/);
+    }
+    assert.deepEqual(movements, original);
+    assert.equal(movements.scafoldingBlocks, original.scafoldingBlocks);
+    assert.equal(ctx.bot.pathfinder.tickTimeout, 40);
+  }
+});
+
 for (const [firstX, range] of [[6, 64], [6, 128], [30, 128]]) test(`地表原木搜索 ${range} 格，起点距树 ${firstX} 格时三次无进展只扫描一次`, async () => {
   const ctx = makeContext({position: {x: 0.5, y: 64, z: 0.5}});
   ctx.registry.blocksByName.oak_log = {id: 20, name: 'oak_log', drops: [40]};
