@@ -2,7 +2,7 @@
 export const MINE_HOSTILE_RADIUS = 8;
 export const COMBAT_SEARCH_HOSTILE_RADIUS = 12;
 export const HOSTILE_MOBS = new Set([
-  'zombie', 'skeleton', 'spider', 'creeper', 'witch', 'enderman', 'slime',
+  'zombie', 'zombie_villager', 'skeleton', 'spider', 'creeper', 'witch', 'enderman', 'slime',
   'magma_cube', 'pillager', 'vindicator', 'drowned', 'husk', 'stray',
   'phantom', 'blaze', 'ghast', 'zoglin', 'hoglin', 'piglin_brute', 'warden',
   'guardian', 'elder_guardian', 'shulker', 'silverfish', 'endermite', 'vex',
