@@ -31,6 +31,7 @@ from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor,
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT,
     S4_SURFACE_SUPPLY_EXIT,
+    S4_SURFACE_WOOD_RELOCATION,
     SURFACE_IRON_RELOCATION,
     SurfaceWoodEvidence,
     _fresh_terminal_observation,
@@ -768,6 +769,38 @@ class GoalSupervisor:
                         {"type": "position", "target": destination, "radius": 1.5, "site": S4_SURFACE_SUPPLY_EXIT},
                         retries=0, timeout_s=60, effect_class="replan"), key
 
+    def _s4_wood_relocation_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        if (self.goal.stage != "S4" or monitor.get("reason") != "budget_recovery_exhausted"
+                or monitor.get("review_reason") != "RECOVERY_FAILED" or not dry_overworld_surface(world)
+                or world.get("is_day") is not True or world.get("on_fire") is not False or _danger_now(world)
+                or world.get("overworld_search_hostiles") != []
+                or any(inventory_count(world.get("inventory") or {}, item) for item in (*S3_MINING_PICKAXES, "wood_log"))
+                or max(monitor["dispatches"], self.state["counters"]["actions"]) >= self.state["budget"]["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            return None
+        failed_id = monitor.get("failed_action_id")
+        failed = next((row for row in reversed(self.state.get("action_history") or []) if row.get("action_id") == failed_id), {})
+        if (not failed_id or failed.get("method_key") != "autonomy:recovery:explore_mining_site"
+                or failed.get("receipt_confirmed") is not True or failed.get("status") != "failed"
+                or failed.get("tool") != "explore_mining_site"):
+            return None
+        args, data = failed.get("arguments") or {}, failed.get("result_data") or {}
+        rule = failed.get("expected_condition") or {}
+        relocation = data.get("relocation") or {}
+        end = _fresh_terminal_observation(failed, data) or {}
+        feet, stop, origin = world.get("position"), end.get("position"), relocation.get("origin")
+        extent, distance = relocation.get("dry_ground_extent"), args.get("min_distance")
+        if (args.get("connected_route") is not True or rule.get("type") != "autonomy_relocation"
+                or not self._finite_number(extent) or type(distance) is not int or not 8 <= distance <= 24 or extent < distance + 1
+                or not dry_overworld_surface(end) or not all(self._finite_position(p) for p in (feet, stop, origin))
+                or any(math.dist([feet[a] for a in "xyz"], [p[a] for a in "xyz"]) > 1.5 for p in (stop, origin))):
+            return None
+        key = f"s4:walk_supported_grade:{failed_id}"
+        if any(row.get("method_key") == key for row in self.state.get("action_history") or []):
+            return None
+        return StepSpec("沿已观察的相邻干地台阶换区找木", "explore_mining_site", args,
+                        {**rule, "site": S4_SURFACE_WOOD_RELOCATION}, retries=0, timeout_s=90, effect_class="replan"), key
+
     def stop(self, reason: str = "user_stop") -> None:
         self.invalidate_decision()
         persisted = self.store.load_goal_state(self.task_id) if self.task_id is not None else None
@@ -1103,7 +1136,7 @@ class GoalSupervisor:
                         self._save()
                     await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
                     continue
-                stage_repair = (self._s4_supply_exit_before_review(state, monitor)
+                stage_repair = (self._s4_supply_exit_before_review(state, monitor) or self._s4_wood_relocation_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if local_repair:
@@ -2353,6 +2386,8 @@ class GoalSupervisor:
                 return False, "换矿区缺少成功回执及同 session 新鲜观察"
             if condition.get("site") == SURFACE_IRON_RELOCATION and not dry_overworld_surface(observation):
                 return False, "未在主世界确认新的干地采铁点"
+            if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
+                return False, "未在主世界确认新的露天找木落脚点"
             if condition.get("mining_threat") and observation.get("overworld_mining_hostiles") != []:
                 return False, "撤离后还未确认采矿警戒区清空"
             if condition.get("wool_search_threat") and observation.get("overworld_search_hostiles") != []:
