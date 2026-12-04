@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
 import test from 'node:test';
 import { Vec3 } from 'vec3';
 import minecraftData from 'minecraft-data';
+import {Movements} from 'mineflayer-pathfinder';
+import genericPlace from 'mineflayer/lib/plugins/generic_place.js';
+import placeBlock from 'mineflayer/lib/plugins/place_block.js';
 import blockFactory from 'prismarine-block';
+import WorldSync from 'prismarine-world/src/worldsync.js';
 
 import {
   dryStationAlcove,
   findSupportedPlacementTargets,
   inspectSupportedPlacementTargets,
   isDryPlacementTarget,
+  placeAboveVisibleSupport,
   placementHeightOffsets,
   placementOffsets,
   visiblePlacementSupport,
@@ -53,6 +59,67 @@ test('在能看到支撑面时才放置工作台', () => {
   assert.equal(visiblePlacementSupport(bot, target), support);
   bot.entity.position = new Vec3(-8, 64, 0.5);
   assert.equal(visiblePlacementSupport(bot, target), null);
+});
+
+test('向炉面放工作台先潜行，服务端拒绝或动作被接管时恢复控制', async () => {
+  const registry = minecraftData('1.21.1'), Block = blockFactory('1.21.1');
+  const interactableBlocks = new Movements({registry}).interactableBlocks;
+  const support = new Vec3(60, 50, 81), target = support.offset(0, 1, 0);
+  for (const scenario of ['placed', 'already_sneaking', 'refused', 'preempted', 'preempted_after_send', 'flooded']) {
+    const originalSneak = scenario === 'already_sneaking';
+    let sneaking = originalSneak, cancelled = false, targetName = 'air';
+    const packets = [], controls = [];
+    const blockAt = p => {
+      const position = p.floored();
+      const name = position.equals(support) ? 'furnace' : position.equals(target) ? targetName : 'air';
+      return Object.assign(Block.fromStateId(registry.blocksByName[name].defaultState, 0), {position});
+    };
+    const bot = Object.assign(new EventEmitter(), {
+      registry, blockAt, supportFeature: feature => registry.supportFeature(feature),
+      entity: {position: new Vec3(59.5, 50, 81.5), eyeHeight: 1.62},
+      world: {getBlock: blockAt, raycast: WorldSync.prototype.raycast},
+      pathfinder: {movements: {interactableBlocks}}, heldItem: {name: 'crafting_table'},
+      getControlState: () => sneaking,
+      setControlState: (_control, enabled) => { sneaking = enabled; controls.push(enabled); },
+      swingArm() {},
+      async lookAt() {
+        if (scenario === 'preempted') cancelled = true;
+        if (scenario === 'flooded') targetName = 'water';
+      },
+      _client: {write(type, packet) {
+        assert.equal(type, 'block_place');
+        assert.ok(packet.location.equals(support));
+        assert.equal(packet.direction, 1);
+        packets.push(sneaking);
+        const accepted = sneaking && scenario !== 'refused';
+        setImmediate(() => {
+          const old = blockAt(target), furnace = blockAt(support);
+          if (accepted) targetName = 'crafting_table';
+          if (scenario === 'preempted_after_send') cancelled = true;
+          bot.emit(`blockUpdate:${support}`, furnace, furnace);
+          bot.emit(`blockUpdate:${target}`, old, blockAt(target));
+        });
+      }},
+    });
+    genericPlace(bot);
+    placeBlock(bot);
+    const check = () => { if (cancelled) throw new Error('安全反射接管'); };
+    if (scenario === 'placed') {
+      await assert.rejects(bot.placeBlock(blockAt(support), new Vec3(0, 1, 0)), /the block is still air/);
+      assert.deepEqual(packets.splice(0), [false]);
+    }
+
+    const placing = placeAboveVisibleSupport(bot, target, check);
+    if (scenario.startsWith('preempted')) await assert.rejects(placing, /安全反射接管/);
+    else if (scenario === 'refused') await assert.rejects(placing, /the block is still air/);
+    else assert.equal(await placing, scenario !== 'flooded');
+    const sent = !['preempted', 'flooded'].includes(scenario);
+    assert.deepEqual(packets, sent ? [true] : []);
+    assert.deepEqual(controls, originalSneak ? [] : [true, false]);
+    assert.equal(sneaking, originalSneak);
+    if (sent && scenario !== 'refused') assert.equal(blockAt(target).name, 'crafting_table');
+    assert.equal(blockAt(support).name, 'furnace');
+  }
 });
 
 test('placement offsets search nearest candidates first across the requested radius', () => {

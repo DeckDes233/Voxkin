@@ -43,7 +43,7 @@ import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
 import { BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
-import { dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, visiblePlacementSupport } from './placement.js';
+import { dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, placeAboveVisibleSupport, visiblePlacementSupport } from './placement.js';
 import {coveredWorkFooting, openStationSite, pinnedStation} from './stationary_station.js';
 import { inspectPositionTerrain } from './world_readiness.js';
 import { installBridgeSessionLifecycle } from './session_lifecycle.js';
@@ -1863,11 +1863,7 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
         const item = bot.inventory.items().find(entry => entry.name === name);
         if (!item) throw new Error('背包里没有工作台');
         await bot.equip(item, 'hand');
-        assertActionToken(token);
-        const support = visiblePlacementSupport(bot, targetPosition);
-        if (!support || bot.entity.position.distanceTo(targetPosition) > 4 ||
-            !isDryPlacementTarget(bot.blockAt(targetPosition))) continue;
-        await bot.placeBlock(support, vec(0, 1, 0));
+        if (!await placeAboveVisibleSupport(bot, targetPosition, () => assertActionToken(token))) continue;
       } else {
         await placeBlock({ block: name, x: target.x, y: target.y, z: target.z }, {dryTarget: true});
       }

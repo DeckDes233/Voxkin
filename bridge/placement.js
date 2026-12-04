@@ -140,6 +140,35 @@ export function visiblePlacementSupport(bot, target) {
   return hit?.position?.equals(support.position) ? support : null;
 }
 
+export async function placeAboveVisibleSupport(bot, target, check) {
+  const actor = bot.entity;
+  const readSupport = () => bot.entity === actor && actor?.position?.distanceTo(target) <= 4 &&
+    isDryPlacementTarget(bot.blockAt(target)) ? visiblePlacementSupport(bot, target) : null;
+  check();
+  const support = readSupport();
+  if (!support) return false;
+  const face = target.minus(support.position);
+  if (!bot.pathfinder?.movements?.interactableBlocks?.has(support.name)) {
+    await bot.placeBlock(support, face);
+    return true;
+  }
+
+  const startSneaking = !bot.getControlState('sneak');
+  try {
+    // 先潜行再瞄准交互方块，转向完成后重新核对脚位、支撑面和准入。
+    if (startSneaking) bot.setControlState('sneak', true);
+    await bot.lookAt(target.offset(0.5, 0, 0.5), true);
+    check();
+    const current = readSupport();
+    if (current?.name !== support.name) return false;
+    await bot._placeBlockWithOptions(current, face, {swingArm: 'right', forceLook: 'ignore'});
+    check();
+  } finally {
+    if (startSneaking && bot.entity === actor) bot.setControlState('sneak', false);
+  }
+  return true;
+}
+
 export function dryStationAlcove(bot) {
   const origin = bot.entity.position.floored();
   const ordinary = new Set(['stone', 'andesite', 'diorite', 'granite', 'cobblestone', 'tuff', 'deepslate', 'dirt', 'grass_block']);
