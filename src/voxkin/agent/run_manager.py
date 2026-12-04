@@ -422,6 +422,32 @@ class RunManager:
             return not death_id or lifecycle_id == death_id
         return death_id != lifecycle_id
 
+    @staticmethod
+    def _death_matches_goal_observation(goal_state: dict, payload: dict, linked: bool) -> bool:
+        observed = goal_state.get("last_observation") or {}
+        recovery = goal_state.get("recovery") or {}
+        session, revision = payload.get("session_id"), payload.get("revision")
+        if linked:
+            previous = payload.get("previous_session_id")
+            health = payload.get("health")
+            if (not isinstance(session, str) or not session or session == previous or type(revision) is not int or revision < 0
+                    or type(health) not in (int, float) or health != 0 or payload.get("alive") is not False):
+                return False
+            session, revision = previous, payload.get("previous_revision")
+        baseline = recovery.get("baseline_revision") if recovery.get("baseline_session_id") == session else None
+        last_revision = observed.get("revision") if observed.get("session_id") == session else None
+        if linked and (type(last_revision) is not int or observed.get("ready") is not True or observed.get("alive") is not True):
+            prior = goal_state.get("pending_respawn") or {}
+            prior_revision = prior.get("revision")
+            # 上一次重生的 ready 帧可能已通过自动恢复准入，但尚未产生新的目标观察或派发。
+            if (not prior.get("lifecycle_id") or prior.get("session_id") != session
+                    or type(prior_revision) is not int or type(baseline) is not int or baseline <= prior_revision):
+                return False
+            last_revision = baseline
+        return (isinstance(session, str) and bool(session)
+                and type(revision) is int and type(last_revision) is int and revision >= last_revision
+                and (type(baseline) is not int or revision >= baseline))
+
     def on_death(self, payload: dict[str, Any]) -> None:
         lifecycle_id = str(payload.get("lifecycle_id") or "")
         if not self.accepts_lifecycle("death", lifecycle_id):
@@ -434,19 +460,18 @@ class RunManager:
         self._death_context = dict(payload)
         task_id = self._task_id if self.running else None
         goal_state = self._store.load_goal_state(self._task_id) if self._task_id is not None else None
-        if (task_id is None and self._task_id is not None and self._stage == "S5"
-                and goal_state and goal_state.get("status") == "waiting"):
-            # Bridge 接管会结束本轮 supervisor。当前目标仍拥有同一会话中的死亡事件。
-            observed = goal_state.get("last_observation") or {}
-            recovery = goal_state.get("recovery") or {}
-            session, revision = payload.get("session_id"), payload.get("revision")
-            baseline = recovery.get("baseline_revision") if recovery.get("baseline_session_id") == session else None
-            last_revision = observed.get("revision")
-            if (lifecycle_id and session and session == observed.get("session_id")
-                    and type(revision) is int and type(last_revision) is int and revision >= last_revision
-                    and (type(baseline) is not int or revision >= baseline)
-                    and self._store.get_task(self._task_id).status == "active"):
-                task_id = self._task_id
+        if self._task_id is not None and self._stage == "S5" and goal_state:
+            linked = "previous_session_id" in payload or "previous_revision" in payload
+            belongs = bool(lifecycle_id) and self._death_matches_goal_observation(goal_state, payload, linked)
+            if linked and not belongs:
+                task_id = None
+            # 死亡已换 session 时，用 Bridge 保留的前一会话核对等待中的目标。
+            elif task_id is None and belongs:
+                goal_status = goal_state.get("status")
+                task_status = self._store.get_task(self._task_id).status
+                if ((goal_status == "waiting" and task_status == "active") or
+                        (linked and goal_status in {"waiting", "dead"} and task_status in {"active", "waiting", "dead"})):
+                    task_id = self._task_id
         self._pending_death_task_id = task_id
         if task_id is not None:
             self._store.log_event(task_id, "player_death", payload)

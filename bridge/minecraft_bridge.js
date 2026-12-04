@@ -4364,6 +4364,7 @@ function createBot() {
     },
     createSessionId: randomUUID,
     isDeathPending: () => deathPending,
+    onDeath: handleDeath,
     onRespawn: ({ deathRespawn }) => {
       log(deathRespawn ? '已重生' : '收到维度切换 respawn 包');
       stopPathfinding();
@@ -4474,7 +4475,7 @@ function createBot() {
     sendState();
   });
 
-  bot.on('death', () => {
+  function handleDeath(previousIdentity) {
     log('死亡，准备请求重生');
     lastHealth = 20;
     deathPending = true;
@@ -4487,9 +4488,9 @@ function createBot() {
     executor.block('dead', '玩家角色死亡');
     wanderActive = false;
     wanderActionId = '';
-    queueLifecycleEvent('death');
+    queueLifecycleEvent('death', previousIdentity);
     requestRespawn();
-  });
+  }
 
   // 1.19.3 起客户端用 client_command(actionId=0) 请求重生，服务端回应 clientbound_respawn。
   function requestRespawn() {
@@ -4538,9 +4539,15 @@ function sendLifecycleEvent(event) {
   return true;
 }
 
-function queueLifecycleEvent(type) {
+function queueLifecycleEvent(type, previousIdentity) {
   const position = bot.entity?.position;
   storeLifecycleEvent(pendingLifecycleEvents, type, deathLifecycleId, {
+        ...(previousIdentity ? {
+          session_id: sessionId,
+          revision: stateRevision,
+          previous_session_id: previousIdentity.sessionId,
+          previous_revision: previousIdentity.revision,
+        } : {}),
         health: bot.health,
         inventory: Object.fromEntries(
           (bot.inventory?.items?.() || []).map((item) => [item.name, item.count])
