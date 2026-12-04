@@ -5013,7 +5013,8 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
     store.close()
 
 
-def test_s4_reconnect_retries_only_a_confirmed_closed_window_at_same_worksite(tmp_path):
+@pytest.mark.parametrize("signal", ["REPEATED_FAILURE", "STAGNATION"])
+def test_s4_reconnect_retries_only_a_confirmed_closed_window_at_same_worksite(tmp_path, signal):
     from voxkin.agent.goals import goal_for_stage
 
     store = TaskStore(tmp_path / "furnace_window.db")
@@ -5045,14 +5046,14 @@ def test_s4_reconnect_retries_only_a_confirmed_closed_window_at_same_worksite(tm
 
     task = store.create_task("S4", "S4")
     supervisor.task_id = task.id
-    supervisor.state["cognitive_signal"] = "REPEATED_FAILURE"
+    supervisor.state["cognitive_signal"] = signal
     supervisor.state["cognitive_checkpoint"] = {"original_goal": goal.goal_id, "original_method": "s4:craft:iron_pickaxe"}
     supervisor.state["progress_watchdog"] = {"last_progress": "milestone:iron_ingot"}
     monitor.update(last_method="s4:smelt_batch:raw_iron", failed_action_id="", review_reason="STAGNATION")
     store.log_event(task.id, "goal_action_started", {"action_id": "produced-ingots", "method_key": method})
     ingots = {**world, "inventory": {"iron_ingot": 3}}
     supervisor._restore_s4_furnace_progress(ingots)
-    assert supervisor.state["cognitive_signal"] == "REPEATED_FAILURE"
+    assert supervisor.state["cognitive_signal"] == signal
     store.log_event(task.id, "goal_action_finished", {"action_id": "produced-ingots", "status": "succeeded"})
     supervisor._restore_s4_furnace_progress(ingots)
     assert "cognitive_signal" not in supervisor.state

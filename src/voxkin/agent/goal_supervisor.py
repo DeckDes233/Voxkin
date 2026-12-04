@@ -27,7 +27,9 @@ from voxkin.agent.late_game_methods import (
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY, observe_progress, record_action_progress
-from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method
+from voxkin.agent.progress_monitor import (
+    _open_recovery_window, absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method,
+)
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT,
     S4_SURFACE_SUPPLY_EXIT,
@@ -831,20 +833,22 @@ class GoalSupervisor:
         return StepSpec("重连后重新打开熔炉，处理原批粗铁", "smelt_batch", args, verify,
                         retries=0, timeout_s=190, effect_class="replan"), key
 
-    def _clear_s4_furnace_fault(self) -> None:
+    def _clear_s4_furnace_fault(self) -> bool:
         checkpoint = self.state.get("cognitive_checkpoint") or {}
-        if (self.state.get("cognitive_signal") == "REPEATED_FAILURE"
+        if (self.state.get("cognitive_signal") in {"REPEATED_FAILURE", "STAGNATION"}
                 and checkpoint.get("original_goal") == self.goal.goal_id
                 and checkpoint.get("original_method") in {"s4:smelt_batch:raw_iron", "s4:craft:iron_pickaxe"}):
             self.state.pop("cognitive_signal")
             self.state.pop("cognitive_checkpoint")
             if monitor := self.state.get("autonomy"):
                 monitor.update(phase="PROGRESSING", reason="", review_reason="", incident_open=False, failed_streak=0)
+            return True
+        return False
 
     def _restore_s4_furnace_progress(self, world: dict) -> None:
         watchdog = self.state.get("progress_watchdog") or {}
         monitor = self.state.get("autonomy") or {}
-        if (self.state.get("cognitive_signal") != "REPEATED_FAILURE"
+        if (self.state.get("cognitive_signal") not in {"REPEATED_FAILURE", "STAGNATION"}
                 or monitor.get("last_method") != "s4:smelt_batch:raw_iron" or monitor.get("failed_action_id")
                 or watchdog.get("last_progress") != "milestone:iron_ingot"
                 or inventory_count(world.get("inventory") or {}, "iron_ingot") < 3):
@@ -856,7 +860,12 @@ class GoalSupervisor:
             and event["payload"].get("status") == "succeeded" for event in events
         ):
             # 旧版已验收熔出的铁锭，只解除仍指向旧窗口的中断。
-            self._clear_s4_furnace_fault()
+            if self._clear_s4_furnace_fault():
+                now = time.time()
+                budget = self.state["budget"]
+                used = self.state["counters"]["actions"]
+                if used >= watchdog.get("action_limit", budget["max_actions"]) or now >= self.state["deadline_at"]:
+                    _open_recovery_window(self.state, monitor, budget, watchdog, "", used, now)
 
     def _s4_supply_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         if self.goal.stage != "S4" or self.task_id is None:
