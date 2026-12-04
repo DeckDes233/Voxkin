@@ -26,7 +26,7 @@ from voxkin.agent.late_game_methods import (
     prepare_late_action, s5_furnace_retreat, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
-from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY, observe_progress, record_action_progress
+from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY, _extend, observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import (
     _open_recovery_window, absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method,
 )
@@ -796,6 +796,46 @@ class GoalSupervisor:
             return None
         return replace(step, verify={**step.verify, "furnace_incident": failed_id}), key
 
+    def _restore_s5_after_lost_worksite(self, world: dict) -> None:
+        monitor, budget = self.state.get("autonomy") or {}, self.state["budget"]
+        watchdog = self.state.get("progress_watchdog")
+        now = time.time()
+        if (monitor.get("reason") != "budget_recovery_exhausted" or not watchdog
+                or world.get("ready") is not True or world.get("alive") is not True or not world.get("session_id")
+                or dimension_id(world.get("dimension")) != "minecraft:overworld"
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or now >= absolute_deadline(self.state)):
+            return
+        failed_id = monitor.get("failed_action_id")
+        if not failed_id or failed_id == self.state.get("s5_recovered_lost_worksite"):
+            return
+        history = self.state.get("action_history") or []
+        failed = next((row for row in reversed(history) if row.get("action_id") == failed_id), {})
+        receipt = _fresh_terminal_observation(failed, {}) or {}
+        old_feet, feet = receipt.get("position"), world.get("position")
+        old_items, items = receipt.get("inventory") or {}, world.get("inventory") or {}
+        tools = (*S3_MINING_PICKAXES, "wooden_pickaxe")
+        surface = world.get("surface_access") or {}
+        if (failed.get("goal_id") != self.goal.goal_id or failed.get("receipt_confirmed") is not True
+                or receipt.get("session_id") == world["session_id"]
+                or dimension_id(receipt.get("dimension")) != "minecraft:overworld"
+                or not self._finite_position(old_feet) or not self._finite_position(feet)
+                or math.hypot(feet["x"] - old_feet["x"], feet["z"] - old_feet["z"]) < 64
+                or not any(inventory_count(old_items, tool) for tool in tools)
+                or any(inventory_count(items, tool) for tool in tools)
+                or surface.get("connected_land") is not True or surface.get("in_water")):
+            return
+        # 已确认角色回到远处干地且丢失工具。旧地点的路线结论失效，动作数和硬上限仍保留。
+        used = self.state["counters"]["actions"]
+        monitor.update(phase="PROGRESSING", reason="", review_reason="", incident_open=False, failed_streak=0,
+                       recent_routes=[], window_end=used + budget["batch_actions"],
+                       window_failures=monitor["ineffective_actions"], window_progress=monitor["verified_progress"])
+        self.state.pop("cognitive_signal", None)
+        self.state.pop("cognitive_checkpoint", None)
+        self.state["s5_recovered_lost_worksite"] = failed_id
+        _extend(self.state, "s5_new_landfall_without_tools", now)
+        self._save()
+
     def _s5_covered_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
         if self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted":
             return None
@@ -1260,6 +1300,8 @@ class GoalSupervisor:
                     and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"):
                 restore_s4_retreat_window(self.state, state, self.store.events(task_id, limit=64))
                 self._restore_s4_furnace_progress(state)
+            if resume and self.goal.stage == "S5" and not has_pending_action:
+                self._restore_s5_after_lost_worksite(state)
             if has_pending_action and time.time() >= float(self.state.get("deadline_at") or 0):
                 self._record_observation(state)
             if time.time() >= absolute_deadline(self.state):

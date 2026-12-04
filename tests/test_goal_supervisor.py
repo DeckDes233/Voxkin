@@ -5013,6 +5013,39 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
     store.close()
 
 
+def test_s5_resume_at_far_landfall_without_tools_discards_only_the_old_site_fault(tmp_path):
+    from voxkin.agent.goals import goal_for_stage
+    from voxkin.agent.progress_monitor import initialize_monitor
+
+    store = TaskStore(tmp_path / "lost_worksite.db")
+    store.initialize()
+    goal = goal_for_stage("S5", budget_mode="adaptive")
+    supervisor = GoalSupervisor(goal, store, lambda *a, **kw: None, modern_state)
+    supervisor.task_id = store.create_task("S5", "S5").id
+    supervisor.state = supervisor._new_state()
+    initialize_monitor(supervisor.state)
+    monitor = supervisor.state["autonomy"]
+    monitor.update(reason="budget_recovery_exhausted", failed_action_id="old-bank",
+                   review_reason="REPEATED_FAILURE", dispatches=87)
+    supervisor.state["counters"]["actions"] = 77
+    supervisor.state["progress_watchdog"] = {"action_limit": 80}
+    bank = modern_state(revision=32, inventory={"stone_pickaxe": 1},
+                        position={"x": 290.5, "y": 63, "z": -33.5})
+    supervisor.state["action_history"] = [{"action_id": "old-bank", "revision": 26, "session_id": bank["session_id"],
+                                           "goal_id": goal.goal_id, "receipt_confirmed": True,
+                                           "result_data": {"observation": bank}}]
+    spawn = modern_state(session_id="respawned", position={"x": 18.5, "y": 77, "z": 86.5},
+                         surface_access={"connected_land": True})
+    deadline = monitor["hard_deadline_at"]
+    supervisor._restore_s5_after_lost_worksite({**spawn, "session_id": bank["session_id"]})
+    assert monitor["reason"] == "budget_recovery_exhausted"
+    supervisor._restore_s5_after_lost_worksite(spawn)
+    assert monitor["phase"] == "PROGRESSING" and monitor["reason"] == ""
+    assert monitor["hard_deadline_at"] == deadline and monitor["dispatches"] == 87
+    assert supervisor.state["counters"]["actions"] == 77
+    store.close()
+
+
 def test_s5_covered_exit_requires_a_new_clear_footing_after_retreat_fails(tmp_path):
     from voxkin.agent.goals import goal_for_stage
 
