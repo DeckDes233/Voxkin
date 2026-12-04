@@ -1619,6 +1619,23 @@ class GoalSupervisor:
                     if (len(failures) >= self._method_failure_count(method_key) and not _hunt_closing(state)
                             and all(_hunt_closing(e.get("terminal_observation") or {}) for e in failures)):
                         method_key += ":daylight"
+                if self.goal.stage == "S3" and step.tool == "hunt_animal" and self._can_climb_for_supply(state):
+                    access = state.get("surface_access") or {}
+                    exit_point = access.get("exit")
+                    position = state.get("position")
+                    if (self._finite_position(exit_point) and self._finite_position(position)
+                            and access.get("in_water") is not True
+                            and 2 <= exit_point["y"] - position["y"] <= 24
+                            and math.hypot(exit_point["x"] - position["x"], exit_point["z"] - position["z"]) <= 8
+                            and any(entry.get("tool") == "hunt_animal" and entry.get("receipt_confirmed")
+                                    and entry.get("status") in {"partial", "failed", "blocked"}
+                                    and self._finite_position(origin := entry.get("baseline_position"))
+                                    and math.dist(tuple(origin[a] for a in "xyz"), tuple(position[a] for a in "xyz")) <= 4
+                                    for entry in (self.state.get("action_history") or [])[-8:])):
+                        method_key = "s3:food_surface:exit:" + ",".join(str(math.floor(position[a] / 4)) for a in "xyz")
+                        step = StepSpec("从附近已观察的出口回到地表，再找食物", "goto", {**exit_point, "dry_only": True},
+                                        {"type": "position", "target": dict(exit_point), "radius": 2, "site": "surface_exit"},
+                                        retries=1, timeout_s=90, effect_class="replan")
                 s1_wood_recovery = self.goal.stage == "S1"
                 if (self.goal.stage in {"S1", "S2", "S3", "S4", "S5", "S6"} and step.tool == "mine_collect"
                         and step.arguments.get("block") == "wood_log" and not step.arguments.get("within_reach")

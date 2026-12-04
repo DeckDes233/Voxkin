@@ -5014,6 +5014,37 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_s3_failed_food_search_below_a_bright_shaft_uses_observed_exit(tmp_path):
+    store = TaskStore(tmp_path / "food_surface.db")
+    store.initialize()
+    task = store.create_task("S3", "S3")
+    position = {"x": 0.30, "y": 64, "z": 102.50}
+    target = {"x": 4, "y": 71, "z": 102}
+    world = modern_state(is_day=True, food=20, position=position,
+                         surface_access={"sky_light": 15, "dry_footing": True, "connected_land": True, "exit": target},
+                         shelter={"inside": False}, inventory={"stone_pickaxe": 1, "apple": 1})
+    attempts = []
+
+    async def dispatch(tool, arguments, timeout_s=0, **kwargs):
+        attempts.append((tool, dict(arguments)))
+        if tool == "goto":
+            world["revision"] += 1
+            raise ActionError("出口没有现成路径", receipt_confirmed=True, action_id=kwargs["action_id"],
+                              data={"reason": "coordinate_unreachable", "observation": dict(world)})
+        raise ActionError("结束观察", status="unknown", action_id=kwargs["action_id"])
+
+    supervisor = GoalSupervisor(GOALS["S3"], store, dispatch, lambda: world)
+    saved = supervisor._new_state()
+    saved["action_history"] = [{"tool": "hunt_animal", "status": "partial", "receipt_confirmed": True,
+                                "method_key": "s3:hunt_animal:default", "baseline_position": position}]
+    store.save_goal_state(task.id, saved)
+    store.set_status(task.id, "active")
+    result = await asyncio.wait_for(supervisor.run(task.id, resume=True), 8)
+    assert attempts == [("goto", {**target, "dry_only": True}), ("strip_mine", {"rise": 6, "direction": "east"})], result
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_s3_unreachable_surface_anchor_uses_connected_stairs_from_the_cave(tmp_path):
     store = TaskStore(tmp_path / "cave.db")
     store.initialize()
