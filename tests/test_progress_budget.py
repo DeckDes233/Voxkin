@@ -567,27 +567,43 @@ def s4_old_budget_stop(now):
             "origin": origin, "min_distance": 12, "attempted_positions": [{"x": -17, "y": 30, "z": 47}],
         }}}),
         ("goal_action_finished", {"action_id": action, "status": "succeeded", "condition": "已在新鲜观察中确认换矿区"}),
+        ("goal_action_started", {"action_id": "e27ce5e3c590", "goal_id": "stage:s4", "tool": "eat_if_hungry",
+                                 "session_id": "before-stop", "revision": 500, "arguments": {"threshold": 16, "count": 0}}),
+        ("goal_action_finished", {"action_id": "e27ce5e3c590", "tool": "eat_if_hungry", "status": "succeeded", "condition": "饥饿 17"}),
         ("cognitive_call_skipped", {"reason": "missing_brain", "fault": "archived-fault", "session_id": "before-stop",
                                    "revision": 513, "action_id": "8b30c06ee398"}),
     ]
-    return state, dict(old, session_id="reconnected", revision=5), events
+    return state, dict(old, session_id="reconnected", revision=6, inventory={**old["inventory"], "mutton": 2}), events
 
 
-@pytest.mark.parametrize("change", ["moved", "enemy", "inventory", "missing_receipt", "late_progress", "unproven_dry"])
+@pytest.mark.parametrize("change", ["moved", "enemy", "burning", "unknown_fire", "inventory", "missing_receipt",
+                                    "late_progress", "unproven_dry", "missing_meal", "large_food_change", "food_gain", "no_matching_meal"])
 def test_s4_old_stop_keeps_review_when_resume_evidence_changes(change):
     state, fresh, events = s4_old_budget_stop(0)
     if change == "moved":
         fresh["position"] = {**fresh["position"], "z": 49.5}
     elif change == "enemy":
         fresh["overworld_mining_hostiles"] = [{"name": "creeper"}]
+    elif change == "burning":
+        fresh["on_fire"] = True
+    elif change == "unknown_fire":
+        fresh.pop("on_fire")
     elif change == "inventory":
-        fresh["inventory"] = {"iron_pickaxe": 1}
+        fresh["inventory"].pop("iron_pickaxe")
     elif change == "missing_receipt":
         events.pop(2)
     elif change == "late_progress":
         events[1], events[2] = events[2], events[1]
-    else:
+    elif change == "unproven_dry":
         fresh["surface_access"] = {}
+    elif change == "missing_meal":
+        events.pop(4)
+    elif change == "large_food_change":
+        fresh["inventory"]["mutton"] = 1
+    elif change == "food_gain":
+        fresh["inventory"]["mutton"] = 4
+    elif change == "no_matching_meal":
+        events[3][1]["arguments"]["item"] = "bread"
     restore_s4_retreat_window(state, fresh, [{"kind": kind, "payload": payload} for kind, payload in events])
     assert "reviewed_failures" not in state["autonomy"]
     assert state["cognitive_signal"] == "REPEATED_FAILURE"

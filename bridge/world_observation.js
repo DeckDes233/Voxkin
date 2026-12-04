@@ -249,7 +249,11 @@ export function createObservation(bot, options) {
   const position = bot?.entity?.position;
   const netherFeet = ['the_nether', 'minecraft:the_nether'].includes(bot?.game?.dimension)
     && position?.floored && bot.blockAt ? dryFootCell(bot, position) : null;
-  const playerFlags = bot?.entity?.metadata?.[0];
+  const playerMetadata = bot?.entity?.metadata;
+  const playerFlags = playerMetadata?.[0];
+  // Java 1.21.1 自体共享标志的协议初值为 0，跟踪初始状态可能省略默认项。
+  const defaultPlayerFlags = ready === true && bot?.version === '1.21.1' && bot.entity?.type === 'player'
+    && Array.isArray(playerMetadata) && !(0 in playerMetadata);
   const inventory = {};
   const items = bot?.inventory?.items?.() || [];
   for (const item of items) {
@@ -280,7 +284,7 @@ export function createObservation(bot, options) {
     ready: Boolean(ready),
     executor: { ...executor },
     alive: Number.isFinite(health) ? health > 0 : null,
-    ...(typeof playerFlags === 'number' ? {on_fire: (playerFlags & 1) !== 0} : {}),
+    ...(typeof playerFlags === 'number' || defaultPlayerFlags ? {on_fire: ((playerFlags ?? 0) & 1) !== 0} : {}),
     position: position ? { x: position.x, y: position.y, z: position.z } : null,
     yaw: bot?.entity?.yaw,
     pitch: bot?.entity?.pitch,
