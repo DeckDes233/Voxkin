@@ -217,6 +217,30 @@ test('连通干地沿直线合并路点，仅在转角和终点结束寻路', as
   assert.deepEqual(arrivals, [[8, 61, 0], [8, 61, 4]]);
 });
 
+test('连通干地换区逐格走过封存复现的三级草坡，平地仍合并寻路', async () => {
+  const {ctx, bot} = stairWorld(p => {
+    const height = 71 + Math.max(0, Math.min(3, p.x + 3));
+    if (p.z !== 67 || p.x < -3 || p.x > 6) return 'stone';
+    return p.y < height ? 'dirt' : p.y === height ? 'grass_block' : 'air';
+  });
+  bot.entity.position = new Vec3(-2.5, 72, 67.5);
+  bot.pathfinder = {movements: {}};
+  const walked = [];
+  ctx.walkOnce = async (x, y, z) => {
+    walked.push([x, y, z]);
+    assert.equal(bot.entity.position.y, 75);
+    assert.equal(bot.entity.onGround, true);
+    bot.entity.position = new Vec3(x + 0.5, y, z + 0.5);
+    return 'reached';
+  };
+  const receipt = await explorationSkills.explore_mining_site.handler({
+    connected_route: true, min_distance: 8,
+  }, ctx);
+  assert.equal(receipt.status, 'succeeded');
+  assert.deepEqual(walked, [[6, 75, 67]]);
+  assert.deepEqual(receipt.data.relocation.destination, {x: 6.5, y: 75, z: 67.5});
+});
+
 test('实走连通地形时沿两个一级台阶下坡，不另规划直落两层', async () => {
   const heights = new Map([['0,0', 62], ['0,1', 61], ['1,1', 60], ['1,0', 60]]);
   const {ctx, bot} = stairWorld(p => p.y <= (heights.get(`${p.x},${p.z}`) ?? 66) ? 'stone' : 'air');

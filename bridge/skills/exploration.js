@@ -220,7 +220,8 @@ async function exploreMiningSite(args, ctx) {
       let outcome;
       if (parents) {
         const start = bot.entity.position.floored();
-        outcome = await followDryGround(ctx, parents, target, check, checkOres);
+        outcome = await followDryGround(ctx, parents, target, check, checkOres,
+          {walkElevationChanges: ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)});
         if (outcome !== 'cancelled' && outcome !== 'reached' && !bot.entity.position.floored().equals(start)) {
           const actual = bot.entity.position;
           if (horizontal(actual, origin) >= minimum && dryMiningFooting(bot, actual) && avoid.every(p => horizontal(p, actual) >= 8)) {
