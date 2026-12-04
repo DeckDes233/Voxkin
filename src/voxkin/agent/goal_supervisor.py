@@ -27,7 +27,7 @@ from voxkin.agent.late_game_methods import (
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import (
-    S5_WOOD_FRONTIER_PROBE, S5_WOOD_LEDGE_ASCENT, SURVIVAL_SHELTER_READY, _extend,
+    S5_WOOD_FRONTIER_PROBE, S5_WOOD_LEDGE_ASCENT, S5_WOOD_NEW_GROUND, SURVIVAL_SHELTER_READY, _extend,
     observe_progress, observe_s5_rebuild_baseline, record_action_progress,
 )
 from voxkin.agent.progress_monitor import (
@@ -735,6 +735,41 @@ class GoalSupervisor:
         step = batch_resource_step("S3", step, world)
         return (replace(step, arguments={**step.arguments, "range": 128, "surface_wood": True}),
                 f"s3:wood_after_relocation:{move}")
+
+    def _s5_wood_new_ground_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        budget = self.state["budget"]
+        feet = world.get("position")
+        tick = world.get("time")
+        if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
+                or not str(monitor.get("last_method") or "").startswith("s5:wood_other_trees:")
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)
+                or world.get("is_day") is not True or type(tick) is not int or tick % 24000 >= 11000
+                or not self._finite_position(feet) or not dry_overworld_surface(world)
+                or (world.get("surface_access") or {}).get("connected_land") is not True
+                or (world.get("health") or 0) < 16 or (world.get("food") or 0) < 16
+                or world.get("on_fire") is not False or world.get("overworld_search_hostiles") != []
+                or (world.get("executor") or {}).get("active_action_id") or safety_holds_executor(world)):
+            return None
+        failed = monitor.get("failed_action_id")
+        row = next((r for r in reversed((self.state.get("action_history") or [])[-12:])
+                    if failed and r.get("action_id") == failed and r.get("goal_id") == self.goal.goal_id), {})
+        data = row.get("result_data") or {}
+        search = data.get("resource_search") or {}
+        end = (_fresh_terminal_observation(row, data) or {}).get("position")
+        if (row.get("tool") != "mine_collect" or row.get("status") != "blocked" or row.get("receipt_confirmed") is not True
+                or data.get("reason") != "resource_not_found" or search.get("resource") != "wood_log"
+                or search.get("range") != 128 or search.get("attempted") != 0 or not self._finite_position(end)
+                or math.dist([feet[a] for a in "xyz"], [end[a] for a in "xyz"]) > 2):
+            return None
+        step = StepSpec("这一片未发现其他树，沿连通干地换到新区域", "explore_mining_site",
+                        {"min_distance": 20, "avoid_positions": [end], "connected_route": True, "surface_route": True,
+                         "allow_supported_drop": True},
+                        {"type": "late_material_relocation", "item": "wood_log", "min_distance": 20,
+                         "site": S5_WOOD_NEW_GROUND, "mining_threat": True},
+                        retries=1, timeout_s=65, effect_class="replan")
+        key = late_method_key("S5", step)
+        return (step, key) if not self._method_failure_count(key) else None
 
     def _s5_wood_ledge_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         budget = self.state["budget"]
@@ -1571,6 +1606,7 @@ class GoalSupervisor:
                                 or self._s5_surface_retreat_before_review(state, monitor)
                                 or self._carried_kelp_before_review(state, monitor)
                                 or self._s5_wood_ledge_before_review(state, monitor)
+                                or self._s5_wood_new_ground_before_review(state, monitor)
                                 or self._s5_wood_frontier_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
@@ -2854,7 +2890,8 @@ class GoalSupervisor:
             observation = _fresh_terminal_observation(pending, data)
             if status != "succeeded" or pending.get("receipt_confirmed") is not True or observation is None or not _fresh_terminal_state(pending, status, state):
                 return False, "换矿区缺少成功回执及同 session 新鲜观察"
-            if condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT} and not dry_overworld_surface(observation):
+            if (condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT, S5_WOOD_NEW_GROUND}
+                    and not dry_overworld_surface(observation)):
                 return False, "未在主世界确认新的露天干地落点"
             if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
                 return False, "未在主世界确认新的露天找木落脚点"
