@@ -398,6 +398,14 @@ S3 夜间在干地等候，前后均是 task 4。06:18:03 天亮后同任务恢�
 
 独立观察在 revision 527 确认角色仍站在 (−16.4996,30,47.5)，生命 20，背包有铁镐和盾。07:45:11 从官方停止入口正常封存，07:45:16 Paper 保存三界，清理错误为空。原模板指纹一致。证据在 `studio-primary-live-v17/work/acceptance/agent3_20261204_studio_continuous_seed_20261022_03/` 同轮账本与存盘。官方浏览器实拍在 `agent-2/work/screenshots/agent3_20261204_studio_continuous_seed_20261022_03/official-studio-natural-chain.png`。 [Java 苦力怕接近与爆炸机制](https://minecraft.wiki/w/Creeper)
 
+### bd685fe 同一 S4 任务在真实吃食后仍未通过续跑守门
+
+`agent3_20261204_s4_official_primary_resume_01` 使用 `bd685fe2e32231561c971990a306c70e1b3705f6`，按正式 `--natural-resume 5 --budget-mode adaptive` 复制已关闭的官方主种 `_03`。来源 47 个持久化文件，原任务 5 有 16 个计费动作、23 次派发、无待对账动作，原硬期限保持不变。开启后 revision 6 保持原足位 (−16.4996,30,47.5)、生命 20、铁镐和盾。真实续跑事件 341 发生后，事件 342 又针对旧动作 `8b30c06ee398` 记 `missing_brain`，事件 343 在 1.1 秒后重新挂起。期间没有新动作派发，未触发新版采矿脚位执行。
+
+以前真实撤离 `12de89113fca` 的前因及覆盖条件已用同一份只读原账核验，旧终点正是当前脚格 (−17,30,47)。新补丁要求新旧库存逐项一致。旧 SQLite revision 513 仍记录生羊肉 3，而同任务事件 338 已确认完成进食。两份关服的原生 Paper 玩家数据在同脚位落地，生命 20、饥饿 17、Fire −20，全库存彼此完全一致，生羊肉均为 2。实际新 revision 6 的库存也是 2。这证实用于守门的旧快照与实际封存库存不同。已封存的简化观察未保留全部现场安全字段。
+
+08:01:58 Paper 保存三界、退出 0，清理错误为空，原三界、玩家文件和任务账本指纹一致。证据在 `s4-primary-resume-live-v19/work/acceptance/agent3_20261204_s4_official_primary_resume_01/` 及闭服原生文件。复验需证明已经核验的旧进食可以正确对账，随后同任务的新真实下探或采钻可执行。
+
 ## DeepSeek 存档故障复现
 
 以下三轮均运行冻结候选 `7610737208033747fea0c325b2159848d605444a`，Paper Java 1.21.1 与真实 Bridge，模型配置为 DeepSeek V4.1 Flash。每轮从原位置复制三界并新建单独 S5 任务，未注入地形、坐标或物资。这不是自然空背包通关数据。
