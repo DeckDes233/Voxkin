@@ -1405,6 +1405,11 @@ def survival_args():
 
 
 def test_adaptive_natural_chain_keeps_paper_after_s2_defers_and_observes_s3(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from scripts.report_runtime_trials import stage_accounting
+
     monkeypatch.setattr(run_stage, "ROOT", tmp_path)
     lifecycle = []
     for name in ("ensure_studio", "ensure_bridge", "stop_server", "start_server"):
@@ -1415,6 +1420,7 @@ def test_adaptive_natural_chain_keeps_paper_after_s2_defers_and_observes_s3(tmp_
     monkeypatch.setattr(run_stage, "wait_for_stage_result",
                         lambda *_args: pytest.fail("自适应连跑不能用旧逐阶段调度"))
     monkeypatch.setattr(run_stage.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(run_stage.time, "time", lambda: 106.0)
     early = {"S0": survival_goal(1, "done"), "S1": survival_goal(2, "done")}
     deferred = {**early, "S2": survival_goal(3, "deferred", actions=20, block_reason="wool_not_found")}
     later = {**deferred, "S3": survival_goal(4, "active", actions=2)}
@@ -1440,8 +1446,19 @@ def test_adaptive_natural_chain_keeps_paper_after_s2_defers_and_observes_s3(tmp_
     stages = {stage["stage"]: stage for stage in record["stages"]}
     assert stages["S2"]["status"] == "deferred" and stages["S2"]["task_id"] == 3
     assert stages["S2"]["ok"] is False and stages["S2"]["stage_complete"] is False
-    assert stages["S3"]["ok"] is True and stages["S3"]["actions"] == 7
-    assert stages["S3"]["stage_finished_at"] == 105.5
+    iron = stages["S3"]
+    assert iron["ok"] is True and iron["actions"] == 7
+    assert iron["goal_finished_at"] == 105.5 and iron["stage_finished_at"] == 106.0
+    database = tmp_path / "tasks.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, task_id, created_at, kind, payload)")
+        connection.execute("INSERT INTO events VALUES (1, 4, 105.6, 'goal_done', ?)", (json.dumps({
+            "goal_id": "stage:s3", "evidence": {"session_id": "paper", "revision": 90},
+        }),))
+        connection.commit()
+    evidence = stage_accounting(database, iron["task_id"], iron["stage_started_at"], iron["duration_s"], {},
+                                iron["stage_finished_at"])
+    assert evidence["stage_completion_evidence"]["revision"] == 90
     blocked, active = record["survival_history"][1:3]
     assert blocked["phase"] == "survival_blocked"
     assert active["survival_stage"] == "S3" and active["goals"]["S3"]["status"] == "active"

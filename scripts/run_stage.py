@@ -1483,6 +1483,7 @@ def prepare_fault_fixture(args: argparse.Namespace) -> list[dict]:
 
 def _survival_stage_record(
     stage: str, row: dict, manager: dict, outer_timeout: float | None, *, resume_id: int | None,
+    observed_done_at: float | None,
 ) -> dict:
     goal = manager.get("goal") or {}
     result = manager.get("result") or {}
@@ -1502,7 +1503,9 @@ def _survival_stage_record(
         "duration_s": row.get("elapsed_s"),
         "outer_timeout_s": outer_timeout,
         "stage_started_at": row.get("started_at"),
-        "stage_finished_at": row.get("finished_at"),
+        "goal_finished_at": row.get("finished_at"),
+        # Core 先保存任务完成状态，再写入 goal_done，报告窗口需要包含这条回执。
+        "stage_finished_at": observed_done_at if complete else row.get("finished_at"),
         "steps_done": result.get("steps_done", result.get("method_index", result.get("cursor"))),
         "steps_total": result.get("steps_total"),
         "final_goal_state": goal,
@@ -1522,6 +1525,7 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
 
     current_goals: dict[str, dict] = {}
     managers_by_task: dict[int, dict] = {}
+    observed_done_at: dict[int, float] = {}
     history: list[dict] = []
     last_state: dict = {}
     disconnected_at: float | None = None
@@ -1530,6 +1534,7 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
         survival = status.get("survival")
         valid_status = isinstance(survival, dict) and isinstance(survival.get("goals"), dict)
         if valid_status:
+            sampled_at = time.time()
             goals = {
                 stage: goal for stage, goal in survival["goals"].items()
                 if stage in SURVIVAL_STAGES and isinstance(goal, dict) and type(goal.get("task_id")) is int
@@ -1545,6 +1550,8 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
             for stage, goal in goals.items():
                 if stage in required:
                     current_goals[stage] = goal
+                    if goal["status"] == "done" and goal.get("stage_complete") is True:
+                        observed_done_at.setdefault(goal["task_id"], sampled_at)
                     if status.get("task_id") == goal["task_id"] and status.get("stage") == stage:
                         managers_by_task[goal["task_id"]] = status
 
@@ -1559,7 +1566,7 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
                           for stage, goal in current_goals.items()},
             }
             if state != last_state:
-                history.append({"ts": time.time(), **state})
+                history.append({"ts": sampled_at, **state})
                 print(json.dumps({"survival": history[-1]}, ensure_ascii=False), flush=True)
                 last_state = state
 
@@ -1596,7 +1603,8 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
 
     stage_records = [
         _survival_stage_record(stage, current_goals[stage], managers_by_task.get(current_goals[stage]["task_id"], {}),
-                               budgets.get(stage), resume_id=resume_id if stage == stages[0] else None)
+                               budgets.get(stage), resume_id=resume_id if stage == stages[0] else None,
+                               observed_done_at=observed_done_at.get(current_goals[stage]["task_id"]))
         for stage in sorted(current_goals)
     ]
     record = {
