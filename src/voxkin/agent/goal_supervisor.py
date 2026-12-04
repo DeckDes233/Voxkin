@@ -753,6 +753,20 @@ class GoalSupervisor:
         data = row.get("result_data") or {}
         last = _fresh_terminal_observation(row, data) or {}
         trunk, end = data.get("surface_trunk"), last.get("position")
+        search = data.get("resource_search") or {}
+        if (row.get("goal_id") == self.goal.goal_id and row.get("receipt_confirmed") is True
+                and str(row.get("method_key") or "").startswith("s5:near_wood_after_ascent:")
+                and row.get("tool") == "mine_collect" and row.get("status") == "blocked"
+                and data.get("reason") == "surface_route_stalled" and search.get("resource") == "wood_log"
+                and self._finite_position(end) and math.dist([feet[a] for a in "xyz"], [end[a] for a in "xyz"]) <= 2):
+            avoid = [p for p in (search.get("failed_positions") or []) if self._finite_position(p)]
+            step, _ = choose_s5_action(world, dict(self.state))
+            key = f"s5:wood_other_trees:{row['action_id']}"
+            if (avoid and step and step.tool == "mine_collect" and step.arguments.get("block") == "wood_log"
+                    and not self._method_failure_count(key)):
+                return replace(step, arguments={**step.arguments, "range": 128, "surface_wood": True, "avoid_positions": avoid},
+                               verify={**step.verify, "site": S5_WOOD_FRONTIER_PROBE}), key
+            return None
         if (row.get("goal_id") == self.goal.goal_id and row.get("receipt_confirmed") is True
                 and row.get("tool") == "strip_mine" and row.get("status") == "failed"
                 and (row.get("expected_condition") or {}).get("site") == S5_WOOD_LEDGE_ASCENT
