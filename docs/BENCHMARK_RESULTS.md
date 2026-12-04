@@ -718,6 +718,14 @@ Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_17` 的真实 O
 
 两轮均未完成 S4。 `_20` 的 15 根橡木在调用模型之前已经由本地策略取得。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#29ec150-原-s4-补木及模型分岔复验)
 
+### e5a245f 真实 L3 执行复验
+
+Paper Java 1.21.1 的 `agent3_20261204_cognition_s4_l3_readmission_22` 使用真实 OpenCode Go `deepseek-v4.1-flash`。请求 `c24bdfc9d80f` 返回 HTTP 200，首 token 2092.33 ms，总时长 2249.32 ms，输入／输出 257／25 token，供应商账本 USD 0。实际进食 `9e4b75cd809f` 从派发到持久化成功回执为 1.748 秒，饥饿 17→19。原 S4 同任务继续换位并找木，橡木入包增量 0。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#e5a245f-实机复验-l3-所选动作)
+
+同候选 `agent3_20261204_cognition_s4_l3_relay_23` 只延迟首条生产进食请求。真实 L3 请求 `f4f6bc7a5292` 返回 HTTP 200，首 token 2617.62 ms，总时长 2707.37 ms，输入／输出 256／25 token，供应商账本 USD 0。首派经本机透传延迟 4.157 秒后因观察过期未运行，同请求重派的实际进食 `e9fd7c9df777` 用时 1.700 秒并验证饥饿 17→19。模型响应时间独立于游戏消息延迟和动作时间。
+
+原任务实际收获 5 根橡木并制作石镐。随后另一处铁矿路径故障触发真实 L2 请求 `99488c32a76a`，HTTP 200，首 token 1811.13 ms，总时长 1991.18 ms，输入／输出 610／22 token，供应商账本 USD 0。该请求只通过同请求现场补查，铁料无新增。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#e5a245f-实机复验-l3-所选动作)
+
 ### 6fbfe6e 两侧原生出口的模型重验
 
 真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
