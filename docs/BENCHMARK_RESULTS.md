@@ -706,3 +706,7 @@ Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_16` 的真实 O
 真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
 
 同请求的旧观察在动作启动前被拒，重验后 `84631e6bdcd4` 从启动到持久化成功回执用时 2.820 秒。实际走到选定干地并恢复原 S5。后续侦察确认火线，库存仍为 0。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#6fbfe6e-两侧原生出口的模型准入重验)
+
+### bb9d789 真实玩家接管后恢复原任务
+
+Paper Java 1.21.1 实机试验 `agent3_20261204_handoff_natural_navigation_04` 使用真实第二玩家聊天和 `SilentTTS`，无外部模型。玩家确认至原 S0 task 1 恢复的独立单调时钟为 300.812 秒，Core 计空闲 301.1 秒。随后 `4a47dedc4b68 mine_collect` 的实际成功在恢复约 34.6 秒后被观察到，原生背包橡木 4。实测不含 600 秒初次自然起跑。 [接管与库存证据](evidence/HEADLESS_VALIDATION_20261203.md#bb9d789-真实第二玩家接管后恢复原任务)
