@@ -23,7 +23,7 @@ from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
 from voxkin.agent.late_game_methods import (
     S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT, _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key,
-    prepare_late_action, s5_furnace_retreat, s5_supply_ascent_detour,
+    prepare_late_action, s5_carried_kelp_meal, s5_furnace_retreat, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import (
@@ -757,6 +757,18 @@ class GoalSupervisor:
             return None
         return step, key
 
+    def _carried_kelp_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        budget = self.state["budget"]
+        last_method = str(monitor.get("last_method") or "")
+        if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
+                or not (monitor.get("failed_tool") == "hunt_animal" or last_method.startswith(
+                    ("s5:hunt_animal:", "s5:relocate_material:food:", "s5:carried_kelp:")))
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            return None
+        step = s5_carried_kelp_meal(world, self.state)
+        return (step, late_method_key("S5", step)) if step else None
+
     def _furnace_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
         budget = self.state["budget"]
         if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
@@ -1421,6 +1433,7 @@ class GoalSupervisor:
                                 or self._s4_supply_exit_before_review(state, monitor)
                                 or self._s4_wood_relocation_before_review(state, monitor)
                                 or s5_exit
+                                or self._carried_kelp_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if local_repair:

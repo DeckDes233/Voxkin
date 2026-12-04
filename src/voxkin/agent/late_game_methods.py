@@ -29,6 +29,7 @@ _S5_GRAVEL_RECOVERY = "s5_gravel_recovery"
 _S5_FLINT_SURFACE = "s5_flint_surface"
 S5_FURNACE_RETREAT = "s5_furnace_retreat"
 S5_COVERED_EXIT_ASCENT = "s5_covered_exit_ascent"
+S5_CARRIED_KELP = "s5_carried_kelp"
 
 
 def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
@@ -950,6 +951,54 @@ def _s5_keeps_last_mining_meal(state: dict, inventory: dict) -> bool:
             and any(inventory_count(inventory, name) for name in S5_PREPARED_FOOD))
 
 
+def s5_carried_kelp_meal(state: dict, ledger: dict) -> StepSpec | None:
+    inventory = state.get("inventory") or {}
+    kelp = inventory_count(inventory, "kelp")
+    if not kelp or any(inventory_count(inventory, name) for name in FOOD_ITEMS):
+        return None
+    health, food = state.get("health"), state.get("food")
+    surface, shelter = state.get("surface_access") or {}, state.get("shelter") or {}
+    sheltered = shelter.get("inside") is True and shelter.get("sealed") is True and shelter.get("size") != 3
+    daylight = state.get("is_day") is True and not _hunt_closing(state) and surface.get("dry_footing") is True
+    if (state.get("ready") is not True or state.get("alive") is not True or state.get("on_fire") is not False
+            or str(state.get("dimension")).removeprefix("minecraft:") != "overworld"
+            or not _position(state.get("position")) or safety_holds_executor(state)
+            or (state.get("executor") or {}).get("active_action_id") or surface.get("in_water")
+            or _danger_now(state) or state.get("overworld_search_hostiles") != [] or not (sheltered or daylight)
+            or type(health) not in (int, float) or not 10 < health <= 20
+            or type(food) not in (int, float) or not 10 <= food <= 20):
+        return None
+
+    # 只处理现成的原料与燃料；紧急补粮不另开采矿、伐木或狩猎任务。
+    fuels = {name: math.floor(inventory_count(inventory, name) * burn)
+             for name, burn in S3_FUEL_BURN.items()}
+    fuel = max(fuels, key=fuels.__getitem__)
+    target = min(8, kelp)
+    step = None
+    if fuels[fuel] < target and any(inventory_count(inventory, log) for plank, log in S3_WOOD_SOURCES if plank in fuels):
+        wood = early_planks({name: count for name, count in inventory.items() if not name.startswith(("crimson_", "warped_"))},
+                            math.ceil(target / S3_FUEL_BURN["oak_planks"]), "烘干海带")
+        if wood and wood.tool == "craft" and wood.arguments["item"] in fuels:
+            step = wood
+    if step is None:
+        if not fuels[fuel]:
+            return None
+        table = _nearby_crafting_table(state)
+        if not has_furnace(inventory, nearby_owned=state.get("nearby_owned_furnace")):
+            if inventory_count(inventory, "cobblestone") < 8:
+                return None
+            step = early_craft(inventory, "furnace", table)
+            if step.tool != "craft":
+                return None
+        else:
+            batch = min(target, fuels[fuel])
+            step = action("smelt_batch", {"item": "kelp", "count": batch, "output": "dried_kelp", "fuel": fuel},
+                          {"dried_kelp": batch}, "用已采海带和现成燃料烘制应急口粮", 150)
+    step = replace(step, verify={**step.verify, "site": S5_CARRIED_KELP}, retries=1)
+    failed = (ledger.get("counters") or {}).get("method_failures") or {}
+    return step if failed.get(late_method_key("S5", step, state.get("position")), 0) < 2 else None
+
+
 def sustenance(state: dict, *, reserve: int = 0, cook_for: int = 0) -> StepSpec | None:
     inventory = state.get("inventory") or {}
     food = state.get("food")
@@ -1032,6 +1081,8 @@ def _s5_nearby_food_stock(state: dict, ledger: dict) -> StepSpec | None:
 
 def late_method_key(stage: str, step: StepSpec, position: dict | None = None) -> str:
     prefix = stage.lower()
+    if step.verify.get("site") == S5_CARRIED_KELP:
+        return f"{prefix}:carried_kelp:{step.arguments['item']}"
     if step.verify.get("site") == _S5_FLINT_SURFACE:
         return f"{prefix}:flint_surface:{step.verify['leg']}:{step.verify['cell']}"
     if step.verify.get("site") == _S5_GRAVEL_RECOVERY:
@@ -1394,6 +1445,9 @@ def choose_s5_action(state: dict[str, Any], ledger: dict[str, Any]) -> tuple[Ste
         return None, None
     ledger.pop("s5_supply_retreat_pending", None)
     if not (rods and pearls):
+        meal = s5_carried_kelp_meal(state, ledger)
+        if meal:
+            return meal, None
         rebuild = _s5_respawn_loadout(state, ledger, cursor)
         if rebuild:
             return rebuild, None

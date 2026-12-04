@@ -9,7 +9,7 @@ from voxkin.agent.goal_methods import (
     _bed_inside, _fresh_terminal_observation, _shelter_structurally_ready,
 )
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
-from voxkin.agent.late_game_methods import S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT
+from voxkin.agent.late_game_methods import S5_CARRIED_KELP, S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT
 from voxkin.agent.progress_monitor import _open_recovery_window, absolute_deadline, record_terminal, stage_progress
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_WOOD_RELOCATION, s2_wool_search_receipt, s2_wool_survey_positions,
@@ -285,6 +285,10 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
     condition = pending.get("expected_condition") or {}
     if monitor and action_id in monitor.get("method_receipts", {}):
         return
+    kelp_recovery = bool(monitor and monitor.get("reason") == "budget_recovery_exhausted"
+                         and state["stage"] == "S5" and verified and pending["tool"] == "smelt_batch"
+                         and condition.get("site") == S5_CARRIED_KELP)
+    progress_before = monitor["verified_progress"] if kelp_recovery else 0
     observe_progress(state, receipt, now)
     if monitor and action_id and action_id not in monitor["receipt_ids"]:
         if state["stage"] == "S2":
@@ -302,6 +306,12 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
                 state.pop("cognitive_signal", None)
                 state.pop("cognitive_checkpoint", None)
             _extend(state, supply_site, now)
+        if kelp_recovery and (monitor["verified_progress"] > progress_before or stage_progress(state, "food_stock")):
+            checkpoint = state.get("cognitive_checkpoint") or {}
+            if str(checkpoint.get("original_method") or "").startswith(("s5:hunt_animal:", "s5:relocate_material:food:")):
+                state.pop("cognitive_signal", None)
+                state.pop("cognitive_checkpoint", None)
+            _extend(state, "s5_carried_kelp", now)
         furnace_incident = condition.get("furnace_incident")
         if state["stage"] == "S5" and (furnace_incident or condition.get("site") == S5_FURNACE_RETREAT):
             if furnace_incident:

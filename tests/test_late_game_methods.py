@@ -1384,6 +1384,46 @@ def test_s5_furnace_and_provisioning_use_the_full_combat_search_radius():
     assert prepare_late_action(smelt, None, state, ledger) == (smelt, None)
 
 
+def test_s5_cooks_carried_kelp_after_exhausting_the_hunt_budget(tmp_path):
+    state = world(kelp=5, oak_log=4, oak_planks=1, crafting_table=1, cobblestone=24)
+    state.update(position={"x": -44.5, "y": 64, "z": 34.5}, revision=10, session_id="fresh", food=16,
+                 on_fire=False, is_day=True, surface_access={"dry_footing": True}, overworld_search_hostiles=[])
+    supervisor = GoalSupervisor(GOALS["S5"], TaskStore(tmp_path / "kelp.db"), None, lambda: state)
+    supervisor.state = ledger = supervisor._new_state()
+    ledger["budget"].update(mode="adaptive", policy_version=2)
+    initialize_monitor(ledger)
+    now = time.time()
+    observe_progress(ledger, state, now)
+    ledger["progress_watchdog"]["milestone_peaks"]["food_stock"] = 8
+    monitor = ledger["autonomy"]
+    monitor.update(reason="budget_recovery_exhausted", phase="SUSPENDED", failed_tool="explore_mining_site",
+                   last_method="s5:relocate_material:food:-2:1", review_reason="NAV_LIVELOCK")
+    ledger["cognitive_signal"] = "NAV_LIVELOCK"
+    ledger["cognitive_checkpoint"] = {"original_method": monitor["last_method"]}
+    first, _ = supervisor._carried_kelp_before_review(state, monitor)
+    assert first == choose_s5_action(state, ledger)[0]
+    assert first.arguments == {"item": "oak_planks", "count": 3}
+    state["inventory"]["oak_planks"] = 4
+    furnace, _ = supervisor._carried_kelp_before_review(state, monitor)
+    assert furnace.arguments == {"item": "furnace", "count": 1}
+    state["inventory"]["furnace"] = 1
+    assert supervisor._carried_kelp_before_review({**state, "overworld_search_hostiles": [{"name": "zombie"}]}, monitor) is None
+    hard = ledger["budget"]["hard_actions"]
+    monitor["dispatches"] = hard
+    assert supervisor._carried_kelp_before_review(state, monitor) is None
+    monitor["dispatches"] = 15
+    meal, key = supervisor._carried_kelp_before_review(state, monitor)
+    assert meal.arguments == {"item": "kelp", "count": 5, "output": "dried_kelp", "fuel": "oak_planks"}
+
+    end = {**state, "revision": 11, "inventory": {"dried_kelp": 5}}
+    pending = {"action_id": "meal", "session_id": "fresh", "revision": 10, "status": "succeeded", "receipt_confirmed": True,
+               "tool": meal.tool, "method_key": key, "expected_condition": meal.verify, "arguments": meal.arguments}
+    record_action_progress(ledger, pending, {"observation": end}, now, verified=True)
+    assert ledger["progress_watchdog"]["last_progress"] == "s5_carried_kelp"
+    assert ledger["budget"]["hard_actions"] == hard and monitor["dispatches"] == 15
+    assert "cognitive_signal" not in ledger and not monitor["reason"]
+
+
 def test_s5_furnace_recovery_charges_once_and_reopens_only_after_dry_clearance(tmp_path):
     state = world(raw_iron=5, furnace=1, oak_planks=1, diamond_pickaxe=1, water_bucket=1, apple=1)
     state.update(position={"x": 75.676, "y": -7, "z": 75.563}, revision=4, session_id="fresh", food=18,
