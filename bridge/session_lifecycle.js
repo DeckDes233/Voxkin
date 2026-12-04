@@ -16,11 +16,14 @@ export function installBridgeSessionLifecycle({
   setIdentity,
   createSessionId,
   isDeathPending,
+  onDeath = () => {},
   onRespawn,
 }) {
   const advance = (event) => {
-    const identity = transitionIdentity(getIdentity(), event, createSessionId());
+    const previous = { ...getIdentity() };
+    const identity = transitionIdentity(previous, event, createSessionId());
     setIdentity(identity);
+    if (event === 'death') onDeath(previous);
     return identity;
   };
 

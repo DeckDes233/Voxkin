@@ -75,12 +75,46 @@ test('只有真实实体标志可用时才报告身上燃烧与熄灭', () => {
   assert.equal(createObservation(bot, {executor: {}}).on_fire, false);
 });
 
+test('Java 1.21.1 就绪自体元数据省略共享标志时依协议初值，真实燃烧仍覆盖默认值', () => {
+  const {bot} = makeWorld();
+  bot.version = '1.21.1';
+  bot.entity.type = 'player';
+  bot.entity.metadata = [];
+  const options = {sessionId: 'ready-after-reconnect', revision: 6, ready: true, executor: {}};
+  assert.equal(createObservation(bot, options).on_fire, false);
+  assert.equal(createObservation(bot, {...options, ready: false}).on_fire, undefined);
+  bot.entity.metadata[0] = 0x01;
+  assert.equal(createObservation(bot, options).on_fire, true);
+  bot.entity.metadata[0] = 0;
+  assert.equal(createObservation(bot, options).on_fire, false);
+  bot.entity.metadata[0] = null;
+  assert.equal(createObservation(bot, options).on_fire, undefined);
+  delete bot.entity.metadata[0];
+  bot.version = 'other';
+  assert.equal(createObservation(bot, options).on_fire, undefined);
+});
+
 test('主世界取土威胁区分现场敌怪、确认安全和未观察', () => {
   const {bot} = makeWorld();
   for (const hostiles of [[], [{name: '苦力怕', distance: 5.2}]]) {
     assert.deepEqual(createObservation(bot, {executor: {}, overworldMiningHostiles: hostiles}).overworld_mining_hostiles, hostiles);
   }
   assert.equal(createObservation(bot, {executor: {}}).overworld_mining_hostiles, undefined);
+});
+
+test('End observation attributes health and phase to the same observed dragon and keeps unknown hazards unknown', () => {
+  const {bot} = makeWorld();
+  bot.game.dimension = 'the_end';
+  bot.registry.entitiesByName = {ender_dragon: {metadataKeys: ['health', 'phase']}};
+  bot.entities = {48: {id: 48, name: 'ender_dragon', metadata: [12.56573486328125, 6], position: new Vec3(1, 66, 0)}};
+  const clear = createObservation(bot, {executor: {}, endDragonHazard: false});
+  assert.deepEqual(clear.end_dragon, {entity_id: 48, phase: 6, health: 12.56573486328125,
+    position: {x: 1, y: 66, z: 0}});
+  assert.equal(clear.end_dragon_hazard, false);
+  delete bot.entities[48];
+  const unavailable = createObservation(bot, {executor: {}});
+  assert.equal(unavailable.end_dragon, null);
+  assert.equal(unavailable.end_dragon_hazard, undefined);
 });
 
 test('observation carries session revision and actual executor state', () => {

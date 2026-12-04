@@ -1,14 +1,14 @@
 // 战斗技能模块：狩猎被动生物、与烈焰人交战、猎取末影人、破坏末地水晶、举盾格挡。
 import {
   assessCombatEncounter, bestMeleeWeapon, blazeBehindCover, blazeRangedAim, combatEquipment, confirmedBlazeDeath,
-  observeBlazeDeath, RANGED_THREATS as rangedEncounterThreats, witherSkeletonBehindRock,
+  observeBlazeDeath, RANGED_THREATS as rangedEncounterThreats, retreatSafetyScore, witherSkeletonBehindRock,
 } from '../combat_encounter.js';
 import { droppedItemName } from '../resource_sites.js';
 import {
   blazeMeleeAim, currentBlazeGallery, galleryGhastFireball, ghastBehindGalleryCover, skeletonBehindGalleryCover,
 } from '../blaze_gallery.js';
 import { behindBlazeScreen, blazeDoorway, blazeMeleeDeferred, blazeScreen, completeBlazeDoorway, deferBlazeMelee, insideBlazeShieldAngle, shelteredBlazeApproach, tuckBehindBlazeScreen, turnBlazeCorner } from '../blaze_doorway.js';
-import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followNetherPath, netherRouteExclusion, reachableNetherGround, supportedInwardDescent, walkDryCell, withDryGroundMovement } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, findNetherGroundRoute, followNetherPath, netherRouteExclusion, reachableNetherGround, shelteredNetherEdge, supportedInwardDescent, walkDryCell, withDryGroundMovement } from '../dry_footing.js';
 //
 // 约束（见 docs/plans/SKILL_MODULE_CONTRACT.md）：
 // - 只用 ctx 提供的能力，不 import 任何运行时依赖；bot 从 ctx.bot 取。
@@ -1149,6 +1149,75 @@ async function collectRodWithShield(ctx, drop, shooter, minHealth) {
   }
 }
 
+export async function retreatFromZombifiedPiglin(ctx, attacker) {
+  const bot = ctx.bot, origin = bot.entity.position.clone();
+  const attackerIsCurrent = () => !ctx.interrupted && attacker.isValid !== false &&
+    bot.entities?.[attacker.id] === attacker && Boolean(attacker.position);
+  if (!attackerIsCurrent()) return false;
+
+  const initialDistance = origin.distanceTo(attacker.position);
+  const {threats} = assessCombatEncounter({entities: bot.entities, origin, registry: bot.registry, radius: 24,
+    health: bot.health, currentTarget: attacker, equipment: combatEquipment(bot)});
+  threats.push({entity: attacker, name: attacker.name, distance: initialDistance});
+  const initialSafety = retreatSafetyScore(origin, threats);
+  const {here, points, parents} = await reachableNetherGround(ctx, 140, 10, -Infinity, true);
+  if (!attackerIsCurrent()) return false;
+
+  const center = p => p.offset(0.5, 0, 0.5);
+  const safeStep = (from, to, startFeet = center(from), currentFeet = startFeet) => {
+    const distance = startFeet.distanceTo(attacker.position);
+    const heading = center(to).minus(startFeet);
+    return shelteredNetherEdge(bot, here, from, to, point => {
+      // 距离始终从起步脚位比较，只检查尚未走过的部分。
+      const ahead = point.minus(currentFeet).dot(heading) > 0;
+      return (ahead && point.distanceTo(attacker.position) < distance) || exposedBlaze(bot, point);
+    });
+  };
+  const safeLanding = (feet, clearance = MELEE_RANGE) => {
+    const distance = feet.distanceTo(attacker.position);
+    return distance >= clearance && distance > initialDistance + 0.5 &&
+      retreatSafetyScore(feet, threats) > initialSafety + 0.5 &&
+      !threats.some(({entity}) => entity !== attacker && entity.isValid !== false &&
+        feet.distanceTo(entity.position) < clearance) &&
+      !exposedBlaze(bot, feet);
+  };
+
+  // 相邻干地按步数展开，只有整条退路经过检查才选落点。
+  const sheltered = new Set([here.toString()]);
+  const destination = points.find(point => {
+    const parent = parents.get(point.toString());
+    if (!sheltered.has(parent.toString()) || !safeStep(parent, point)) return false;
+    sheltered.add(point.toString());
+    // 单格步行允许在格心 0.28 格内停下，规划时要给这个误差留余地。
+    return !besideDrop(bot, point) && safeLanding(center(point), MELEE_RANGE + 0.28);
+  });
+  if (!destination) return false;
+
+  const route = [];
+  for (let point = destination; !point.equals(here); point = parents.get(point.toString())) route.push(point);
+  let from = here;
+  for (const point of route.reverse()) {
+    const stepStart = bot.entity.position.clone();
+    let inCover = false;
+    const mayProceed = () => {
+      if (!attackerIsCurrent() || !safeStep(from, point, stepStart, bot.entity.position)) return false;
+      const covered = !exposedBlaze(bot);
+      if (inCover && !covered) return false;
+      inCover = covered;
+      return true;
+    };
+    if (!mayProceed() || await walkDryCell(ctx, point, 'the_nether', true, null, mayProceed) !== 'reached' ||
+        !mayProceed()) return false;
+    from = point;
+  }
+  const feet = bot.entity.position;
+  if (!attackerIsCurrent() || !bot.entity.onGround || !dryFootCell(bot, feet).equals(destination) ||
+      feet.distanceTo(origin) <= 0.5 || !dryMiningFooting(bot, feet) ||
+      !safeLanding(feet) || findIncomingProjectile(ctx)) return false;
+  ctx.log?.('沿相连干地拉开僵尸猪灵距离', attacker.id, feet);
+  return true;
+}
+
 // 先用盾对准来袭方向，再沿连通干地横移或倒退。实际挡住火线才算撤退成功。
 export async function retreatFromBlaze(ctx, target) {
   const bot = ctx.bot;
@@ -2269,6 +2338,55 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
     const refusedScreens = new Set();
     const shooters = () => Object.values(bot.entities || {}).filter(e => e.name === 'blaze' && e.isValid !== false &&
       !confirmedBlazeDeath(e) && e.position?.distanceTo(bot.entity.position) <= 48);
+    const tryDoorOpening = async ({here, peek, opening}, until, canStrike) => {
+      const route = [here, peek, opening];
+      const health = bot.health;
+      const shelter = here.offset(0.5, 0, 0.5), openingFeet = opening.offset(0.5, 0, 0.5);
+      const safeFooting = p => dryMiningFooting(bot, p) && !besideDrop(bot, p) && !netherRouteExclusion(bot, {position: p});
+      const canStrikeFrom = feet => blaze.isValid !== false && !confirmedBlazeDeath(blaze) &&
+        canStrike(feet, blaze) && !blazeBehindCover(bot, blaze, feet);
+      const guard = (feet, to) => {
+        if (ctx.interrupted || !bot.usingHeldItem || bot.inventory?.slots?.[45]?.name !== 'shield') return null;
+        const destination = to.offset(0.5, 0, 0.5);
+        const aim = findIncomingProjectile(ctx)?.position || blaze.position.offset(0, 1.1, 0);
+        for (const origin of [feet, feet.plus(destination).scaled(0.5), destination]) {
+          const {threats} = assessCombatEncounter({entities: bot.entities, origin, registry: bot.registry,
+            radius: 48, behindFloor: e => blazeBehindCover(bot, e, origin)});
+          if (threats.some(({entity, name, distance}) => name === 'blaze'
+            ? !insideBlazeShieldAngle(origin, aim, entity.position) : distance <= 6)) return null;
+        }
+        return aim;
+      };
+      const advance = (feet, from, to) => Date.now() < until && bot.health >= health && !isBurning(ctx) &&
+        route.every(safeFooting) && blazeBehindCover(bot, blaze, shelter) && canStrikeFrom(openingFeet) &&
+        to.offset(0.5, 0, 0.5).distanceTo(blaze.position) >= 1.4 && shelteredBlazeApproach(bot, from, to, shooters())
+        ? guard(feet, to) : null;
+      if (!bot.entity.onGround || !dryFootCell(bot, bot.entity.position).equals(here) ||
+          !advance(bot.entity.position, here, peek) || !advance(peek.offset(0.5, 0, 0.5), peek, opening)) return null;
+
+      // 侧身点够不着时，门洞内只多探一格，每一步都保留通向原掩体的退路。
+      for (let i = 1; i < route.length; i++) {
+        const from = route[i - 1], to = route[i];
+        const aim = feet => advance(feet, from, to);
+        if (!dryFootCell(bot, bot.entity.position).equals(from) || !aim(bot.entity.position) ||
+            await walkDryCell(ctx, to, 'the_nether', false, aim) !== 'reached') break;
+        recordStep();
+        if (to.equals(opening) && aim(bot.entity.position) && canStrikeFrom(bot.entity.position)) {
+          ctx.log('已持盾走到烈焰人门洞剑距', {opening, target: blaze.id});
+          return 'reached';
+        }
+      }
+
+      const foot = dryFootCell(bot, bot.entity.position);
+      const index = route.findIndex(p => p.equals(foot));
+      if (index < 0) return 'retreat_required';
+      for (const to of route.slice(0, index).reverse()) {
+        const aim = feet => safeFooting(to) && guard(feet, to);
+        if (await walkDryCell(ctx, to, 'the_nether', true, aim) !== 'reached') return 'retreat_required';
+        recordStep();
+      }
+      return blazeBehindCover(bot, blaze) ? 'sheltered' : 'retreat_required';
+    };
     const screenAt = async feet => {
       if (screenAttempts >= 5 || !bot.placeBlock || !bot.entity.onGround || !bot.usingHeldItem) return false;
       const item = bot.inventory.items?.().find(i => i.count > 0 && ['cobblestone','cobbled_deepslate','blackstone','netherrack'].includes(i.name));
@@ -2323,6 +2441,7 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
     let crossfireUntil = 0;
     let retreatCheck = 0, retreatCell = '';
     let lastShot = 0, doorway = null, usedDoorway = false, waitUntil = 0, lurkUntil = 0;
+    let triedDoorOpening = false;
     while (Date.now() < deadline && blaze.isValid !== false && !outcome.killed) {
       throwIfInterrupted(ctx, '持盾与烈焰人交战');
       const position = bot.entity.position;
@@ -2482,6 +2601,15 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
           doorway = null;
           continue;
         }
+        if (!ranged && !triedDoorOpening) {
+          const result = await tryDoorOpening(doorway, Math.min(lurkUntil, deadline), canStrike);
+          triedDoorOpening = result !== null;
+          if (result === 'reached') {
+            doorway = null;
+            continue;
+          }
+          if (result === 'retreat_required') break;
+        }
         if (Date.now() >= lurkUntil) break;
         await ctx.sleep(100);
       } else if (moveAttempts < 3) {
@@ -2493,7 +2621,7 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
           const facingSafe = feet => others.every(e => coveredByShield(feet, e) || blazeBehindCover(bot, e, feet));
           const visible = !blazeBehindCover(bot, blaze);
           const currentPlan = meleeRoute.entity === blaze && (!visible || meleeRoute.enemy.distanceTo(blaze.position) < 3) &&
-            meleeRoute.cell.equals(cell);
+            meleeRoute.cell?.equals(cell);
           if (!currentPlan) {
             const route = visible ? await findNetherGroundRoute(ctx, blaze.position, point => {
               const feet = point.offset(0.5, 0, 0.5);
@@ -2520,7 +2648,8 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
               ? findIncomingProjectile(ctx)?.position || (visible ? blaze.position : meleeRoute.enemy).offset(0,1.1,0) : null;
             if (sheltered && await walkDryCell(ctx, next, 'the_nether', false, aim) === 'reached') {
               meleeRoute.steps.pop();
-              meleeRoute.cell = next;
+              // 保留找不到路线的缓存。走完真实路线后，若下一轮仍够不到，重新从当前脚位搜索。
+              meleeRoute.cell = meleeRoute.steps.length ? next : null;
               routeSteps++;
               recordStep();
               moveAttempts = 0;

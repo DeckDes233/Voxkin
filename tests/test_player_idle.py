@@ -1,4 +1,5 @@
 from voxkin.agent.player_idle import PlayerIdle
+from voxkin.agent.progress_budget import s2_wool_recovery_ready
 
 
 class Actions:
@@ -17,6 +18,7 @@ class Runs:
         self.started = []
         self.resumed = []
         self.saved = {}
+        self.goal_state = {}
 
     async def start(self, stage, *, budget_mode):
         self.started.append((stage, budget_mode))
@@ -28,6 +30,10 @@ class Runs:
     def goal_outcome(self, task_id):
         assert self.saved["task_id"] == task_id
         return self.saved["goal_status"], self.saved.get("blocked_reason", "")
+
+    def s2_wool_recovery_ready(self, task_id, world):
+        assert self.saved["task_id"] == task_id
+        return s2_wool_recovery_ready(self.goal_state, world)
 
     def status(self):
         return self.saved
@@ -198,3 +204,60 @@ async def test_manual_stop_keeps_a_blocked_survival_run_still_until_explicit_res
     await restarted.start_survival()
     await restarted.tick()
     assert runs.resumed == [1]
+
+
+def wool_exhausted(runs, world):
+    runs.saved = {"task_id": 3, "stage": "S2", "goal_status": "blocked", "blocked_reason": "budget_recovery_exhausted"}
+    world.update(revision=201, is_day=True, health=20, position={"x": -123.4, "y": 69, "z": 27.56},
+                 inventory={"stone_sword": 1})
+    runs.goal_state = {
+        "stage": "S2", "status": "blocked", "block_reason": "budget_recovery_exhausted",
+        "autonomy": {"objective": "wool"},
+        "progress_watchdog": {"session_id": world["session_id"], "revision": world["revision"],
+                              "milestone_peaks": {"wool": 0, "bed": 0}},
+        "last_observation": dict(world),
+    }
+
+
+async def test_idle_keeps_the_wool_exhaustion_parked_through_night_and_empty_respawn():
+    timer, _, runs, world, now = fixture()
+    wool_exhausted(runs, world)
+    await timer.tick()
+    now[0] = 600
+    await timer.tick()
+    assert timer.status()["phase"] == "survival_blocked"
+
+    world.update(revision=269, is_day=False)
+    await timer.tick()
+    world.update(revision=277, health=12, nearby_food_animal=True, position={"x": -106, "y": 69, "z": 27})
+    await timer.tick()
+    world.update(session_id="respawned", revision=10, health=20, inventory={},
+                 position={"x": -11.5, "y": 70, "z": 12.5})
+    await timer.tick()
+    world.update(revision=11, is_day=True)
+    await timer.tick()
+    assert runs.resumed == [] and not runs.started
+    assert timer.status()["survival_task_id"] == 3
+
+
+async def test_idle_resumes_the_same_wool_task_when_matching_wool_is_available_and_safe():
+    timer, _, runs, world, now = fixture()
+    wool_exhausted(runs, world)
+    await timer.tick()
+    now[0] = 600
+    await timer.tick()
+
+    world.update(revision=202, inventory={"white_wool": 2, "gray_wool": 1})
+    await timer.tick()
+    assert timer.status()["phase"] == "survival_blocked"
+
+    world.update(revision=203, inventory={"white_wool": 3})
+    world["executor"]["safety_handoff_pending"] = True
+    await timer.tick()
+    assert runs.resumed == []
+
+    world["executor"]["safety_handoff_pending"] = False
+    world["revision"] += 1
+    await timer.tick()
+    assert runs.resumed == [3] and not runs.started
+    assert timer.status()["survival_task_id"] == 3

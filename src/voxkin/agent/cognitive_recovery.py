@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 
 from voxkin.agent.goal_methods import S3_OVERWORLD_WOOD_LOGS, _danger_now, _s3_food_count, normalize_s5_portal_transition
-from voxkin.agent.goals import inventory_count
+from voxkin.agent.goals import dimension_id, inventory_count
 from voxkin.agent.late_game_methods import s5_supply_ascent_detour
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation, _position, failure_reason
 from voxkin.agent.runner import StepSpec
@@ -21,7 +21,31 @@ _SEARCH = {"mine_collect", "explore_mining_site", "goto", "collect_flint", "hunt
 _SAFETY = {"eat", "eat_if_hungry", "sleep_safe", "swim_out", "make_shelter", "leave_shelter"}
 _FORTRESS_MOVES = {"approach_spawner", "survey_corridor", "survey_side_passage", "regroup_waypoint"}
 _COLLECT = {"collect_blocks", "mine_collect", "hunt_material", "collect_flint", "collect_blaze_rods", "hunt_enderman"}
+FORTRESS_PASSAGE = "s5_fortress_passage"
 FORTRESS_RECOVERY_SURVEY = "fortress_recovery_survey"
+FORTRESS_SAFETY_WAIT_REASON = "等待要塞附近的更新安全观察"
+COGNITIVE_OBSERVATION = "cognitive_observation"
+
+_FAILURE_CLASSES = {
+    "REPEATED_SEQUENCE": "NAV_LIVELOCK",
+    "RETRY_EXHAUSTED": "REPEATED_ACTION_FAILURE",
+    "REPEATED_FAILURE": "REPEATED_ACTION_FAILURE",
+    "RECOVERY_FAILED": "REPEATED_ACTION_FAILURE",
+    "STAGNATION": "STAGE_STAGNATION",
+    "path_unreachable": "PATH_UNREACHABLE",
+    "unreachable": "PATH_UNREACHABLE",
+    "surface_route_stalled": "PATH_UNREACHABLE",
+    "no_dry_retreat": "PATH_UNREACHABLE",
+    "no_safe_ascent": "PATH_UNREACHABLE",
+    "inventory_full": "INVENTORY_BLOCKED",
+    "missing_tool": "TOOL_UNAVAILABLE",
+    "tool_unavailable": "TOOL_UNAVAILABLE",
+    "nearby_hostiles": "DANGEROUS_ENVIRONMENT",
+    "hazard": "DANGEROUS_ENVIRONMENT",
+    "low_health": "DANGEROUS_ENVIRONMENT",
+    "resource_not_found": "RESOURCE_SHORTAGE",
+}
+_CANONICAL_FAILURES = frozenset(_FAILURE_CLASSES.values()) | {"NO_VALID_RECOVERY"}
 
 
 def _key(parts: list) -> str:
@@ -40,8 +64,14 @@ def _resource(args: dict) -> str:
     return str(args.get("block") or args.get("item") or "")
 
 
+def _fortress_action(tool: str, condition: dict) -> bool:
+    return (tool in {"raid_fortress", "collect_blaze_rods"}
+            or (tool == "strip_mine" and condition.get("site") == FORTRESS_PASSAGE
+                and condition.get("type") == "position" and condition.get("dimension") == "the_nether"))
+
+
 def _goal_resource(tool: str, args: dict, condition: dict) -> str | None:
-    if tool in {"raid_fortress", "collect_blaze_rods"}:
+    if _fortress_action(tool, condition):
         return "blaze_rod"
     block = args.get("block")
     if (condition.get("type") == "s3_wood_relocation"
@@ -96,11 +126,23 @@ def record_fortress_routes(ledger, pending, data):
         return
     ledger.pop("s5_cognitive_survey", None)
     origin = _cell(routes.get("origin")) if isinstance(routes, dict) else None
-    ledger["s5_last_scout"] = {"action_id": pending["action_id"], "session": fresh["session_id"], "revision": fresh["revision"],
-        "visible_blaze": bool(data.get("blaze_evidence")), "surveyed": isinstance(routes, dict),
-        "exposed": routes.get("exposed") is True if isinstance(routes, dict) else None,
-        "measured_targets": len(routes["targets"]) if isinstance(routes, dict) and isinstance(routes.get("targets"), list) else None}
     position = fresh.get("position") or {}
+    foot = _cell(fresh.get("nether_footing"))
+    scout_position = dict(zip("xyz", foot)) if foot else (
+        {axis: math.floor(position[axis]) for axis in "xyz"} if _position(position) else None)
+    blaze = data.get("blaze_evidence")
+    visible_blaze = bool(blaze) if isinstance(blaze, list) else None
+    # 普通要塞侦察用单个位置对象回报近处烈焰人。
+    if (isinstance(blaze, dict) and _position(blaze.get("position")) and _on_observed_foot(fresh)
+            and (origin is None or origin == foot)
+            and dimension_id(blaze.get("dimension")) == dimension_id(fresh.get("dimension")) == "minecraft:the_nether"):
+        visible_blaze = True
+    exposed = routes.get("exposed") if isinstance(routes, dict) else None
+    ledger["s5_last_scout"] = {"action_id": pending["action_id"], "session": fresh["session_id"], "revision": fresh["revision"],
+        "visible_blaze": visible_blaze, "surveyed": isinstance(routes, dict),
+        "exposed": exposed if type(exposed) is bool else None,
+        "position": scout_position,
+        "measured_targets": len(routes["targets"]) if isinstance(routes, dict) and isinstance(routes.get("targets"), list) else None}
     footing = _cell(fresh.get("nether_footing"))
     # 扫描本身已实测起点和目标。终态帧恰好离地时仅保存证据，直到同一起点出现实踩观察才可生成候选。
     if (pending.get("status") == "succeeded" and origin and isinstance(routes.get("targets"), list)
@@ -168,7 +210,7 @@ def fortress_recovery_survey_verified(condition: dict, pending: dict, data: dict
 
 
 def _fortress_options(world, ledger, step):
-    if step.tool not in {"raid_fortress", "collect_blaze_rods"}:
+    if not _fortress_action(step.tool, step.verify):
         return {}, {"fortress_recovery_status": "unrelated_action"}
     readiness = _fortress_readiness(world)
     if readiness != "ready":
@@ -185,7 +227,8 @@ def _fortress_options(world, ledger, step):
         if p is None:
             return
         dest = dict(zip("xyz", p))
-        options[name] = StepSpec(label, "goto", {**dest, "nether_safe": True, "nether_toward": True, "nether_retreat": True},
+        options[name] = StepSpec(label, "goto", {**dest, "nether_safe": True, "nether_toward": True, "nether_retreat": True,
+                                                "nether_route_target": True},
                                  {"type": "cognitive_fortress_move", "target": dest}, timeout_s=30, effect_class="replan")
         for nearby in [c for c in candidates if math.dist(c, p) < 2]:
             del candidates[nearby]
@@ -239,7 +282,10 @@ def _context(stage, world, tool, resource, reason) -> str:
 
 
 def terminal_failure(stage: str, row: dict) -> dict | None:
-    if row.get("tool") not in _SEARCH | {"collect_blaze_rods"} or not row.get("action_id") or row.get("status") not in {"failed", "blocked", "partial"}:
+    condition = row.get("expected_condition") or {}
+    if (row.get("tool") not in _SEARCH | _COLLECT | {"strip_mine", "raid_fortress"} or not row.get("action_id")
+            or row.get("status") not in {"failed", "blocked", "partial"}
+            or condition.get("type") in {COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY}):
         return None
     data = row.get("result_data") or {}
     end = _fresh_terminal_observation(row, data)
@@ -273,22 +319,137 @@ class Interrupt:
         return f"L2:{self.fault}:{self.event}"
 
 
+def _fault_class(signal: str, receipt_reason: str | None) -> str:
+    for reason in (signal, receipt_reason):
+        if reason in _CANONICAL_FAILURES:
+            return reason
+        if (mapped := _FAILURE_CLASSES.get(reason)) and mapped != "REPEATED_ACTION_FAILURE":
+            return mapped
+    return _FAILURE_CLASSES.get(signal, "REPEATED_ACTION_FAILURE")
+
+
+def _make_site_relocation(pos: dict) -> StepSpec:
+    return StepSpec("沿连通干地离开反复失败的位置", "explore_mining_site",
+                    {"min_distance": 16, "connected_route": True, "avoid_positions": [pos]},
+                    {"type": "cognitive_relocation", "min_distance": 16}, timeout_s=120, effect_class="replan")
+
+
+def build_interrupt_context(stage: str, world: dict, ledger: dict, *, method_key: str, reason: str, resource: str,
+                            matching: list[dict], tried_route: bool, route_facts: dict) -> dict:
+    pos = {axis: math.floor(world["position"][axis]) for axis in "xyz"}
+    inventory = world.get("inventory") or {}
+    resources = {name: inventory[name] for name in sorted(inventory)
+                 if name == resource or name.endswith(("_pickaxe", "_sword")) or name in {"bread", "cobblestone", "shield"}}
+    monitor = ledger.get("autonomy") or {}
+    surface = world.get("surface_access") or {}
+    access = {key: surface.get(key) for key in ("connected_land", "dry_footing", "covered_footing", "in_water", "sky_light")}
+    exit_point = surface.get("exit")
+    if _position(exit_point):
+        access["exit"] = {axis: exit_point[axis] for axis in "xyz"}
+    observations = {"surface_access": access, "nether_footing": _cell(world.get("nether_footing")),
+                    "inventory_free_slots": world.get("inventory_free_slots"),
+                    "on_fire": world.get("on_fire"), "safety_active": (world.get("executor") or {}).get("safety_active"),
+                    "receipt_reasons": [row["reason"] for row in matching[-4:]]}
+    resume = route_facts.get("fortress_recovery_status")
+    unknowns = []
+    if resume in {"no_current_survey", "awaiting_footing"}:
+        unknowns.append("accessible_covered_fortress_routes")
+    if not access.get("connected_land") and world.get("dimension") in {"overworld", "minecraft:overworld"}:
+        unknowns.append("connected_dry_surface_route")
+    if resource and resume != "routes_observed":
+        unknowns.append("new_resource_source")
+    last = matching[-1] if matching else {}
+    facts = {"layer": "L2", "interrupt": reason, "stage": stage, "original_goal": ledger.get("goal_id"),
+             "method": method_key, "position": pos, "session_id": world["session_id"], "revision": world["revision"],
+             "dimension": world.get("dimension"), "failed_actions": [row["action_id"] for row in matching[-4:]],
+             "failed_methods": [row["method_key"] for row in matching[-4:]], "resources": resources, "resource": resource,
+             "health": world.get("health"), "food": world.get("food"), "local_recoveries": monitor.get("local_recoveries", 0),
+             "observations": observations, "inferences": {"fault_class": _fault_class(reason, last.get("reason")),
+                                                          "connected_route_failed_here": tried_route}, "unknowns": unknowns}
+    if monitor:
+        facts.update(recent_routes=monitor.get("recent_routes", [])[-4:], failed_tool=monitor.get("failed_tool"),
+                     failed_action_id=monitor.get("failed_action_id"), objective=monitor.get("objective"),
+                     ineffective_actions=monitor.get("ineffective_actions"))
+    return {**facts, **route_facts}
+
+
+def diagnosis_ready(world: dict, ledger: dict) -> bool:
+    if not _site(world) or world.get("ready") is not True or world.get("alive") is not True or world.get("on_fire"):
+        return False
+    ex = world.get("executor") or {}
+    if (ex.get("safety_active") is not False or ex.get("safety_handoff_pending") or ex.get("active_action_id")
+            or _danger_now(world)):
+        return False
+    dimension = str(world.get("dimension")).removeprefix("minecraft:")
+    if dimension == "the_nether":
+        last = ledger.get("s5_last_scout") or {}
+        known_exposure = (last.get("session") == world.get("session_id")
+                          and _cell(last.get("position")) == _cell(world.get("nether_footing"))
+                          and (last.get("exposed") is True or last.get("visible_blaze") is True))
+        return safe_at_fortress(world) and not known_exposure
+    surface = world.get("surface_access") or {}
+    occupied = world.get("overworld_mining_hostiles")
+    health, food = world.get("health"), world.get("food")
+    return (dimension == "overworld" and type(health) in (int, float) and 10 < health <= 20
+            and type(food) in (int, float) and 8 < food <= 20 and not occupied
+            and surface.get("in_water") is not True
+            and (surface.get("dry_footing") is True or surface.get("connected_land") is True
+                 or surface.get("covered_footing") is True and occupied == []))
+
+
+def fortress_safety_wait_ready(world: dict, ledger: dict) -> bool:
+    waiting = ledger.get("s5_fortress_safety_wait")
+    if not waiting:
+        return True
+    session, revision = world.get("session_id"), world.get("revision")
+    return (bool(session) and type(revision) is int
+            and (session != waiting["session_id"] or revision > waiting["revision"])
+            and diagnosis_ready(world, ledger))
+
+
+def recovery_diagnoses(plan: Interrupt, world: dict, ledger: dict) -> dict[str, StepSpec]:
+    if not diagnosis_ready(world, ledger):
+        return {}
+    options = {
+        "observe_here": StepSpec("原地补查脚位、背包和警戒区", "observe", {"radius": 12}, {"type": COGNITIVE_OBSERVATION},
+                                 timeout_s=5, effect_class="replan"),
+    }
+    if plan.facts.get("fortress_recovery_status") == "no_current_survey":
+        survey = next_fortress_recovery_survey(world, ledger)
+        if survey:
+            options["survey_routes"] = survey
+    if (safe_to_deliberate(world) and "change_site" not in plan.options
+            and plan.facts["inferences"]["fault_class"] in {"PATH_UNREACHABLE", "NAV_LIVELOCK", "RESOURCE_SHORTAGE"}
+            and not plan.facts["inferences"]["connected_route_failed_here"]):
+        options["replan_region"] = _make_site_relocation(plan.facts["position"])
+    return options
+
+
+def interrupt_suppression(world: dict, step: StepSpec) -> str | None:
+    if step.verify.get("type") == "autonomy_relocation":
+        return "local_recovery_priority"
+    if step.tool in _SAFETY:
+        return "local_safety_priority"
+    if not _site(world) or not world.get("session_id") or type(world.get("revision")) is not int:
+        return "incomplete_observation"
+    return None
+
+
 def interrupt_plan(stage: str, world: dict, ledger: dict, step: StepSpec, method_key: str) -> Interrupt | None:
     signal = ledger.get("cognitive_signal")
     failures = ledger.get("cognitive_failures") or []
-    if step.verify.get("type") == "autonomy_relocation" or (not signal and len(failures) < 2):
+    if (not signal and len(failures) < 2) or interrupt_suppression(world, step):
         return None
     site = _site(world)
-    if not site or not world.get("session_id") or type(world.get("revision")) is not int or step.tool in _SAFETY:
-        return None
     fortress = stage == "S5" and str(world.get("dimension")).removeprefix("minecraft:") == "the_nether"
     if fortress and not signal:
         return None
     goal_resource = _goal_resource(step.tool, step.arguments, step.verify)
     resource = goal_resource or _resource(step.arguments)
+    seeking_rods = fortress and _fortress_action(step.tool, step.verify)
     matching = [f for f in failures if f.get("observed_at", 0) + EXPERIENCE_TTL_S > time.time()
                 and tuple(f["site"]) == site and f["session_id"] == world["session_id"]
-                and (f["tool"] == step.tool or (fortress and step.tool == "raid_fortress" and f["tool"] == "collect_blaze_rods"))
+                and (f["tool"] == step.tool or (seeking_rods and f["tool"] == "collect_blaze_rods"))
                 and f["resource"] == resource and f["dimension"] == world.get("dimension")]
     if not signal and (len({f["action_id"] for f in matching}) < 2 or matching[-1]["method_key"] != method_key):
         return None
@@ -300,6 +461,13 @@ def interrupt_plan(stage: str, world: dict, ledger: dict, step: StepSpec, method
     if not signal and event in ledger.get("cognitive_handled", []):
         return None
     pos = {a: math.floor(world["position"][a]) for a in "xyz"}
+    previous = ledger.get("cognitive_checkpoint") or {}
+    previous_facts = previous.get("facts") or {}
+    if (signal and previous.get("diagnosis_attempt") and previous.get("fault") == fault
+            and previous.get("original_method") == method_key and previous_facts.get("session_id") == world["session_id"]
+            and previous_facts.get("position") == pos and (not last or previous.get("event") == last.get("action_id"))):
+        # 只读补查会占用一个动作，同一故障不能靠这个动作号重新取得模型额度。
+        event = previous.get("event") or event
     inventory = dict(world.get("inventory") or {})
     options = {}
     safe = safe_to_deliberate(world)
@@ -318,36 +486,23 @@ def interrupt_plan(stage: str, world: dict, ledger: dict, step: StepSpec, method
             tried_route = True
             break
     if safe and step.tool in _SEARCH and not tried_route:
-        options["change_site"] = StepSpec("沿连通干地离开反复失败的位置", "explore_mining_site",
-            {"min_distance": 16, "connected_route": True, "avoid_positions": [pos]},
-            {"type": "cognitive_relocation", "min_distance": 16}, timeout_s=120, effect_class="replan")
+        options["change_site"] = _make_site_relocation(pos)
     if safe and world["food"] < 18 and _s3_food_count(inventory) > 0:
         options["take_meal"] = StepSpec("从背包进食，再继续原目标", "eat_if_hungry", {"threshold": 18, "count": 0},
                                       {"type": "food", "min": int(world["food"]) + 1}, timeout_s=30, effect_class="replan")
-    if not safe and not signal:
+    if not safe and not signal and not diagnosis_ready(world, ledger):
         return None
-    resources = {name: inventory[name] for name in sorted(inventory)
-                 if name == resource or name.endswith(("_pickaxe", "_sword")) or name in {"bread", "cobblestone", "shield"}}
-    facts = {"layer": "L2", "interrupt": reason, "stage": stage, "original_goal": ledger.get("goal_id"),
-             "method": method_key, "position": pos, "session_id": world["session_id"], "revision": world["revision"],
-             "dimension": world.get("dimension"), "failed_actions": [f["action_id"] for f in matching[-4:]],
-             "failed_methods": [f["method_key"] for f in matching[-4:]], "resources": resources, "resource": resource,
-             "health": world.get("health"), "food": world.get("food"),
-             "local_recoveries": (ledger.get("autonomy") or {}).get("local_recoveries", 0)}
-    if signal and ledger.get("autonomy"):
-        monitor = ledger["autonomy"]
-        facts.update(recent_routes=monitor.get("recent_routes", [])[-4:], failed_tool=monitor.get("failed_tool"),
-                     failed_action_id=monitor.get("failed_action_id"),
-                     objective=monitor.get("objective"), ineffective_actions=monitor.get("ineffective_actions"))
+    route_facts = {}
     if fortress:
-        options, survey_facts = _fortress_options(world, ledger, step)
-        facts.update(survey_facts)
+        options, route_facts = _fortress_options(world, ledger, step)
         last_scout = ledger.get("s5_last_scout") or {}
         if last_scout.get("session") == world.get("session_id"):
-            facts["last_scout"] = last_scout
+            route_facts["last_scout"] = last_scout
     elif (stage == "S5" and signal and step.verify.get("site") == "s5_supply_ascent_detour"
             and s5_supply_ascent_detour(world, ledger) == step):
         options = {"detour_wet_ceiling": step}
+    facts = build_interrupt_context(stage, world, ledger, method_key=method_key, reason=reason, resource=resource,
+                                    matching=matching, tried_route=tried_route, route_facts=route_facts)
     return Interrupt(context, fault, event, facts, options, inventory, goal_resource)
 
 
@@ -428,9 +583,11 @@ def remember_outcome(store, task_id, pending, data, *, success: bool, ledger: di
     start = pending.get("baseline_position") or tag["position"]
     if not _site({"position": start}) or not _site(end):
         return False
-    evidence = {"goal": tag["goal"], "event": tag["event"], "session_id": end["session_id"], "revision": end["revision"],
+    evidence = {"goal": tag["goal"], "event": tag["event"], "event_key": tag.get("event_key"), "request_id": tag.get("request_id"),
+                "session_id": end["session_id"], "revision": end["revision"],
                 "dimension": end["dimension"], "before": start, "after": end["position"], "accepted_condition": pending.get("expected_condition"),
                 "source": tag["source"], "fault": tag["fault"], "original_method": tag.get("original_method"),
+                "diagnosis_request_id": tag.get("diagnosis_request_id"), "diagnosis_action_id": tag.get("diagnosis_action_id"),
                 "tool": pending.get("tool"), "arguments": pending.get("arguments"),
                 "resources": (tag.get("facts") or {}).get("resources"), "trigger": (tag.get("facts") or {}).get("interrupt")}
     if type(pending.get("started_at")) in (int, float):
@@ -438,7 +595,7 @@ def remember_outcome(store, task_id, pending, data, *, success: bool, ledger: di
     if success:
         if pending.get("status") != "succeeded":
             return False
-        if tag["candidate"] == "change_site":
+        if tag["candidate"] in {"change_site", "replan_region"}:
             if math.hypot(end["position"]["x"] - start["x"], end["position"]["z"] - start["z"]) < 16:
                 return False
         elif tag["candidate"] == "detour_wet_ceiling":

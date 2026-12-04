@@ -12,9 +12,12 @@ from typing import Any, Awaitable, Callable
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
 from voxkin.agent.blaze_progress import restore_combat_method_retries
 from voxkin.agent.cognitive_recovery import (
-    EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_RECOVERY_SURVEY, bind_original_attempt, fortress_move_verified,
-    fortress_recovery_survey_verified, fortress_survey_site, interrupt_plan, record_fortress_routes,
-    record_original_attempt, remember_outcome, safe_at_fortress, terminal_failure,
+    COGNITIVE_OBSERVATION, EXPERIENCE_TTL_S, EXPERIENCE_VERSION, FORTRESS_PASSAGE, FORTRESS_RECOVERY_SURVEY,
+    FOLLOWUP_TTL_S, FORTRESS_SAFETY_WAIT_REASON, Interrupt,
+    bind_original_attempt, diagnosis_ready, fortress_move_verified, fortress_recovery_survey_verified,
+    fortress_safety_wait_ready, fortress_survey_site, interrupt_plan, interrupt_suppression, record_fortress_routes,
+    record_original_attempt, recovery_diagnoses,
+    remember_outcome, safe_at_fortress, terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
@@ -24,12 +27,14 @@ from voxkin.agent.late_game_methods import (
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
-from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, review, site_method
+from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method
 from voxkin.agent.recovery_evidence import SurfaceWoodEvidence, _fresh_terminal_observation, failure_reason, surface_wood_evidence
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
+from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption, confirmed_dragon_combat_window
 from voxkin.agent.goals import (
     GOAL_IMMUTABLE_STATES,
     GoalSpec,
+    dimension_id,
     evaluate_condition,
     goal_for_stage,
     goal_state_blocks_automatic_transition,
@@ -186,6 +191,7 @@ class GoalSupervisor:
             decision_brain.bind_accounting(self._admit_model, self.store.finish_cognitive_call)
         self._deciding = False
         self._fortress_decision = False
+        self._diagnosing_recovery = False
         self._wood_prefetch: WoodPrefetch | None = None
         self._decision_after: tuple[str, int | None] | None = None
         self.task_id: int | None = None
@@ -202,6 +208,7 @@ class GoalSupervisor:
 
     def invalidate_decision(self) -> None:
         self._fortress_decision = False
+        self._diagnosing_recovery = False
         self._wood_prefetch = None
         if self._deciding and self.decision_brain is not None:
             self.decision_brain.cancel()
@@ -211,15 +218,110 @@ class GoalSupervisor:
         if self.task_id is None:
             return "missing_task"
         layer, fault = ("L2", key.split(":")[1]) if key.startswith("L2:") else ("L3", key)
-        admission = self.store.admit_cognitive_call(self.task_id, request_id, layer, fault, key, self.decision_brain.config)
+        admission = self.store.admit_cognitive_call(self.task_id, request_id, layer, fault, key, self.decision_brain.config,
+                                                    identity=self.decision_brain.request_identity())
         if admission != "admitted":
-            self.store.log_event(self.task_id, "cognitive_call_skipped", {"layer": layer, "reason": admission, "fault": fault})
+            if layer == "L2":
+                checkpoint = self.state.get("cognitive_checkpoint") or {}
+                facts = checkpoint.get("facts") or {}
+                self._log_cognitive_skip(admission, fault, key, facts, request_id=request_id)
+            else:
+                self.store.log_event(self.task_id, "cognitive_call_skipped", {
+                    "layer": layer, "reason": admission, "fault": fault, "event_key": key, "request_id": request_id,
+                })
         return admission
 
     def request_cognitive_interrupt(self, reason: str) -> None:
         self.state["cognitive_signal"] = reason
 
-    async def _select_recovery(self, plan, step: StepSpec, method_key: str, world: dict):
+    @staticmethod
+    def _cognitive_payload(fault: str, key: str, facts: dict, *, request_id: str | None = None) -> dict:
+        return {"layer": "L2", "fault": fault, "event_key": key, "request_id": request_id,
+                "interrupt": facts.get("interrupt"), "session_id": facts.get("session_id"),
+                "revision": facts.get("revision"),
+                "action_id": facts.get("failed_action_id") or next(iter(reversed(facts.get("failed_actions") or [])), None)}
+
+    def _log_cognitive_skip(self, reason: str, fault: str, key: str, facts: dict, *, request_id: str | None = None) -> None:
+        if self.task_id is None:
+            return
+        signature = [key, reason]
+        if self.state.get("cognitive_last_skip") == signature:
+            return
+        self.state["cognitive_last_skip"] = signature
+        self.store.log_event(self.task_id, "cognitive_call_skipped",
+                             {**self._cognitive_payload(fault, key, facts, request_id=request_id), "reason": reason})
+
+    def _recovery_model_skip(self) -> str | None:
+        brain = self.decision_brain
+        if brain is None:
+            return "missing_brain"
+        if not brain.config.enabled:
+            return "brain_disabled"
+        if not brain.config.interrupts_enabled or not self.interrupts_enabled:
+            return "interrupts_disabled"
+        return None
+
+    async def _query_recovery_model(self, plan: Interrupt, choices: dict[str, str], *, diagnostic: bool = False
+                                    ) -> tuple[str | None, str | None, bool]:
+        brain = self.decision_brain
+        remaining = max(0.0, min(self.state["deadline_at"], absolute_deadline(self.state)) - time.time())
+        if remaining <= 0:
+            self._log_cognitive_skip("deadline", plan.fault, plan.key, plan.facts)
+            return None, None, True
+        facts = plan.facts
+        if diagnostic:
+            facts = {**facts, "decision_mode": "diagnosis", "selected_plan": None,
+                     "inferences": {**facts["inferences"], "recovery_gate": "NO_VALID_RECOVERY"}}
+        brain.select(plan.key, choices, facts)
+        answer = await brain.wait_ready(plan.key, remaining)
+        request_id, outcome, admitted = brain.attempt(plan.key)
+        if not admitted and outcome == "accounting_unavailable":
+            self._log_cognitive_skip(outcome, plan.fault, plan.key, facts, request_id=request_id)
+        elif not request_id and self._deciding:
+            self._log_cognitive_skip("invalid_context", plan.fault, plan.key, facts)
+        return answer, request_id if admitted else None, brain.pending_for(plan.key)
+
+    def _recheck_recovery(self, plan: Interrupt, fresh: dict, step: StepSpec, method_key: str, *,
+                          diagnostic: bool = False, read_only_probe: bool = False) -> bool:
+        if (not self._deciding or self._stop_requested or not self._state_usable(fresh)[0]
+                or time.time() >= self.state["deadline_at"] or time.time() >= absolute_deadline(self.state)):
+            return False
+        current = interrupt_plan(self.goal.stage, fresh, self.state, step, method_key)
+        equivalent_heartbeat = diagnostic or current is not None and "survey_receipt" in plan.facts and "survey_receipt" in current.facts
+        if current is not None and equivalent_heartbeat and current.facts["revision"] >= plan.facts["revision"]:
+            comparable = {**current.facts, "revision": plan.facts["revision"]}
+            before, after = plan.facts["health"], current.facts["health"]
+            if (diagnostic and read_only_probe and diagnosis_ready(fresh, self.state)
+                    and self._finite_number(before) and self._finite_number(after) and after >= before):
+                # 原地读状态不受回血影响。掉血或其它现场差异仍走原来的逐项比较。
+                comparable["health"] = before
+            current = replace(current, facts=comparable)
+        return current == plan
+
+    def _select_recovery_step(self, plan: Interrupt, chosen: str, source: str, options: dict[str, StepSpec],
+                              request_id: str | None, *, diagnostic: bool = False) -> tuple[StepSpec, str, None]:
+        key = f"l2:{plan.fault}:{chosen}"
+        checkpoint = self.state["cognitive_checkpoint"]
+        probe = checkpoint.get("diagnosis_attempt") or {}
+        links = ({"diagnosis_request_id": probe.get("request_id"), "diagnosis_action_id": probe.get("observed_action_id")}
+                 if probe.get("verified") is True else {})
+        checkpoint.update(candidate=chosen, method_key=key, source=source, goal=self.goal.goal_id, context=plan.context,
+                          position=plan.facts["position"], dimension=plan.facts["dimension"], food=plan.facts["food"],
+                          goal_resource=plan.goal_resource, event_key=plan.key, request_id=request_id, **links)
+        if "survey_receipt" in plan.facts:
+            checkpoint["selection_inventory"] = plan.inventory
+        handled = self.state.setdefault("cognitive_handled", [])
+        handled.append(plan.event)
+        del handled[:-32]
+        self.state.pop("cognitive_signal", None)
+        self.store.log_event(self.task_id, "cognitive_recovery_selected", {
+            **self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id),
+            "source": source, "candidate": chosen, "event": plan.event, "candidates": list(options), "snapshot": plan.facts,
+            "mode": "diagnosis" if diagnostic else "recovery", **links,
+        })
+        return options[chosen], key, None
+
+    async def _select_recovery(self, plan: Interrupt, step: StepSpec, method_key: str, world: dict):
         self.invalidate_decision()
         experiences = self.store.recovery_experiences(plan.context, EXPERIENCE_VERSION)
         latest = {}
@@ -234,60 +336,122 @@ class GoalSupervisor:
         checkpoint = self.state["cognitive_checkpoint"] = {"original_method": method_key, "original_goal": self.goal.goal_id,
                                                           "cursor": self.state.get("method_index", 0), "fault": plan.fault,
                                                           "event": plan.event, "facts": plan.facts}
-        if previous.get("fault") == plan.fault and previous.get("event") == plan.event and previous.get("footing_check"):
-            checkpoint["footing_check"] = previous["footing_check"]
+        if previous.get("fault") == plan.fault and previous.get("event") == plan.event:
+            for name in ("footing_check", "diagnosis_attempt"):
+                if name in previous:
+                    checkpoint[name] = previous[name]
         if not options:
-            terrain = plan.facts.get("fortress_recovery_status")
-            if terrain == "awaiting_footing":
-                if await self._resample_fortress_footing(checkpoint, world) or time.time() >= absolute_deadline(self.state):
-                    return None
-            reasons = {"awaiting_footing": "最新观察未确认角色踩在安全干地", "unsafe_state": "要塞当前不宜换位",
-                       "no_current_survey": "当前落脚点没有有效的掩体路线侦察", "no_safe_route": "实测路线没有可行的恢复动作"}
-            detail = reasons.get(terrain, "当前没有满足地形、资源和次数要求的恢复动作")
-            self._block("budget_recovery_exhausted", f"已暂停原目标，{plan.facts['interrupt']}：{detail}")
-            return None
-        self._save()
+            return await self._select_recovery_diagnosis(plan, step, method_key, world, checkpoint)
         chosen = next((r["candidate"] for r in latest.values() if r["outcome"] == "success" and r["candidate"] in options), None)
         source = "experience" if chosen else "local"
         self._fortress_decision = "survey_receipt" in plan.facts
+        if self._fortress_decision:
+            checkpoint["original_step"] = asdict(step)
+        self._save()
         self._deciding = True
         try:
-            brain = self.decision_brain
-            if chosen is None and len(options) > 1 and brain is not None and brain.config.interrupts_enabled:
+            request_id = None
+            if chosen is not None:
+                skip = "experience"
+            elif len(options) == 1:
+                skip = "single_candidate"
+            else:
+                skip = self._recovery_model_skip()
+            if skip:
+                self._log_cognitive_skip(skip, plan.fault, plan.key, plan.facts)
+            else:
                 choices = {k: v.description for k, v in options.items()}
-                brain.select(plan.key, choices, plan.facts)
-                remaining = max(0, self.state["deadline_at"] - time.time())
-                answer = await brain.wait_ready(plan.key, remaining)
-                if remaining <= brain.config.timeout_s and brain.pending_for(plan.key):
+                answer, request_id, pending = await self._query_recovery_model(plan, choices)
+                if pending:
                     return None
                 if answer in options:
                     chosen, source = answer, "llm"
             fresh = self.state_provider() or {}
-            if (not self._deciding or self._stop_requested or not self._state_usable(fresh)[0]
-                    or time.time() >= self.state["deadline_at"]):
+            if not self._recheck_recovery(plan, fresh, step, method_key):
+                if request_id is not None:
+                    self.store.log_event(self.task_id, "cognitive_recovery_invalidated", {
+                        **self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id), "reason": "observation_changed",
+                    })
                 return None
-            current = interrupt_plan(self.goal.stage, fresh, self.state, step, method_key)
-            if (current is not None and "survey_receipt" in plan.facts and "survey_receipt" in current.facts
-                    and current.facts["revision"] >= plan.facts["revision"]):
-                # 要塞的待选路由绑定同一真实侦察回执。无变化的心跳可复用，任何实况差异仍令答复失效。
-                current = replace(current, facts={**current.facts, "revision": plan.facts["revision"]})
-            if current != plan:
+            return self._select_recovery_step(plan, chosen or next(iter(options)), source, options, request_id)
+        finally:
+            self.invalidate_decision()
+
+    async def _select_recovery_diagnosis(self, plan: Interrupt, step: StepSpec, method_key: str, world: dict, checkpoint: dict):
+        terrain = plan.facts.get("fortress_recovery_status")
+        if terrain == "awaiting_footing":
+            self._log_cognitive_skip("observation_pending", plan.fault, plan.key, plan.facts)
+            if await self._resample_fortress_footing(checkpoint, world) or time.time() >= absolute_deadline(self.state):
                 return None
-            chosen = chosen or next(iter(options))
+        options = recovery_diagnoses(plan, world, self.state)
+        attempt = checkpoint.get("diagnosis_attempt") or {}
+        retry = attempt.pop("survey_admission_retry", None)
+        survey = options.get("survey_routes")
+        if (retry and survey and self._state_usable(world)[0]
+                and fortress_survey_site(world) == retry["site"] and type(world.get("revision")) is int
+                and world["revision"] >= retry["revision"]
+                and (world.get("executor") or {}).get("epoch") == retry["epoch"]
+                and world.get("inventory") == retry["inventory"] and world["health"] >= retry["health"]
+                and time.time() < min(self.state["deadline_at"], absolute_deadline(self.state))):
+            attempt["survey_retry_used"] = True
+            self.store.log_event(self.task_id, "cognitive_diagnosis_resumed", {
+                "request_id": attempt.get("request_id"), "event_key": attempt["event_key"],
+                "action_id": retry["action_id"], "session_id": world["session_id"], "revision": world["revision"],
+            })
+            self._save()
+            return survey, attempt["method_key"], None
+        if not options:
+            skip = "unsafe_context"
+        elif checkpoint.get("diagnosis_attempt"):
+            skip = "diagnosis_already_tried"
+        else:
+            skip = self._recovery_model_skip()
+        if skip:
+            self._log_cognitive_skip(skip, plan.fault, plan.key, plan.facts)
+            self._suspend_recovery(plan)
+            return None
+        self._save()
+        self._deciding = self._diagnosing_recovery = True
+        try:
+            choices = {**{key: value.description for key, value in options.items()},
+                       "suspend_goal": "没有可执行方案时保留原目标和检查点，等待条件变化"}
+            answer, request_id, pending = await self._query_recovery_model(plan, choices, diagnostic=True)
+            if pending:
+                return None
+            fresh = self.state_provider() or {}
+            proposal = options.get(answer)
+            read_only_probe = proposal is not None and proposal.verify.get("type") == COGNITIVE_OBSERVATION
+            if (not self._recheck_recovery(plan, fresh, step, method_key, diagnostic=True, read_only_probe=read_only_probe)
+                    or recovery_diagnoses(plan, fresh, self.state) != options):
+                if request_id is not None:
+                    self.store.log_event(self.task_id, "cognitive_recovery_invalidated", {
+                        **self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id), "reason": "observation_changed",
+                    })
+                return None
+            chosen = answer or ("survey_routes" if "survey_routes" in options else "observe_here")
+            source = "llm" if answer is not None else "local"
+            payload = {**self._cognitive_payload(plan.fault, plan.key, plan.facts, request_id=request_id),
+                       "mode": "diagnosis", "source": source, "candidate": chosen, "candidates": list(choices),
+                       "reason": "NO_VALID_RECOVERY", "requested_revision": plan.facts["revision"],
+                       "revision": fresh["revision"]}
+            self.store.log_event(self.task_id, "cognitive_diagnosis_selected", payload)
             key = f"l2:{plan.fault}:{chosen}"
-            self.state["cognitive_checkpoint"].update(candidate=chosen, method_key=key, source=source, goal=self.goal.goal_id,
-                                                      context=plan.context, position=plan.facts["position"],
-                                                      dimension=world["dimension"], food=world.get("food"),
-                                                      goal_resource=plan.goal_resource)
-            handled = self.state.setdefault("cognitive_handled", [])
-            handled.append(plan.event)
-            del handled[:-32]
-            self.state.pop("cognitive_signal", None)
-            self.store.log_event(self.task_id, "cognitive_recovery_selected", {"fault": plan.fault, "source": source,
-                                 "candidate": chosen, "event": plan.event, "candidates": list(options), "snapshot": plan.facts})
+            checkpoint["diagnosis_attempt"] = {**payload, "method_key": key}
+            self._save()
+            if chosen == "suspend_goal":
+                self._suspend_recovery(plan)
+                return None
+            if chosen == "replan_region":
+                return self._select_recovery_step(plan, chosen, source, options, request_id, diagnostic=True)
             return options[chosen], key, None
         finally:
             self.invalidate_decision()
+
+    def _suspend_recovery(self, plan: Interrupt) -> None:
+        reasons = {"awaiting_footing": "最新观察未确认角色踩在安全干地", "unsafe_state": "要塞当前不宜换位",
+                   "no_current_survey": "当前落脚点没有有效的掩体路线侦察", "no_safe_route": "实测路线没有可行的恢复动作"}
+        detail = reasons.get(plan.facts.get("fortress_recovery_status"), "当前没有满足地形、资源和次数要求的恢复动作")
+        self._block("budget_recovery_exhausted", f"已暂停原目标，{plan.facts['interrupt']}：{detail}")
 
     async def _resample_fortress_footing(self, checkpoint: dict, world: dict) -> bool:
         check = checkpoint.get("footing_check")
@@ -312,8 +476,12 @@ class GoalSupervisor:
         if not self._deciding:
             return
         prefetch = self._wood_prefetch
-        safe = (safe_at_fortress(world) if self._fortress_decision
-                else safe_to_deliberate(world, active_search=prefetch.action_id if prefetch else None))
+        if self._diagnosing_recovery:
+            safe = diagnosis_ready(world, self.state)
+        elif self._fortress_decision:
+            safe = safe_at_fortress(world)
+        else:
+            safe = safe_to_deliberate(world, active_search=prefetch.action_id if prefetch else None)
         if (not safe
                 or (prefetch is not None and not prefetch.matches_world(world))):
             self.invalidate_decision()
@@ -338,6 +506,13 @@ class GoalSupervisor:
             plan = interrupt_plan(self.goal.stage, world, self.state, step, method_key)
             if plan is not None:
                 return await self._select_recovery(plan, step, method_key, world)
+            if signal := self.state.get("cognitive_signal"):
+                # 安全技能仍由本地规则优先执行；信号留给安全后的新观察。
+                monitor = self.state.get("autonomy") or {}
+                suppression = interrupt_suppression(world, step) or "fault_mismatch"
+                self._log_cognitive_skip(suppression, signal, f"L2:{signal}:{method_key}",
+                                         {"interrupt": signal, "failed_action_id": monitor.get("failed_action_id"),
+                                          "session_id": world.get("session_id"), "revision": world.get("revision")})
         limit = self.goal.budget.max_attempts_per_method
         exhausted = self._method_failure_count(method_key) >= limit
         fork = major_fork(self.goal.stage, step, method_key, world, self.state, include_resolved=exhausted)
@@ -588,8 +763,12 @@ class GoalSupervisor:
 
     async def run(self, task_id: int, *, resume: bool = False) -> dict[str, Any]:
         self.task_id = task_id
-        task_was_dead = self.store.get_task(task_id).status == "dead"
+        task_status = self.store.get_task(task_id).status
+        task_was_dead = task_status == "dead"
         saved = self.store.load_goal_state(task_id) if resume or task_was_dead else None
+        # Studio 的手动恢复先将任务总表标为 active，原恢复请求保存在目标账本中。
+        explicit_resume = (saved and saved.get("status") == "recovering"
+                           and (saved.get("recovery") or {}).get("reason") == "explicit_resume")
         if saved and task_was_dead and not saved.get("pending_respawn"):
             # 旧存档可能已继续行动，唯独任务总表仍为 dead。只在恢复这类存档时读取死亡事件。
             death = self.store.last_death_observation(task_id) or saved.get("last_observation") or {}
@@ -736,6 +915,10 @@ class GoalSupervisor:
                 recovered = await self._reconcile_pending(state)
                 if not recovered:
                     return self._result(False, str(self.state.get("status") or "unknown"), str(self.state.get("block_reason") or "动作结果待对账"))
+            if (resume and self.goal.stage == "S4" and (explicit_resume or task_status in {"blocked", "cancelled"})
+                    and not has_pending_action
+                    and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"):
+                restore_s4_retreat_window(self.state, state, self.store.events(task_id, limit=64))
             if has_pending_action and time.time() >= float(self.state.get("deadline_at") or 0):
                 self._record_observation(state)
             if time.time() >= absolute_deadline(self.state):
@@ -749,14 +932,22 @@ class GoalSupervisor:
                     return await self._finish_at_deadline()
                 monitor = self.state.get("autonomy") or {}
                 resample = monitor.get("resample_after")
+                original_retry = self.state.get("s5_original_blaze_admission_retry")
                 baseline = (resample["session"], resample["revision"]) if resample else self._decision_after
-                if self._decision_after and (not resample or self._decision_after[0] != baseline[0]
+                if original_retry:
+                    baseline = (original_retry["site"][0], original_retry["revision"] - 1)
+                if self._decision_after and (not baseline or self._decision_after[0] != baseline[0]
                         or (self._decision_after[1] or 0) > (baseline[1] or 0)):
                     baseline = self._decision_after
                 state = await self._wait_for_usable_state(after=baseline)
                 self._decision_after = None
                 if state is None:
                     return self._result(False, str(self.state.get("status") or "blocked"), str(self.state.get("block_reason") or "世界未就绪"))
+                if waiting := self.state.pop("s5_fortress_safety_wait", None):
+                    self.state.update(status="active", block_reason="")
+                    self.store.log_event(self.task_id, "fortress_safety_wait_resolved", {
+                        **waiting, "safe_session_id": state["session_id"], "safe_revision": state["revision"],
+                    })
                 if resample:
                     monitor.pop("resample_after")
                     if resample["local"]:
@@ -790,8 +981,15 @@ class GoalSupervisor:
                 limit = budget["max_actions"]
                 recovery_step = None
                 monitor = self.state.get("autonomy")
-                wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None else None
-                local_repair = wood_probe or (self._flint_surface_before_review(state, monitor) if monitor is not None else None)
+                if original_retry:
+                    admission_retry = self._retry_original_blaze_admission(state)
+                    if admission_retry is None:
+                        return self._saved_terminal_result()
+                else:
+                    admission_retry = self._retry_fortress_admission(state) if monitor is not None else None
+                wood_probe = self._wood_probe_after_relocation(state, monitor) if monitor is not None and not admission_retry else None
+                local_repair = admission_retry or wood_probe or (
+                    self._flint_surface_before_review(state, monitor) if monitor is not None else None)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None:
@@ -1243,7 +1441,7 @@ class GoalSupervisor:
                         step = replace(step, arguments={"block_flow": True})
                         method_key += ":upstream"
                     step_index = None
-                if monitor is not None:
+                if monitor is not None and not admission_retry:
                     method_key = site_method(monitor, step, method_key, state)
                 if not local_repair and step.verify.get("site") != _S5_FLINT_SURFACE and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
@@ -1464,6 +1662,17 @@ class GoalSupervisor:
         baseline_session = str(pending.get("session_id") or "")
         safety, baseline_revision = _safety_rejection(pending, data)
         deferral = "mining_hostiles" if admission["reason"] == "mining_hostiles" else "safety_handoff"
+        arguments = pending.get("arguments") or {}
+        if (self.goal.stage == "S5" and pending.get("tool") == "raid_fortress"
+                and arguments.get("scout_only") is True and not arguments.get("recovery_survey_only")
+                and pending.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")
+                and admission["reason"] in {"stale_observation", "safety_active"}):
+            observed = _fresh_terminal_observation(pending, data) or {}
+            threats = observed.get("nether_mining_hostiles")
+            if (canonical_s5_portal_dimension(observed.get("dimension")) == "minecraft:the_nether"
+                    and type(observed.get("revision")) is int and isinstance(threats, list) and threats):
+                # 要塞侦察尚未开始。附近有真实威胁时，等 Bridge 交回安全的新观察。
+                safety, baseline_revision, deferral = True, observed["revision"], "fortress_safety_wait"
         if baseline_revision is None:
             baseline_revision = self._maybe_int(pending.get("revision"))
         counters = self.state.setdefault("counters", {"actions": 0, "attempts": {}})
@@ -1491,6 +1700,11 @@ class GoalSupervisor:
         if monitor and admission.get("source") == "core" and pending.get("receipt_confirmed") is False:
             # 本地拦截发生在 WebSocket 发送之前，保留未启动回执，但不占用传输次数。
             monitor["dispatches"] = max(0, monitor["dispatches"] - 1)
+        if not safety and retry_count < MAX_ADMISSION_RETRIES:
+            self._hold_fortress_admission(pending, data)
+            survey_retry_revision = self._release_unstarted_fortress_survey(pending, data)
+            if survey_retry_revision is not None:
+                baseline_revision = survey_retry_revision - 1
 
         recovery = self.state.setdefault("recovery", {})
         recovery.update(
@@ -1511,8 +1725,20 @@ class GoalSupervisor:
                 "reason": deferral if safety else "stale_observation",
                 "session_id": baseline_session,
                 "revision": baseline_revision,
+                **({"survey_retry_available": True} if pending.get("survey_reservation_released") else {}),
             },
         )
+        if deferral == "fortress_safety_wait":
+            self.state["s5_fortress_safety_wait"] = {
+                "action_id": pending.get("action_id"), "method_key": method_key,
+                "session_id": baseline_session, "revision": baseline_revision,
+            }
+            self.state.update(status="waiting", block_reason=FORTRESS_SAFETY_WAIT_REASON)
+            self._save()
+            return "retry"
+        if (pending.get("blaze_followup_admission") and not safety and admission["reason"] == "stale_observation"
+                and pending.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")):
+            return self._hold_original_blaze_admission(pending, data)
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
             if monitor := self.state.get("autonomy"):
                 local = not monitor["incident_open"] and monitor["local_recoveries"] < self.state["budget"]["max_local_recoveries"]
@@ -1547,6 +1773,152 @@ class GoalSupervisor:
         self.state["block_reason"] = ""
         self._save()
         return "retry"
+
+    def _same_blaze_admission_context(self, world: dict, context: dict) -> bool:
+        return (self._state_usable(world)[0] and diagnosis_ready(world, self.state)
+                and fortress_survey_site(world) == context["site"]
+                and world.get("inventory") == context["inventory"]
+                and world["health"] >= context["health"]
+                and (world.get("executor") or {}).get("epoch") == context["epoch"])
+
+    def _hold_original_blaze_admission(self, pending: dict, data: dict) -> str:
+        context = pending["blaze_followup_admission"]
+        followup = self.state.get("cognitive_followup") or {}
+        observed = _fresh_terminal_observation(pending, data) or {}
+        requested, expected = data.get("requested_revision"), data.get("expected_revision")
+        if followup.get("blaze_admission_retry_used"):
+            self._block("budget_admission_retries", "原采棒动作重新准入仍被拒绝，保留目标等待现场变化")
+            return "blocked"
+        if (not followup or followup["action_id"] != pending["cognitive_followup"]["action_id"]
+                or type(requested) is not int or requested != pending["revision"]
+                or type(expected) is not int or expected <= requested
+                or not self._same_blaze_admission_context(observed, context) or observed["revision"] < expected):
+            self._block("blaze_admission_context_changed", "原采棒动作未启动，现场条件已变化")
+            return "blocked"
+
+        # 同一次已验证走位只给原动作一次技术重验。每次真实派发仍计入总上限。
+        followup["blaze_admission_retry_used"] = True
+        self.state["s5_original_blaze_admission_retry"] = {
+            **context, "health": observed["health"], "revision": observed["revision"],
+            "recovery_action_id": followup["action_id"], "candidate": followup["candidate"],
+            "method_key": pending["method_key"],
+            "expires_at": min(time.time() + MAX_READY_WAIT_S, followup["verified_at"] + FOLLOWUP_TTL_S,
+                              self.state["deadline_at"], absolute_deadline(self.state)),
+        }
+        self.state.update(status="waiting", block_reason="等待当前安全脚位的新观察，重新准入原采棒动作")
+        self._save()
+        return "retry"
+
+    def _retry_original_blaze_admission(self, world: dict) -> tuple[StepSpec, str] | None:
+        retry = self.state.pop("s5_original_blaze_admission_retry")
+        followup = self.state.get("cognitive_followup") or {}
+        monitor = self.state["autonomy"]
+        if self._stop_requested:
+            self.stop()
+            return None
+        if (max(monitor["dispatches"], self.state["counters"]["actions"]) >= self.state["budget"]["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            self._block("budget_hard_limit", "达到任务硬上限")
+            return None
+        if (followup.get("action_id") != retry["recovery_action_id"] or followup.get("candidate") != retry["candidate"]
+                or time.time() >= retry["expires_at"]
+                or not self._same_blaze_admission_context(world, retry) or world["revision"] < retry["revision"]):
+            self._block("blaze_admission_context_changed", "原采棒动作未启动，现场条件已变化或重验已过期")
+            return None
+        return StepSpec(**retry["step"]), retry["method_key"]
+
+    def _release_unstarted_fortress_survey(self, pending: dict, data: dict) -> int | None:
+        reserved = pending.get("fortress_survey_reservation")
+        admission = data["admission"]
+        if (not reserved or pending.get("receipt_confirmed") is not True
+                or admission.get("source") not in (None, "bridge") or admission["started"] is not False
+                or admission["reason"] != "stale_observation"):
+            return None
+        observed = _fresh_terminal_observation(pending, data) or {}
+        if fortress_survey_site(observed) != reserved or not diagnosis_ready(observed, self.state):
+            return None
+        surveyed = self.state.get("s5_recovery_survey_sites") or []
+        if reserved not in surveyed:
+            return None
+        surveyed.remove(reserved)
+        surveyed[:0] = pending.get("fortress_survey_trimmed", [])
+        pending["survey_reservation_released"] = True
+        probe = pending.get("cognitive_probe") or {}
+        attempt = (self.state.get("cognitive_checkpoint") or {}).get("diagnosis_attempt") or {}
+        epoch = (observed.get("executor") or {}).get("epoch")
+        if (probe and attempt.get("candidate") == "survey_routes" and not attempt.get("survey_retry_used")
+                and all(probe.get(key) == attempt.get(key) for key in ("method_key", "event_key", "request_id"))
+                and type(epoch) is int and type(observed.get("revision")) is int and isinstance(observed.get("inventory"), dict)):
+            # Bridge 还未执行选中的补查。保留原决策，仅允许在同一安全上下文再准入一次。
+            attempt["survey_admission_retry"] = {
+                "action_id": pending["action_id"], "site": reserved, "revision": observed["revision"],
+                "epoch": epoch, "inventory": dict(observed["inventory"]), "health": observed["health"],
+            }
+            return observed["revision"]
+        return None
+
+    def _hold_fortress_admission(self, pending: dict, data: dict) -> None:
+        tag = pending.get("cognitive_recovery") or {}
+        facts = tag.get("facts") or {}
+        monitor = self.state.get("autonomy") or {}
+        admission = data["admission"]
+        if (pending.get("receipt_confirmed") is not True or admission.get("source") not in (None, "bridge")
+                or admission["reason"] != "stale_observation" or admission["started"] is not False
+                or pending.get("budget_phase") != "ESCALATING" or monitor.get("phase") != "ESCALATING"
+                or not tag.get("original_step") or "selection_inventory" not in tag or "survey_receipt" not in facts):
+            return
+        observed = _fresh_terminal_observation(pending, data) or {}
+        foot = (facts.get("observations") or {}).get("nether_footing")
+        if (foot is None or fortress_survey_site(observed) != [pending["session_id"], *foot]
+                or observed.get("inventory") != tag["selection_inventory"]):
+            return
+        # 准入拒绝没有执行动作。保留这次已经记账的升级，下一份可用观察仍需核验原候选。
+        self.state["cognitive_admission_retry"] = {
+            "action_id": pending["action_id"], "session_id": pending["session_id"], "revision": observed["revision"],
+            "foot": list(foot), "event_key": tag["event_key"], "method_key": pending["method_key"],
+            "escalations": monitor["escalations"], "progress": monitor["verified_progress"],
+            "expires_at": min(time.time() + MAX_READY_WAIT_S, self.state["deadline_at"], absolute_deadline(self.state)),
+            "tool": pending["tool"], "arguments": pending["arguments"], "verify": pending["expected_condition"],
+        }
+
+    def _retry_fortress_admission(self, world: dict) -> tuple[StepSpec, str] | None:
+        retry = self.state.pop("cognitive_admission_retry", None)
+        if not retry:
+            return None
+        checkpoint = self.state.get("cognitive_checkpoint") or {}
+        facts = checkpoint.get("facts") or {}
+        monitor = self.state["autonomy"]
+        budget = self.state["budget"]
+        step = None
+        matching = (checkpoint.get("event_key") == retry["event_key"] and checkpoint.get("original_goal") == self.goal.goal_id
+                    and monitor["phase"] == "ESCALATING" and monitor["escalations"] == retry["escalations"]
+                    and monitor["verified_progress"] == retry["progress"] and not monitor.get("review_reason")
+                    and max(monitor["dispatches"], self.state["counters"]["actions"]) < budget["hard_actions"]
+                    and time.time() < min(retry["expires_at"], self.state["deadline_at"], absolute_deadline(self.state))
+                    and self._state_usable(world)[0] and diagnosis_ready(world, self.state)
+                    and fortress_survey_site(world) == [retry["session_id"], *retry["foot"]]
+                    and type(world.get("revision")) is int and world["revision"] >= retry["revision"]
+                    and world.get("inventory") == checkpoint.get("selection_inventory")
+                    and self._method_failure_count(retry["method_key"]) < budget["max_attempts_per_method"])
+        if matching:
+            original = StepSpec(**checkpoint["original_step"])
+            plan = interrupt_plan(self.goal.stage, world, {**self.state, "cognitive_signal": facts["interrupt"]},
+                                  original, checkpoint["original_method"])
+            if plan and plan.key == retry["event_key"]:
+                choice = plan.options.get(checkpoint.get("candidate"))
+                if choice is not None:
+                    effective = batch_resource_step(self.goal.stage, choice, world)
+                    if (effective.tool == retry["tool"] and effective.arguments == retry["arguments"]
+                            and effective.verify == retry["verify"]):
+                        step = choice
+        payload = {**self._cognitive_payload(checkpoint.get("fault"), retry["event_key"], facts,
+                                             request_id=checkpoint.get("request_id")),
+                   "action_id": retry["action_id"], "revision": world.get("revision"), "session_id": world.get("session_id")}
+        if step is None:
+            self.store.log_event(self.task_id, "cognitive_recovery_invalidated", {**payload, "reason": "admission_context_changed"})
+            return None
+        self.store.log_event(self.task_id, "cognitive_recovery_admission_retried", {**payload, "candidate": checkpoint["candidate"]})
+        return step, retry["method_key"]
 
     def _restore_admission_streaks(self) -> None:
         # 老存档把安全让行记进了连续拒绝。只撤销可核实的那几次，保留累计尝试和真正的 stale。
@@ -1661,6 +2033,11 @@ class GoalSupervisor:
                 return False, "上行或换岸后缺少主世界干地的新鲜回执"
             if condition.get("type") in {"min_height", "position"}:
                 return self._verify_method_condition(condition, observation)
+        if condition.get("type") == COGNITIVE_OBSERVATION:
+            observation = _fresh_terminal_observation(pending, data)
+            measured = (status == "succeeded" and pending.get("receipt_confirmed") is True and observation is not None
+                        and self._state_usable(observation)[0])
+            return measured, "已收到 Bridge 同会话的新鲜观察" if measured else "缺少 Bridge 同会话的新鲜观察"
         if condition.get("type") == FORTRESS_RECOVERY_SURVEY:
             measured = status == "succeeded" and fortress_recovery_survey_verified(condition, pending, data)
             return measured, "已确认当前脚位的要塞观察" if measured else "原地侦察缺少同一脚位的新鲜干地回执"
@@ -2072,6 +2449,85 @@ class GoalSupervisor:
             return "crystal_progress_observed"
         return ""
 
+    def _recover_dragon_combat_window(self, action: dict, current: dict, recovery: str) -> str:
+        terminal = confirmed_dragon_combat_window(action)
+        if terminal is None:
+            return recovery
+        dragon = terminal["end_dragon"]
+        current_dragon = (current.get("end_dragon") or {}).get("entity_id")
+        if (terminal["session_id"] != current.get("session_id") or dimension_id(current.get("dimension")) != "minecraft:the_end"
+                or current.get("alive") is not True or (type(current_dragon) is int and current_dragon != dragon["entity_id"])):
+            return ""
+        previous = self.state.get("s6_dragon_window") or {}
+        health = dragon["health"]
+        same_dragon = (previous.get("session_id") == terminal["session_id"]
+                       and previous.get("entity_id") == dragon["entity_id"])
+        if recovery == "dragon_damage_observed":
+            if not previous:
+                return recovery
+            if not same_dragon or current_dragon != dragon["entity_id"]:
+                return ""
+            if health < previous["health"]:
+                self.state.pop("s6_dragon_window")
+                return recovery
+            if previous["used"]:
+                previous.update(waiting=False, exhausted=True)
+                self._record_observation(current, save=False)
+                return "dragon_window_no_progress"
+            return recovery
+        evidence = action["result_data"]["dragon_window"]
+        if recovery or evidence["started_health"] != health:
+            return recovery
+        # 先把已确认终态的物资与位置入账，再等待或结束本地续战。
+        latest = current if type(current.get("revision")) is int and current["revision"] >= terminal["revision"] else terminal
+        self._record_observation(latest, save=False)
+        if previous and (not same_dragon or previous["used"]):
+            previous.update(waiting=False, exhausted=True)
+            return "dragon_window_no_progress"
+
+        phase = dragon["phase"]
+        self.state["s6_dragon_window"] = {
+            "action_id": action["action_id"], "session_id": terminal["session_id"], "entity_id": dragon["entity_id"],
+            "revision": terminal["revision"], "health": health, "phase": phase, "footing": terminal["end_footing"],
+            "saw_flight": phase not in range(5, 8), "waiting": True, "used": False,
+            "expires_at": min(time.time() + evidence["duration_s"], self.state["deadline_at"], absolute_deadline(self.state)),
+        }
+        return "dragon_window_waiting"
+
+    def _new_safe_dragon_opportunity(self, world: dict, window: dict) -> bool:
+        dragon = world.get("end_dragon") or {}
+        phase = dragon.get("phase")
+        footing = world.get("end_footing")
+        position = world.get("position") or {}
+        if (time.time() >= min(window["expires_at"], absolute_deadline(self.state))
+                or world.get("session_id") != window["session_id"]
+                or dimension_id(world.get("dimension")) != "minecraft:the_end"
+                or dragon.get("entity_id") != window["entity_id"] or type(phase) is not int or not 0 <= phase <= 8
+                or type(world.get("revision")) is not int or world["revision"] <= window["revision"]
+                or not self._state_usable(world)[0] or world.get("on_fire") is not False
+                or world.get("end_dragon_hazard") is not False or _danger_now(world)
+                or not self._finite_number(world.get("health")) or not 18 <= world["health"] <= 20
+                or not self._finite_number(dragon.get("health")) or not 0 < dragon["health"] <= window["health"]
+                or not isinstance(footing, dict) or any(type(footing.get(axis)) is not int for axis in "xyz")
+                or not self._finite_position(position) or any(footing[axis] != math.floor(position[axis]) for axis in "xz")
+                or abs(footing["y"] - position["y"]) >= 1 or not self._finite_position(dragon.get("position"))):
+            return False
+
+        perched = phase in range(5, 8)
+        if not perched and not window["saw_flight"]:
+            window["saw_flight"] = True
+            self._save()
+        moved = footing != window["footing"]
+        inventory = world.get("inventory") or {}
+        arrows = inventory.get("arrow", 0)
+        ranged = arrows > 0 and any(inventory.get(item, 0) > 0 for item in ("bow", "crossbow"))
+        distance = math.dist([position[axis] for axis in "xyz"], [dragon["position"][axis] for axis in "xyz"])
+        if ranged and not perched:
+            return 5 < distance <= 34 and (moved or phase != window["phase"])
+        sword = any(str(item).endswith("_sword") and count > 0 for item, count in inventory.items())
+        return (sword and perched and distance <= 16 and (moved or window["saw_flight"])
+                and (not ranged or arrows < 4))
+
     def _portal_insertion_reconciled(self, action: dict, current: dict) -> bool:
         if (self.goal.stage != "S6" or action.get("tool") != "activate_end_portal"
                 or action.get("status") != "preempted" or action.get("receipt_confirmed") is not True
@@ -2271,6 +2727,8 @@ class GoalSupervisor:
             remember_outcome(self.store, self.task_id, item, data, success=False)
             if item.get("cognitive_recovery"):
                 self.request_cognitive_interrupt(item["cognitive_recovery"]["facts"]["interrupt"])
+        if item.get("cognitive_probe"):
+            self._record_diagnosis_observation(item, data, verified=False)
         record_original_attempt(self.store, self.task_id, self.state, item, data)
         record_action_progress(self.state, item, data, item["resolved_at"])
         self._record_s3_ore_outcome(pending, status, current, detail)
@@ -2315,7 +2773,7 @@ class GoalSupervisor:
             )
         return True
 
-    def _record_observation(self, state: dict[str, Any]) -> None:
+    def _record_observation(self, state: dict[str, Any], *, save: bool = True) -> None:
         self._cached_state = dict(state)
         observe_progress(self.state, state, time.time())
         self.state["last_observation"] = {
@@ -2326,7 +2784,8 @@ class GoalSupervisor:
         recovery = self.state.setdefault("recovery", {})
         recovery["needs_reconcile"] = False
         recovery["reason"] = ""
-        self._save()
+        if save:
+            self._save()
 
     def _state_usable(self, state: dict[str, Any], *, after: tuple[str, int | None] | None = None) -> tuple[bool, str]:
         if not state:
@@ -2595,8 +3054,21 @@ class GoalSupervisor:
     async def _wait_for_usable_state(self, *, after: tuple[str, int | None] | None = None) -> dict[str, Any] | None:
         wait_s = MAX_READY_WAIT_S
         adaptive_wait = (self.state.get("budget") or {}).get("mode") == "adaptive" and not self.state.get("pending_action")
-        if adaptive_wait:
+        fortress_wait = bool(self.state.get("s5_fortress_safety_wait"))
+        dragon_window = self.state.get("s6_dragon_window") or {}
+        if self._stop_requested:
+            return None
+        if dragon_window.get("exhausted"):
+            self._block("dragon_window_no_progress", "同一条龙在续战窗口未出现更低血线，保留原目标")
+            return None
+        dragon_wait = dragon_window.get("waiting") is True
+        if dragon_wait:
+            wait_s = max(0.0, dragon_window["expires_at"] - time.time())
+        if adaptive_wait or fortress_wait or dragon_wait:
             wait_s = min(wait_s, max(0.0, absolute_deadline(self.state) - time.time()))
+        original_retry = self.state.get("s5_original_blaze_admission_retry")
+        if original_retry:
+            wait_s = min(wait_s, max(0.0, original_retry["expires_at"] - time.time()))
         deadline = time.monotonic() + wait_s
         latest: dict[str, Any] = {}
         while time.monotonic() < deadline:
@@ -2606,8 +3078,14 @@ class GoalSupervisor:
                 self._observation_event.clear()
             latest = dict(self.state_provider() or {})
             usable, reason = self._state_usable(latest, after=after)
-            if usable:
-                return latest
+            if usable and fortress_safety_wait_ready(latest, self.state):
+                if not dragon_wait or self._new_safe_dragon_opportunity(latest, dragon_window):
+                    return latest
+                entity = (latest.get("end_dragon") or {}).get("entity_id")
+                if (latest.get("session_id") != dragon_window["session_id"]
+                        or type(entity) is int and entity != dragon_window["entity_id"]):
+                    self._block("dragon_window_context_changed", "末地会话或末影龙已变化，结束原战斗续接")
+                    return None
             if latest.get("alive") is False:
                 self.state.setdefault("pending_respawn", {key: latest.get(key) for key in ("session_id", "revision")})
                 self.state["status"] = "dead"
@@ -2615,14 +3093,30 @@ class GoalSupervisor:
                 self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "death"})
                 self._save(task_status="dead")
                 return None
+            if fortress_wait:
+                reason = FORTRESS_SAFETY_WAIT_REASON
+            elif dragon_wait and usable:
+                reason = "等待同一条末影龙的新安全战斗窗口"
             if self.state.get("status") != "waiting" or self.state.get("block_reason") != reason:
                 self.state.update(status="waiting", block_reason=reason)
                 self._save()
             await self._wait_for_observation(timeout=deadline - time.monotonic())
         if self._stop_requested:
             return None
-        if adaptive_wait and time.time() >= absolute_deadline(self.state):
+        if (adaptive_wait or fortress_wait or dragon_wait) and time.time() >= absolute_deadline(self.state):
             self._block_elapsed()
+            return None
+        if original_retry:
+            self.state.pop("s5_original_blaze_admission_retry", None)
+            self._block("budget_admission_retries", "未及时收到可重新准入原采棒动作的新观察")
+            return None
+        if dragon_wait:
+            self._block("dragon_window_opportunity_unverified", "未在本次观察期限内确认新战斗机会")
+            return None
+        if fortress_wait:
+            # 保持检查点等待，后续推送仍可恢复同一任务。
+            self.state.update(status="waiting", block_reason=FORTRESS_SAFETY_WAIT_REASON)
+            self._save()
             return None
         self.state["status"] = "disconnected" if not latest else ("waiting" if after is not None or safety_holds_executor(latest) else "blocked")
         self.state["block_reason"] = "等待 ready 新鲜观察超时"
@@ -2632,8 +3126,30 @@ class GoalSupervisor:
             self.store.set_status(self.task_id, self.state["status"])
         return None
 
+    def _hold_blaze_preemption(self, action: dict, current: dict) -> bool:
+        terminal = confirmed_blaze_safety_preemption(action)
+        threats = current.get("nether_mining_hostiles")
+        if (terminal is None or current.get("session_id") != terminal["session_id"]
+                or canonical_s5_portal_dimension(current.get("dimension")) != "minecraft:the_nether"
+                or not self._state_usable(current, after=(terminal["session_id"], terminal["revision"]))[0]
+                or not isinstance(threats, list)
+                or not any(isinstance(threat, dict) and threat.get("name") and self._finite_number(threat.get("distance"))
+                           for threat in threats)):
+            return False
+        # 将已核对的物资与近敌时的安全等待一起保存。
+        self._record_observation(current, save=False)
+        self.state["s5_fortress_safety_wait"] = {
+            "action_id": action["action_id"], "method_key": action["method_key"],
+            "session_id": current["session_id"], "revision": current["revision"],
+            "terminal_revision": terminal["revision"], "tool": action["tool"], "nether_mining_hostiles": threats,
+            "safety_action_id": action["result_data"]["safety_interruption"]["safety_action_id"],
+        }
+        return True
+
     async def _wait_after_safety(self) -> dict[str, Any] | None:
-        last = self.state.get("last_observation") or {}
+        pending = self.state.get("pending_action") or {}
+        terminal = confirmed_blaze_safety_preemption(pending)
+        last = terminal or self.state.get("last_observation") or {}
         baseline = (
             str(last.get("session_id") or ""),
             self._maybe_int(last.get("revision")),
@@ -2681,7 +3197,10 @@ class GoalSupervisor:
             return False
         deadline = time.monotonic() + MAX_ACTION_RECONCILE_S
         local_data = pending.get("result_data") or {}
-        if (pending.get("cognitive_terminal_saved") is True and pending.get("receipt_confirmed") is True
+        saved_blaze_preemption = confirmed_blaze_safety_preemption(pending)
+        saved_dragon_window = confirmed_dragon_combat_window(pending)
+        if saved_blaze_preemption is not None or saved_dragon_window is not None or (
+                pending.get("cognitive_terminal_saved") is True and pending.get("receipt_confirmed") is True
                 and pending.get("status") in {"succeeded", "partial", "blocked", "failed"}
                 and _fresh_terminal_observation(pending, local_data)):
             result = ActionStatusResult(action_id, pending["status"], pending.get("result_detail", ""), local_data)
@@ -2701,6 +3220,13 @@ class GoalSupervisor:
             self._mark_reconciliation_active()
             return False
         if result.status in {"succeeded", "partial", "failed", "blocked", "cancelled", "preempted", "dead", "disconnected"}:
+            if result.status in {"preempted", "partial"} and saved_blaze_preemption is None and saved_dragon_window is None:
+                confirmed = {**pending, "status": result.status, "receipt_confirmed": True,
+                             "result_detail": result.detail, "result_data": result.data}
+                if (confirmed_blaze_safety_preemption(confirmed) is not None
+                        or confirmed_dragon_combat_window(confirmed) is not None):
+                    pending.update(confirmed)
+                    self._save()
             current = dict(self.state_provider() or state)
             if self._terminal_reconciliation_requires_fresh_observation(
                 pending, current, result.data
@@ -2734,6 +3260,7 @@ class GoalSupervisor:
                     return False
             state = current
             if result.status == "blocked":
+                pending["receipt_confirmed"] = True
                 admission_outcome = await self._handle_admission_rejection(
                     pending,
                     result.data,
@@ -2788,7 +3315,9 @@ class GoalSupervisor:
                 if self._restore_s6_corridor_progress(pending, state, result.data):
                     return True
                 return self._resolve_interrupted_action(pending, "cancelled", state, result.data)
-            if result.status == "partial" and self._method_stage == "S4" and pending.get("tool") == "strip_mine":
+            if result.status == "partial" and (
+                    self._method_stage == "S4" and pending.get("tool") == "strip_mine"
+                    or confirmed_dragon_combat_window(pending) is not None):
                 current = dict(self.state_provider() or state)
                 return self._resolve_interrupted_action(pending, "partial", current, result.data)
             if result.status in {"failed", "blocked"}:
@@ -3036,9 +3565,26 @@ class GoalSupervisor:
             self.state["s3_recovered_wood"] = {"action_id": pending["action_id"], "session": end["session_id"],
                                                 "revision": end["revision"], "logs": gained}
 
+    def _record_diagnosis_observation(self, pending: dict, data: dict, *, verified: bool) -> None:
+        probe = pending.get("cognitive_probe")
+        if not probe or self.task_id is None or pending.get("receipt_confirmed") is not True:
+            return
+        sample = _fresh_terminal_observation(pending, data) or {}
+        attempt = (self.state.get("cognitive_checkpoint") or {}).get("diagnosis_attempt") or {}
+        if attempt.get("method_key") == probe["method_key"]:
+            attempt.update(observed_action_id=pending["action_id"], observed_revision=sample.get("revision"), verified=verified)
+        self.store.log_event(self.task_id, "cognitive_diagnosis_observed", {
+            "event_key": probe["event_key"], "request_id": probe.get("request_id"), "fault": probe["fault"],
+            "candidate": probe["candidate"], "action_id": pending["action_id"], "session_id": pending.get("session_id"),
+            "revision": sample.get("revision"), "status": pending.get("status"), "verified": verified,
+        })
+
     def _advance_after_success(self, pending: dict[str, Any], data: dict[str, Any]) -> None:
-        if (pending.get("expected_condition") or {}).get("type") == FORTRESS_RECOVERY_SURVEY:
-            record_fortress_routes(self.state, pending, data)
+        kind = (pending.get("expected_condition") or {}).get("type")
+        if kind in {FORTRESS_RECOVERY_SURVEY, COGNITIVE_OBSERVATION}:
+            if kind == FORTRESS_RECOVERY_SURVEY:
+                record_fortress_routes(self.state, pending, data)
+            self._record_diagnosis_observation(pending, data, verified=True)
             record_action_progress(self.state, pending, data, time.time(), verified=True)
             return
         if self.goal.stage == "S5":
@@ -3047,9 +3593,10 @@ class GoalSupervisor:
             record_fortress_routes(self.state, pending, data)
         action_verified = remember_outcome(self.store, self.task_id, pending, data, success=True, ledger=self.state)
         record_original_attempt(self.store, self.task_id, self.state, pending, data)
-        if pending.get("cognitive_recovery") and self.task_id is not None:
+        if (recovery := pending.get("cognitive_recovery")) and self.task_id is not None:
             self.store.log_event(self.task_id, "cognitive_resume_original", {"goal": self.goal.goal_id, "verified": action_verified,
-                                 "scope": "action",
+                                 "scope": "action", "event_key": recovery.get("event_key"), "request_id": recovery.get("request_id"),
+                                 "diagnosis_request_id": recovery.get("diagnosis_request_id"),
                                  "cursor": self.state.get("method_index", 0), "action_id": pending.get("action_id")})
             self.state.pop("cognitive_checkpoint", None)
         record_action_progress(self.state, pending, data, time.time(), verified=True)
@@ -3839,7 +4386,8 @@ class GoalSupervisor:
                 target = {"x": x + span * dx + 0.5, "y": y, "z": z + span * dz + 0.5}
                 return (StepSpec("沿有支撑的下界岩层开巷，到新位置侦察要塞", "strip_mine",
                                  {"direction": heading, "length": span, "branches": 0, "torchInterval": 0},
-                                 {"type": "position", "target": target, "radius": 0.45 if span < 4 else 2, "dimension": "the_nether"},
+                                 {"type": "position", "target": target, "radius": 0.45 if span < 4 else 2,
+                                  "dimension": "the_nether", "site": FORTRESS_PASSAGE},
                                  retries=1, timeout_s=140, effect_class="replan"), dig_key)
         if not observed_survey and not self._method_failure_count(key):
             return step, key
@@ -4725,6 +5273,11 @@ class GoalSupervisor:
         recovery = self.state.setdefault("recovery", {})
 
         observed_recovery = self._late_action_recovery(history_item, current)
+        if not verified:
+            observed_recovery = self._recover_dragon_combat_window(history_item, current, observed_recovery)
+        waiting_for_cover = self._hold_blaze_preemption(history_item, current)
+        resolved_status = "waiting" if waiting_for_cover else "active"
+        resolved_reason = FORTRESS_SAFETY_WAIT_REASON if waiting_for_cover else ""
         if verified or observed_recovery:
             evidence = {"action_id": action_id, "tool": tool, "status": status, "condition": reason,
                         "expected_condition": expected, "reconciled": True, "verified": verified,
@@ -4744,7 +5297,13 @@ class GoalSupervisor:
                 evidence["recovery_reason"] = observed_recovery
                 recovery.update(needs_reconcile=False, reason=observed_recovery)
                 event = "goal_action_recovered"
-            self.state.update(status="active", block_reason="")
+            if observed_recovery == "dragon_window_waiting":
+                resolved_status, resolved_reason = "waiting", "等待同一条末影龙的新安全战斗窗口"
+            elif observed_recovery == "dragon_window_no_progress":
+                self._save(action_outcome=(event, evidence))
+                self._block("dragon_window_no_progress", "同一条龙在续战窗口未出现更低血线，保留原目标")
+                return False
+            self.state.update(status=resolved_status, block_reason=resolved_reason)
             self._save(action_outcome=(event, evidence))
             if verified and self.task_id is not None:
                 self._mark_reconciliation_active()
@@ -4752,8 +5311,7 @@ class GoalSupervisor:
 
         if s3_water or self._recover_s4_interrupted_mining(history_item, state) or self._recover_s4_mining_threat(history_item) or self._effect_class(tool, str(pending.get("effect_class") or "")) == "replan":
             recovery.update({"needs_reconcile": False, "reason": f"{status}_replanned_from_observation"})
-            self.state["status"] = "active"
-            self.state["block_reason"] = ""
+            self.state.update(status=resolved_status, block_reason=resolved_reason)
             self._save()
             if self.task_id is not None:
                 self._mark_reconciliation_active()
@@ -4856,6 +5414,17 @@ class GoalSupervisor:
             return "blocked"
         action_id = uuid.uuid4().hex[:12]
         state_before = dict(self.state_provider() or {})
+        dragon_window = self.state.get("s6_dragon_window") or {}
+        dragon_retry = step.tool == "fight_dragon" and dragon_window.get("waiting") is True
+        if dragon_retry and not self._new_safe_dragon_opportunity(state_before, dragon_window):
+            return "retry"
+        recovery = self.state.get("cognitive_checkpoint") or {}
+        diagnosis = recovery.get("diagnosis_attempt") or {}
+        is_probe = (method_key == diagnosis.get("method_key")
+                    and step.verify.get("type") in {COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY})
+        if is_probe and (state_before.get("session_id") != diagnosis["session_id"]
+                         or not diagnosis_ready(state_before, self.state)):
+            return "retry"
         survey_site = None
         if step.verify.get("type") == FORTRESS_RECOVERY_SURVEY:
             survey_site = fortress_survey_site(state_before)
@@ -4884,10 +5453,22 @@ class GoalSupervisor:
             "status": "running",
             "method_key": method_key,
         }
-        recovery = self.state.get("cognitive_checkpoint") or {}
         if method_key == recovery.get("method_key"):
             pending["cognitive_recovery"] = dict(recovery)
+        if is_probe:
+            pending["cognitive_probe"] = dict(diagnosis)
         bind_original_attempt(self.state, pending, state_before)
+        followup = (pending.get("cognitive_followup") or {}).get("evidence") or {}
+        epoch = (state_before.get("executor") or {}).get("epoch")
+        if (self.goal.stage == "S5" and self.state.get("autonomy") and step.tool == "collect_blaze_rods"
+                and method_key == followup.get("original_method")
+                and (followup.get("accepted_condition") or {}).get("type") == "cognitive_fortress_move"
+                and type(epoch) is int and isinstance(state_before.get("inventory"), dict)
+                and (site := fortress_survey_site(state_before))):
+            pending["blaze_followup_admission"] = {
+                "site": site, "inventory": dict(state_before["inventory"]), "epoch": epoch,
+                "health": state_before["health"], "step": asdict(step),
+            }
         if self.goal.stage == "S5" and step.tool == "collect_obsidian":
             pending["baseline_obsidian"] = inventory_count(state_before.get("inventory") or {}, "obsidian")
         if self.goal.stage == "S5" and method_key.startswith("s5:water_surface:"):
@@ -4920,6 +5501,8 @@ class GoalSupervisor:
         self.state["pending_action"] = pending
         self.state["status"] = "active"
         self.state["block_reason"] = ""
+        if dragon_retry:
+            dragon_window.update(waiting=False, used=True)
         if monitor := self.state.get("autonomy"):
             remaining = monitor["hard_deadline_at"] - time.time()
             if remaining < 5 or max(counters["actions"], monitor["dispatches"]) >= self.state["budget"]["hard_actions"]:
@@ -4935,8 +5518,11 @@ class GoalSupervisor:
             monitor["dispatches"] += 1
         if survey_site:
             surveyed = self.state.setdefault("s5_recovery_survey_sites", [])
-            surveyed.append(survey_site)
-            del surveyed[:-32]
+            if survey_site not in surveyed:
+                pending["fortress_survey_reservation"] = survey_site
+                surveyed.append(survey_site)
+                pending["fortress_survey_trimmed"] = surveyed[:-32]
+                del surveyed[:-32]
         if method_key.startswith("s3:wood_after_relocation:"):
             probed = self.state.setdefault("s3_wood_probed_moves", [])
             probed.append(method_key.rsplit(":", 1)[-1])
@@ -4958,7 +5544,12 @@ class GoalSupervisor:
             self._save()
         if goal_state_blocks_automatic_transition(self.state["status"]):
             return "cancelled" if self.state["status"] == "paused_by_user" else self.state["status"]
-        self.store.log_event(self.task_id, "goal_action_started", {key: pending[key] for key in ("action_id", "goal_id", "method_id", "method_key", "tool", "arguments", "session_id", "revision")})
+        action_event = {key: pending[key] for key in ("action_id", "goal_id", "method_id", "method_key", "tool", "arguments", "session_id", "revision")}
+        cognitive = pending.get("cognitive_recovery") or pending.get("cognitive_probe")
+        if cognitive:
+            action_event.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
+                                diagnosis_request_id=cognitive.get("diagnosis_request_id"))
+        self.store.log_event(self.task_id, "goal_action_started", action_event)
         try:
             outcome = await self._dispatch_step(step, action_id)
         except asyncio.CancelledError:
@@ -5192,8 +5783,11 @@ class GoalSupervisor:
             if _is_day(now) is True and now.get("alive") is True and math.isfinite(health) and health > 0:
                 self.state["guarded_night_confirmed"] = True
         self.state["block_reason"] = ""
-        self._save(action_outcome=("goal_action_finished", {"action_id": action_id, "tool": step.tool,
-                                                            "status": status, "condition": reason}))
+        finished = {"action_id": action_id, "tool": step.tool, "status": status, "condition": reason}
+        if cognitive:
+            finished.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
+                            diagnosis_request_id=cognitive.get("diagnosis_request_id"))
+        self._save(action_outcome=("goal_action_finished", finished))
         return "done"
 
     def _verify_method_condition(

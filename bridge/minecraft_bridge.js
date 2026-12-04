@@ -20,7 +20,7 @@ import armorManager from 'mineflayer-armor-manager';
 import toolModule from 'mineflayer-tool';
 import { loadSkills } from './skills/registry.js';
 import { insideShelterRoom, timeAdvanced } from './skills/survival.js';
-import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEndDimension } from './skills/end.js';
+import { dragonCloudThreatens, dragonProjectileThreatens, dragonThreat, isDragonPerched, isEndDimension } from './skills/end.js';
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
@@ -28,7 +28,7 @@ import { CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsi
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
-import { HUNTABLE, nearbyFoodAnimal } from './skills/combat.js';
+import { HUNTABLE, nearbyFoodAnimal, retreatFromZombifiedPiglin } from './skills/combat.js';
 import { collectedEntityLabel, droppedItemName, inspectResourceSites } from './resource_sites.js';
 import { syncWindowWithLease, writeWindowClickWithLease } from './window_sync.js';
 import { placeBedAt } from './bed_placement.js';
@@ -52,6 +52,7 @@ import {
   chooseRetreatDestination,
   combatEquipment,
   creeperBehindRock,
+  currentZombifiedPiglinAttacker,
   witherSkeletonBehindRock,
   evaluateEncounterStep,
   HOSTILE_MOBS,
@@ -305,6 +306,7 @@ let sessionId = randomUUID();
 let stateRevision = 0;
 let rememberedShelter = null;
 const reflexSentAt = new Map();
+const directPiglinHits = new WeakMap();
 
 const executor = new ExecutionController({
   onChange: ({ reason } = {}) => {
@@ -819,11 +821,12 @@ async function runAction(message, token) {
         } else if (args.nether_safe === true) {
           const avoid = Array.isArray(args.nether_avoid) ? args.nether_avoid.filter(p => p && [p.x, p.y, p.z].every(Number.isFinite)) : null;
           const ctx = buildSkillContext(null, token, message);
-          const guard = args.nether_retreat === true ? {
+          const requireTarget = args.nether_route_target === true;
+          const guard = args.nether_retreat === true || requireTarget ? {
             exposedAt: feet => exposedBlaze(bot, feet),
             takeCover: target => retreatFromBlaze(ctx, target),
           } : null;
-          detail = await returnToNetherWaypoint(ctx, vec(args.x, args.y, args.z), args.nether_toward === true, avoid, guard);
+          detail = await returnToNetherWaypoint(ctx, vec(args.x, args.y, args.z), args.nether_toward === true, avoid, guard, requireTarget);
         } else {
           const walk = () => goTo(Number(args.x), Number(args.y), Number(args.z));
           detail = args.dry_only === true ? await withDryGroundMovement(bot, walk, true) : await walk();
@@ -3287,7 +3290,7 @@ function waterTick() {
   }
 }
 
-function reportReflexEvent(event, data, cooldownMs = 3000) {
+function reportReflexEvent(event, data, cooldownMs = 3000, damageSource) {
   if (bot?.entity?.position) data = { ...data, position: { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z } };
   const now = Date.now();
   const key = `${event}:${data?.source_id ?? data?.entity_id ?? ''}`;
@@ -3297,6 +3300,14 @@ function reportReflexEvent(event, data, cooldownMs = 3000) {
     for (const [entry, at] of reflexSentAt) {
       if (now - at > 30000) reflexSentAt.delete(entry);
     }
+  }
+  // 记住同一伤害包里的实体对象，供排队后的本地避险核验。
+  if (event === 'damage' && damageSource?.name === 'zombified_piglin' &&
+      Number.isInteger(damageSource.id) && bot.entities[damageSource.id] === damageSource) {
+    directPiglinHits.set(data, {
+      source: damageSource, player: bot.entity, sessionId, dimension: bot.game?.dimension,
+      position: data.position, at: now, expiresAt: now + cooldownMs,
+    });
   }
   const interruptedAction = executor.active;
   const safetyActionId = enqueueLocalSafety(event, data);
@@ -3647,7 +3658,21 @@ async function runLocalSafety(event, data, token) {
     if (Number(bot.food ?? 20) <= 8 && findFood()) await eatIfPossible();
     return;
   }
-  const source = Number.isInteger(data.source_id) ? bot.entities[String(data.source_id)] : null;
+  const piglinDamage = event === 'damage' && data.source_name === 'zombified_piglin';
+  if (piglinDamage) {
+    if (token.cancelled) return;
+    const attacker = currentZombifiedPiglinAttacker(bot, directPiglinHits.get(data), sessionId, Date.now());
+    if (attacker) {
+      log('僵尸猪灵近身造成伤害，先撤离', attacker.id);
+      const moved = ['the_nether', 'minecraft:the_nether'].includes(bot.game.dimension)
+        ? await retreatFromZombifiedPiglin(buildSkillContext(null, token), attacker)
+        : await retreatFrom(attacker);
+      if (!token.cancelled && !moved) return { status: 'blocked', detail: '尚未确认撤离近身的僵尸猪灵' };
+      return;
+    }
+  }
+  const reportedSource = !piglinDamage && Number.isInteger(data.source_id) ? bot.entities[String(data.source_id)] : null;
+  const source = reportedSource?.name === 'zombified_piglin' ? null : reportedSource;
   if (source?.name === 'ender_dragon' && ['the_end', 'minecraft:the_end'].includes(bot.game.dimension)) {
     // 专项战斗负责瞄准飞龙；局部避险只在贴身时拉开距离。
     await evadeDragonHazard(source, token, () => source.isValid !== false && bot.entity.position.distanceTo(source.position) < 10);
@@ -3782,7 +3807,7 @@ function onDamaged(source) {
       y: bot.entity.position.y,
       z: bot.entity.position.z,
     },
-  }, 1000);
+  }, 1000, source);
 }
 
 function survivalTick() {
@@ -4339,6 +4364,7 @@ function createBot() {
     },
     createSessionId: randomUUID,
     isDeathPending: () => deathPending,
+    onDeath: handleDeath,
     onRespawn: ({ deathRespawn }) => {
       log(deathRespawn ? '已重生' : '收到维度切换 respawn 包');
       stopPathfinding();
@@ -4449,7 +4475,7 @@ function createBot() {
     sendState();
   });
 
-  bot.on('death', () => {
+  function handleDeath(previousIdentity) {
     log('死亡，准备请求重生');
     lastHealth = 20;
     deathPending = true;
@@ -4462,9 +4488,9 @@ function createBot() {
     executor.block('dead', '玩家角色死亡');
     wanderActive = false;
     wanderActionId = '';
-    queueLifecycleEvent('death');
+    queueLifecycleEvent('death', previousIdentity);
     requestRespawn();
-  });
+  }
 
   // 1.19.3 起客户端用 client_command(actionId=0) 请求重生，服务端回应 clientbound_respawn。
   function requestRespawn() {
@@ -4513,9 +4539,15 @@ function sendLifecycleEvent(event) {
   return true;
 }
 
-function queueLifecycleEvent(type) {
+function queueLifecycleEvent(type, previousIdentity) {
   const position = bot.entity?.position;
   storeLifecycleEvent(pendingLifecycleEvents, type, deathLifecycleId, {
+        ...(previousIdentity ? {
+          session_id: sessionId,
+          revision: stateRevision,
+          previous_session_id: previousIdentity.sessionId,
+          previous_revision: previousIdentity.revision,
+        } : {}),
         health: bot.health,
         inventory: Object.fromEntries(
           (bot.inventory?.items?.() || []).map((item) => [item.name, item.count])
@@ -4548,6 +4580,8 @@ function buildStateObservation() {
   const craftingTable = bot?.registry?.blocksByName?.crafting_table;
   return createObservation(bot, {
     sessionId,
+    endDragonHazard: bot?.entity?.position && terrainReady && isEndDimension(bot.game?.dimension)
+      ? Boolean(dragonThreat({bot})) : undefined,
     revision: stateRevision,
     ready: ordinaryActionReady(),
     executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() },

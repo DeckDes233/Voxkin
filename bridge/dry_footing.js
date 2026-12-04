@@ -108,7 +108,8 @@ export function walkNetherCell(ctx, p, retreating = false, shieldAim = null) {
   return walkDryCell(ctx, p, 'the_nether', retreating, shieldAim);
 }
 
-export async function walkDryCell(ctx, p, dimension, retreating = false, shieldAim = null) {
+export async function walkDryCell(ctx, p, dimension, retreating = false, shieldAim = null, mayProceed = null,
+  {arrivalRadius = 0.28} = {}) {
   const bot = ctx.bot, start = dryFootCell(bot, bot.entity.position);
   const nether = dimension === 'the_nether', health = bot.health;
   if (!nether && (dimension !== 'overworld' || !dryMiningFooting(bot, start))) return 'unreachable';
@@ -134,7 +135,7 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         return 'unreachable';
       }
       const dx = p.x + 0.5 - pos.x, dz = p.z + 0.5 - pos.z, distance = Math.hypot(dx, dz);
-      if (distance <= 0.28 && Math.abs(pos.y - p.y) <= 0.25 && bot.entity.onGround) return 'reached';
+      if (distance <= arrivalRadius && Math.abs(pos.y - p.y) <= 0.25 && bot.entity.onGround) return 'reached';
       if (distance > 2.4) return 'unreachable';
       let forward = distance > 0.18;
       if (shieldAim) {
@@ -177,6 +178,7 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         }
       }
       if (ctx.interrupted) return 'cancelled';
+      if (mayProceed && !mayProceed()) return 'unreachable';
       if (ledge) bot.setControlState('sneak', !descending);
       bot.setControlState('jump', p.y > pos.y + 0.25 && bot.entity.onGround);
       bot.setControlState('forward', forward);
@@ -338,16 +340,19 @@ export function shelteredNetherEdge(bot, start, from, to, exposedAt) {
   return !exposedAt(after) && !exposedAt(before.plus(after).scaled(.5));
 }
 
-async function shortNetherRetreat(ctx, target, avoid, guard) {
+async function shortNetherRetreat(ctx, target, avoid, guard, requireTarget = false) {
   const bot = ctx.bot;
-  const start = dryFootCell(bot, bot.entity.position);
+  const origin = dryFootCell(bot, bot.entity.position);
+  let start = origin, cover = null;
   const threat = guard.exposedAt(bot.entity.position);
   if (threat) {
     if (await guard.takeCover(threat) && bot.entity.onGround && dryMiningFooting(bot, bot.entity.position)
-        && !dryFootCell(bot, bot.entity.position).equals(start)) return dryFootCell(bot, bot.entity.position);
-    return null;
+        && !dryFootCell(bot, bot.entity.position).equals(origin)) cover = dryFootCell(bot, bot.entity.position);
+    if (!requireTarget || !cover || guard.exposedAt(bot.entity.position)) return cover;
+    start = cover;
   }
-  const {points, parents} = await reachableDryGround(ctx, 180, 8, true, false, -Infinity, true, null, true);
+  const {points, parents} = await reachableDryGround(ctx, requireTarget ? 300 : 180, requireTarget ? 12 : 8,
+    true, false, -Infinity, true, null, true);
   const protectedCells = new Set([start.toString()]);
   const safeEdge = (from, to) => shelteredNetherEdge(bot, start, from, to, guard.exposedAt);
   const choices = [];
@@ -355,11 +360,12 @@ async function shortNetherRetreat(ctx, target, avoid, guard) {
     const parent = parents.get(p.toString());
     if (!protectedCells.has(parent.toString()) || !safeEdge(parent, p)) continue;
     protectedCells.add(p.toString());
+    if (requireTarget && (p.distanceTo(target) > 1.5 || Math.hypot(p.x - origin.x, p.z - origin.z) < 2)) continue;
     if (avoid?.some(origin => p.distanceTo(origin) < 1) || (!avoid && p.distanceTo(target) >= start.distanceTo(target))) continue;
     choices.push(p);
   }
   const goal = choices.sort((a, b) => a.distanceTo(target) - b.distanceTo(target))[0];
-  if (!goal) return null;
+  if (!goal) return cover;
   const path = [];
   for (let p = goal; !p.equals(start); p = parents.get(p.toString())) path.push(p);
   let current = start;
@@ -372,14 +378,22 @@ async function shortNetherRetreat(ctx, target, avoid, guard) {
     current = p;
   }
   return !current.equals(start) && bot.entity.onGround && dryFootCell(bot, bot.entity.position).equals(current)
-    ? current : null;
+    ? current : cover;
 }
 
-export async function returnToNetherWaypoint(ctx, target, toward = false, avoid = null, guard = null) {
+export async function returnToNetherWaypoint(ctx, target, toward = false, avoid = null, guard = null, requireTarget = false) {
   if (!['the_nether', 'minecraft:the_nether'].includes(ctx.bot.game?.dimension)) throw new Error('下界回撤需要在下界执行');
   if (guard) {
-    const reached = await shortNetherRetreat(ctx, target, avoid, guard);
+    const reached = await shortNetherRetreat(ctx, target, avoid, guard, requireTarget);
     if (!reached) throw new Error('当前地形未确认有遮挡的安全步行路径');
+    const entity = ctx.bot.entity;
+    if (requireTarget && (reached.distanceTo(target) > 1.5 || entity?.onGround !== true ||
+        !dryFootCell(ctx.bot, entity.position).equals(reached) || guard.exposedAt(entity.position))) {
+      const error = new Error('已停在干地，尚未到达选定的要塞走廊');
+      const position = entity ? dryFootCell(ctx.bot, entity.position) : reached;
+      error.data = {reason: 'nether_route_stopped_short', position: {x: position.x, y: position.y, z: position.z}};
+      throw error;
+    }
     return `已沿干地撤到 (${reached.x}, ${reached.y}, ${reached.z})`;
   }
   const {here, points, parents} = await reachableDryGround(ctx, 600, 28, true, false, -Infinity, false, null, true);

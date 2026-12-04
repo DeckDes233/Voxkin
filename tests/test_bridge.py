@@ -167,7 +167,8 @@ async def test_minecraft_disconnect_event_invalidates_state_without_closing_brid
     await ws.close()
 
 
-async def test_death_event_fails_pending_action_and_respawn_refreshes_state(stack):
+@pytest.mark.parametrize("rotated", [False, True])
+async def test_death_event_fails_pending_action_and_respawn_refreshes_state(stack, rotated):
     harness, client = stack
 
     class RunEvents:
@@ -204,11 +205,14 @@ async def test_death_event_fails_pending_action_and_respawn_refreshes_state(stac
     )
     request = await ws.receive_json()
 
+    death_data = {"health": 0, "position": {"x": 4, "y": 64, "z": 8}}
+    if rotated:
+        death_data.update(session_id="after-death", revision=1, previous_session_id="death-test-world", previous_revision=10)
     await ws.send_json(
         {
             "type": "death",
             "lifecycle_id": "death-1",
-            "data": {"health": 0, "position": {"x": 4, "y": 64, "z": 8}},
+            "data": death_data,
         }
     )
     with pytest.raises(ActionError) as error:
@@ -217,6 +221,10 @@ async def test_death_event_fails_pending_action_and_respawn_refreshes_state(stac
     assert error.value.status == "dead"
     assert death_event["type"] == "player_death"
     assert manager.deaths[0]["interrupted_actions"] == [request["action_id"]]
+    if rotated:
+        for observation in (death_event, manager.deaths[0]):
+            assert (observation["previous_session_id"], observation["previous_revision"]) == ("death-test-world", 10)
+            assert (observation["session_id"], observation["revision"]) == ("after-death", 1)
     assert harness.dispatcher.state_snapshot() == {}
 
     await ws.send_json(
@@ -238,8 +246,8 @@ async def test_death_event_fails_pending_action_and_respawn_refreshes_state(stac
         {
             "type": "state",
             "data": {
-                "session_id": "death-test-world",
-                "revision": 11,
+                "session_id": "after-death" if rotated else "death-test-world",
+                "revision": 2 if rotated else 11,
                 "ready": True,
                 "alive": True,
                 "health": 20,

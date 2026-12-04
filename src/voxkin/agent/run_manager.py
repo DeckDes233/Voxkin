@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from voxkin.agent.cognitive_recovery import fortress_safety_wait_ready
 from voxkin.agent.plans import AUX_PLANS, PLANS
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.goal_supervisor import GoalSupervisor
@@ -18,6 +19,9 @@ from voxkin.agent.goals import (
     inventory_count,
 )
 from voxkin.agent.progress import is_complete, stage_by_id
+from voxkin.agent.progress_budget import s2_wool_recovery_ready
+from voxkin.agent.progress_monitor import absolute_deadline
+from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption, confirmed_dragon_combat_window
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.runner import StepSpec, TaskRunner, Verifier
 from voxkin.agent.tasks import TaskStore
@@ -90,6 +94,10 @@ class RunManager:
     def goal_outcome(self, task_id: int) -> tuple[str, str]:
         checkpoint = self._store.load_goal_state(task_id) or {}
         return checkpoint.get("status") or "", checkpoint.get("block_reason") or ""
+
+    def s2_wool_recovery_ready(self, task_id: int, world: dict[str, Any]) -> bool | None:
+        state = self._store.load_goal_state(task_id) or {}
+        return s2_wool_recovery_ready(state, world)
 
     def pause_for_player(self, task_id: int | None, *, explicit: bool = False) -> str:
         if task_id != self._task_id or self._goal_supervisor is None or not self.running:
@@ -414,6 +422,32 @@ class RunManager:
             return not death_id or lifecycle_id == death_id
         return death_id != lifecycle_id
 
+    @staticmethod
+    def _death_matches_goal_observation(goal_state: dict, payload: dict, linked: bool) -> bool:
+        observed = goal_state.get("last_observation") or {}
+        recovery = goal_state.get("recovery") or {}
+        session, revision = payload.get("session_id"), payload.get("revision")
+        if linked:
+            previous = payload.get("previous_session_id")
+            health = payload.get("health")
+            if (not isinstance(session, str) or not session or session == previous or type(revision) is not int or revision < 0
+                    or type(health) not in (int, float) or health != 0 or payload.get("alive") is not False):
+                return False
+            session, revision = previous, payload.get("previous_revision")
+        baseline = recovery.get("baseline_revision") if recovery.get("baseline_session_id") == session else None
+        last_revision = observed.get("revision") if observed.get("session_id") == session else None
+        if linked and (type(last_revision) is not int or observed.get("ready") is not True or observed.get("alive") is not True):
+            prior = goal_state.get("pending_respawn") or {}
+            prior_revision = prior.get("revision")
+            # 上一次重生的 ready 帧可能已通过自动恢复准入，但尚未产生新的目标观察或派发。
+            if (not prior.get("lifecycle_id") or prior.get("session_id") != session
+                    or type(prior_revision) is not int or type(baseline) is not int or baseline <= prior_revision):
+                return False
+            last_revision = baseline
+        return (isinstance(session, str) and bool(session)
+                and type(revision) is int and type(last_revision) is int and revision >= last_revision
+                and (type(baseline) is not int or revision >= baseline))
+
     def on_death(self, payload: dict[str, Any]) -> None:
         lifecycle_id = str(payload.get("lifecycle_id") or "")
         if not self.accepts_lifecycle("death", lifecycle_id):
@@ -425,10 +459,22 @@ class RunManager:
             self._goal_supervisor.interrupt_decision(payload)
         self._death_context = dict(payload)
         task_id = self._task_id if self.running else None
+        goal_state = self._store.load_goal_state(self._task_id) if self._task_id is not None else None
+        if self._task_id is not None and self._stage == "S5" and goal_state:
+            linked = "previous_session_id" in payload or "previous_revision" in payload
+            belongs = bool(lifecycle_id) and self._death_matches_goal_observation(goal_state, payload, linked)
+            if linked and not belongs:
+                task_id = None
+            # 死亡已换 session 时，用 Bridge 保留的前一会话核对等待中的目标。
+            elif task_id is None and belongs:
+                goal_status = goal_state.get("status")
+                task_status = self._store.get_task(self._task_id).status
+                if ((goal_status == "waiting" and task_status == "active") or
+                        (linked and goal_status in {"waiting", "dead"} and task_status in {"active", "waiting", "dead"})):
+                    task_id = self._task_id
         self._pending_death_task_id = task_id
         if task_id is not None:
             self._store.log_event(task_id, "player_death", payload)
-            goal_state = self._store.load_goal_state(task_id)
             goal_status = str((goal_state or {}).get("status") or "")
             if goal_status == "done":
                 task = self._store.get_task(task_id)
@@ -672,7 +718,8 @@ class RunManager:
             return
         goal_state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "bridge_disconnected"})
         pending = goal_state.get("pending_action")
-        if isinstance(pending, dict):
+        if (isinstance(pending, dict) and confirmed_blaze_safety_preemption(pending) is None
+                and confirmed_dragon_combat_window(pending) is None):
             pending["status"] = "unknown"
         goal_state["status"] = "disconnected"
         goal_state["block_reason"] = "Bridge 断开；保留目标和在途 action_id，等待重连对账"
@@ -707,6 +754,15 @@ class RunManager:
         if goal_state.get("status") not in recoverable_goal_states:
             return False
         if task.status not in {"active", "dead", "disconnected", "unknown", "preempted"} and goal_state.get("status") not in {"recovering", "dead", "disconnected", "unknown", "preempted", "waiting"}:
+            return False
+        if goal_state.get("s5_fortress_safety_wait") and time.time() >= absolute_deadline(goal_state):
+            # 绝对截止只需结算原目标，即使 Bridge 仍处于安全反射。
+            self._task_id, self._stage, self._goal_starting = task.id, task.stage, True
+            self._goal_launch_task = asyncio.create_task(
+                self._launch_goal(goal, task.id, resume=True), name=f"finish-fortress-wait-{task.id}",
+            )
+            return True
+        if not fortress_safety_wait_ready(state, goal_state):
             return False
         executor = state.get("executor") or {}
         if (
@@ -813,6 +869,8 @@ class RunManager:
     def request_stop(self) -> dict[str, Any]:
         """同步持久化显式停止意图，供 WebSocket 读循环立即继续消费回执。"""
         self._store.pause_run_queue(True)
+        if self._task_id is None:
+            self.status()
         if self._goal_starting and self._goal_launch_task is not None:
             self._goal_launch_task.cancel()
             self._goal_launch_task = None
@@ -832,8 +890,7 @@ class RunManager:
                 goal_state.setdefault("paused_at", time.time())
                 goal_state["status"] = "paused_by_user"
                 goal_state["block_reason"] = "目标由用户停止"
-                self._store.save_goal_state(self._task_id, goal_state)
-                self._store.set_status(self._task_id, "cancelled")
+                self._store.save_goal_state(self._task_id, goal_state, task_status="cancelled")
         if self._runner is not None:
             self._runner.cancel()
         return self.status()

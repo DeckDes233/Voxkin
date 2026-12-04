@@ -427,6 +427,110 @@ def test_death_recovery_skips_completed_collect_step_and_continues(tmp_path: Pat
     asyncio.run(scenario())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("death_source", ["current", "rotated", "old_revision", "other_session", "stopped",
+                                           "rotated_old_revision", "rotated_other_session", "rotated_missing_revision",
+                                           "rotated_not_dead", "rotated_stopped", "rotated_after_prior_death",
+                                           "rotated_while_already_dead", "rotated_without_first_ready", "rotated_waiting_task"])
+async def test_s5_safety_handoff_retains_task_ownership_until_respawn(tmp_path: Path, death_source: str) -> None:
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    state = modern_state({"iron_sword": 1, "shield": 1, "iron_pickaxe": 1, "cooked_beef": 1}, revision=51)
+    state.update(food=10, health=12, time=6000)
+    recovered = asyncio.Event()
+    calls = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        calls.append((tool, state["session_id"], state["revision"]))
+        if len(calls) == 1:
+            state.update(revision=55, ready=False, health=0.864,
+                         executor={**state["executor"], "safety_handoff_pending": True})
+            raise ActionError("等待安全执行权", status="blocked", action_id=action_id, receipt_confirmed=True,
+                              data={"observation": dict(state),
+                                    "admission": {"started": False, "retryable": True,
+                                                  "reason": "stale_observation", "source": "bridge"}})
+        recovered.set()
+        await asyncio.Event().wait()
+
+    manager = RunManager(dispatch, lambda: state, lambda _: asyncio.sleep(0), store, runs_dir=tmp_path / "runs")
+    try:
+        task_id = (await manager.start("S5", budget_mode="adaptive"))["task_id"]
+        await manager.wait()
+        assert not manager.running
+        parked = store.load_goal_state(task_id)
+        assert parked["status"] == "waiting"
+        assert parked["recovery"]["reason"] == "safety_handoff"
+        assert parked["recovery"]["baseline_revision"] == 55
+        assert calls == [("eat_if_hungry", "world-1", 51)]
+
+        prior_respawn = None
+        if death_source in {"rotated_after_prior_death", "rotated_while_already_dead", "rotated_without_first_ready"}:
+            prior_respawn = {"lifecycle_id": "first-death", "session_id": "world-1", "revision": 1}
+            parked["pending_respawn"] = prior_respawn
+            if death_source == "rotated_while_already_dead":
+                parked["status"] = "dead"
+            else:
+                parked["last_observation"]["session_id"] = "before-first-death"
+            if death_source == "rotated_without_first_ready":
+                parked["recovery"]["baseline_revision"] = 1
+            store.save_goal_state(task_id, parked, task_status="dead")
+        if death_source == "rotated_waiting_task":
+            store.set_status(task_id, "waiting")
+        if death_source.endswith("stopped"):
+            manager.request_stop()
+        death = {**state, "alive": False, "health": 0, "lifecycle_id": "skeleton-death",
+                 "revision": 54 if death_source == "old_revision" else 55,
+                 "session_id": "old-world" if death_source == "other_session" else "world-1"}
+        if death_source.startswith("rotated"):
+            failed_frame = {**state, "session_id": "world-2", "revision": 1, "alive": False, "health": 0,
+                            "executor": {**state["executor"], "safety_active": True}}
+            state.update(failed_frame)
+            death.update(failed_frame, previous_session_id="world-1", previous_revision=55)
+            if death_source == "rotated_old_revision":
+                death["previous_revision"] = 54
+            elif death_source == "rotated_other_session":
+                death["previous_session_id"] = "old-world"
+            elif death_source == "rotated_missing_revision":
+                death.pop("previous_revision")
+            elif death_source == "rotated_not_dead":
+                death["health"] = 0.864
+        manager.on_death(death)
+        if death_source not in {"current", "rotated", "rotated_after_prior_death", "rotated_while_already_dead", "rotated_waiting_task"}:
+            goal = store.load_goal_state(task_id)
+            assert goal["status"] == ("paused_by_user" if death_source.endswith("stopped") else "waiting")
+            assert goal.get("pending_respawn") == prior_respawn
+            assert not any(event["kind"] == "player_death" for event in store.events(task_id))
+            return
+
+        manager.on_death(death)
+        dead = store.load_goal_state(task_id)
+        assert dead["status"] == store.get_task(task_id).status == "dead"
+        assert dead["pending_respawn"] == {key: death[key] for key in ("lifecycle_id", "session_id", "revision")}
+        assert dead["last_death_at_action"] == parked["counters"]["actions"]
+        assert dead["budget"] == parked["budget"] and dead["counters"] == parked["counters"]
+        assert dead["autonomy"] == parked["autonomy"]
+        assert sum(event["kind"] == "player_death" for event in store.events(task_id)) == 1
+        if death_source == "rotated":
+            saved_death = store.last_death_observation(task_id)
+            assert (saved_death["previous_session_id"], saved_death["previous_revision"]) == ("world-1", 55)
+
+        state.update(modern_state(revision=8), session_id="world-2", time=6000, food=20, ready=False)
+        manager.on_respawn({**state, "lifecycle_id": "skeleton-death"})
+        assert not manager.running
+        state.update(ready=True, revision=9)
+        assert manager.on_state_update(state)
+        await asyncio.wait_for(recovered.wait(), timeout=2)
+        assert manager.current_task_id == task_id
+        assert calls[-1] == ("hunt_animal", "world-2", 9)
+        rebuilt = store.load_goal_state(task_id)
+        assert rebuilt["s5_rebuilding_field_gear"] is True
+        assert rebuilt["last_respawn_lifecycle_id"] == "skeleton-death"
+        assert store.get_task(task_id).status == "active"
+    finally:
+        await manager.close()
+        store.close()
+
+
 def test_duplicate_death_lifecycle_events_are_ignored(tmp_path: Path) -> None:
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()

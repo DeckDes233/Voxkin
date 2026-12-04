@@ -13,12 +13,24 @@ export function dragonHealth(bot, dragon) {
   return Number.isFinite(value) ? value : null;
 }
 
+export function dragonPhase(bot, dragon) {
+  const index = bot?.registry?.entitiesByName?.ender_dragon?.metadataKeys?.indexOf('phase');
+  const phase = dragon?.metadata?.[index];
+  return Number.isInteger(phase) ? phase : null;
+}
+
 function observeDragon(bot) {
   if (!['the_end', 'minecraft:the_end'].includes(bot?.game?.dimension)) return null;
   const entity = Object.values(bot.entities || {}).find(e => e?.name === 'ender_dragon' && e.isValid !== false);
   const hp = dragonHealth(bot, entity);
   if (hp !== null && entity.position) {
-    return { health: hp, position: { x: entity.position.x, y: entity.position.y, z: entity.position.z } };
+    const phase = dragonPhase(bot, entity);
+    return {
+      health: hp,
+      position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
+      ...(Number.isSafeInteger(entity.id) && entity.id > 0 ? {entity_id: entity.id} : {}),
+      ...(phase !== null ? {phase} : {}),
+    };
   }
   const bar = bot.bossBars?.find(b => b.isDragonBar && (b.title?.translate ?? b.title?.json?.translate) === 'entity.minecraft.ender_dragon');
   return bar && Number.isFinite(bar.health) ? { health_fraction: bar.health, source: 'dragon_boss_bar' } : null;
@@ -237,7 +249,11 @@ export function createObservation(bot, options) {
   const position = bot?.entity?.position;
   const netherFeet = ['the_nether', 'minecraft:the_nether'].includes(bot?.game?.dimension)
     && position?.floored && bot.blockAt ? dryFootCell(bot, position) : null;
-  const playerFlags = bot?.entity?.metadata?.[0];
+  const playerMetadata = bot?.entity?.metadata;
+  const playerFlags = playerMetadata?.[0];
+  // Java 1.21.1 自体共享标志的协议初值为 0，跟踪初始状态可能省略默认项。
+  const defaultPlayerFlags = ready === true && bot?.version === '1.21.1' && bot.entity?.type === 'player'
+    && Array.isArray(playerMetadata) && !(0 in playerMetadata);
   const inventory = {};
   const items = bot?.inventory?.items?.() || [];
   for (const item of items) {
@@ -268,7 +284,7 @@ export function createObservation(bot, options) {
     ready: Boolean(ready),
     executor: { ...executor },
     alive: Number.isFinite(health) ? health > 0 : null,
-    ...(typeof playerFlags === 'number' ? {on_fire: (playerFlags & 1) !== 0} : {}),
+    ...(typeof playerFlags === 'number' || defaultPlayerFlags ? {on_fire: ((playerFlags ?? 0) & 1) !== 0} : {}),
     position: position ? { x: position.x, y: position.y, z: position.z } : null,
     yaw: bot?.entity?.yaw,
     pitch: bot?.entity?.pitch,
@@ -296,6 +312,7 @@ export function createObservation(bot, options) {
     ...(Array.isArray(options.netherMiningHostiles) ? {nether_mining_hostiles: options.netherMiningHostiles} : {}),
     end_portal_room: observePortalRoom(bot, sessionId),
     end_dragon: observeDragon(bot),
+    ...(typeof options.endDragonHazard === 'boolean' ? {end_dragon_hazard: options.endDragonHazard} : {}),
     inventory_free_slots: typeof bot?.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : null,
     resource_sites: inspectResourceSites(bot, shelter, sessionId),
     collection_within_reach: true,

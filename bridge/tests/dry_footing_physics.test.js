@@ -366,6 +366,32 @@ test('短撤能从居中护墙格下一格回到宽阔砖面，火线阻断时�
   assert.ok(underFire.bot.entity.position.floored().equals(new Vec3(0,61,0)));
 });
 
+test('走廊有固定终点时，短撤到掩体后只沿重新确认的干地继续走', async () => {
+  for (const targetExposed of [false, true]) {
+    const {ctx, bot} = stairWorld(p => p.y <= 60 && Math.abs(p.z) <= 2 ? 'nether_bricks' : 'air');
+    bot.game.dimension = 'the_nether';
+    const target = new Vec3(8, 61, 0);
+    let tookCover = false;
+    const guard = {
+      exposedAt: p => (!tookCover || (targetExposed && p.x >= 5)) ? {name: 'blaze'} : null,
+      takeCover: async () => {
+        tookCover = true;
+        bot.entity.position = new Vec3(2.5, 61, 0.5);
+        return true;
+      },
+    };
+    const route = returnToNetherWaypoint(ctx, target, true, null, guard, true);
+    if (targetExposed) {
+      await assert.rejects(route, error => error.data?.reason === 'nether_route_stopped_short');
+      assert.equal(Math.floor(bot.entity.position.x), 2);
+    } else {
+      await route;
+      assert.ok(bot.entity.position.floored().equals(target));
+    }
+    assert.ok(tookCover && bot.entity.onGround);
+  }
+});
+
 test('旧下界存档沿连通干地靠近远处门址，在途中遇到的门前停下', async () => {
   const {ctx, bot} = stairWorld(p => {
     if (p.y <= 60 || p.z !== 0 || p.y > 63) return 'netherrack';
