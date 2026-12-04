@@ -39,12 +39,15 @@ test('lifecycle events remain pending until acknowledged and can be replayed', (
   const pending = [];
   const sent = [];
 
-  queueLifecycleEvent(pending, 'death', 'death-1', { health: 0 });
+  const death = {health: 0, session_id: 'after-death', revision: 1, previous_session_id: 'before-death', previous_revision: 55};
+  queueLifecycleEvent(pending, 'death', 'death-1', death);
+  queueLifecycleEvent(pending, 'death', 'death-1', {...death, revision: 8});
   queueLifecycleEvent(pending, 'respawn', 'death-1', { health: 20 });
   assert.equal(pending.length, 2);
 
   for (const event of pending) sent.push({ ...event });
   assert.deepEqual(sent.map((event) => event.type), ['death', 'respawn']);
+  assert.deepEqual(sent[0].data, death);
   assert.equal(acknowledgeLifecycleEvent(pending, 'death', 'death-1'), true);
   assert.equal(pending.length, 1);
   assert.equal(acknowledgeLifecycleEvent(pending, 'respawn', 'death-1'), true);
