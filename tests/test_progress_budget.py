@@ -754,6 +754,36 @@ def test_s4_verified_return_stair_can_reach_nearby_safe_exit_at_soft_limit(tmp_p
         store.close()
 
 
+def test_s4_grade_recovery_reuses_one_confirmed_dry_survey_without_refunding_budget(tmp_path):
+    store = TaskStore(tmp_path / "grade-retry.db")
+    store.initialize()
+    try:
+        current = world(6)
+        current.update(surface_access={"dry_footing": True, "sky_light": 15}, on_fire=False, overworld_search_hostiles=[])
+        supervisor = GoalSupervisor(goal_for_stage("S4", budget_mode="adaptive"), store, None, lambda: current)
+        supervisor.state = ledger = supervisor._new_state()
+        initialize_monitor(ledger)
+        monitor = ledger["autonomy"]
+        monitor.update(reason="budget_recovery_exhausted", review_reason="RECOVERY_FAILED", failed_action_id="old-walk",
+                       dispatches=45, escalations=2)
+        ledger["counters"]["actions"] = 37
+        row = {"action_id": "old-walk", "tool": "explore_mining_site", "method_key": "autonomy:recovery:explore_mining_site",
+               "receipt_confirmed": True, "status": "failed", "session_id": "old", "revision": 23,
+               "arguments": {"min_distance": 16, "connected_route": True, "avoid_positions": [current["position"]]},
+               "expected_condition": {"type": "autonomy_relocation", "min_distance": 16, "dimension": "overworld"},
+               "result_data": {"relocation": {"origin": current["position"], "dry_ground_extent": 48},
+                               "observation": {**current, "session_id": "old", "revision": 29}}}
+        ledger["action_history"] = [row]
+        move, key = supervisor._s4_wood_relocation_before_review(current, monitor)
+        assert move.tool == "explore_mining_site" and move.arguments == row["arguments"]
+        assert (ledger["counters"]["actions"], monitor["dispatches"], monitor["escalations"]) == (37, 45, 2)
+        assert supervisor._s4_wood_relocation_before_review({**current, "overworld_search_hostiles": [{"name": "skeleton"}]}, monitor) is None
+        ledger["action_history"].append({"method_key": key})
+        assert supervisor._s4_wood_relocation_before_review(current, monitor) is None
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("paid", [False, True])
 async def test_fortress_escalation_accepts_only_fresh_footing_and_preserves_budget(tmp_path, paid):

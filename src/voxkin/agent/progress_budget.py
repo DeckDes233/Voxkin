@@ -12,7 +12,7 @@ from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 from voxkin.agent.late_game_methods import S5_FURNACE_RETREAT
 from voxkin.agent.progress_monitor import record_terminal, stage_progress
 from voxkin.agent.recovery_evidence import (
-    S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_SUPPLY_EXIT, s2_wool_search_receipt, s2_wool_survey_positions,
+    S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_WOOD_RELOCATION, s2_wool_search_receipt, s2_wool_survey_positions,
 )
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
 
@@ -230,9 +230,9 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
         if state["stage"] == "S2":
             _record_wool_search_progress(state, pending, receipt, data, now)
         supply_site = condition.get("site")
-        if (state["stage"] == "S4" and verified and supply_site in {S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT}
+        if (state["stage"] == "S4" and verified and supply_site in {S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_WOOD_RELOCATION}
                 and stage_progress(state, "s4_surface_supply")):
-            if state.get("cognitive_signal") == "STAGNATION":
+            if state.get("cognitive_signal") in {"STAGNATION", "RECOVERY_FAILED"}:
                 state.pop("cognitive_signal")
             _extend(state, "s4_surface_supply", now)
         furnace_incident = condition.get("furnace_incident")
