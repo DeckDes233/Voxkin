@@ -7,6 +7,7 @@ from voxkin.agent.fortress_progress import fortress_bank_milestone
 from voxkin.agent.goal_methods import FOOD_ITEMS, S2_SHELTER_BLOCKS, S2_WOOD_BLOCKS, S4_TARGET_Y, _fresh_terminal_observation
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 from voxkin.agent.progress_monitor import record_terminal, stage_progress
+from voxkin.agent.recovery_evidence import s2_wool_search_receipt, s2_wool_survey_positions
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
 
 
@@ -82,6 +83,33 @@ def _extend(state: dict, reason: str, now: float) -> None:
         watchdog["action_limit"] = min(watchdog["action_limit"], budget["hard_actions"])
 
 
+def _record_wool_search_progress(state: dict, pending: dict, receipt: dict, data: dict, now: float) -> None:
+    points = s2_wool_search_receipt(pending, data, receipt)
+    if not points:
+        return
+    origin = pending.get("baseline_position")
+    if not isinstance(origin, dict) or not all(
+        type(origin.get(axis)) in (int, float) and math.isfinite(origin[axis]) for axis in ("x", "z")
+    ):
+        return
+
+    def chunk(point: dict) -> str:
+        return f"{math.floor(point['x'] / 16)},{math.floor(point['z'] / 16)}"
+
+    watchdog = state["progress_watchdog"]
+    if "wool_search_chunks" not in watchdog:
+        history = [row for row in (state.get("action_history") or []) if row.get("action_id") != pending["action_id"]]
+        watchdog["wool_search_chunks"] = list(dict.fromkeys(map(chunk, s2_wool_survey_positions(history, receipt))))
+    covered = watchdog["wool_search_chunks"]
+    known = set(covered)
+    additions = dict.fromkeys(chunk(point) for point in points)
+    covered.extend(key for key in additions if key not in known)
+    # 起点原地检查只记覆盖。走到新扫过的区块才滚动软窗口，已扫区不能重复记账。
+    origin_chunk = chunk(origin)
+    if any(key not in known and key != origin_chunk for key in additions) and stage_progress(state, "wool_search_coverage"):
+        _extend(state, "wool_search_coverage", now)
+
+
 def observe_progress(state: dict, observation: dict, now: float) -> None:
     if (state.get("budget") or {}).get("mode") != "adaptive" or state.get("stage") not in GOALS:
         return
@@ -151,6 +179,8 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
         return
     observe_progress(state, receipt, now)
     if monitor and action_id and action_id not in monitor["receipt_ids"]:
+        if state["stage"] == "S2":
+            _record_wool_search_progress(state, pending, receipt, data, now)
         reason = combat_milestone(state, pending, receipt, data) or fortress_bank_milestone(state, pending, receipt, data)
         if reason:
             method = pending.get("method_key")

@@ -1,9 +1,11 @@
-import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape } from './water_escape.js';
-import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
+import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape, requiresDryWorksite, touchesWater, waterRecoveryCanRelease } from './water_escape.js';
+import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followDryGroundCells, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
+import { IdleWanderHistory } from './idle_wander.js';
 import {returnToObsidianFooting} from './obsidian_return.js';
 import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, inHuntingReach, releaseBlazeGuard, retreatFromBlaze, shieldFromCreeper } from './skills/combat.js';
 import {
-  furnaceHasContents, nearbyOwnedFurnace, ownsFurnace, rememberOwnedFurnace, safeFurnaceRecoveryFooting,
+  furnaceHasContents, nearbyOwnedFurnace, ownedFurnaceWork, ownsFurnace, recordOwnedFurnaceWork,
+  rememberOwnedFurnace, safeFurnaceRecoveryFooting,
   shouldPackFurnace, smeltInWindow, withFurnaceWindow,
 } from './furnace_work.js';
 // 沃心 Minecraft 桥接进程：mineflayer 负责游戏内身份，WebSocket 负责与 Voxkin Core 通信。
@@ -24,9 +26,10 @@ import { dragonCloudThreatens, dragonProjectileThreatens, isDragonPerched, isEnd
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import { ExecutionController } from './execution_controller.js';
-import { CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance } from './local_reflex.js';
+import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
 import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
 import { createObservation } from './world_observation.js';
+import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
 import { HUNTABLE, nearbyFoodAnimal } from './skills/combat.js';
 import { collectedEntityLabel, droppedItemName, inspectResourceSites } from './resource_sites.js';
@@ -34,13 +37,13 @@ import { syncWindowWithLease, writeWindowClickWithLease } from './window_sync.js
 import { placeBedAt } from './bed_placement.js';
 import { hasCarriedArmor, installArmorManagerApi } from './armor_manager.js';
 import { cleanupCraftWindowForSafety, craftReturnSlot, isUrgentSafetyPreemption } from './craft_window_cleanup.js';
-import { createRetreatTrail, retreatAlongTrail } from './retreat_route.js';
+import { createRetreatFailures, createRetreatTrail, isRetreatPathFailure, retreatAlongTrail } from './retreat_route.js';
 import { retainTemporaryTable, shouldRecoverTemporaryTable, ownedTableNearby } from './workstation_lifecycle.js';
 import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
-import { BlockReachGoal, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
+import { BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
-import { dryStationAlcove, inspectSupportedPlacementTargets, visiblePlacementSupport } from './placement.js';
+import { dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, visiblePlacementSupport } from './placement.js';
 import {coveredWorkFooting, openStationSite, pinnedStation} from './stationary_station.js';
 import { inspectPositionTerrain } from './world_readiness.js';
 import { installBridgeSessionLifecycle } from './session_lifecycle.js';
@@ -51,6 +54,7 @@ import {
   blazeRangedAim,
   chooseRetreatDestination,
   combatEquipment,
+  COMBAT_SEARCH_HOSTILE_RADIUS,
   creeperBehindRock,
   witherSkeletonBehindRock,
   evaluateEncounterStep,
@@ -283,6 +287,7 @@ let currentActionId = '';
 let currentGoalId = '';
 let temporaryCraftingTable = null;
 const retreatTrail = createRetreatTrail();
+const retreatFailures = createRetreatFailures();
 let interrupted = false;
 let followSession = null;
 let actionBusy = false;
@@ -299,6 +304,9 @@ let lastHealth = null;
 let escapeBusy = false;
 let lastCreeperWarnAt = 0;
 const closeThreatWatch = new CloseThreatWatch();
+// 同一伤害进入本地队列后仍能核对实体对象，引用不会发到 Core。
+const MINING_ARROW_HIT = Symbol('miningArrowHit');
+const engagedSpiders = new Set();
 let wanderActionId = '';
 let armorTimer = null;
 let sessionId = randomUUID();
@@ -349,11 +357,12 @@ const IDLE_WANDER_MS = 8000;
 let greetedPlayerWorld = false;
 let lastWanderAttempt = 0;
 let survivalRunning = false;
-const recentWanderCells = new Map();
+const idleWanderHistory = new IdleWanderHistory();
 let emergencyPit = null;
 const FAR_DISTANCE = Number(process.env.VOXKIN_FAR_DISTANCE || 128);
 const DISTANCE_ASK_COOLDOWN_MS = 180000;
 const INDEPENDENT = process.env.VOXKIN_INDEPENDENT === '1';
+const TRACE_NAVIGATION = process.env.VOXKIN_NAV_TRACE === '1';
 
 function log(...args) {
   console.log(new Date().toISOString(), '[bridge]', ...args);
@@ -513,13 +522,15 @@ function enqueueAction(message) {
     reply(message, false, '正在封洞避险，等洞口安全后再继续', 'blocked');
     return;
   }
+  const allowWaterEscape = allowedDuringWaterEscape(message.tool);
   const validation = validateActionState(message, {
     sessionId,
     revision: stateRevision,
-    safetyBlocked: executor.safetyActive || closeThreatWatch.blocked,
+    safetyBlocked: executor.safetyActive || closeThreatWatch.blocked ||
+      (waterEscapeRequired && !allowWaterEscape),
     miningHostiles: () => String(bot?.game?.dimension).endsWith('overworld') ? nearbyHostiles(MINE_HOSTILE_RADIUS, 1) : [],
     readLatest: Boolean(read),
-    ready: ordinaryActionReady(allowedDuringWaterEscape(message.tool)),
+    ready: ordinaryActionReady(allowWaterEscape),
     reason: !botReady || !bot?.entity
       ? 'Minecraft 世界尚未完成生命周期确认'
       : executor.safetyActive
@@ -528,6 +539,16 @@ function enqueueAction(message) {
   });
   if (validation) {
     reply(message, false, validation.detail, validation.status, validation.data);
+    return;
+  }
+  if (requiresDryWorksite(message.tool) && touchesWater(bot)) {
+    // Core 的观察可能还在岸上，桥接以执行时的身体位置保护工作台动作。
+    waterEscapeRequired = true;
+    reportReflexEvent('low_oxygen', { oxygen: bot.oxygenLevel, health: bot.health, food: bot.food,
+      reason: 'worksite_in_water' });
+    reply(message, false, '工作点仍在水里，先恢复呼吸并找到可站立的干地', 'blocked', {
+      admission: { started: false, retryable: true, reason: 'safety_active' },
+    });
     return;
   }
   if (read) {
@@ -647,7 +668,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     recipeRequirements,
     missingMaterials,
     craftItem: (args) => craftItem(args, token),
-    prepareFurnace: (check) => prepareFurnace(token, check),
+    prepareFurnace: (check, recoverOwned) => prepareFurnace(token, check, recoverOwned),
     smeltItem: (args, station, check) => smeltItem(args, token, station, check),
     findFoodForEating,
     findFood,
@@ -680,7 +701,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     resolvePlayer,
     isNearDanger,
     escapeEnvironment,
-    blockIsWater,
+    blockIsWater: waterLike,
     swimToShore: (reason, timeoutMs, radius, connected) => swimToShore(reason, token, timeoutMs, radius, connected),
     describeEntity,
     runSkill,
@@ -725,7 +746,8 @@ async function runAction(message, token) {
   const args = message.arguments || {};
   if (message.tool === 'goto' && args.nether_safe === true && args.nether_retreat === true) token.retreatStartHealth = bot.health;
   token.seekingEmergencyFood = message.tool === 'hunt_animal' && args.nearby_only === true;
-  token.leavingMiningThreat = message.tool === 'explore_mining_site' && args.covered_escape === true;
+  token.leavingMiningThreat = message.tool === 'explore_mining_site'
+    && (args.covered_escape === true || args.wool_search_recovery === true);
   interrupted = false;
   currentTool = message.tool;
   currentActionId = message.action_id || '';
@@ -1077,7 +1099,7 @@ function inventorySnapshot(items = bot.inventory.items()) {
 
 // 捡掉落物：等实体出现、走到拾取范围内、核对背包数量变化。
 // 返回 { picked: { 物品名: 数量 }, missed: [没捡到的物品名] }。
-async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '', {accept, timeoutMs = COLLECT_DROP_TIMEOUT_MS, exact = false} = {}) {
+async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '', {accept, timeoutMs = COLLECT_DROP_TIMEOUT_MS, exact = false, walkToDrop} = {}) {
   const before = inventorySnapshot();
   const expectedBefore = expectName ? before[expectName] || 0 : 0;
   const inventory = bot.inventory;
@@ -1126,16 +1148,18 @@ async function collectDrops(range = COLLECT_DROP_RANGE, expectName = '', {accept
         break;
       }
       try {
-        resetPathfinderGoal();
-        const goal = exact || priorItemId === item.id
-          ? new goals.GoalBlock(Math.floor(position.x), Math.floor(position.y), Math.floor(position.z))
-          : new goals.GoalNear(position.x, position.y, position.z, 1);
-        priorItemId = item.id;
-        const walk = () => gotoWithDeadline(goal, Math.max(1, Math.min(5000, deadline - Date.now())), '走到掉落物超时');
-        if (expectName) {
-          await gotoUntilInventoryGain(bot.pathfinder, goal, inventory, gainedExpected, pickupCancelled, walk);
+        if (walkToDrop) {
+          const done = () => gainedExpected() || pickupCancelled() || Date.now() >= deadline;
+          if (await walkToDrop(item, done) !== 'reached') break;
         } else {
-          await walk();
+          resetPathfinderGoal();
+          const goal = exact || priorItemId === item.id
+            ? new goals.GoalBlock(Math.floor(position.x), Math.floor(position.y), Math.floor(position.z))
+            : new goals.GoalNear(position.x, position.y, position.z, 1);
+          priorItemId = item.id;
+          const walk = () => gotoWithDeadline(goal, Math.max(1, Math.min(5000, deadline - Date.now())), '走到掉落物超时');
+          if (expectName) await gotoUntilInventoryGain(bot.pathfinder, goal, inventory, gainedExpected, pickupCancelled, walk);
+          else await walk();
         }
       } catch (error) {
         const cancel = externalCancelReason();
@@ -1315,11 +1339,17 @@ async function breakBlock(args) {
   return `挖掉了 ${blockLabel(block.name)}，位置 (${position.x}, ${position.y}, ${position.z})`;
 }
 
-async function placeBlock(args) {
+async function placeBlock(args, {dryTarget = false} = {}) {
   const name = String(args.block || '');
   if (![args.x, args.y, args.z].every(Number.isFinite)) throw new Error('坐标无效');
   const target = vec(args.x, args.y, args.z);
   const existing = bot.blockAt(target);
+  const token = executor.active?.token;
+  const assertDryTarget = block => {
+    assertActionToken(token);
+    if (!isDryPlacementTarget(block)) throw new Error(`无法在 (${target.x}, ${target.y}, ${target.z}) 放置：目标是${block?.name || '未知方块'}`);
+  };
+  if (dryTarget) assertDryTarget(existing);
   if (existing && existing.boundingBox !== 'empty') throw new Error('目标位置已经有方块');
   if (/_bed$/.test(name)) {
     if (bot.entity.position.distanceTo(target) > 4) {
@@ -1351,6 +1381,7 @@ async function placeBlock(args) {
   for (const [dx, dy, dz] of faces) {
     const reference = bot.blockAt(target.offset(dx, dy, dz));
     if (!reference || reference.boundingBox !== 'block') continue;
+    if (dryTarget) assertDryTarget(bot.blockAt(target));
     try {
       await bot.placeBlock(reference, vec(-dx, -dy, -dz));
       for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -1823,6 +1854,7 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
       const distance = bot.entity.position.distanceTo(targetPosition);
       if (!table && distance > 4) await travelTo(target.x, target.y, target.z, 2);
       if (interrupted) throw new Error('被新的指令打断');
+      if (!isDryPlacementTarget(bot.blockAt(targetPosition))) continue;
       openSpots += 1;
       if (table) {
         const item = bot.inventory.items().find(entry => entry.name === name);
@@ -1831,10 +1863,10 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
         assertActionToken(token);
         const support = visiblePlacementSupport(bot, targetPosition);
         if (!support || bot.entity.position.distanceTo(targetPosition) > 4 ||
-            bot.blockAt(targetPosition)?.boundingBox !== 'empty') continue;
+            !isDryPlacementTarget(bot.blockAt(targetPosition))) continue;
         await bot.placeBlock(support, vec(0, 1, 0));
       } else {
-        await placeBlock({ block: name, x: target.x, y: target.y, z: target.z });
+        await placeBlock({ block: name, x: target.x, y: target.y, z: target.z }, {dryTarget: true});
       }
       const placed = bot.blockAt(targetPosition);
       if (placed?.name === name) return placed;
@@ -2143,13 +2175,14 @@ function assertFurnaceLease(actor, token) {
   }
 }
 
-async function prepareFurnace(token, check) {
+async function prepareFurnace(token, check, recoverOwned = false) {
   const actor = bot;
   assertFurnaceLease(actor, token);
   check?.();
   if (!furnaceWorkSafe(actor)) throw new Error('当前脚位或附近威胁不适合开炉');
   const retained = nearbyOwnedFurnace(actor);
   if (retained) return retained;
+  if (recoverOwned) throw new Error('当前没有可安全打开的自用熔炉');
 
   if (check) {
     const {station, placed} = await openStationSite(actor, 'furnace', check);
@@ -2233,11 +2266,13 @@ async function smeltItem(args, token, station, check = null) {
       check?.();
       if (actor.currentWindow !== furnace || !furnaceWorkSafe(actor)) throw new Error('熔炉窗口或周围安全状况已变化');
       pinnedStation(actor, furnaceBlock, 'furnace');
+      recordOwnedFurnaceWork(actor, furnaceBlock, furnace, name, outputName);
     };
     const result = await smeltInWindow(actor, furnace, {
       inputName: name, outputName, count, preferred: String(args.fuel || ''), ownedStation,
-      readHeat: burningTicks, verify, wait: token?.wait ?? sleep,
+      recoverOwned: args.recover_owned === true, readHeat: burningTicks, verify, wait: token?.wait ?? sleep,
     });
+    if (actor.currentWindow === furnace) recordOwnedFurnaceWork(actor, furnaceBlock, furnace, name, outputName);
     return {
       position: {x: furnaceBlock.position.x, y: furnaceBlock.position.y, z: furnaceBlock.position.z},
       owned: ownedStation,
@@ -2425,10 +2460,19 @@ function hostileBehindCover(entity, emergencyHunt = executor.active?.token?.seek
     || (emergencyHunt && zombieBehindFloor(bot, entity));
 }
 
+function spiderThreat(entity) {
+  const engaged = engagedSpiders.has(entity) || executor.active?.token?.pursuingSpider === entity;
+  return isOverworldSpiderThreat(bot, entity, engaged);
+}
+
+function automaticThreatScreened(entity) {
+  return !spiderThreat(entity) || hostileBehindCover(entity);
+}
+
 function nearbyHostiles(radius, limit = 4) {
   return assessCombatEncounter({
     entities: bot.entities,
-    behindFloor: hostileBehindCover,
+    behindFloor: automaticThreatScreened,
     origin: bot.entity.position,
     registry: bot.registry,
     health: bot.health,
@@ -2721,51 +2765,57 @@ async function approach(target) {
   }
 }
 
-async function retreatFrom(target) {
+async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
   if (!target || !target.position || retreatActive) return false;
   retreatActive = true;
-  const position = bot.entity.position;
-  const origin = { x: position.x, y: position.y, z: position.z };
-  const encounter = assessCombatEncounter({
-    entities: bot.entities,
-    origin,
-    registry: bot.registry,
-    health: bot.health,
-    radius: 24,
-    currentTarget: target,
-    equipment: combatEquipment(bot),
-  });
-  const threats = [...encounter.threats];
-  if (!threats.some((entry) => entry.entity === target)) {
-    threats.push({
-      entity: target,
-      name: String(target.name || '').toLowerCase(),
-      distance: position.distanceTo(target.position),
-      closing_speed: 0,
-      fusing: false,
-      score: 0,
-    });
-  }
-  const destination = chooseRetreatDestination(origin, threats, { stepDistance: 12 });
-  const safetyBefore = retreatSafetyScore(origin, threats);
   let movedAway = false;
   const movements = bot.pathfinder.movements;
-  const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game.dimension);
-  const coast = ['overworld', 'minecraft:overworld'].includes(bot.game.dimension)
-    && (dryMiningFooting(bot, position) || ['drowned', 'creeper'].includes(target.name));
-  const previous = (nether || coast) && movements && { allowParkour: movements.allowParkour, canDig: movements.canDig,
-    allowSprinting: movements.allowSprinting,
-    infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
-    maxDropDown: movements.maxDropDown, exclusionAreasStep: movements.exclusionAreasStep };
+  let previous;
   try {
+    const ctx = buildSkillContext(null, executor.active?.token);
+    const equipment = combatEquipment(bot);
+    const readThreats = () => {
+      const position = bot.entity.position;
+      const {threats} = assessCombatEncounter({entities: bot.entities, origin: position, registry: bot.registry,
+        health: bot.health, radius: 24, currentTarget: target, equipment, behindFloor: entity => !spiderThreat(entity)});
+      if (target.isValid !== false && target.position && !threats.some(entry => entry.entity === target)) {
+        threats.push({entity: target, name: String(target.name || '').toLowerCase(), distance: position.distanceTo(target.position),
+          closing_speed: 0, fusing: false, score: 0});
+      }
+      return threats;
+    };
+    const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game.dimension);
+    const overworld = ['overworld', 'minecraft:overworld'].includes(bot.game.dimension);
     const archer = exposedOverworldArcher(bot);
-    if (archer && coast && await takeArcherCover(buildSkillContext(null, executor.active?.token), archer)) {
+    if (archer && (dryMiningFooting(bot, bot.entity.position) || ['drowned', 'creeper'].includes(target.name)) &&
+        await takeArcherCover(ctx, archer)) {
       log('沿干地避开了骷髅射线');
       return true;
     }
-    if (nether && target.name === 'blaze') return await retreatFromBlaze(buildSkillContext(null, executor.active?.token), target);
+    if (overworld && !archer && ['spider', 'cave_spider'].includes(target.name)) {
+      const moved = await takeSpiderDistance(ctx, target, readThreats, {pursuing: spiderPursuit, deadline});
+      if (moved) log(spiderPursuit ? '继续沿干地撤离蜘蛛' : '已沿干地与蜘蛛拉开距离');
+      if (moved || spiderPursuit) return moved;
+    }
+    if (ctx.interrupted || !bot?.entity) return false;
+    const position = bot.entity.position;
+    const origin = {x: position.x, y: position.y, z: position.z};
+    const threats = readThreats();
+    const safetyBefore = retreatSafetyScore(origin, threats);
+    const destination = chooseRetreatDestination(origin, threats, {stepDistance: 12});
+    const failureScope = {
+      dimension: String(bot.game.dimension),
+      danger: threats.map(({entity, name, fusing}) => {
+        const pos = entity?.position;
+        return pos ? `${entity.id ?? name}:${Math.floor(pos.x / 2)},${Math.floor(pos.y)},${Math.floor(pos.z / 2)}:${Boolean(fusing)}` : name;
+      }).sort().join('|'),
+    };
+    const coast = overworld && (dryMiningFooting(bot, position) || ['drowned', 'creeper'].includes(target.name));
+    previous = (nether || coast) && movements && {allowParkour: movements.allowParkour, canDig: movements.canDig,
+      allowSprinting: movements.allowSprinting, infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
+      maxDropDown: movements.maxDropDown, exclusionAreasStep: movements.exclusionAreasStep};
+    if (nether && target.name === 'blaze') return await retreatFromBlaze(ctx, target);
     if (nether && ['wither_skeleton', 'magma_cube'].includes(target.name)) {
-      const ctx = buildSkillContext(null, executor.active?.token);
       const {here, points, parents} = await reachableNetherGround(ctx, 140, 10, undefined, target.name === 'magma_cube');
       const score = point => retreatSafetyScore(point, threats);
       const blazes = threats.filter(entry => entry.name === 'blaze' && entry.distance <= 14);
@@ -2798,7 +2848,10 @@ async function retreatFrom(target) {
       trail: retreatTrail.snapshot(bot.game?.dimension),
       currentPosition: () => bot?.entity?.position,
       makeGoal: (point) => new goals.GoalNear(point.x, point.y, point.z, 1),
-      gotoWaypoint: (goal, timeout) => gotoWithTimeout(bot.pathfinder, goal, timeout, '沿来路撤退超时'),
+      gotoWaypoint: (goal, timeout) => gotoWithTimeout(bot.pathfinder, goal, timeout, '沿来路撤退超时',
+        () => pathfinderGoalPosition(bot, goal)),
+      failures: retreatFailures,
+      scope: failureScope,
       safetyScore: (point) => retreatSafetyScore(point, threats),
       isSafe: (point) => {
         if (executor.active?.token?.cancelled || !bot?.entity) return false;
@@ -2821,6 +2874,7 @@ async function retreatFrom(target) {
       return true;
     }
     if (!destination || executor.active?.token?.cancelled) return false;
+    const from = bot.entity.position.clone();
     let goal = new goals.GoalXZ(destination.x, destination.z);
     if (coast) {
       const heading = Math.atan2(destination.z - position.z, destination.x - position.x);
@@ -2830,7 +2884,8 @@ async function retreatFrom(target) {
                                                  Math.round(distance * Math.sin(heading + angle)));
         const stand = [0, 1, -1, 2, -2, 3].map(dy => column.offset(0, dy, 0)).find(p =>
           dryMiningFooting(bot, p) && !besideDrop(bot, p));
-        if (stand && retreatSafetyScore(stand, threats) > safetyBefore) candidates.push(stand);
+        if (stand && retreatSafetyScore(stand, threats) > safetyBefore &&
+            !retreatFailures.has(from, stand, failureScope)) candidates.push(stand);
       }
       candidates.sort((a, b) => retreatSafetyScore(b, threats) - retreatSafetyScore(a, threats));
       if (!candidates.length) return false;
@@ -2839,11 +2894,21 @@ async function retreatFrom(target) {
     } else if (nether) {
       const column = vec(Math.floor(destination.x), Math.floor(position.y), Math.floor(destination.z));
       const safe = [0, 1, -1, 2, -2].map(dy => column.offset(0, dy, 0)).find(p =>
-        dryMiningFooting(bot, p) && !netherRouteExclusion(bot, {position: p}) && !besideDrop(bot, p));
+        dryMiningFooting(bot, p) && !netherRouteExclusion(bot, {position: p}) && !besideDrop(bot, p) &&
+        !retreatFailures.has(from, p, failureScope));
       if (!safe) return false;
       goal = new goals.GoalBlock(safe.x, safe.y, safe.z);
     }
-    await gotoWithTimeout(bot.pathfinder, goal, 4000, '后撤超时');
+    const waypoint = vec(goal.x, goal.y ?? from.y, goal.z);
+    if (retreatFailures.has(from, waypoint, failureScope)) return false;
+    try {
+      await gotoWithTimeout(bot.pathfinder, goal, 4000, '后撤超时', () => pathfinderGoalPosition(bot, goal));
+    } catch (error) {
+      if (isRetreatPathFailure(error) && bot.entity.position.floored().equals(from.floored())) {
+        retreatFailures.remember(from, waypoint, failureScope);
+      }
+      throw error;
+    }
     const current = bot.entity.position;
     const actuallyMoved = current.distanceTo(origin) > 0.5;
     const safetyAfter = retreatSafetyScore(current, threats);
@@ -2856,7 +2921,7 @@ async function retreatFrom(target) {
     log('后撤失败', error.message);
   } finally {
     // stop() 单独调用会把 stopPathing 留给下一个 setGoal/resetPath；同步清目标，避免下一条 goto 被 path_stop 打断。
-    if (!interrupted) stopPathfinding();
+    if (!interrupted && bot.pathfinder?.goal) stopPathfinding();
     if (previous) Object.assign(movements, previous);
     retreatActive = false;
   }
@@ -3240,19 +3305,20 @@ async function escapeEnvironment() {
   }
 }
 
-function blockIsWater(block) {
-  return waterLike(block);
-}
-
 let waterEscapeBusy = false;
 let waterEscapeRequired = false;
 async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12, connected = false) {
   if (waterEscapeBusy) return false;
   waterEscapeBusy = true;
   try {
-    log('水中自救', reason);
+    log('水中自救', reason, { oxygen: bot.oxygenLevel ?? null, position: bot.entity?.position?.toString() });
     const started = Date.now();
-    if (!await escapeWater(bot, { token, timeoutMs, radius })) return false;
+    if (!await escapeWater(bot, { token, timeoutMs, radius })) {
+      log('水中自救未确认呼吸恢复', { oxygen: bot.oxygenLevel ?? null, position: bot.entity?.position?.toString() });
+      return false;
+    }
+    // 没收到氧气元数据时，前一步已用持续的服务端世界刻确认呼吸。
+    const dryBreathingConfirmed = bot.oxygenLevel == null;
     const remaining = Math.max(0, timeoutMs - (Date.now() - started));
     const placeLanding = async p => {
       if (!countItem('cobblestone') || token?.cancelled) return false;
@@ -3263,7 +3329,8 @@ async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12,
         return false;
       }
     };
-    const landed = await reachShore(bot, { token, timeoutMs: remaining, radius, connected, placeLanding });
+    const landed = await reachShore(bot, { token, timeoutMs: remaining, radius, connected, placeLanding, dryBreathingConfirmed });
+    if (landed && waterRecoveryCanRelease(bot, dryBreathingConfirmed)) waterEscapeRequired = false;
     log(landed ? '水中自救已靠岸' : '已恢复呼吸但未找到安全岸边');
     return landed;
   } finally {
@@ -3273,17 +3340,16 @@ async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12,
 
 function waterTick() {
   if (!bot || !bot.entity) return;
-  const feet = bot.blockAt(bot.entity.position);
-  const head = bot.blockAt(bot.entity.position.offset(0, 1, 0));
-  const eye = bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0));
+  if (!touchesWater(bot)) {
+    if (waterEscapeRequired && waterRecoveryCanRelease(bot)) waterEscapeRequired = false;
+    return;
+  }
   const oxygen = bot.oxygenLevel;
-  if (breathable(eye) && eye.name !== 'bubble_column' && Number.isFinite(oxygen) && oxygen >= 19) waterEscapeRequired = false;
-  const inWater = blockIsWater(feet) || blockIsWater(head) || blockIsWater(eye);
-  if (!inWater) return;
-  const stationWork = ['craft', 'smelt', 'smelt_batch'].includes(executor.active?.tool);
-  if (Number.isFinite(oxygen) && (oxygen <= 8 || waterEscapeRequired || (stationWork && waterLike(eye) && oxygen < 19))) {
+  const stationWork = requiresDryWorksite(executor.active?.tool);
+  if (waterEscapeRequired || stationWork || (Number.isFinite(oxygen) && oxygen <= 8)) {
     waterEscapeRequired = true;
-    reportReflexEvent('low_oxygen', { oxygen, health: bot.health, food: bot.food });
+    reportReflexEvent('low_oxygen', { oxygen, health: bot.health, food: bot.food,
+      ...(stationWork ? { reason: 'worksite_in_water' } : {}) });
   }
 }
 
@@ -3654,27 +3720,42 @@ async function runLocalSafety(event, data, token) {
     return;
   }
   const observed = source || (event === 'hostile_nearby' && Number.isInteger(data.entity_id) ? bot.entities[String(data.entity_id)] : null);
-  const hostile = observed?.position && observed.isValid !== false &&
+  const hostile = observed?.position && observed.isValid !== false && spiderThreat(observed) &&
       (observed.type === 'mob' || observed.type === 'hostile' || HOSTILE_MOBS.has(observed.name))
     ? observed
     : findHostile(event === 'hostile_nearby' ? 12 : 8) || exposedOverworldArcher(bot) || exposedBlaze(bot);
   if (hostile) {
-    const playerOverworld = !INDEPENDENT && String(bot.game?.dimension).replace(/^minecraft:/, '') === 'overworld';
+    const overworld = String(bot.game?.dimension).replace(/^minecraft:/, '') === 'overworld';
+    const playerOverworld = !INDEPENDENT && overworld;
+    const lowHealthSpider = overworld && hostile.name === 'spider' && bot.health <= 10;
     const needsPursuitEscape = hostile.name === 'creeper' || bot.health <= 10 ||
       !combatEquipment(bot).combat_ready || nearbyHostiles(8, 2).length >= 2;
-    if (playerOverworld && hostile.name !== 'phantom' && needsPursuitEscape) {
+    if ((playerOverworld || lowHealthSpider) && hostile.name !== 'phantom' && needsPursuitEscape) {
       token.evadingOverworldPursuit = true;
+      if (lowHealthSpider) token.pursuingSpider = hostile;
       const ctx = buildSkillContext(null, token);
       try {
-        const outcome = await evadeOverworldPursuit(ctx, pursueThreat, async target => {
-          if (target.name === 'creeper' && await takeCreeperDistance(ctx, target)) return;
-          await retreatFrom(target);
-        }, () => sealPursuitShelter(ctx));
+        const threat = lowHealthSpider ? () => findHostile(SPIDER_PURSUIT_RANGE) || exposedOverworldArcher(bot) : pursueThreat;
+        const guardWhenStalled = lowHealthSpider ? (target, deadline) => holdShieldAgainstSpider(ctx, target, deadline,
+          () => threat() === target && !findHostile(SPIDER_PURSUIT_RANGE, target.id) && !exposedOverworldArcher(bot)) : undefined;
+        const outcome = await evadeOverworldPursuit(ctx, threat, async (target, deadline) => {
+          if (target.name === 'creeper') {
+            const options = bot.health <= 10 ? {isSpiderThreat: spiderThreat, deadline} : undefined;
+            if (await takeCreeperDistance(ctx, target, options) || (options && Date.now() >= deadline)) return;
+          }
+          const spiderPursuit = lowHealthSpider && target.name === 'spider';
+          await retreatFrom(target, {spiderPursuit, deadline: spiderPursuit ? deadline : undefined});
+        }, () => playerOverworld && sealPursuitShelter(ctx), {guardWhenStalled});
+        if (lowHealthSpider && outcome === 'clear' &&
+            (!bot?.entity?.onGround || !dryMiningFooting(bot, bot.entity.position))) {
+          return {status: 'blocked', detail: '附近暂未见追兵，仍未确认干地落脚'};
+        }
         if (outcome === 'clear') log('持续撤离结束，已确认附近没有追兵');
         if (outcome === 'exposed') return {status: 'blocked', detail: '撤离未确认脱险，附近仍有威胁'};
         return;
       } finally {
         delete token.evadingOverworldPursuit;
+        delete token.pursuingSpider;
       }
     }
     if (hostile.name === 'phantom' && await shelterFromPhantom(token)) {
@@ -3689,6 +3770,12 @@ async function runLocalSafety(event, data, token) {
     if (hostile.name === 'wither_skeleton' && await defendWitherSkeleton(buildSkillContext(null, token), hostile)) return;
     if (hostile.name === 'magma_cube' && ['hostile_nearby', 'damage'].includes(event)
         && await holdDryGroundAgainstMagmaCube(hostile, token)) return;
+    const shot = data[MINING_ARROW_HIT];
+    if (overworld && shot?.source === hostile && shot.body === bot.entity && shot.sessionId === sessionId) {
+      const covered = await retreatFromMiningArrow(buildSkillContext(null, token), retreatFrom);
+      if (token.cancelled || covered) return;
+      return {status: 'blocked', detail: '中箭后尚未确认抵达干地掩体'};
+    }
     const exposedToWither = hostile.name === 'wither_skeleton' && (bot.health <= 16 || !combatEquipment(bot).combat_ready);
     const archer = exposedOverworldArcher(bot);
     const exposedToArcher = archer && (bot.health <= 12 ||
@@ -3736,7 +3823,7 @@ function queueArmorMaintenance() {
   });
 }
 
-function onDamaged(source) {
+function onDamaged(source, projectile = null) {
   const now = Date.now();
   if (now - lastHurtAt < 1200) return;
   lastHurtAt = now;
@@ -3771,10 +3858,12 @@ function onDamaged(source) {
   if ((executor.active?.token?.managingDragonCombat && bot.health > 12 ||
       executor.active?.token?.evadingDragon && bot.health > 4) &&
       ['ender_dragon', 'dragon_fireball', 'area_effect_cloud'].includes(source?.name)) return;
+  closeThreatWatch.rememberBlazeHit(bot, sessionId, source, executor.active?.tool);
   reportReflexEvent('damage', {
     source_id: Number.isInteger(source?.id) ? source.id : null,
     source_type: String(source?.type || ''),
     source_name: String(source?.name || ''),
+    ...(projectile ? {projectile: projectile.name, [MINING_ARROW_HIT]: {source, body: bot.entity, sessionId}} : {}),
     health: bot.health,
     food: bot.food,
     position: {
@@ -3840,9 +3929,10 @@ function survivalTick() {
   }
 }
 
-function detectCloseThreat() {
+function detectCloseThreat(previous) {
   if (!INDEPENDENT && insideEmergencyPit()) return null;
   const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+  const blaze = closeThreatWatch.blazeRetreatTarget(bot, sessionId, () => canEatOutsideBlazeFire(bot));
   const name = dimension === 'the_nether' ? 'wither_skeleton' : dimension === 'overworld' ? 'creeper' : null;
   if (!name) return null;
   const feet = bot.entity.position;
@@ -3850,6 +3940,12 @@ function detectCloseThreat() {
   let target = bot.nearestEntity(entity => entity.name === name && entity.isValid !== false &&
     entity.position && feet.distanceTo(entity.position) <= range && !hostileBehindCover(entity) &&
     (range === 7 || feet.distanceTo(entity.position) <= 7 || creeperHasLineOfSight(bot, entity, feet)));
+  target ??= blaze;
+  if (!target && dimension === 'overworld' && (bot.health <= 10 || previous?.name === 'spider')) {
+    target = bot.nearestEntity(entity => entity.name === 'spider' && entity.isValid !== false &&
+      (bot.health <= 10 || entity === previous) && entity.position && feet.distanceTo(entity.position) <= SPIDER_PURSUIT_RANGE &&
+      spiderThreat(entity));
+  }
   if (!target && !INDEPENDENT && dimension === 'overworld' && !insideEmergencyPit() &&
       !combatEquipment(bot).combat_ready) target = findHostile(8);
   if (!target && dimension === 'overworld' && !bot.time?.isDay && !lowOverheadCover(feet)) {
@@ -3861,6 +3957,7 @@ function detectCloseThreat() {
 
 function alertCloseThreat() {
   closeThreatWatch.poll(Date.now(), detectCloseThreat, target => {
+    if (target.name === 'blaze' && (!bot.entity.onGround || !dryMiningFooting(bot, bot.entity.position))) return;
     reportReflexEvent('hostile_nearby', {entity_id: target.id, entity_name: target.name,
       distance: bot.entity.position.distanceTo(target.position), health: bot.health, food: bot.food}, 1500);
   }, sendState);
@@ -3916,7 +4013,7 @@ function resolvePlayer(name) {
 function findHostile(range, exceptId = null) {
   const encounter = assessCombatEncounter({
     entities: bot.entities,
-    behindFloor: hostileBehindCover,
+    behindFloor: automaticThreatScreened,
     origin: bot.entity.position,
     registry: bot.registry,
     health: bot.health,
@@ -4026,24 +4123,23 @@ function startWander() {
       interrupted = false;
       let target;
       try {
-        const now = Date.now(), dimension = String(bot.game?.dimension);
-        for (const [cell, expires] of recentWanderCells) if (expires <= now) recentWanderCells.delete(cell);
         const ctx = buildSkillContext(null, token);
-        const {here, points, parents} = await reachableDryGround(ctx, 192, 8, dimension.endsWith('the_nether'));
-        const key = p => `${dimension}:${p}`;
-        target = points.filter(p => {
-          const distance = Math.hypot(p.x - here.x, p.z - here.z);
-          return distance >= 3 && distance <= 8 && !recentWanderCells.has(key(p)) && !isNearDanger(p);
-        }).at(-1);
+        const plan = await idleWanderHistory.choose(ctx, isNearDanger);
+        target = plan.target;
         // 封闭小房间里的安全落脚点不会被当成能走到房外的目标。
         if (!target) return {status: 'partial', detail: '附近没有适合闲逛的连通干地'};
-        recentWanderCells.set(key(here), now + 60000);
-        recentWanderCells.set(key(target), now + 60000);
         log('开始闲逛', `目标 (${target.x}, ${target.y}, ${target.z})`);
         const check = () => {
           if (token.cancelled || survivalRunning || findHostile(12)) throw new Error('暂停闲逛');
         };
-        const outcome = await withDryGroundMovement(bot, () => followDryGround(ctx, parents, target, check), true);
+        const physicalRoute = plan.dimension === 'overworld' || plan.dimension === 'the_nether';
+        const outcome = await withDryGroundMovement(bot, () => physicalRoute
+          ? followDryGroundCells(ctx, plan.parents, target, check, (from, to, status) => {
+            idleWanderHistory.observeStep(from, to, status);
+            if (status === 'unreachable') log('闲逛绕开受阻的一步', from.toString(), to.toString());
+          })
+          : followDryGround(ctx, plan.parents, target, check), true);
+        if (outcome === 'reached' && !physicalRoute && ctx.bot.entity.onGround) idleWanderHistory.visit(target);
         return outcome === 'reached' ? {status: 'succeeded', detail: '闲逛完成'}
           : {status: 'partial', detail: '没有走到本次闲逛位置'};
       } catch (error) {
@@ -4124,41 +4220,6 @@ function findBlockPosition(name, range) {
   return positions[0];
 }
 
-class LiveFollowGoal {
-  constructor(entity, range) {
-    this.entity = entity;
-    this.range = range;
-    this.anchor = entity.position.clone();
-  }
-
-  heuristic(node) {
-    const position = this.entity.position;
-    const dx = Math.abs(position.x - node.x);
-    const dy = Math.abs(position.y - node.y);
-    const dz = Math.abs(position.z - node.z);
-    return Math.max(dx, dz) + dy;
-  }
-
-  isEnd(node) {
-    if (!this.entity) return true;
-    return this.entity.position.distanceTo(vec(node.x, node.y, node.z)) <= this.range;
-  }
-
-  hasChanged() {
-    if (!this.entity) return false;
-    const position = this.entity.position;
-    if (position.distanceTo(this.anchor) >= 2) {
-      this.anchor = position.clone();
-      return true;
-    }
-    return false;
-  }
-
-  isValid() {
-    return this.entity != null && this.entity.isValid !== false;
-  }
-}
-
 function startFollow(player, distance) {
   const session = {
     name: player.username,
@@ -4190,47 +4251,33 @@ function startFollow(player, distance) {
 async function runFollow(session, token) {
   const {name, distance} = session;
   const startedAt = Date.now();
+  const actor = bot;
+  const motion = session.motion = new FollowMotion(actor, distance);
   log('开始跟随', name, `距离 ${distance}`);
   try {
-    while (followSession === session && !token.cancelled && Date.now() - startedAt < 5 * 60 * 1000) {
-      const target = bot.players[name]?.entity;
+    while (followSession === session && bot === actor && !token.cancelled && Date.now() - startedAt < 5 * 60 * 1000) {
+      const target = actor.players[name]?.entity;
       if (!target || target.isValid === false) throw new Error(`玩家 ${name} 已离开视野，停止跟随`);
-      const gap = bot.entity.position.distanceTo(target.position);
-      if (gap <= distance + 0.2) {
-        bot.setControlState('sprint', false);
-        await bot.lookAt(target.position.offset(0, 1.6, 0), true);
-        await token.wait(250);
-        continue;
-      }
-      if (bot.pathfinder.movements) bot.pathfinder.movements.allowSprinting = gap > distance + 8;
-      try {
-        await gotoWithDeadline(new LiveFollowGoal(target, distance), 30000, '跟随寻路超时');
-      } catch (error) {
-        if (token.cancelled || interrupted) throw error;
-        log('跟随寻路未完成，稍后重试', error.message);
-        await token.wait(500);
-      }
+      await motion.update(target);
+      await token.wait(100);
     }
     if (!token.cancelled && Date.now() - startedAt >= 5 * 60 * 1000) {
       throw new Error('跟随超过 5 分钟，自动停止');
     }
   } finally {
     if (followSession === session) stopFollow();
+    else motion.stop();
   }
 }
 
 function stopFollow() {
-  if (followSession) {
-    log('已停止跟随', followSession.name);
-  }
+  const session = followSession;
   followSession = null;
-  // 服务器断开时 bot 可能还没加载 pathfinder 插件，这里必须容错，否则整个桥接进程会退出。
-  if (bot && bot.pathfinder) {
+  if (session) {
+    log('已停止跟随', session.name);
+    session.motion?.stop();
+  } else if (bot?.pathfinder) {
     stopPathfinding();
-    if (bot.pathfinder.movements) {
-      bot.pathfinder.movements.allowSprinting = true;
-    }
-    bot.setControlState('sprint', false);
     bot.clearControlStates();
   }
 }
@@ -4252,10 +4299,7 @@ function cancelActiveWorldWork(reason, status, token) {
     }
   }
   if (bot) {
-    if (bot.pathfinder) {
-      bot.pathfinder.setGoal(null);
-      bot.pathfinder.stop();
-    }
+    stopPathfinding();
     bot.stopDigging();
     bot.clearControlStates();
   }
@@ -4277,6 +4321,8 @@ function isStopIntent(text) {
 function createBot() {
   applyProtocol767ItemFormat();
   retreatTrail.clear();
+  retreatFailures.clear();
+  engagedSpiders.clear();
   if (INDEPENDENT) {
     log('独立模式已启用：不向玩家索要坐标，不跟随玩家');
   }
@@ -4296,11 +4342,24 @@ function createBot() {
   });
   bot.once('login', () => correctMiningMaterials(bot.registry));
   bot.loadPlugin(pathfinder);
+  bot.on('blockUpdate', (oldBlock, newBlock) => {
+    if (oldBlock && newBlock && oldBlock.stateId !== newBlock.stateId) {
+      retreatFailures.invalidate(newBlock.position, String(bot.game?.dimension || ''));
+    }
+  });
+  installNavigationTelemetry(bot, {
+    trace: TRACE_NAVIGATION ? frame => log('NAV_TRACE', JSON.stringify({...frame, session_id: sessionId,
+      action_id: currentActionId, tool: currentTool})) : undefined,
+  });
   installArmorManagerApi(bot, armorManager);
   bot.loadPlugin(toolModule.plugin || toolModule);
   let knockedUpInEnd = false;
   let nextLandingCheck = 0;
   bot.on('physicsTick', () => {
+    for (const spider of engagedSpiders) {
+      if (!bot.entity || spider.isValid === false || bot.entities[spider.id] !== spider ||
+          !spider.position || bot.entity.position.distanceTo(spider.position) > SPIDER_PURSUIT_RANGE) engagedSpiders.delete(spider);
+    }
     if (!isEndDimension(bot.game?.dimension) || bot.entity.onGround) knockedUpInEnd = false;
     else if (isEndKnockback(bot.entity)) knockedUpInEnd = true;
     const now = Date.now();
@@ -4401,7 +4460,16 @@ function createBot() {
     bot.pathfinder.setMovements(movements);
     if (!armorTimer) armorTimer = setInterval(queueArmorMaintenance, 15000);
     const stateTimer = setInterval(sendState, 5000);
-    bot.once('end', () => clearInterval(stateTimer));
+    let navigationWasActive = false;
+    const navigationTimer = setInterval(() => {
+      const active = navigationActive(bot);
+      if ((active || navigationWasActive) && !sendNavigation()) return;
+      navigationWasActive = active;
+    }, 1000);
+    bot.once('end', () => {
+      clearInterval(stateTimer);
+      clearInterval(navigationTimer);
+    });
     startTerrainReadinessCheck('spawn');
     sendState();
   });
@@ -4423,8 +4491,12 @@ function createBot() {
     socket.send(JSON.stringify({ type: 'chat', player: username, text: message }));
   });
 
+  listenForMiningArrowHits(bot, () => executor.active?.tool, onDamaged);
   bot.on('entityHurt', (entity, source) => {
-    if (!bot.entity || !entity || entity.id !== bot.entity.id) return;
+    if (!bot.entity || !entity) return;
+    if (entity.name === 'spider' && source === bot.entity) engagedSpiders.add(entity);
+    if (entity.id !== bot.entity.id) return;
+    if (source?.name === 'spider') engagedSpiders.add(source);
     onDamaged(source);
   });
 
@@ -4546,18 +4618,23 @@ function acknowledgeLifecycleEvent(message) {
 function buildStateObservation() {
   stateRevision += 1;
   const craftingTable = bot?.registry?.blocksByName?.crafting_table;
+  const furnace = furnaceWorkSafe(bot) ? nearbyOwnedFurnace(bot) : null;
   return createObservation(bot, {
     sessionId,
     revision: stateRevision,
     ready: ordinaryActionReady(),
-    executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() },
+    executor: { ...executor.snapshot(), safety_handoff_pending: closeThreatWatch.blocked || insideEmergencyPit() || waterEscapeRequired },
+    navigation: navigationSnapshot(bot),
     nearbyOwnedCraftingTable: Boolean(ownedTableNearby(bot, temporaryCraftingTable)),
-    nearbyOwnedFurnace: Boolean(nearbyOwnedFurnace(bot) && furnaceWorkSafe(bot)),
+    nearbyOwnedFurnace: Boolean(furnace),
+    nearbyOwnedFurnaceWork: ownedFurnaceWork(bot, furnace),
     nearbyFoodAnimal: Boolean(terrainReady && nearbyFoodAnimal(bot)),
     nearbyCraftingTable: Boolean(bot?.entity && terrainReady && craftingTable &&
       findObservedBlocks(bot, [craftingTable], 4, 1).length),
     overworldMiningHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('overworld')
       ? nearbyHostiles(MINE_HOSTILE_RADIUS, 1) : null,
+    overworldSearchHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('overworld')
+      ? nearbyHostiles(COMBAT_SEARCH_HOSTILE_RADIUS) : null,
     netherMiningHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('the_nether')
       ? nearbyHostiles(8) : null,
     shelter: !bot?.entity || (rememberedShelter?.dimension && rememberedShelter.dimension !== String(bot.game?.dimension || ''))
@@ -4665,6 +4742,15 @@ function sendState() {
   return observation;
 }
 
+function sendNavigation() {
+  if (!botReady || !terrainReady || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 64 * 1024) return false;
+  const data = navigationSnapshot(bot);
+  if (!data) return false;
+  // 轨迹只供显示，不能推进动作准入所用的 world state revision。
+  socket.send(JSON.stringify({type: 'navigation', session_id: sessionId, dimension: String(bot.game?.dimension || ''), data}));
+  return true;
+}
+
 function rememberRequestedShelter(shelter) {
   const position = shelter?.position;
   const size = Number(shelter?.size);
@@ -4694,8 +4780,7 @@ process.on('SIGINT', () => {
 process.on('uncaughtException', (error) => {
   log('Bridge 未捕获异常', error?.stack || error?.message || String(error));
   if (bot?.pathfinder) {
-    bot.pathfinder.setGoal(null);
-    bot.pathfinder.stop();
+    stopPathfinding();
     bot.clearControlStates();
   }
   if (socket?.readyState === WebSocket.OPEN) {

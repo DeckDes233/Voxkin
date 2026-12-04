@@ -162,6 +162,53 @@ def monitored(stage="S5"):
     return state
 
 
+def test_wool_search_progress_requires_a_truly_new_scanned_chunk():
+    # _02 实机的找羊接续坐标，Bridge 回执在本测试中为替身。
+    start = {"x": -43.450, "y": 64, "z": -28.5}
+    frontier = {"x": -61.270, "y": 69, "z": -28.508}
+    state = monitored("S2")
+    watchdog, monitor = state["progress_watchdog"], state["autonomy"]
+    watchdog.update(action_limit=20, exploration_credits=3)
+    monitor.update(objective="wool", dispatches=20, escalations=2, review_reason="STAGNATION")
+    state["counters"].update(actions=20, method_failures={"wool": 7})
+    hard_deadline, hard_actions = monitor["hard_deadline_at"], state["budget"]["hard_actions"]
+
+    def scout(revision, points, *, started=True):
+        receipt = {
+            **world(revision), "position": points[-1],
+            "surface_access": {"connected_land": True, "sky_light": 15},
+        }
+        pending = {
+            "action_id": str(revision), "tool": "hunt_material", "arguments": {"item": "wool"},
+            "method_key": "wool", "receipt_confirmed": True, "session_id": "dev",
+            "revision": revision - 1, "status": "partial", "baseline_position": start,
+            "progress_before": monitor["verified_progress"],
+        }
+        data = {
+            "observation": receipt, "admission": {"started": started},
+            "resource_search": {"resource": "wool", "no_eligible_sheep": True,
+                                "inventory_count": 0, "surveyed_positions": points},
+        }
+        record_action_progress(state, pending, data, revision)
+        return receipt
+
+    scout(2, [start])
+    assert watchdog["action_limit"] == 20 and monitor["verified_progress"] == 0
+    scout(3, [start, frontier], started=False)
+    assert watchdog["wool_search_chunks"] == ["-3,-2"]
+    receipt = scout(4, [start, frontier])
+    assert monitor["verified_progress"] == 1 and watchdog["last_progress"] == "wool_search_coverage"
+    assert watchdog["wool_search_chunks"] == ["-3,-2", "-4,-2"]
+    assert review(state, receipt, 4) == ("", None)
+    assert 20 < watchdog["action_limit"] <= hard_actions
+    deadline = state["deadline_at"]
+    scout(5, [start, {**frontier, "x": -62}])
+    assert monitor["verified_progress"] == 1 and state["deadline_at"] == deadline
+    assert state["counters"] == {"actions": 20, "method_failures": {"wool": 7}}
+    assert monitor["dispatches"] == 20 and monitor["escalations"] == 2
+    assert review(state, receipt, hard_deadline) == ("budget_hard_limit", None)
+
+
 def terminal(state, revision, x, tool, args, *, verified, inventory=None):
     before = state["autonomy"]["verified_progress"]
     state["counters"]["actions"] += 1

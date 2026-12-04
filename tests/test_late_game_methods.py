@@ -76,6 +76,60 @@ def test_s5_retries_flint_at_the_observed_surface_exit_after_a_failed_gravel_sit
     assert late_method_key("S5", flint, state["position"]) != previous_key
 
 
+def test_s5_flint_reaches_for_an_observed_crossing_after_an_empty_dry_relocation():
+    flint = StepSpec("找燧石", "collect_flint", {"count": 1}, {"type": "inventory", "items": {"flint": 1}})
+    feet = {"x": 102.30482696036462, "y": 61, "z": 27.53693976861544}
+    state = world(iron_pickaxe=1, cobblestone=65)
+    state.update(
+        ready=True, alive=True, position=feet, revision=362, session_id="natural-run",
+        is_day=True, health=20, food=19, overworld_mining_hostiles=[],
+        surface_access={"sky_light": 15, "exit": None, "dry_footing": True},
+    )
+    row = {
+        "tool": "explore_mining_site", "status": "blocked", "receipt_confirmed": True,
+        "session_id": "natural-run", "revision": 359,
+        "arguments": {"min_distance": 20, "surface_route": True, "connected_route": True},
+        "expected_condition": {"type": "late_material_relocation", "item": "flint", "min_distance": 20},
+        "result_data": {
+            "relocation": {"origin": feet, "attempted_positions": [], "dry_ground_extent": 1.1957437606680752},
+            "observation": deepcopy(state),
+        },
+    }
+    ledger = {"stage": "S5", "action_history": [row]}
+    crossing, index = prepare_late_action(flint, 1, state, ledger)
+    assert (crossing.tool, index) == ("explore_mining_site", None)
+    assert crossing.arguments["search_surface_bank"] is True
+    assert crossing.verify["min_distance"] == 8
+    assert late_method_key("S5", crossing).startswith("s5:flint_surface:crossing")
+
+    # 准入拒绝不能耗掉渡水尝试。
+    attempted = deepcopy(row)
+    attempted.update(arguments=crossing.arguments, expected_condition=crossing.verify, status="rejected_before_start")
+    ledger["action_history"].append(attempted)
+    assert prepare_late_action(flint, 1, state, ledger)[0] == crossing
+
+    # 确实找不到可见对岸后，改查实际可挖、可支撑的上行路线。
+    attempted["status"] = "blocked"
+    ascent, _ = prepare_late_action(flint, 1, state, ledger)
+    assert ascent.tool == "strip_mine" and ascent.arguments == {"rise": 1, "fill_gaps": True, "prefer_connected_surface": True}
+    assert ascent.verify["type"] == "min_height" and ascent.verify["y"] == 62
+
+    # 两条物理方法都证实未位移，保留目标并等待新地形。
+    ledger["action_history"].append({
+        **attempted, "tool": "strip_mine", "arguments": ascent.arguments, "expected_condition": ascent.verify,
+        "baseline_position": feet,
+        "result_data": {"reason": "no_safe_ascent", "observation": deepcopy(state)},
+    })
+    assert prepare_late_action(flint, 1, state, ledger) == (None, None)
+    assert "上行" in ledger["late_game_wait_reason"]
+
+    # 真实地形接通后可以正常采集，旧失败不永久封锁。
+    state["surface_access"]["connected_land"] = True
+    next_step, _ = prepare_late_action(flint, 1, state, ledger)
+    assert next_step.tool == "collect_flint"
+    assert "late_game_wait_reason" not in ledger
+
+
 def test_s5_follows_its_ascent_until_it_observes_a_new_gravel_worksite():
     flint = StepSpec("采燧石", "collect_flint", {"count": 1}, {"type": "inventory", "items": {"flint": 1}})
     state = world(gravel=3)

@@ -226,9 +226,11 @@ export function createObservation(bot, options) {
     revision,
     ready,
     executor,
+    navigation,
     shelter,
     nearbyOwnedCraftingTable = false,
     nearbyOwnedFurnace = false,
+    nearbyOwnedFurnaceWork = null,
     nearbyFoodAnimal = false,
     nearbyCraftingTable = false,
     makeVec = (x, y, z) => ({ x, y, z }),
@@ -237,6 +239,9 @@ export function createObservation(bot, options) {
   const position = bot?.entity?.position;
   const netherFeet = ['the_nether', 'minecraft:the_nether'].includes(bot?.game?.dimension)
     && position?.floored && bot.blockAt ? dryFootCell(bot, position) : null;
+  const endFeet = ['the_end', 'minecraft:the_end'].includes(bot?.game?.dimension) &&
+    bot.entity?.onGround === true && position?.floored && bot.blockAt && dryMiningFooting(bot, position)
+    ? dryFootCell(bot, position) : null;
   const playerFlags = bot?.entity?.metadata?.[0];
   const inventory = {};
   const items = bot?.inventory?.items?.() || [];
@@ -267,6 +272,7 @@ export function createObservation(bot, options) {
     revision,
     ready: Boolean(ready),
     executor: { ...executor },
+    ...(navigation ? {navigation} : {}),
     alive: Number.isFinite(health) ? health > 0 : null,
     ...(typeof playerFlags === 'number' ? {on_fire: (playerFlags & 1) !== 0} : {}),
     position: position ? { x: position.x, y: position.y, z: position.z } : null,
@@ -285,14 +291,17 @@ export function createObservation(bot, options) {
     off_hand: offHand?.name || '',
     nearby_owned_crafting_table: Boolean(nearbyOwnedCraftingTable),
     nearby_owned_furnace: Boolean(nearbyOwnedFurnace),
+    ...(nearbyOwnedFurnaceWork ? {nearby_owned_furnace_work: nearbyOwnedFurnaceWork} : {}),
     nearby_food_animal: Boolean(nearbyFoodAnimal),
     nearby_crafting_table: Boolean(nearbyCraftingTable || nearbyOwnedCraftingTable),
     surface_access: observeSurfaceAccess(bot, makeVec),
     ...(Array.isArray(options.overworldMiningHostiles) ? {overworld_mining_hostiles: options.overworldMiningHostiles} : {}),
+    ...(Array.isArray(options.overworldSearchHostiles) ? {overworld_search_hostiles: options.overworldSearchHostiles} : {}),
     nether_portal_bank: observePortalBank(bot, makeVec),
     ...(netherFeet?.y === Math.floor(position?.y) + 1 ? {nether_footing_y: netherFeet.y} : {}),
     ...(netherFeet && bot.entity.onGround && dryMiningFooting(bot, netherFeet)
       ? {nether_footing: {x: netherFeet.x, y: netherFeet.y, z: netherFeet.z}} : {}),
+    ...(endFeet ? {end_footing: {x: endFeet.x, y: endFeet.y, z: endFeet.z}} : {}),
     ...(Array.isArray(options.netherMiningHostiles) ? {nether_mining_hostiles: options.netherMiningHostiles} : {}),
     end_portal_room: observePortalRoom(bot, sessionId),
     end_dragon: observeDragon(bot),

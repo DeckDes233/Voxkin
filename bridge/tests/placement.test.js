@@ -1,15 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Vec3 } from 'vec3';
+import minecraftData from 'minecraft-data';
+import blockFactory from 'prismarine-block';
 
 import {
   dryStationAlcove,
   findSupportedPlacementTargets,
   inspectSupportedPlacementTargets,
+  isDryPlacementTarget,
   placementHeightOffsets,
   placementOffsets,
   visiblePlacementSupport,
 } from '../placement.js';
+
+test('无碰撞的郁金香、农作物和人造方块不进入干地工作站落点', () => {
+  const data = minecraftData('1.21.1'), Block = blockFactory('1.21.1');
+  const at = name => Block.fromStateId(data.blocksByName[name].defaultState, 0);
+  const names = ['red_tulip', 'orange_tulip', 'wheat', 'redstone_wire', 'rail', 'water', 'soul_fire', 'short_grass', 'fern', 'air'];
+  for (const name of names) assert.equal(at(name).boundingBox, 'empty', name);
+  const scan = inspectSupportedPlacementTargets({base: {x: 0, y: 64, z: 0},
+    offsets: names.map((_, i) => [1 + i, 0]), heights: [-1],
+    getBlock: p => p.y === 63 ? at('grass_block') : p.y === 64 && names[p.x - 1] ? at(names[p.x - 1]) : at('air')});
+  assert.deepEqual(scan.targets.map(({target}) => names[target.x - 1]), ['short_grass', 'fern', 'air']);
+  assert.equal(isDryPlacementTarget(null), false);
+});
 
 test('工作站排除脚部或头部进水的空间', () => {
   for (const wetY of [63, 64, 65]) {

@@ -6,7 +6,7 @@ import minecraftData from 'minecraft-data';
 import blockFactory from 'prismarine-block';
 import WorldSync from 'prismarine-world/src/worldsync.js';
 import { Vec3 } from 'vec3';
-import { BlockReachGoal, blockInReach, gotoUntilInventoryGain, gotoWithTimeout, pathfinderGoalPosition, stopPathfinderAndClearGoal, travelCompletionGoals, waitForInventoryGain } from '../pathfinder_control.js';
+import { BlockReachGoal, FollowMotion, blockInReach, gotoUntilInventoryGain, gotoWithTimeout, pathfinderGoalPosition, stopPathfinderAndClearGoal, travelCompletionGoals, waitForInventoryGain } from '../pathfinder_control.js';
 
 test('an empty path cannot report arrival eight blocks away', async () => {
   const pathfinder = { goto: async () => {} };
@@ -80,6 +80,64 @@ function makePathfinder(bot) {
     goto(goal) { return goto(bot, goal); },
   };
 }
+
+test('跟随在真实间距满足时停住，微小移动不会反复设置路径', async () => {
+  const bot = new EventEmitter();
+  bot.entity = {position: new Vec3(0.5, 64, 0.5), yaw: 0, pitch: 0, eyeHeight: 1.62};
+  bot.pathfinder = makePathfinder(bot);
+  bot.pathfinder.movements = {allowSprinting: false};
+  bot.pathfinder.isMoving = () => true;
+  const originalSet = bot.pathfinder.setGoal.bind(bot.pathfinder);
+  const calls = [], looks = [];
+  bot.pathfinder.setGoal = (goal, dynamic) => {
+    calls.push({goal, dynamic});
+    originalSet(goal);
+  };
+  bot.look = async (yaw, pitch) => {
+    looks.push(yaw);
+    Object.assign(bot.entity, {yaw, pitch});
+  };
+  const target = {position: new Vec3(15.5, 64, 0.5)};
+  const follow = new FollowMotion(bot, 2);
+  await follow.update(target, 100);
+  const first = bot.pathfinder.goal;
+  assert.equal(calls[0].dynamic, true);
+  assert.equal(bot.pathfinder.movements.allowSprinting, true);
+  assert.equal(looks.length, 0);
+  target.position.x += 1;
+  assert.equal(first.hasChanged(), false);
+  target.position.x += 2;
+  assert.equal(first.hasChanged(), true);
+  await follow.update(target, 200);
+  assert.equal(bot.pathfinder.goal, first);
+  assert.equal(calls.length, 1);
+  bot.pathfinder.isMoving = () => false;
+  bot.emit('blockUpdate', {type: 1}, {type: 0, position: new Vec3(1, 64, 1)});
+  assert.equal(first.hasChanged(), true);
+  assert.equal(first.hasChanged(), false);
+  let hardStops = 0;
+  const originalStop = bot.pathfinder.stop.bind(bot.pathfinder);
+  bot.pathfinder.stop = () => { hardStops++; originalStop(); };
+  bot.entity.position = new Vec3(16.4, 64, 0.5);
+  await follow.update(target, 300);
+  assert.equal(bot.pathfinder.goal, null);
+  assert.equal(bot.pathfinder.stopping, false);
+  assert.equal(bot.pathfinder.movements.allowSprinting, false);
+  assert.equal(hardStops, 0);
+  assert.ok(Math.abs(looks.at(-1)) <= Math.PI / 12 + 1e-8);
+  target.position.x += 0.4;
+  await follow.update(target, 400);
+  assert.equal(calls.length, 2);
+  target.position.x += 1;
+  await follow.update(target, 500);
+  assert.equal(calls.length, 3);
+  const takeover = {owner: 'safety'};
+  bot.pathfinder.setGoal(takeover);
+  await follow.update(target, 600);
+  follow.stop();
+  assert.equal(bot.pathfinder.goal, takeover);
+  assert.equal(bot.listenerCount('blockUpdate'), 0);
+});
 
 test('空路线结束会释放旧目标，不留下一条失效的寻路', async () => {
   const events = new EventEmitter();

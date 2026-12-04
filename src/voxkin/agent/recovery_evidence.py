@@ -66,6 +66,142 @@ def _same_ground(a: dict, b: dict) -> bool:
     return abs(a["y"] - b["y"]) < 3 and math.hypot(a["x"] - b["x"], a["z"] - b["z"]) < 8
 
 
+SURFACE_IRON_RELOCATION = "surface_iron_relocation"
+
+
+def dry_overworld_surface(state: dict) -> bool:
+    surface = state.get("surface_access") or {}
+    sky = surface.get("sky_light")
+    return (state.get("ready") is True and state.get("alive") is True
+            and str(state.get("dimension")).removeprefix("minecraft:") == "overworld"
+            and surface.get("dry_footing") is True and not surface.get("in_water")
+            and type(sky) is int and sky >= 12)
+
+
+def s2_wool_search_receipt(row: dict, data: dict, end: dict) -> list[dict]:
+    search = data.get("resource_search")
+    if (row.get("tool") != "hunt_material" or (row.get("arguments") or {}).get("item") != "wool"
+            or row.get("receipt_confirmed") is not True or not row.get("action_id")
+            or row.get("status") not in {"blocked", "failed", "partial"}
+            or str(end.get("dimension")).removeprefix("minecraft:") != "overworld" or end.get("alive") is not True
+            or (data.get("admission") or {}).get("started") is False or not isinstance(search, dict)
+            or search.get("resource") != "wool" or search.get("no_eligible_sheep") is not True
+            or type(search.get("inventory_count")) is not int
+            or search["inventory_count"] != inventory_count(end.get("inventory") or {}, "wool")):
+        return []
+    positions = search.get("surveyed_positions")
+    if not isinstance(positions, list):
+        return []
+    return [{axis: feet[axis] for axis in "xyz"} for feet in positions[:9] if _position(feet)]
+
+
+def s2_wool_survey_positions(history: list[dict], state: dict) -> list[dict]:
+    if not dry_overworld_surface(state):
+        return []
+    stock = inventory_count(state.get("inventory") or {}, "wool")
+    surveyed = {}
+    for row in reversed(history[-32:]):
+        if (row.get("tool") != "hunt_material" or (row.get("arguments") or {}).get("item") != "wool"
+                or not row.get("action_id") or row.get("receipt_confirmed") is not True):
+            continue
+        data = row.get("result_data") or {}
+        end = _fresh_terminal_observation(row, data)
+        if (end is None or end.get("session_id") != state.get("session_id")
+                or str(end.get("dimension")).removeprefix("minecraft:") != "overworld"
+                or end.get("alive") is not True or (data.get("admission") or {}).get("started") is False):
+            continue
+        if row.get("status") == "succeeded":
+            break
+        if inventory_count(end.get("inventory") or {}, "wool") != stock:
+            continue
+        for feet in reversed(s2_wool_search_receipt(row, data, end)):
+            key = tuple(math.floor(feet[axis]) for axis in "xyz")
+            surveyed.setdefault(key, feet)
+        if len(surveyed) >= 64:
+            break
+    return list(reversed(list(surveyed.values())[:64]))
+
+
+def _dry_surface_receipt_here(row: dict, data: dict, state: dict) -> dict | None:
+    admission = data.get("admission") or row.get("admission") or {}
+    if not row.get("action_id") or row.get("receipt_confirmed") is not True or admission.get("started") is False:
+        return None
+    end = _fresh_terminal_observation(row, data)
+    feet = state.get("position")
+    if (end is None or end.get("session_id") != state.get("session_id") or not dry_overworld_surface(end)
+            or not _position(feet) or not _position(end["position"]) or not _same_ground(end["position"], feet)):
+        return None
+    return end
+
+
+def surface_iron_relocation_tried(history: list[dict], state: dict) -> bool:
+    for row in reversed(history[-40:]):
+        if (row.get("tool") != "explore_mining_site"
+                or (row.get("expected_condition") or {}).get("site") != SURFACE_IRON_RELOCATION
+                or row.get("status") not in {"succeeded", "blocked", "failed"}):
+            continue
+        data = row.get("result_data") or {}
+        origin = (data.get("relocation") or {}).get("origin")
+        if (_position(origin) and _dry_surface_receipt_here(row, data, state)
+                and _same_ground(origin, state["position"])):
+            return True
+    return False
+
+
+def s3_surface_iron_stair_blocked(row: dict, state: dict) -> bool:
+    if (row.get("tool") != "strip_mine" or row.get("status") not in {"blocked", "failed"}
+            or (row.get("arguments") or {}).get("target") not in {"iron_ore", "deepslate_iron_ore"}):
+        return False
+    data = row.get("result_data") or {}
+    candidates = data.get("candidates")
+    if (data.get("reason") != "no_safe_stair" or not isinstance(candidates, list) or not candidates
+            or _dry_surface_receipt_here(row, data, state) is None):
+        return False
+    # 水、落块和未知区块仍沿已有脱险流程处理。
+    open_cells = {"air", "cave_air", "void_air", "short_grass", "tall_grass", "fern", "large_fern"}
+    return all(isinstance(candidate, dict) and candidate.get("loaded") is True
+               and candidate.get("reason") == "unsupported" and candidate.get("name") in open_cells
+               for candidate in candidates)
+
+
+def s4_surface_iron_avoid_positions(history: list[dict], state: dict) -> list[dict]:
+    feet = state.get("position")
+    if not _position(feet) or not dry_overworld_surface(state):
+        return []
+    stock = inventory_count(state.get("inventory") or {}, "raw_iron")
+    avoid = []
+    for row in reversed(history[-40:]):
+        if (row.get("tool") != "mine_collect" or not str(row.get("method_key") or "").startswith("s4:mine_collect:iron_ore:")
+                or (row.get("arguments") or {}).get("block") != "iron_ore"):
+            continue
+        data = row.get("result_data") or {}
+        end = _dry_surface_receipt_here(row, data, state)
+        if end is None:
+            continue
+        collected = data.get("collected")
+        # 已观察到原铁入包时，早先在同一区域受阻的候选可以重新检查。
+        if row.get("status") == "succeeded" or (type(collected) is int and collected > 0):
+            break
+        search = data.get("resource_search")
+        if (failure_reason(row) != "ore_route_stalled" or row.get("status") not in {"blocked", "failed"}
+                or type(collected) is not int or collected != 0 or not isinstance(search, dict)):
+            continue
+        if (search.get("resource") != "iron_ore" or not _position(search.get("origin")) or not _same_ground(search["origin"], feet)
+                or type(search.get("inventory_count")) is not int or search["inventory_count"] != stock
+                or inventory_count(end.get("inventory") or {}, "raw_iron") != stock
+                or type(search.get("attempted")) is not int or search["attempted"] < 1
+                or type(search.get("route_scans")) is not int or search["route_scans"] < 1):
+            continue
+        failed = search.get("failed_positions")
+        if isinstance(failed, list):
+            for target in failed[:32]:
+                if _position(target) and target not in avoid:
+                    avoid.append({axis: target[axis] for axis in "xyz"})
+            if len(avoid) >= 128:
+                break
+    return avoid[:128]
+
+
 @dataclass
 class SurfaceWoodEvidence:
     trunks: list[dict] = field(default_factory=list)

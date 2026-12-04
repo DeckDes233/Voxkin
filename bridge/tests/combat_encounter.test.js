@@ -11,6 +11,7 @@ import {
   creeperBehindRock,
   evaluateEncounterStep,
   isAutomaticCombatTarget,
+  MINE_HOSTILE_RADIUS,
   retreatSafetyScore,
   zombieBehindFloor,
   magmaCubeAboveCeiling,
@@ -164,6 +165,35 @@ test('combat encounter switches to a visibly higher-threat hostile instead of re
   assert.equal(result.target, skeleton);
   assert.equal(result.switched, true);
   assert.equal(result.encounter.primary.entity, skeleton);
+});
+
+test('僵尸村民在采矿和等待时可见，贴身反击仍优先避开正在引爆的苦力怕', async () => {
+  const attacker = makeEntity(1, 'zombie_villager', 1.7);
+  const distantCreeper = makeEntity(2, 'creeper', 12.4);
+  const distantSkeleton = makeEntity(3, 'skeleton', -15.53);
+  const entities = [attacker, distantCreeper, distantSkeleton];
+  const sensed = {entities, origin, health: 19};
+  const miningEncounter = assessCombatEncounter({...sensed, radius: MINE_HOSTILE_RADIUS});
+  assert.deepEqual(miningEncounter.threats.map(entry => entry.entity), [attacker]);
+  assert.equal(assessCombatEncounter({...sensed, radius: 16}).primary.entity, attacker);
+  assert.equal(isAutomaticCombatTarget(attacker), true);
+
+  const defense = {...sensed, currentTarget: attacker, requestedTarget: attacker, allowTargetSwitch: true};
+  const retained = await evaluateEncounterStep(defense);
+  assert.equal(retained.status, 'continue');
+  assert.equal(retained.target, attacker);
+  assert.equal(retained.switched, false);
+
+  const fusingCreeper = makeEntity(4, 'creeper', 10, {metadata: {swell_dir: 1}});
+  const retreatedFrom = [];
+  const retreat = await evaluateEncounterStep({
+    ...defense,
+    entities: [attacker, fusingCreeper, distantSkeleton],
+    retreat: async threat => { retreatedFrom.push(threat); return true; },
+  });
+  assert.equal(retreat.status, 'retreated');
+  assert.equal(retreat.encounter.urgent.fusing, true);
+  assert.deepEqual(retreatedFrom, [fusingCreeper]);
 });
 
 test('encounter is reassessed between strikes and retreats from a side creeper closing on the bot', async () => {

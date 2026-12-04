@@ -43,7 +43,7 @@ def test_s4_relocates_when_every_stair_stop_is_water():
     assert step.verify["type"] == "s4_surface_relocation"
 
 
-@pytest.mark.parametrize("last_reason", ["up_stair_support", "unstable_opening"])
+@pytest.mark.parametrize("last_reason", ["up_stair_support", "return_headroom", "unstable_opening"])
 def test_s4_replans_from_a_new_site_when_directions_support_return_stairs(tmp_path, last_reason):
     position = {"x": 118, "y": 62, "z": 11}
     state = s4_state(position=position, revision=377, surface_access={"sky_light": 15, "connected_land": True})
@@ -68,6 +68,46 @@ def test_s4_replans_from_a_new_site_when_directions_support_return_stairs(tmp_pa
     assert supervisor._method_failure_count(pending["method_key"]) == 1
     assert not supervisor.state.get("unresolved_action")
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_s4_recovers_an_observed_return_headroom_stop_after_pickaxe_breaks(tmp_path):
+    store, task = make_store_task(tmp_path)
+    position = {"x": 81.5, "y": 5, "z": 65.659}
+    stopped = s4_state(position=position, revision=858, surface_access={"sky_light": 0, "covered_footing": True},
+                       inventory={"apple": 8, "cobblestone": 250, "oak_log": 13, "oak_planks": 3, "stick": 8,
+                                  "crafting_table": 1, "furnace": 1, "iron_sword": 1, "water_bucket": 1, "shield": 1})
+    current = dict(stopped, revision=859)
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, arguments))
+        return ActionResult(action_id, False, status="unknown")
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: current)
+    receipt = {
+        "phase": "safe_stop", "reason": "no_safe_stair", "position": {"x": 81, "y": 5, "z": 65},
+        "candidates": [{"loaded": True, "reason": reason} for reason in
+                       ("return_headroom", "return_headroom", "up_stair_support", "return_headroom")],
+        "observation": stopped,
+    }
+    original = {"action_id": "d5ec31a7dbdd", "tool": "strip_mine", "method_key": "s4:descend:6:-6",
+                "status": "blocked", "receipt_confirmed": True, "revision": 853, "session_id": stopped["session_id"],
+                "expected_condition": {"type": "s4_depth_reached", "target_y": -6}, "result_data": receipt}
+    saved = saved_s4_state(supervisor, action_history=[original], status="blocked",
+                          unresolved_action={key: original[key] for key in ("action_id", "tool", "status", "receipt_confirmed")},
+                          s4_safe_stair_stops=1, s4_safe_route_fallback_used=True, s4_descent_segments=6)
+    store.save_goal_state(task.id, saved, task_status="blocked")
+    try:
+        result = await supervisor.run(task.id, resume=True)
+        after = store.load_goal_state(task.id)
+        assert result["status"] == "unknown" and calls == [("craft", {"item": "stone_pickaxe", "count": 1})]
+        assert after["s4_safe_route_fallback_pending"] and "unresolved_action" not in after
+        assert after["s4_safe_stair_stops"] == 1 and after["s4_last_descent_failure"]["action_id"] == original["action_id"]
+        next_step = choose_s4_resource_action(current, after)
+        assert next_step.tool == "explore_mining_site" and receipt["position"] in next_step.arguments["avoid_positions"]
+    finally:
+        store.close()
 
 
 def test_s4_confirmed_horizontal_interrupt_replans_from_safe_observation(tmp_path):
@@ -264,6 +304,22 @@ def test_s4_uses_last_two_sticks_underground_for_a_replacement_iron_pickaxe():
     state = s4_state(y=-12, inventory={"crafting_table": 1, "stick": 2, "iron_ingot": 3, "porkchop": 4})
     _, step = choose_s4_preflight_action(state, {})
     assert step.tool == "craft" and step.arguments["item"] == "iron_pickaxe"
+
+
+def test_s4_does_not_admit_food_while_low_health_and_a_mining_hostile_is_nearby():
+    state = s4_state(y=-13, health=8, food=16, inventory={"iron_pickaxe": 1, "cooked_porkchop": 2},
+                     overworld_mining_hostiles=[{"name": "蜘蛛", "distance": 3.4}])
+    ledger = {"s4_threat_position": state["position"]}
+    assert choose_s4_preflight_action(state, ledger) == (False, None)
+    assert "本地安全控制" in ledger["s4_preflight_wait_reason"]
+
+    state["shelter"] = {"inside": True, "sealed": True}
+    _, eat = choose_s4_preflight_action(state, ledger)
+    assert eat.tool == "eat_if_hungry"
+
+    state.update(shelter={"inside": False}, overworld_mining_hostiles=[])
+    _, eat = choose_s4_preflight_action(state, ledger)
+    assert eat.tool == "eat_if_hungry"
 
 
 def test_s4_waits_when_the_hunting_window_is_closed_but_the_sky_is_still_light():
@@ -709,6 +765,154 @@ async def test_supervisor_records_only_fresh_verified_descent_then_searches_diam
     assert saved["counters"]["method_failures"].get("s4:descend:0:14", 0) == 0
     assert saved["pending_action"]["tool"] == "mine_collect"
     assert saved["pending_action"]["baseline_diamond_count"] == 0
+    store.close()
+
+
+@pytest.mark.parametrize(("y", "reported_stock", "next_tool"), [
+    (6, 1, "strip_mine"),
+    (-56, 1, "explore_mining_site"),
+    (6, 2, "mine_collect"),
+])
+@pytest.mark.asyncio
+async def test_supervisor_replans_guarded_diamond_search_from_verified_partial_stock(tmp_path, y, reported_stock, next_tool):
+    store, task = make_store_task(tmp_path)
+    state = s4_state(y=y, surface_access={"sky_light": 0, "covered_footing": True})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        if len(calls) == 1:
+            state["inventory"]["diamond"] = 1
+            state["revision"] += 1
+            raise ActionError("矿口没有更多安全路线", action_id=action_id, receipt_confirmed=True, data={
+                "observation": observation(state),
+                "resource_search": {
+                    "resource": "diamond_ore", "local_routes_exhausted": True, "inventory_count": reported_stock,
+                },
+            })
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: state)
+    store.save_goal_state(task.id, supervisor._new_state())
+    store.set_status(task.id, "active")
+
+    result = await supervisor.run(task.id, resume=True)
+    assert result["status"] == "unknown"
+    assert [tool for tool, _ in calls] == ["mine_collect", next_tool]
+    assert calls[0][1]["dry_ore_approach"] is True
+    if next_tool == "strip_mine":
+        assert calls[1][1]["shaft"] == 12
+    elif next_tool == "explore_mining_site":
+        assert calls[1][1]["connected_route"] is True
+        assert calls[1][1]["avoid_positions"] == [state["position"]]
+    last = store.load_goal_state(task.id)["s4_last_diamond_search"]
+    assert last["observed"] == 1
+    assert last["local_routes_exhausted"] is (reported_stock == 1)
+    store.close()
+
+
+@pytest.mark.parametrize("diamonds_gained", [0, 1])
+@pytest.mark.asyncio
+async def test_s4_crafts_a_stone_pickaxe_after_a_confirmed_diamond_opening_tool_stop(tmp_path, diamonds_gained):
+    store, task = make_store_task(tmp_path)
+    state = s4_state(y=-12, surface_access={"sky_light": 0, "covered_footing": True})
+    state["inventory"]["cobbled_deepslate"] = 8
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            state["inventory"]["diamond"] = diamonds_gained
+            raise ActionError("钻矿开口需要补充普通镐", status="blocked", action_id=action_id,
+                              receipt_confirmed=True, data={
+                "observation": observation(state),
+                "phase": "safe_stop",
+                "reason": "diamond_pickaxe_needs_durability",
+            })
+        if tool == "craft":
+            assert arguments == {"item": "stone_pickaxe", "count": 1}
+            state["inventory"]["stone_pickaxe"] = 1
+            state["inventory"]["stick"] -= 2
+            return ActionResult(action_id, True, status="succeeded", data={"observation": observation(state)})
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: state)
+    store.save_goal_state(task.id, supervisor._new_state())
+    store.set_status(task.id, "active")
+    result = await supervisor.run(task.id, resume=True)
+
+    assert result["status"] == "unknown"
+    assert [tool for tool, _ in calls] == ["mine_collect", "craft", "mine_collect"]
+    assert all(args["dry_ore_approach"] for tool, args in calls if tool == "mine_collect")
+    assert state["inventory"]["diamond"] == diamonds_gained
+    assert state["inventory"]["iron_pickaxe"] == 1
+    searches = [event["payload"]["method_key"] for event in store.events(task.id)
+                if event["kind"] == "goal_action_started" and event["payload"]["tool"] == "mine_collect"]
+    assert len(searches) == 2 and searches[0] != searches[1]
+    store.close()
+
+
+@pytest.mark.parametrize("ground", ["same", "moved", "ledge", "ledge_blocked"])
+@pytest.mark.asyncio
+async def test_s4_replenishment_uses_local_iron_evidence_to_change_search_or_site(tmp_path, ground):
+    store, task = make_store_task(tmp_path)
+    on_ledge = ground.startswith("ledge")
+    state = s4_state(
+        position={"x": -72.47, "y": 74, "z": 217.5},
+        surface_access={"sky_light": 15, "dry_footing": True, "connected_land": not on_ledge},
+        inventory={"diamond": 1, "stone_pickaxe": 1, "raw_iron": 1, "stick": 4, "crafting_table": 1,
+                   "furnace": 1, "coal": 2, "cooked_porkchop": 6},
+    )
+    failed = [{"x": -77, "y": 67, "z": 221}, {"x": -78, "y": 68, "z": 222}]
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0.0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            origin = state["position"]
+            state["position"] = {"x": -70.50, "y": 75, "z": 219.70}
+            end = observation(state)
+            if ground == "moved":
+                state["position"] = {"x": -57.50, "y": 75, "z": 219.70}
+                state["revision"] += 1
+            raise ActionError("找不到可用的采铁脚位", status="blocked", action_id=action_id, receipt_confirmed=True, data={
+                "reason": "ore_route_stalled", "collected": 0, "observation": end,
+                "resource_search": {"resource": "iron_ore", "origin": origin, "range": 64, "attempted": 512,
+                                    "route_scans": 6, "inventory_count": 1, "failed_positions": failed},
+            })
+        if tool == "explore_mining_site":
+            origin = dict(state["position"])
+            result = {"origin": origin, "attempted_positions": []}
+            if ground == "ledge_blocked":
+                raise ActionError("未找到有支撑的干路", status="blocked", action_id=action_id, receipt_confirmed=True,
+                                  data={"relocation": result, "observation": observation(state)})
+            state["position"] = {"x": -87.5, "y": 72, "z": 217.5}
+            state["surface_access"]["connected_land"] = True
+            result["destination"] = state["position"]
+            return ActionResult(action_id, True, status="succeeded",
+                                data={"relocation": result, "observation": observation(state)})
+        if tool == "mine_collect":
+            state["inventory"]["raw_iron"] = 3
+            return ActionResult(action_id, True, status="succeeded", data={"observation": observation(state)})
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S4"], store, dispatch, lambda: state)
+    store.save_goal_state(task.id, saved_s4_state(supervisor))
+    store.set_status(task.id, "active")
+    result = await supervisor.run(task.id, resume=True)
+
+    assert result["status"] == "unknown"
+    relocation_tools = ["explore_mining_site"] if on_ledge else []
+    assert [tool for tool, _ in calls] == ["mine_collect", *relocation_tools, "mine_collect", "smelt_batch"]
+    original = calls[0][1]
+    assert original == {"block": "iron_ore", "count": 3, "range": 64}
+    if on_ledge:
+        assert calls[1][1] == {"min_distance": 12, "avoid_positions": failed, "connected_route": True,
+                               "surface_route": True, "allow_supported_drop": True}
+    assert calls[-2][1] == ({**original, "avoid_positions": failed} if ground in {"same", "ledge_blocked"} else original)
+    assert state["inventory"]["raw_iron"] == 3
     store.close()
 
 

@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from voxkin.agent.actions import ActionError
+from voxkin.agent.actions import ActionDispatcher, ActionError
 from voxkin.agent.goal_supervisor import (
     GoalSupervisor,
     choose_early_survival_action,
@@ -15,7 +15,11 @@ from voxkin.agent.goal_supervisor import (
     choose_s3_preflight_action,
     choose_s3_resource_action,
 )
-from voxkin.agent.goals import GOALS, GoalBudget, evaluate_condition, method_for_goal
+from voxkin.agent.goals import GOALS, GoalBudget, evaluate_condition, goal_for_stage, method_for_goal
+from voxkin.agent.progress_budget import observe_progress
+from voxkin.agent.progress_monitor import initialize_monitor
+from voxkin.agent.plans import S6_STEPS
+from voxkin.agent.progress_monitor import initialize_monitor
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
@@ -38,6 +42,96 @@ def modern_state(**updates: object) -> dict:
     }
     state.update(updates)
     return state
+
+
+@pytest.mark.asyncio
+async def test_s2_wool_recovery_uses_the_search_radius_and_keeps_the_task(tmp_path):
+    origin = {"x": -3.45, "y": 80, "z": 47.58}
+    threats = [{"name": "creeper", "distance": 11.793}]
+    world = modern_state(
+        position=origin, revision=10, surface_access={"connected_land": True, "sky_light": 15},
+        overworld_mining_hostiles=[], overworld_search_hostiles=threats,
+    )
+    store = TaskStore(tmp_path / "s2-search-threat.db")
+    store.initialize()
+    task = store.create_task("准备过夜", "S2")
+    events = asyncio.Event()
+    retreated, hunted = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        sent.append((tool, action_id))
+        if tool == "explore_mining_site":
+            assert args["wool_search_recovery"] is True and args["avoid_positions"] == [origin]
+            world.update(revision=11, position={"x": -3.50, "y": 82.02, "z": 44.50})
+            retreated.set()
+            return ActionResult(action_id, False, status="blocked", data={
+                "reason": "no_dry_retreat", "observation": dict(world),
+            })
+        assert tool == "hunt_material" and args["item"] == "wool"
+        hunted.set()
+        return ActionResult(action_id, False, status="unknown")
+
+    goal = replace(GOALS["S2"], budget=replace(GOALS["S2"].budget, mode="adaptive", policy_version=2))
+    supervisor = GoalSupervisor(goal, store, dispatch, lambda: dict(world), observation_event=events)
+    run = asyncio.create_task(supervisor.run(task.id))
+    try:
+        await asyncio.wait_for(retreated.wait(), 2)
+        world["revision"] = 12
+        events.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        ledger = store.load_goal_state(task.id)
+        assert ledger["status"] == "waiting" and len(sent) == 1
+        assert ledger["s2_wool_threat_hold"]["retreat_action_id"] == sent[0][1]
+        assert ledger["counters"]["actions"] == 1 and ledger["autonomy"]["escalations"] == 0
+
+        world.update(revision=13, overworld_search_hostiles=[])
+        events.set()
+        await asyncio.wait_for(hunted.wait(), 2)
+        await asyncio.wait_for(run, 2)
+        assert supervisor.task_id == task.id and [tool for tool, _ in sent] == ["explore_mining_site", "hunt_material"]
+        assert "s2_wool_threat_hold" not in store.load_goal_state(task.id)
+    finally:
+        if not run.done():
+            supervisor.stop()
+            await asyncio.wait_for(run, 2)
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hard_exhausted", [False, True])
+async def test_s2_wool_threat_holds_off_soft_review_for_night_shelter(tmp_path, hard_exhausted):
+    store = TaskStore(tmp_path / "s2-threat-at-night.db")
+    store.initialize()
+    task = store.create_task("准备过夜", "S2")
+    world = modern_state(revision=12, is_day=False, inventory={"cobblestone": 64},
+                         overworld_search_hostiles=[{"name": "creeper", "distance": 11}])
+    sent = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        sent.append(tool)
+        return ActionResult(action_id, False, status="unknown")
+
+    goal = goal_for_stage("S2", budget_mode="adaptive")
+    supervisor = GoalSupervisor(goal, store, dispatch, lambda: dict(world))
+    ledger = supervisor._new_state()
+    initialize_monitor(ledger)
+    observe_progress(ledger, {**world, "revision": 11, "is_day": True}, time.time())
+    actions = goal.budget.hard_actions if hard_exhausted else goal.budget.max_actions
+    ledger["counters"]["actions"] = actions
+    ledger["autonomy"].update(dispatches=actions, escalations=goal.budget.max_escalations, review_reason="STAGNATION")
+    ledger.update(s2_wool_threat_hold={"session": "world-1", "revision": 11, "retreat_action_id": "one-retreat"})
+    store.save_goal_state(task.id, ledger)
+    try:
+        result = await asyncio.wait_for(supervisor.run(task.id, resume=True), 2)
+        if hard_exhausted:
+            assert sent == [] and result["block_reason"] == "budget_hard_limit"
+        else:
+            assert sent == ["make_shelter"] and result["status"] == "unknown"
+            assert store.load_goal_state(task.id)["counters"]["actions"] == actions + 1
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("stage", ["S1", "S5"])
@@ -916,6 +1010,143 @@ async def test_repeated_stale_admission_has_a_separate_retry_fuse(tmp_path):
     assert supervisor.state["counters"]["admission_retries"]["plan:s0:0"] == 3
     assert supervisor.state["counters"]["admission_rejections_total"]["plan:s0:0"] == 3
     assert supervisor.state["block_reason"] == "budget_admission_retries"
+
+
+def _s6_dragon_observation(revision, health, **updates):
+    # _01 的真实 revision、血量及脚位。旧包没有 end_footing，落脚格按封存的末地石与玩家 NBT 建替身。
+    return modern_state(
+        session_id="native-end", dimension="the_end", revision=revision, health=health, food=20, on_fire=False,
+        position={"x": -13.5452296698, "y": 63, "z": -5.3721320118 if revision == 163 else -5.706875611},
+        inventory={"ender_pearl": 8, "diamond_sword": 1},
+        end_footing={"x": -14, "y": 63, "z": -6},
+        end_dragon={"health": 18.56573486328125, "position": {"x": -14, "y": 80, "z": -40}},
+        executor={"active_action_id": None, "safety_active": False, "safety_handoff_pending": False, "epoch": 28},
+    ) | updates
+
+
+def _s6_stale_data(requested, expected, observation):
+    return {
+        "admission": {"started": False, "retryable": True, "reason": "stale_observation"},
+        "requested_revision": requested,
+        "expected_revision": expected,
+        "observation": observation,
+    }
+
+
+@pytest.mark.asyncio
+async def test_s6_dragon_replays_native_stale_revisions_once_without_spending_method_attempt(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S6", "S6")
+    dispatcher = ActionDispatcher(require_protocol=True)
+    messages = []
+    misses = iter([(163, 165, 166, 16.433334350585938), (166, 168, 169, 17.200000762939453),
+                   (169, 170, 171, 17.5)])
+
+    async def sender(message):
+        messages.append(message)
+        requested, expected, returned, health = next(misses)
+        assert message["state_revision"] == requested
+        dispatcher.update_state(_s6_dragon_observation(expected, health))
+        observation = _s6_dragon_observation(returned, health)
+        dispatcher.update_state(observation)
+        dispatcher.resolve(ActionResult(
+            message["action_id"], False, status="blocked",
+            data=_s6_stale_data(requested, expected, observation),
+        ))
+
+    dispatcher.attach(sender)
+    dispatcher.update_state(_s6_dragon_observation(163, 15))
+    supervisor = GoalSupervisor(GOALS["S6"], store, dispatcher.dispatch_result, dispatcher.state_snapshot)
+    supervisor.task_id, supervisor.state = task.id, supervisor._new_state()
+    method = "s6:fight_dragon:default"
+    assert await supervisor._execute_step(S6_STEPS[9], method, 9) == "retry"
+    assert [request["state_revision"] for request in messages] == [163, 166]
+    assert await supervisor._execute_step(S6_STEPS[9], method, 9) == "blocked"
+
+    assert [request["state_revision"] for request in messages] == [163, 166, 169]
+    assert len({request["action_id"] for request in messages}) == 3
+    assert {request["session_id"] for request in messages} == {"native-end"}
+    assert all(request["tool"] == "fight_dragon" for request in messages)
+    ledger = store.load_goal_state(task.id)
+    assert ledger["block_reason"] == "budget_admission_retries"
+    assert ledger["counters"]["admission_retries"][method] == 3
+    assert ledger["counters"]["actions"] == 0
+    assert not ledger["counters"]["method_failures"]
+    assert [row["admission_replan"] for row in ledger["action_history"] if "admission_replan" in row] == [
+        {"receipt_revision": 166, "revision": 166, "executor_epoch": 28, "end_footing": {"x": -14, "y": 63, "z": -6}},
+    ]
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "fresh", "receipt_only", "old_bridge", "session_changed", "dimension_changed", "epoch_changed",
+    "airborne", "moved", "burning", "hurt", "reflex", "hard_budget",
+])
+async def test_s6_quick_admission_requires_the_actual_safe_landing_observation(tmp_path, monkeypatch, case):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S6", "S6")
+    event = asyncio.Event()
+    observation = _s6_dragon_observation(163, 15)
+    if case == "old_bridge":
+        observation.pop("end_footing")
+    revisions = []
+
+    def publish():
+        nonlocal observation
+        assert revisions == [163]
+        updates = {
+            "session_changed": {"session_id": "another-session"},
+            "dimension_changed": {"dimension": "overworld"},
+            "epoch_changed": {"executor": {**observation["executor"], "epoch": 29}},
+            "moved": {"end_footing": {"x": -15, "y": 63, "z": -6},
+                      "position": {"x": -14.3, "y": 63, "z": -5.706875611}},
+            "burning": {"on_fire": True},
+            "hurt": {"health": 15.5},
+        }.get(case, {})
+        observation = _s6_dragon_observation(167, 16.9) | updates
+        if case == "airborne":
+            observation.pop("end_footing")
+        if case == "reflex":
+            supervisor.interrupt_decision({"state_revision": 167})
+        event.set()
+
+    async def dispatch(tool, arguments, timeout_s, *, action_id, **kwargs):
+        nonlocal observation
+        revisions.append(observation["revision"])
+        if len(revisions) == 2:
+            return ActionResult(action_id, False, status="preempted")
+        observation = _s6_dragon_observation(165, 16.433334350585938)
+        if case != "receipt_only":
+            asyncio.get_running_loop().call_soon(publish)
+        raise ActionError("过期，原动作未启动", status="blocked", action_id=action_id, receipt_confirmed=True,
+                          data=_s6_stale_data(163, 165, _s6_dragon_observation(166, 16.433334350585938)))
+
+    if case == "receipt_only":
+        monkeypatch.setattr("voxkin.agent.goal_supervisor.S6_ADMISSION_OBSERVATION_WAIT_S", 0.05)
+    supervisor = GoalSupervisor(GOALS["S6"], store, dispatch, lambda: observation, observation_event=event)
+    supervisor.task_id, supervisor.state = task.id, supervisor._new_state()
+    if case == "hard_budget":
+        supervisor.state["budget"].update(mode="adaptive", policy_version=2, hard_actions=1)
+        initialize_monitor(supervisor.state)
+    outcome = await supervisor._execute_step(S6_STEPS[9], "s6:fight_dragon:default", 9)
+    if case == "fresh":
+        assert outcome == "preempted"
+        assert revisions == [163, 167]
+        assert supervisor.state["action_history"][0]["admission_replan"]["receipt_revision"] == 166
+        assert supervisor.state["action_history"][0]["admission_replan"]["revision"] == 167
+    else:
+        assert revisions == [163]
+        if case == "hard_budget":
+            assert outcome == "blocked"
+            assert supervisor.state["block_reason"] == "budget_hard_limit"
+            assert supervisor.state["autonomy"]["dispatches"] == 1
+        else:
+            assert "admission_replan" not in supervisor.state["action_history"][0]
+    await asyncio.sleep(0)
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -4056,6 +4287,78 @@ async def test_s2_supervisor_reconciles_material_collection_then_builds(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reaches_dry", [False, True])
+async def test_s1_recovery_does_not_craft_at_the_saved_underwater_site(tmp_path, reaches_dry):
+    store = TaskStore(tmp_path / "flooded-workstation.db")
+    store.initialize()
+    task = store.create_task("S1", "S1")
+    state = modern_state(food=19, inventory={"crafting_table": 1, "cobblestone": 3, "stick": 2})
+    state.update(position={"x": 0.7, "y": 55.1545, "z": 98.5},
+                 surface_access={"in_water": True, "open_water": False, "sky_light": 0,
+                                 "exit": {"x": 0, "y": 72, "z": 98}})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if tool == "swim_out":
+            if reaches_dry:
+                state.update(position={"x": 0.5, "y": 60, "z": 99.5}, surface_access={"dry_footing": True})
+            return ActionResult(action_id, True, status="succeeded", data={
+                "events": ["dry_bank_reached"] if reaches_dry else [],
+                "observation": dict(state),
+            })
+        assert not state["surface_access"].get("in_water")
+        assert tool == "craft" and arguments["item"] == "stone_pickaxe"
+        state["inventory"]["stone_pickaxe"] = 1
+        return ActionResult(action_id, True, status="succeeded", data={"observation": dict(state)})
+
+    goal = replace(GOALS["S1"], budget=GoalBudget(max_actions=2, max_elapsed_s=60, max_attempts_per_method=2))
+    supervisor = GoalSupervisor(goal, store, dispatch, lambda: state)
+    try:
+        await supervisor.run(task.id)
+        assert calls[0] == ("swim_out", {"shallow_exit": False})
+        assert [tool for tool, _ in calls] == (["swim_out", "craft"] if reaches_dry else ["swim_out", "swim_out"])
+        assert ("stone_pickaxe" in state["inventory"]) is reaches_dry
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_s1_rechecks_wood_across_a_wider_surface_after_failed_local_search(tmp_path):
+    store = TaskStore(tmp_path / "sparse-wood.db")
+    store.initialize()
+    task = store.create_task("S1", "S1")
+    state = modern_state(inventory={"crafting_table": 1}, position={"x": 30, "y": 71, "z": 140},
+                         surface_access={"connected_land": True, "sky_light": 15})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            return ActionResult(action_id, False, status="blocked", data={
+                "reason": "resource_not_found", "observation": dict(state),
+            })
+        if tool == "mine_collect":
+            state["inventory"]["oak_log"] = 1
+        else:
+            state["inventory"]["oak_planks"] = 4
+        return ActionResult(action_id, True, status="succeeded", data={"observation": dict(state)})
+
+    goal = replace(GOALS["S1"], budget=GoalBudget(max_actions=3, max_elapsed_s=60, max_attempts_per_method=3))
+    try:
+        await GoalSupervisor(goal, store, dispatch, lambda: state).run(task.id)
+        assert [tool for tool, _ in calls] == ["mine_collect", "mine_collect", "craft"]
+        first, widened = (action for _, action in calls[:2])
+        assert first["range"] == 64 and not first.get("surface_wood")
+        assert widened == {**first, "range": 128, "surface_wood": True}
+        assert calls[-1][1]["item"] == "oak_planks"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("in_water", [False, True])
 async def test_s2_exhausted_sheep_search_relocates_before_new_region_retry(tmp_path, in_water):
     store = TaskStore(tmp_path / "sheep-relocation.db")
@@ -4097,11 +4400,52 @@ async def test_s2_exhausted_sheep_search_relocates_before_new_region_retry(tmp_p
     await supervisor.run(task.id, resume=True)
     expected = ["explore_mining_site", "hunt_material"]
     assert [tool for tool, _ in calls] == (["swim_out", *expected] if in_water else expected)
+    if in_water:
+        assert calls[0][1] == {"shallow_exit": True, "radius": 16, "timeout": 35}
     persisted = store.load_goal_state(task.id)
     assert persisted["s2_wool_search_region"] == 1
     assert persisted["counters"]["method_failures"]["s2:hunt_material:wool"] == 3
     assert state["inventory"]["white_wool"] == 2
     store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_receipt", [True, False])
+async def test_s2_reuses_only_live_empty_wool_survey_positions_in_next_hunt(tmp_path, valid_receipt):
+    store = TaskStore(tmp_path / "wool-coverage.db")
+    store.initialize()
+    task = store.create_task("S2", "S2")
+    start = {"x": -90.34, "y": 71, "z": -48.5}
+    stop = {"x": -72.487, "y": 68, "z": -3.5}
+    state = modern_state(food=20, position=start, surface_access={"sky_light": 15, "dry_footing": True},
+                         nearby_food_animal=True, inventory={})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        state["revision"] += 1
+        if len(calls) == 1:
+            state["position"] = stop
+            observed = dict(state)
+            if not valid_receipt:
+                observed["session_id"] = "old-bridge-session"
+            raise ActionError("还差三块羊毛", status="partial", action_id=action_id, receipt_confirmed=True, data={
+                "observation": observed,
+                "resource_search": {"resource": "wool", "no_eligible_sheep": True, "inventory_count": 0,
+                                    "surveyed_positions": [start, stop]},
+            })
+        raise ActionError("测试停止", status="unknown", action_id=action_id)
+
+    goal = replace(GOALS["S2"], budget=GoalBudget(max_actions=2, max_elapsed_s=60, max_attempts_per_method=3))
+    try:
+        await GoalSupervisor(goal, store, dispatch, lambda: state).run(task.id)
+        assert [tool for tool, _ in calls] == ["hunt_material", "hunt_material"]
+        original = calls[0][1]
+        assert original == {"item": "wool", "count": 3, "radius": 64, "min_health": 10}
+        assert calls[1][1] == ({**original, "surveyed_positions": [start, stop]} if valid_receipt else original)
+        assert state["inventory"] == {}
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -4298,6 +4642,41 @@ def test_wood_search_climbs_out_of_a_dark_failed_relocation(tmp_path):
     assert step.verify == {"type": "min_height", "y": 57}
     state["surface_access"]["connected_land"] = True
     assert supervisor._expand_wood_search(request, state, key)[0].tool == "explore_mining_site"
+
+
+def test_s4_wood_rescans_after_a_short_verified_dry_relocation(tmp_path):
+    position = {"x": -7.522, "y": 73, "z": 73.5}
+    state = modern_state(position=position, inventory={}, revision=937, is_day=True,
+                         surface_access={"sky_light": 15, "dry_footing": True})
+    key = "s4:wood_search:overworld:-1:9:2:surface:wood_log"
+    connected = key + ":relocate:connected"
+    result = {
+        "method_key": connected, "status": "blocked", "receipt_confirmed": True,
+        "revision": 936, "session_id": state["session_id"],
+        "result_data": {"observation": dict(state), "relocation": {
+            "origin": position, "attempted_positions": [], "dry_ground_extent": 16.0533667227,
+        }},
+    }
+    supervisor = GoalSupervisor(GOALS["S4"], TaskStore(tmp_path / "tasks.db"), None, lambda: state)
+    supervisor.state = {"counters": {"method_failures": {key: 1, key + ":wide": 1, key + ":relocate": 1, connected: 1}},
+                        "action_history": [result]}
+    request = StepSpec("采木", "mine_collect", {"block": "wood_log", "range": 64}, {})
+    step, method = supervisor._plan_surface_wood_search(request, state, key)
+    assert step.tool == "explore_mining_site" and step.arguments["connected_route"] is True
+    assert step.arguments["min_distance"] == step.verify["min_distance"] == 12
+    assert method == connected + ":short"
+
+    state["revision"] += 1
+    state["position"] = {"x": -20.522, "y": 73, "z": 73.5}
+    pending = {"action_id": "short-route", "revision": 937, "receipt_confirmed": True,
+               "session_id": state["session_id"], "expected_condition": step.verify, "arguments": step.arguments,
+               "baseline_position": position, "tool": step.tool, "method_key": method}
+    data = {"observation": dict(state), "relocation": {"origin": position, "destination": state["position"]}}
+    assert supervisor._verify_pending_method_condition(step.verify, state, pending, "succeeded", data)[0]
+    supervisor._advance_after_success(pending, data)
+    step, method = supervisor._plan_surface_wood_search(request, state, key)
+    assert step.tool == "mine_collect" and step.arguments["range"] == 64
+    assert method == key + ":after_move:short-route"
 
 
 def test_wood_relocation_uses_only_a_fresh_observed_outer_trunk(tmp_path):
@@ -4631,6 +5010,38 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
     result = await asyncio.wait_for(supervisor.run(task.id), 8)
     assert result["status"] == "done", result
     assert calls == ["goto", "strip_mine"]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_s3_unreachable_surface_anchor_uses_connected_stairs_from_the_cave(tmp_path):
+    store = TaskStore(tmp_path / "cave.db")
+    store.initialize()
+    task = store.create_task("S3", "S3")
+    state = modern_state(is_day=True, food=20, position={"x": -55.475, "y": 42, "z": -2.5},
+                         surface_access={"sky_light": 0, "exit": None, "covered_footing": True},
+                         shelter={"position": {"x": 2, "y": 66, "z": 104}, "size": 4, "inside": False},
+                         inventory={"iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "raw_iron": 11,
+                                    "furnace": 1, "porkchop": 4, "crafting_table": 1})
+    calls = []
+
+    async def dispatch(tool, arguments, timeout_s=0, action_id="", **kwargs):
+        calls.append((tool, dict(arguments)))
+        if len(calls) == 1:
+            state["revision"] += 1
+            raise ActionError("已知锚点不可达", action_id=action_id, receipt_confirmed=True,
+                              data={"observation": dict(state), "reason": "coordinate_unreachable"})
+        raise ActionError("结束测试观察", status="unknown", action_id=action_id)
+
+    supervisor = GoalSupervisor(GOALS["S3"], store, dispatch, lambda: state)
+    saved = supervisor._new_state()
+    saved["s3_coal_search_attempted"] = True
+    store.save_goal_state(task.id, saved)
+    store.set_status(task.id, "active")
+
+    result = await asyncio.wait_for(supervisor.run(task.id, resume=True), 8)
+    assert result["status"] == "unknown", result
+    assert calls == [("goto", {"x": 2, "y": 67, "z": 104}), ("strip_mine", {"rise": 6, "prefer_connected_surface": True})]
     store.close()
 
 

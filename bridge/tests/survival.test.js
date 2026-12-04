@@ -99,6 +99,50 @@ test('make_shelter verifies the complete walls, roof, floor, and clear interior'
   assert.deepEqual(world.rememberedShelter, result.data.shelter);
 });
 
+test('庇护所绕过原址的郁金香，到场复验时保护新出现的设施并换下一处', async () => {
+  const world = makeWorld({inventory: 40});
+  const old = {x: 0, y: 0, z: 0}, next = {x: 4, y: 0, z: 0}, final = {x: 0, y: 0, z: 4};
+  seedShelter(world, old, 4);
+  world.blocks.set('1,1,1', makeBlock('grass_block'));
+  world.blocks.set('1,2,1', {name: 'red_tulip', boundingBox: 'empty'});
+  world.blocks.set('-1,2,1', {name: 'orange_tulip', boundingBox: 'empty'});
+  world.ctx.getRememberedShelter = () => ({position: old, size: 4});
+  world.bot.findBlocks = () => [old, next, final];
+  const move = world.ctx.travelTo;
+  const visited = [];
+  world.ctx.travelTo = async (x, y, z) => {
+    visited.push({x, y, z});
+    if (x === next.x && z === next.z) world.blocks.set('3,3,0', {name: 'redstone_wire', boundingBox: 'empty'});
+    await move(x, y, z);
+  };
+  world.ctx.breakBlock = () => assert.fail('选址不能先挖掉受保护方块');
+  const result = await skills.make_shelter.handler({size: 4}, world.ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(result.data.shelter.position, final);
+  assert.deepEqual(visited.slice(0, 2), [{x: 4, y: 1, z: 0}, {x: 0, y: 1, z: 4}]);
+  assert.equal(world.getBlock(1, 2, 1).name, 'red_tulip');
+  assert.equal(world.getBlock(-1, 2, 1).name, 'orange_tulip');
+  assert.equal(world.getBlock(3, 3, 0).name, 'redstone_wire');
+  assertShelterStructure(world, final, 4);
+});
+
+test('墙面可覆盖 Java 1.21.1 可替换的短草，逐格确认原址完工', async () => {
+  const world = makeWorld();
+  world.blocks.set('1,1,0', {name: 'short_grass', boundingBox: 'empty'});
+  world.ctx.breakBlock = () => assert.fail('服务器可直接用泥土或圆石覆盖短草');
+  const place = world.ctx.placeBlock;
+  let overwroteGrass = false;
+  world.ctx.placeBlock = async (args, options) => {
+    assert.equal(options.dryTarget, true);
+    if (world.getBlock(args.x, args.y, args.z).name === 'short_grass') overwroteGrass = true;
+    await place(args);
+  };
+  const result = await skills.make_shelter.handler({size: 3}, world.ctx);
+  assert.equal(result.data.sealed, true);
+  assert.equal(overwroteGrass, true);
+  assertShelterStructure(world);
+});
+
 test('make_shelter verifies a ground shelter by reusing dense terrain and placing just the roof opening', async () => {
   const world = makeWorld({position: {x: 0.5, y: 4, z: 0.5}, inventory: 1});
   for (let y = 1; y <= 3; y++) {

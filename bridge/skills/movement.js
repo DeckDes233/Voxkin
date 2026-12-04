@@ -10,6 +10,8 @@
 // - ctx.withTimeout(promise, ms, message)：可选的超时包装；本模块用 ctx.walkOnce 自带的超时，缺了不影响。
 // - ctx.classifyPathFailure(error)：路径失败分类；缺省时按 error.name 本地兜底。
 
+import {stopPathfinderAndClearGoal} from '../pathfinder_control.js';
+
 // ------------------------------------------------------------------ 常量
 
 const LAVA_BLOCKS = new Set(['lava', 'magma_block', 'lava_cauldron']);
@@ -334,13 +336,10 @@ function restoreMovementSettings(ctx, saved) {
 }
 
 function stopPathfinder(ctx) {
-  const pathfinder = ctx && ctx.bot && ctx.bot.pathfinder;
-  if (pathfinder && typeof pathfinder.stop === 'function') {
-    try {
-      pathfinder.stop();
-    } catch {
-      // 停止失败不影响后续判断
-    }
+  try {
+    stopPathfinderAndClearGoal(ctx?.bot?.pathfinder);
+  } catch {
+    // 停止失败不影响后续判断。
   }
 }
 
