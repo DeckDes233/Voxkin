@@ -170,6 +170,35 @@ async def test_latest_goal_keeps_the_pending_shelter_checkpoint_after_completion
     reopened.close()
 
 
+@pytest.mark.asyncio
+async def test_iron_goal_yields_at_action_boundary_when_shelter_gains_a_new_option(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    previous = modern_state()
+    shelter = store.create_task("准备过夜", "S2", initial_goal_state={
+        "stage": "S2", "status": "blocked", "block_reason": "budget_recovery_exhausted",
+        "autonomy": {"objective": "wool", "hard_deadline_at": time.time() + 60},
+        "progress_watchdog": {"session_id": "world-1", "revision": 1, "milestone_peaks": {"wool": 0, "bed": 0}},
+        "last_observation": previous,
+    })
+    store.set_status(shelter.id, "blocked")
+    world = modern_state({"iron_ingot": 2, "crafting_table": 1}, revision=2)
+    plan = {"start_stage": "S2", "tasks": {"S2": shelter.id}}
+    manager = RunManager(lambda *a, **kw: pytest.fail("铁装应先在动作边界交回控制"), lambda: world,
+                         lambda text: asyncio.sleep(0), store, runs_dir=tmp_path / "runs")
+    started = await manager.start("S3", budget_mode="adaptive", survival_plan=plan)
+    status = await manager.wait()
+    assert status["goal_status"] == "waiting"
+    assert status["blocked_reason"] == "survival_shelter_ready"
+    assert status["action_budget"]["used"] == 0
+    assert status["goal"]["survival_plan"] == plan
+    assert store.get_task(shelter.id).status == "blocked"
+    assert not manager.on_state_update(world)
+    assert manager.current_task_id == started["task_id"]
+    await manager.close()
+    store.close()
+
+
 def test_status_reports_absolute_adaptive_limit_after_extensions(tmp_path):
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()

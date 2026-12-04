@@ -8,8 +8,10 @@ from typing import Any, Callable
 from voxkin.agent.actions import ActionError
 from voxkin.agent.arbiter import ActionArbiter
 from voxkin.agent.cognitive_recovery import FORTRESS_SAFETY_WAIT_REASON
+from voxkin.agent.goal_methods import choose_s3_preflight_action
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.progress import STAGES, stage_by_id
+from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY
 from voxkin.agent.run_manager import RunManager
 from voxkin.bridge.protocol import safety_holds_executor
 from voxkin.intent import is_stop
@@ -101,9 +103,10 @@ class PlayerIdle:
         }
 
     async def start_survival(self, *, task_id: int | None = None) -> dict[str, Any]:
-        if self._runs.running and (not self.owns_run or task_id not in (None, self._task_id)):
-            raise ValueError("另一个 Minecraft 任务正在运行")
-        if task_id is not None:
+        if self._runs.running:
+            if not self.owns_run or (task_id is not None and task_id not in self._tasks.values()):
+                raise ValueError("另一个 Minecraft 任务正在运行")
+        elif task_id is not None:
             self._load_checkpoint(self._runs.survival_checkpoint(task_id))
         elif not self._stage:
             return self.status()
@@ -234,9 +237,12 @@ class PlayerIdle:
             if task_id is None:
                 if stage == "S3" and shelter_pending:
                     inventory = world.get("inventory") or {}
-                    if not any(inventory_count(inventory, item)
-                               for item in ("stone_pickaxe", "iron_pickaxe", "raw_iron", "iron_ingot")):
-                        return "", None
+                    has_mining_supplies = any(inventory_count(inventory, item)
+                                              for item in ("stone_pickaxe", "iron_pickaxe", "raw_iron", "iron_ingot"))
+                    if not has_mining_supplies:
+                        ready, preparation = choose_s3_preflight_action(world, {})
+                        if not ready and preparation is None:
+                            return "", None
                 return stage, None
             outcome, _ = self._runs.goal_outcome(task_id)
             if outcome == "done":
@@ -275,7 +281,10 @@ class PlayerIdle:
 
         outcome, reason = self._runs.goal_outcome(task_id)
         wool_ready = stage == "S2" and self._runs.s2_wool_recovery_ready(task_id, world) is True
-        resume_requested = resume_requested or wool_ready or (after_idle and outcome in {
+        resume_requested = (
+            resume_requested or wool_ready or (outcome == "waiting" and reason == SURVIVAL_SHELTER_READY)
+        )
+        resume_requested = resume_requested or (after_idle and outcome in {
             "active", "waiting", "recovering", "blocked", "failed", "disconnected", "preempted", "dead", "unknown",
         })
         if outcome == "waiting" and reason == FORTRESS_SAFETY_WAIT_REASON and not resume_requested:

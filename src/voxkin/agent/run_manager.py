@@ -19,7 +19,7 @@ from voxkin.agent.goals import (
     inventory_count,
 )
 from voxkin.agent.progress import is_complete, stage_by_id
-from voxkin.agent.progress_budget import reopen_s2_survival_window, s2_wool_recovery_ready
+from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY, reopen_s2_survival_window, s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import absolute_deadline
 from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption, confirmed_dragon_combat_window
 from voxkin.agent.runlog import RunLogger
@@ -124,7 +124,8 @@ class RunManager:
 
     def s2_wool_recovery_ready(self, task_id: int, world: dict[str, Any]) -> bool | None:
         state = self._store.load_goal_state(task_id) or {}
-        return s2_wool_recovery_ready(state, world)
+        ready = s2_wool_recovery_ready(state, world)
+        return ready if ready is None or time.time() < absolute_deadline(state) else False
 
     def pause_for_player(self, task_id: int | None, *, explicit: bool = False) -> str:
         if task_id != self._task_id or self._goal_supervisor is None or not self.running:
@@ -651,6 +652,9 @@ class RunManager:
         self._goal_starting = False
         self._goal_launch_task = None
         self._runs_dir.mkdir(parents=True, exist_ok=True)
+        goal_state = self._store.load_goal_state(task_id) or {}
+        plan = goal_state.get("survival_plan") or {}
+        shelter_task = (plan.get("tasks") or {}).get("S2") if goal.stage == "S3" else None
         self._goal_supervisor = GoalSupervisor(
             goal,
             self._store,
@@ -663,6 +667,8 @@ class RunManager:
             require_protocol=True,
             decision_brain=self._brain_factory() if self._brain_factory else None,
             interrupts_enabled=self._interrupts_enabled,
+            yield_for_shelter=(lambda world: self.s2_wool_recovery_ready(shelter_task, world) is True)
+            if shelter_task is not None else None,
         )
         self._started_at = time.time()
         self._result = None
@@ -788,7 +794,8 @@ class RunManager:
         if task.status == "paused" or goal_state_blocks_automatic_transition(task.status):
             return False
         recoverable_goal_states = {"active", "dead", "disconnected", "unknown", "recovering", "preempted", "waiting"}
-        if goal_state.get("status") not in recoverable_goal_states:
+        if (goal_state.get("status") not in recoverable_goal_states
+                or goal_state.get("block_reason") == SURVIVAL_SHELTER_READY):
             return False
         if task.status not in {"active", "dead", "disconnected", "unknown", "preempted"} and goal_state.get("status") not in {"recovering", "dead", "disconnected", "unknown", "preempted", "waiting"}:
             return False

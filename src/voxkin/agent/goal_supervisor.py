@@ -26,7 +26,7 @@ from voxkin.agent.late_game_methods import (
     prepare_late_action, s5_furnace_retreat, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
-from voxkin.agent.progress_budget import observe_progress, record_action_progress
+from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY, observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT,
@@ -199,6 +199,7 @@ class GoalSupervisor:
         verifier: Verifier | None = None,
         decision_brain: DecisionBrain | None = None,
         interrupts_enabled: bool | None = None,
+        yield_for_shelter: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         self.goal = goal
         self.store = store
@@ -208,6 +209,7 @@ class GoalSupervisor:
         self.announce = announce
         self.state_age_provider = state_age_provider
         self._observation_event = observation_event
+        self._yield_for_shelter = yield_for_shelter
         self.require_protocol = require_protocol
         self.verifier = verifier or Verifier()
         self.decision_brain = decision_brain
@@ -1175,6 +1177,15 @@ class GoalSupervisor:
                     return await self._complete(reason)
                 if self._transport_recovery_budget_exhausted():
                     return self._block_transport_recovery_budget()
+                if (self._yield_for_shelter and not self.state.get("s3_low_oxygen_relocation_required")
+                        and not self.state.get("pending_action")
+                        and not (state.get("executor") or {}).get("active_action_id")
+                        and self._yield_for_shelter(state)):
+                    # 等当前动作对账后才切换，保留铁装任务与剩余预算。
+                    detail = "可以继续找羊或做床，先保留当前铁装任务"
+                    self.state.update(status="waiting", block_reason=SURVIVAL_SHELTER_READY, detail=detail)
+                    self._save()
+                    return self._result(False, "waiting", detail)
                 limit = budget["max_actions"]
                 recovery_step = None
                 monitor = self.state.get("autonomy")

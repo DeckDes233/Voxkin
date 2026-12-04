@@ -291,22 +291,44 @@ async def test_survival_works_on_iron_with_shelter_owed_then_resumes_same_shelte
     }
     assert timer.status()["survival_task_id"] == 4
 
+    # Bridge 已恢复补给目标时，沿用同一趟生存的任务账本。
+    timer = PlayerIdle(Actions(), runs, lambda: world, lambda: 0)
+    assert (await timer.start_survival(task_id=3))["survival_task_id"] == 4
+    assert runs.running and not runs.resumed
+
     world.update(revision=208, inventory={"stone_pickaxe": 1, "furnace": 1, "iron_ingot": 2})
     await timer.tick()
     assert not runs.resumed
     runs.running = False
-    runs.saved.update(goal_status="done")
+    runs.saved.update(goal_status="waiting", blocked_reason="survival_shelter_ready")
     await timer.tick()
     assert runs.resumed == [3]
     assert timer.status()["goals"]["S3"]["task_id"] == 4
-    assert timer.status()["goals"]["S3"]["stage_complete"]
+    assert not timer.status()["goals"]["S3"]["stage_complete"]
 
     runs.running = False
     runs.saved.update(goal_status="done")
     restarted = PlayerIdle(Actions(), runs, lambda: world, lambda: 0)
     await restarted.start_survival()
     await restarted.tick()
+    assert runs.resumed == [3, 4]
+    assert runs.started == [("S3", "adaptive")]
+
+    runs.running = False
+    runs.saved.update(goal_status="done")
+    await restarted.tick()
     assert runs.started == [("S3", "adaptive"), ("S4", "adaptive")]
+
+
+async def test_survival_can_start_tool_recovery_without_a_pickaxe():
+    timer, _, runs, world, _ = fixture()
+    wool_exhausted(runs, world)
+    world.update(revision=202, food=20, shelter={"inside": False},
+                 inventory={"spruce_planks": 8, "stick": 9, "mutton": 4, "crafting_table": 1})
+    await timer.start_survival(task_id=3)
+    await timer.tick()
+    assert runs.started == [("S3", "adaptive")]
+    assert timer.status()["goals"]["S2"]["status"] == "deferred"
 
 
 async def test_survival_does_not_complete_with_shelter_deferred_after_later_work():

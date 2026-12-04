@@ -19,6 +19,9 @@ from voxkin.agent.strategy_choices import safe_to_deliberate
 from voxkin.bridge.protocol import safety_holds_executor
 
 
+SURVIVAL_SHELTER_READY = "survival_shelter_ready"
+
+
 # 物资按阶段需求封顶；丢下再捡、反复合成同一个工具不能刷新窗口。
 _MILESTONES = {
     "S0": {**GOALS["S0"].acceptance["items"], "stick": 4},
