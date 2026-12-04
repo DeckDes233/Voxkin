@@ -766,6 +766,9 @@ class GoalSupervisor:
         task_status = self.store.get_task(task_id).status
         task_was_dead = task_status == "dead"
         saved = self.store.load_goal_state(task_id) if resume or task_was_dead else None
+        # Studio 的手动恢复先将任务总表标为 active，原恢复请求保存在目标账本中。
+        explicit_resume = (saved and saved.get("status") == "recovering"
+                           and (saved.get("recovery") or {}).get("reason") == "explicit_resume")
         if saved and task_was_dead and not saved.get("pending_respawn"):
             # 旧存档可能已继续行动，唯独任务总表仍为 dead。只在恢复这类存档时读取死亡事件。
             death = self.store.last_death_observation(task_id) or saved.get("last_observation") or {}
@@ -912,7 +915,8 @@ class GoalSupervisor:
                 recovered = await self._reconcile_pending(state)
                 if not recovered:
                     return self._result(False, str(self.state.get("status") or "unknown"), str(self.state.get("block_reason") or "动作结果待对账"))
-            if (resume and self.goal.stage == "S4" and task_status in {"blocked", "cancelled"} and not has_pending_action
+            if (resume and self.goal.stage == "S4" and (explicit_resume or task_status in {"blocked", "cancelled"})
+                    and not has_pending_action
                     and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"):
                 restore_s4_retreat_window(self.state, state, self.store.events(task_id, limit=64))
             if has_pending_action and time.time() >= float(self.state.get("deadline_at") or 0):

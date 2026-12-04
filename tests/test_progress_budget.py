@@ -11,6 +11,7 @@ from voxkin.agent.goals import GOALS, goal_for_stage
 from voxkin.agent.progress_budget import observe_progress, record_action_progress, s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, restore_s4_retreat_window, review
 from voxkin.agent.runner import StepSpec
+from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult
 
@@ -630,11 +631,11 @@ async def test_explicit_s4_resume_replans_from_old_verified_retreat_in_new_sessi
         dispatched.set()
         await asyncio.Event().wait()
 
-    supervisor = GoalSupervisor(goal_for_stage("S4", budget_mode="adaptive"), store, dispatch, lambda: fresh)
-    running = asyncio.create_task(supervisor.run(task.id, resume=True))
+    manager = RunManager(dispatch, lambda: fresh, lambda text: asyncio.sleep(0), store, runs_dir=tmp_path / "runs")
     try:
+        await manager.resume(task.id)
         if hard_limit:
-            await asyncio.wait_for(running, timeout=2)
+            await asyncio.wait_for(manager.wait(), timeout=2)
         else:
             await asyncio.wait_for(dispatched.wait(), timeout=2)
         checkpoint = store.load_goal_state(task.id)
@@ -650,10 +651,7 @@ async def test_explicit_s4_resume_replans_from_old_verified_retreat_in_new_sessi
             assert checkpoint["progress_watchdog"]["action_limit"] == 20
             assert checkpoint["deadline_at"] == saved["deadline_at"]
     finally:
-        if not running.done():
-            running.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await running
+        await manager.close()
         store.close()
 
 
