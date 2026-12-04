@@ -9,7 +9,7 @@ from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.actions import ActionError
 from voxkin.agent.goals import GOALS, goal_for_stage
 from voxkin.agent.progress_budget import observe_progress, record_action_progress, s2_wool_recovery_ready
-from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, review
+from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, restore_s4_retreat_window, review
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult
@@ -490,6 +490,155 @@ def test_hard_limits_survive_progress_and_refunded_actions():
     assert state["progress_watchdog"]["action_limit"] == 30
     monitor["dispatches"] = 20
     assert review(state, world(2), monitor["hard_deadline_at"]) == ("budget_hard_limit", None)
+
+
+def s4_covered_retreat_checkpoint(now):
+    state = adaptive_state("S4")
+    state.update(goal_id="stage:s4", created_at=now, deadline_at=now + 300, s4_food_reserve_ready=True)
+    initialize_monitor(state)
+    hazard = {"x": -16.5034, "y": -8, "z": 8.3}
+    origin = {"x": -16.4996, "y": 17, "z": 34.5}
+    endpoint = {"x": -16.4996, "y": 30, "z": 47.5}
+    inventory = {"iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "crafting_table": 1, "bucket": 1,
+                 "coal": 7, "mutton": 3, "cobblestone": 251, "dirt": 30, "furnace": 1}
+    end = dict(world(513, inventory=inventory), position=endpoint, session_id="before-stop", food=17,
+               surface_access={"covered_footing": True, "sky_light": 0}, overworld_mining_hostiles=[],
+               shelter={"inside": False}, on_fire=False,
+               executor={"active_action_id": None, "safety_active": False, "safety_handoff_pending": False})
+    observe_progress(state, end, now)
+    state["counters"]["actions"] = 16
+    state["autonomy"].update(phase="STAGNATING", dispatches=23, window_end=16, window_progress=5,
+                             window_failures=2, verified_progress=5, ineffective_actions=6,
+                             failed_action_id="8b30c06ee398", failed_tool="explore_mining_site", route_session="before-stop")
+    failed = {"action_id": "8b30c06ee398", "goal_id": "stage:s4", "tool": "explore_mining_site",
+              "session_id": "before-stop", "revision": 479, "receipt_confirmed": True, "status": "blocked",
+              "expected_condition": {"type": "s4_threat_relocation", "min_distance": 12},
+              "arguments": {"min_distance": 12, "avoid_positions": [hazard]},
+              "result_data": {"observation": dict(end, revision=490, position=origin)}}
+    state["action_history"] = [failed]
+    start = {"action_id": "12de89113fca", "goal_id": "stage:s4", "tool": "explore_mining_site",
+             "session_id": "before-stop", "revision": 492, "method_key": "s4:retreat:-2:-1:0:connected_retreat",
+             "arguments": {**failed["arguments"], "connected_route": True, "covered_escape": True}}
+    return state, end, start, origin
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_s4_verified_connected_retreat_consumes_old_window_and_keeps_new_failures(safe):
+    state, end, start, _ = s4_covered_retreat_checkpoint(0)
+    monitor = state["autonomy"]
+    landing = dict(end, revision=500, overworld_mining_hostiles=[] if safe else [{"name": "creeper"}])
+    record_action_progress(state, dict(start, receipt_confirmed=True, status="succeeded",
+                           expected_condition={"type": "s4_threat_relocation", "min_distance": 12}),
+                           {"observation": landing}, 89, verified=True)
+    hard_deadline = monitor["hard_deadline_at"]
+    if not safe:
+        assert "reviewed_failures" not in monitor
+        assert review(state, end, 90) == ("interrupt", None)
+        return
+    assert monitor["reviewed_failures"] == {"session_id": "before-stop", "through": 6}
+    assert review(state, end, 90) == ("", None)
+    assert monitor["last_window"] == {"progress": 0, "ineffective": 4, "ended_at_action": 16}
+    assert (monitor["dispatches"], monitor["escalations"], monitor["ineffective_actions"]) == (23, 0, 6)
+    assert monitor["hard_deadline_at"] == hard_deadline
+    assert state["progress_watchdog"]["milestone_peaks"]["diamond"] == 0
+
+    for i in range(4):
+        record_terminal(state, {"action_id": f"new-failure-{i}", "tool": "strip_mine"}, end, {}, verified=False, now=95 + i)
+    state["counters"]["actions"] = 24
+    assert review(state, end, 100) == ("interrupt", None)
+    assert monitor["last_window"]["ineffective"] == 4
+
+
+def s4_old_budget_stop(now):
+    state, old, start, origin = s4_covered_retreat_checkpoint(now)
+    state["autonomy"].update(phase="SUSPENDED", reason="budget_recovery_exhausted", review_reason="REPEATED_FAILURE",
+                             escalations=1, incident_open=True, window_end=24, window_failures=6, last_review_action=16)
+    state["progress_watchdog"]["action_limit"] = 20
+    state.update(status="recovering", last_observation=old, cognitive_signal="REPEATED_FAILURE")
+    state["cognitive_checkpoint"] = {"fault": "archived-fault", "facts": {
+        "interrupt": "REPEATED_FAILURE", "original_goal": "stage:s4", "failed_actions": [],
+        "session_id": "before-stop", "revision": 513, "failed_action_id": "8b30c06ee398",
+        "position": {"x": -17, "y": 30, "z": 47}, "observations": {"surface_access": old["surface_access"]},
+    }}
+    action = start["action_id"]
+    events = [
+        ("goal_action_started", start),
+        ("goal_action_progress", {"action_id": action, "data": {"relocation": {
+            "origin": origin, "min_distance": 12, "attempted_positions": [{"x": -17, "y": 30, "z": 47}],
+        }}}),
+        ("goal_action_finished", {"action_id": action, "status": "succeeded", "condition": "已在新鲜观察中确认换矿区"}),
+        ("cognitive_call_skipped", {"reason": "missing_brain", "fault": "archived-fault", "session_id": "before-stop",
+                                   "revision": 513, "action_id": "8b30c06ee398"}),
+    ]
+    return state, dict(old, session_id="reconnected", revision=5), events
+
+
+@pytest.mark.parametrize("change", ["moved", "enemy", "inventory", "missing_receipt", "late_progress", "unproven_dry"])
+def test_s4_old_stop_keeps_review_when_resume_evidence_changes(change):
+    state, fresh, events = s4_old_budget_stop(0)
+    if change == "moved":
+        fresh["position"] = {**fresh["position"], "z": 49.5}
+    elif change == "enemy":
+        fresh["overworld_mining_hostiles"] = [{"name": "creeper"}]
+    elif change == "inventory":
+        fresh["inventory"] = {"iron_pickaxe": 1}
+    elif change == "missing_receipt":
+        events.pop(2)
+    elif change == "late_progress":
+        events[1], events[2] = events[2], events[1]
+    else:
+        fresh["surface_access"] = {}
+    restore_s4_retreat_window(state, fresh, [{"kind": kind, "payload": payload} for kind, payload in events])
+    assert "reviewed_failures" not in state["autonomy"]
+    assert state["cognitive_signal"] == "REPEATED_FAILURE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hard_limit", [False, True])
+async def test_explicit_s4_resume_replans_from_old_verified_retreat_in_new_session(tmp_path, hard_limit):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    saved, fresh, events = s4_old_budget_stop(time.time())
+    task = store.create_task("S4", "S4", initial_goal_state=saved)
+    store.set_status(task.id, "cancelled")
+    for kind, payload in events:
+        store.log_event(task.id, kind, payload)
+    if hard_limit:
+        saved["autonomy"]["dispatches"] = saved["budget"]["hard_actions"]
+        store.save_goal_state(task.id, saved)
+    calls = []
+    dispatched = asyncio.Event()
+
+    async def dispatch(tool, args, timeout_s, **kwargs):
+        calls.append((tool, args))
+        dispatched.set()
+        await asyncio.Event().wait()
+
+    supervisor = GoalSupervisor(goal_for_stage("S4", budget_mode="adaptive"), store, dispatch, lambda: fresh)
+    running = asyncio.create_task(supervisor.run(task.id, resume=True))
+    try:
+        if hard_limit:
+            await asyncio.wait_for(running, timeout=2)
+        else:
+            await asyncio.wait_for(dispatched.wait(), timeout=2)
+        checkpoint = store.load_goal_state(task.id)
+        monitor = checkpoint["autonomy"]
+        assert monitor["escalations"] == 1 and monitor["hard_deadline_at"] == saved["autonomy"]["hard_deadline_at"]
+        assert monitor["ineffective_actions"] == 6 and monitor["verified_progress"] == 5
+        assert checkpoint["progress_watchdog"]["milestone_peaks"]["diamond"] == 0
+        if hard_limit:
+            assert calls == [] and checkpoint["block_reason"] == "budget_hard_limit"
+        else:
+            assert len(calls) == 1 and calls[0][0] == "strip_mine" and calls[0][1]["shaft"] == 12
+            assert monitor["reviewed_failures"] == {"session_id": "reconnected", "through": 6}
+            assert checkpoint["progress_watchdog"]["action_limit"] == 20
+            assert checkpoint["deadline_at"] == saved["deadline_at"]
+    finally:
+        if not running.done():
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        store.close()
 
 
 @pytest.mark.asyncio

@@ -27,7 +27,7 @@ from voxkin.agent.late_game_methods import (
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
-from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, review, site_method
+from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method
 from voxkin.agent.recovery_evidence import SurfaceWoodEvidence, _fresh_terminal_observation, failure_reason, surface_wood_evidence
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption, confirmed_dragon_combat_window
@@ -747,7 +747,8 @@ class GoalSupervisor:
 
     async def run(self, task_id: int, *, resume: bool = False) -> dict[str, Any]:
         self.task_id = task_id
-        task_was_dead = self.store.get_task(task_id).status == "dead"
+        task_status = self.store.get_task(task_id).status
+        task_was_dead = task_status == "dead"
         saved = self.store.load_goal_state(task_id) if resume or task_was_dead else None
         if saved and task_was_dead and not saved.get("pending_respawn"):
             # 旧存档可能已继续行动，唯独任务总表仍为 dead。只在恢复这类存档时读取死亡事件。
@@ -895,6 +896,9 @@ class GoalSupervisor:
                 recovered = await self._reconcile_pending(state)
                 if not recovered:
                     return self._result(False, str(self.state.get("status") or "unknown"), str(self.state.get("block_reason") or "动作结果待对账"))
+            if (resume and self.goal.stage == "S4" and task_status in {"blocked", "cancelled"} and not has_pending_action
+                    and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"):
+                restore_s4_retreat_window(self.state, state, self.store.events(task_id, limit=64))
             if has_pending_action and time.time() >= float(self.state.get("deadline_at") or 0):
                 self._record_observation(state)
             if time.time() >= absolute_deadline(self.state):
