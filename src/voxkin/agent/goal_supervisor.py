@@ -72,6 +72,7 @@ MAX_ACTION_RECONCILE_S = 30.0
 MAX_PREEMPTIONS = 3
 MAX_ADMISSION_RETRIES = 3
 S2_WOOL_THREAT_WAIT = "等待找羊警戒区清空，再继续原任务"
+S4_FURNACE_RESUME = "s4:resume_open_furnace"
 S6_ADMISSION_OBSERVATION_WAIT_S = 0.5
 RECOVERY_BUDGET_VERSION = 1
 S6_STRONGHOLD_MAX_DESCENT_LAYERS = 96
@@ -802,7 +803,7 @@ class GoalSupervisor:
                 or dimension_id(world.get("dimension")) != "minecraft:overworld"):
             return None
         history = self.state.get("action_history") or []
-        key = "s4:resume_open_furnace"
+        key = S4_FURNACE_RESUME
         if any(row.get("method_key") == key and row.get("status") != "rejected_before_start" for row in history):
             return None
         failed_id = monitor.get("failed_action_id")
@@ -829,6 +830,33 @@ class GoalSupervisor:
             return None
         return StepSpec("重连后重新打开熔炉，处理原批粗铁", "smelt_batch", args, verify,
                         retries=0, timeout_s=190, effect_class="replan"), key
+
+    def _clear_s4_furnace_fault(self) -> None:
+        checkpoint = self.state.get("cognitive_checkpoint") or {}
+        if (self.state.get("cognitive_signal") == "REPEATED_FAILURE"
+                and checkpoint.get("original_goal") == self.goal.goal_id
+                and checkpoint.get("original_method") in {"s4:smelt_batch:raw_iron", "s4:craft:iron_pickaxe"}):
+            self.state.pop("cognitive_signal")
+            self.state.pop("cognitive_checkpoint")
+            if monitor := self.state.get("autonomy"):
+                monitor.update(phase="PROGRESSING", reason="", review_reason="", incident_open=False, failed_streak=0)
+
+    def _restore_s4_furnace_progress(self, world: dict) -> None:
+        watchdog = self.state.get("progress_watchdog") or {}
+        monitor = self.state.get("autonomy") or {}
+        if (self.state.get("cognitive_signal") != "REPEATED_FAILURE"
+                or monitor.get("last_method") != "s4:smelt_batch:raw_iron" or monitor.get("failed_action_id")
+                or watchdog.get("last_progress") != "milestone:iron_ingot"
+                or inventory_count(world.get("inventory") or {}, "iron_ingot") < 3):
+            return
+        events = self.store.events(self.task_id, limit=24)
+        started = next((event["payload"] for event in reversed(events) if event["kind"] == "goal_action_started"), {})
+        if started.get("method_key") == S4_FURNACE_RESUME and any(
+            event["kind"] == "goal_action_finished" and event["payload"].get("action_id") == started["action_id"]
+            and event["payload"].get("status") == "succeeded" for event in events
+        ):
+            # 旧版已验收熔出的铁锭，只解除仍指向旧窗口的中断。
+            self._clear_s4_furnace_fault()
 
     def _s4_supply_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         if self.goal.stage != "S4" or self.task_id is None:
@@ -1156,6 +1184,7 @@ class GoalSupervisor:
                     and not has_pending_action
                     and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"):
                 restore_s4_retreat_window(self.state, state, self.store.events(task_id, limit=64))
+                self._restore_s4_furnace_progress(state)
             if has_pending_action and time.time() >= float(self.state.get("deadline_at") or 0):
                 self._record_observation(state)
             if time.time() >= absolute_deadline(self.state):
@@ -4056,6 +4085,8 @@ class GoalSupervisor:
                                  "cursor": self.state.get("method_index", 0), "action_id": pending.get("action_id")})
             self.state.pop("cognitive_checkpoint", None)
         record_action_progress(self.state, pending, data, time.time(), verified=True)
+        if pending.get("method_key") == S4_FURNACE_RESUME and pending.get("receipt_confirmed") is True:
+            self._clear_s4_furnace_fault()
         if "s3_probe_wood_stock" in pending:
             self._save_recovered_wood(pending, data)
         self._record_s5_portal_transition(pending, data)

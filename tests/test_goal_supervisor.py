@@ -5042,6 +5042,21 @@ def test_s4_reconnect_retries_only_a_confirmed_closed_window_at_same_worksite(tm
     assert (step.tool, step.arguments, step.verify, step.retries) == ("smelt_batch", args, verify, 0)
     supervisor.state["action_history"].append({"method_key": method, "status": "failed"})
     assert supervisor._s4_furnace_window_before_review(world, monitor) is None
+
+    task = store.create_task("S4", "S4")
+    supervisor.task_id = task.id
+    supervisor.state["cognitive_signal"] = "REPEATED_FAILURE"
+    supervisor.state["cognitive_checkpoint"] = {"original_goal": goal.goal_id, "original_method": "s4:craft:iron_pickaxe"}
+    supervisor.state["progress_watchdog"] = {"last_progress": "milestone:iron_ingot"}
+    monitor.update(last_method="s4:smelt_batch:raw_iron", failed_action_id="", review_reason="STAGNATION")
+    store.log_event(task.id, "goal_action_started", {"action_id": "produced-ingots", "method_key": method})
+    ingots = {**world, "inventory": {"iron_ingot": 3}}
+    supervisor._restore_s4_furnace_progress(ingots)
+    assert supervisor.state["cognitive_signal"] == "REPEATED_FAILURE"
+    store.log_event(task.id, "goal_action_finished", {"action_id": "produced-ingots", "status": "succeeded"})
+    supervisor._restore_s4_furnace_progress(ingots)
+    assert "cognitive_signal" not in supervisor.state
+    assert monitor["review_reason"] == "" and monitor["dispatches"] == 48
     store.close()
 
 
