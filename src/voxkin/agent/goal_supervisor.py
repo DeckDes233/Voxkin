@@ -753,6 +753,20 @@ class GoalSupervisor:
         data = row.get("result_data") or {}
         last = _fresh_terminal_observation(row, data) or {}
         trunk, end = data.get("surface_trunk"), last.get("position")
+        if (row.get("goal_id") == self.goal.goal_id and row.get("receipt_confirmed") is True
+                and row.get("tool") == "strip_mine" and row.get("status") == "failed"
+                and (row.get("expected_condition") or {}).get("site") == S5_WOOD_LEDGE_ASCENT
+                and data.get("reason") == "no_safe_ascent" and (data.get("progress") or 0) >= 1
+                and self._finite_position(end) and world["food"] >= 16
+                and math.dist([feet[a] for a in "xyz"], [end[a] for a in "xyz"]) <= 2):
+            # 台阶只升了一段，真实落点已改变，重新找当前地形能接近的树面。
+            step, _ = choose_s5_action(world, dict(self.state))
+            key = f"s5:near_wood_after_ascent:{row['action_id']}"
+            if (step and step.tool == "mine_collect" and step.arguments.get("block") == "wood_log"
+                    and not self._method_failure_count(key)):
+                return replace(step, arguments={**step.arguments, "range": 64, "surface_wood": True},
+                               verify={**step.verify, "site": S5_WOOD_FRONTIER_PROBE}), key
+            return None
         if (row.get("goal_id") != self.goal.goal_id or row.get("tool") != "mine_collect"
                 or row.get("status") != "blocked" or row.get("receipt_confirmed") is not True
                 or data.get("reason") != "surface_route_stalled" or (row.get("arguments") or {}).get("block") != "wood_log"
