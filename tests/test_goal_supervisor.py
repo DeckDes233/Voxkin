@@ -5013,6 +5013,32 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
     store.close()
 
 
+def test_s5_covered_exit_requires_a_new_clear_footing_after_retreat_fails(tmp_path):
+    from voxkin.agent.goals import goal_for_stage
+
+    store = TaskStore(tmp_path / "covered_exit.db")
+    store.initialize()
+    goal = goal_for_stage("S5", budget_mode="adaptive")
+    supervisor = GoalSupervisor(goal, store, lambda *a, **kw: None, modern_state)
+    supervisor.state = supervisor._new_state()
+    world = modern_state(revision=20, is_day=True, food=16, position={"x": 41.5, "y": 21, "z": 52.5},
+                         surface_access={"covered_footing": True}, overworld_mining_hostiles=[],
+                         inventory={"diamond_pickaxe": 1})
+    supervisor.state["action_history"] = [{
+        "action_id": "blocked-retreat", "tool": "explore_mining_site", "status": "blocked", "receipt_confirmed": True,
+        "revision": 18, "session_id": world["session_id"], "expected_condition": {"type": "late_threat_relocation"},
+        "result_data": {"observation": world, "relocation": {"attempted_positions": [{"x": 32, "y": 22, "z": 53}]}},
+    }]
+    monitor = {"reason": "budget_recovery_exhausted", "failed_action_id": "blocked-retreat", "dispatches": 13,
+               "hard_deadline_at": time.time() + 600}
+    assert supervisor._s5_covered_exit_before_review({**world, "overworld_mining_hostiles": [{}]}, monitor) is None
+    step, _ = supervisor._s5_covered_exit_before_review(world, monitor)
+    assert (step.tool, step.arguments, step.verify) == (
+        "strip_mine", {"rise": 6}, {"type": "min_height", "y": 27, "site": "s5_covered_exit_ascent"},
+    )
+    store.close()
+
+
 def test_s4_blocked_workbench_rebuilds_a_portable_table_for_confirmed_iron(tmp_path):
     from voxkin.agent.goals import goal_for_stage
 

@@ -22,7 +22,7 @@ from voxkin.agent.cognitive_recovery import (
 from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
 from voxkin.agent.late_game_methods import (
-    S5_FURNACE_RETREAT, _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key,
+    S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT, _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key,
     prepare_late_action, s5_furnace_retreat, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
@@ -796,6 +796,34 @@ class GoalSupervisor:
             return None
         return replace(step, verify={**step.verify, "furnace_incident": failed_id}), key
 
+    def _s5_covered_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        if self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted":
+            return None
+        budget = self.state["budget"]
+        surface = world.get("surface_access") or {}
+        if (max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state) or not self._can_climb_for_supply(world)
+                or world.get("overworld_mining_hostiles") != [] or safety_holds_executor(world)
+                or surface.get("covered_footing") is not True or surface.get("in_water")):
+            return None
+        failed_id = monitor.get("failed_action_id")
+        history = self.state.get("action_history") or []
+        row = next((entry for entry in reversed(history) if entry.get("action_id") == failed_id), {})
+        data = row.get("result_data") or {}
+        feet = world.get("position")
+        old_feet = (_fresh_terminal_observation(row, data) or {}).get("position")
+        if (not failed_id or row.get("status") != "blocked" or row.get("receipt_confirmed") is not True
+                or row.get("tool") != "explore_mining_site"
+                or (row.get("expected_condition") or {}).get("type") != "late_threat_relocation"
+                or not (data.get("relocation") or {}).get("attempted_positions")
+                or not self._finite_position(feet) or not self._finite_position(old_feet)
+                or math.dist([feet[a] for a in "xyz"], [old_feet[a] for a in "xyz"]) > 2):
+            return None
+        step, key = self._surface_ascent(world, "s5:covered_exit")
+        if step.tool != "strip_mine" or self._method_failure_count(key) >= 2:
+            return None
+        return replace(step, verify={**step.verify, "site": S5_COVERED_EXIT_ASCENT}), key
+
     def _s4_portable_table_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         if self.goal.stage != "S4":
             return None
@@ -1326,6 +1354,7 @@ class GoalSupervisor:
                                 or self._s4_portable_table_before_review(state, monitor)
                                 or self._s4_supply_exit_before_review(state, monitor)
                                 or self._s4_wood_relocation_before_review(state, monitor)
+                                or self._s5_covered_exit_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if local_repair:
@@ -4135,7 +4164,8 @@ class GoalSupervisor:
             self._save_recovered_wood(pending, data)
         self._record_s5_portal_transition(pending, data)
         condition = pending.get("expected_condition") or {}
-        if (condition.get("site") in {"s5_supply_ascent_detour", S5_FURNACE_RETREAT, _S5_GRAVEL_RECOVERY, _S5_FLINT_SURFACE}
+        if (condition.get("site") in {"s5_supply_ascent_detour", S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT,
+                                      _S5_GRAVEL_RECOVERY, _S5_FLINT_SURFACE}
                 and pending.get("receipt_confirmed") is True):
             history = self.state.setdefault("action_history", [])
             if not any(row.get("action_id") == pending.get("action_id") for row in history):

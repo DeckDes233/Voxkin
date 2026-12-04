@@ -28,6 +28,7 @@ _S5_GRAVEL_RECOVERY = "s5_gravel_recovery"
 
 _S5_FLINT_SURFACE = "s5_flint_surface"
 S5_FURNACE_RETREAT = "s5_furnace_retreat"
+S5_COVERED_EXIT_ASCENT = "s5_covered_exit_ascent"
 
 
 def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
@@ -269,7 +270,10 @@ def _s5_exit_retreat(state: dict, ledger: dict) -> StepSpec | None:
     for row in reversed((ledger.get("action_history") or [])[-12:]):
         if not row.get("receipt_confirmed"):
             continue
-        if row.get("status") == "succeeded" and (row.get("expected_condition") or {}).get("type") == "late_threat_relocation":
+        rule = row.get("expected_condition") or {}
+        if row.get("status") == "succeeded" and (
+            rule.get("type") == "late_threat_relocation" or rule.get("site") == S5_COVERED_EXIT_ASCENT
+        ):
             break
         if row.get("tool") != "goto" or row.get("status") != "preempted":
             continue
