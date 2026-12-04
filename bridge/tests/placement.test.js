@@ -65,20 +65,22 @@ test('向炉面放工作台先潜行，服务端拒绝或动作被接管时恢�
   const registry = minecraftData('1.21.1'), Block = blockFactory('1.21.1');
   const interactableBlocks = new Movements({registry}).interactableBlocks;
   const support = new Vec3(60, 50, 81), target = support.offset(0, 1, 0);
-  for (const scenario of ['placed', 'already_sneaking', 'refused', 'preempted', 'preempted_after_send', 'flooded']) {
+  for (const scenario of ['placed', 'already_sneaking', 'refused', 'preempted', 'preempted_after_send', 'flooded', 'furnace_on_table']) {
     const originalSneak = scenario === 'already_sneaking';
+    const supportName = scenario === 'furnace_on_table' ? 'crafting_table' : 'furnace';
+    const placedName = scenario === 'furnace_on_table' ? 'furnace' : 'crafting_table';
     let sneaking = originalSneak, cancelled = false, targetName = 'air';
     const packets = [], controls = [];
     const blockAt = p => {
       const position = p.floored();
-      const name = position.equals(support) ? 'furnace' : position.equals(target) ? targetName : 'air';
+      const name = position.equals(support) ? supportName : position.equals(target) ? targetName : 'air';
       return Object.assign(Block.fromStateId(registry.blocksByName[name].defaultState, 0), {position});
     };
     const bot = Object.assign(new EventEmitter(), {
       registry, blockAt, supportFeature: feature => registry.supportFeature(feature),
       entity: {position: new Vec3(59.5, 50, 81.5), eyeHeight: 1.62},
       world: {getBlock: blockAt, raycast: WorldSync.prototype.raycast},
-      pathfinder: {movements: {interactableBlocks}}, heldItem: {name: 'crafting_table'},
+      pathfinder: {movements: {interactableBlocks}}, heldItem: {name: placedName},
       getControlState: () => sneaking,
       setControlState: (_control, enabled) => { sneaking = enabled; controls.push(enabled); },
       swingArm() {},
@@ -94,7 +96,7 @@ test('向炉面放工作台先潜行，服务端拒绝或动作被接管时恢�
         const accepted = sneaking && scenario !== 'refused';
         setImmediate(() => {
           const old = blockAt(target), furnace = blockAt(support);
-          if (accepted) targetName = 'crafting_table';
+          if (accepted) targetName = placedName;
           if (scenario === 'preempted_after_send') cancelled = true;
           bot.emit(`blockUpdate:${support}`, furnace, furnace);
           bot.emit(`blockUpdate:${target}`, old, blockAt(target));
@@ -117,8 +119,8 @@ test('向炉面放工作台先潜行，服务端拒绝或动作被接管时恢�
     assert.deepEqual(packets, sent ? [true] : []);
     assert.deepEqual(controls, originalSneak ? [] : [true, false]);
     assert.equal(sneaking, originalSneak);
-    if (sent && scenario !== 'refused') assert.equal(blockAt(target).name, 'crafting_table');
-    assert.equal(blockAt(support).name, 'furnace');
+    if (sent && scenario !== 'refused') assert.equal(blockAt(target).name, placedName);
+    assert.equal(blockAt(support).name, supportName);
   }
 });
 

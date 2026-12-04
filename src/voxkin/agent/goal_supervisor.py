@@ -792,6 +792,44 @@ class GoalSupervisor:
             return None
         return replace(step, verify={**step.verify, "furnace_incident": failed_id}), key
 
+    def _s4_furnace_window_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        budget = self.state["budget"]
+        if (self.goal.stage != "S4" or monitor.get("reason") != "budget_recovery_exhausted"
+                or monitor.get("failed_tool") != "smelt_batch"
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state) or world.get("container_window_open") is not False
+                or world.get("overworld_mining_hostiles") != [] or _s3_relocation_emergency(world)
+                or dimension_id(world.get("dimension")) != "minecraft:overworld"):
+            return None
+        history = self.state.get("action_history") or []
+        key = "s4:resume_open_furnace"
+        if any(row.get("method_key") == key and row.get("status") != "rejected_before_start" for row in history):
+            return None
+        failed_id = monitor.get("failed_action_id")
+        row = next((entry for entry in reversed(history) if entry.get("action_id") == failed_id), {})
+        data = row.get("result_data") or {}
+        terminal = _fresh_terminal_observation(row, data) or {}
+        old_feet, feet = terminal.get("position"), world.get("position")
+        surface = world.get("surface_access") or {}
+        if (not failed_id or row.get("goal_id") != self.goal.goal_id or row.get("receipt_confirmed") is not True
+                or row.get("status") != "failed" or row.get("method_key") != "s4:smelt_batch:raw_iron"
+                or data.get("progress") != 0
+                or "已有容器打开，无法确认熔炉窗口归属" not in str(row.get("result_detail") or "")
+                or not terminal.get("session_id") or terminal["session_id"] == world.get("session_id")
+                or not self._finite_position(old_feet) or not self._finite_position(feet)
+                or math.dist([old_feet[a] for a in "xyz"], [feet[a] for a in "xyz"]) > 2
+                or surface.get("in_water") or not (surface.get("covered_footing") or surface.get("dry_footing"))):
+            return None
+        # 同一位置已确认窗口关闭。只重做尚未入炉的原料，原目标的硬预算和失败账保留。
+        args, verify = row.get("arguments") or {}, row.get("expected_condition") or {}
+        count = args.get("count")
+        if (args.get("item") != "raw_iron" or args.get("output") != "iron_ingot"
+                or verify.get("type") != "inventory" or type(count) is not int or count < 1
+                or inventory_count(world.get("inventory") or {}, "raw_iron") < count):
+            return None
+        return StepSpec("重连后重新打开熔炉，处理原批粗铁", "smelt_batch", args, verify,
+                        retries=0, timeout_s=190, effect_class="replan"), key
+
     def _s4_supply_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         if self.goal.stage != "S4" or self.task_id is None:
             return None
@@ -1213,7 +1251,9 @@ class GoalSupervisor:
                         self._save()
                     await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
                     continue
-                stage_repair = (self._s4_supply_exit_before_review(state, monitor) or self._s4_wood_relocation_before_review(state, monitor)
+                stage_repair = (self._s4_furnace_window_before_review(state, monitor)
+                                or self._s4_supply_exit_before_review(state, monitor)
+                                or self._s4_wood_relocation_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if local_repair:

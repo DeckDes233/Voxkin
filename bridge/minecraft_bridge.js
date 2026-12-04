@@ -43,7 +43,7 @@ import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
 import { BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
-import { dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, placeAboveVisibleSupport, visiblePlacementSupport } from './placement.js';
+import { dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, placeAboveVisibleSupport, placeAgainstSupport, visiblePlacementSupport } from './placement.js';
 import {coveredWorkFooting, openStationSite, pinnedStation} from './stationary_station.js';
 import { inspectPositionTerrain } from './world_readiness.js';
 import { installBridgeSessionLifecycle } from './session_lifecycle.js';
@@ -1386,7 +1386,13 @@ async function placeBlock(args, {dryTarget = false} = {}) {
     if (!reference || reference.boundingBox !== 'block') continue;
     if (dryTarget) assertDryTarget(bot.blockAt(target));
     try {
-      await bot.placeBlock(reference, vec(-dx, -dy, -dz));
+      const face = vec(-dx, -dy, -dz);
+      if (dryTarget && name === 'furnace') {
+        const check = () => assertDryTarget(bot.blockAt(target));
+        if (!await placeAgainstSupport(bot, reference, face, check, () => bot.blockAt(reference.position))) continue;
+      } else {
+        await bot.placeBlock(reference, face);
+      }
       for (let attempt = 0; attempt < 10; attempt += 1) {
         const placed = bot.blockAt(target);
         if (placed && placed.name === name) {

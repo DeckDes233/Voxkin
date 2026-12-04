@@ -147,7 +147,11 @@ export async function placeAboveVisibleSupport(bot, target, check) {
   check();
   const support = readSupport();
   if (!support) return false;
-  const face = target.minus(support.position);
+  return placeAgainstSupport(bot, support, target.minus(support.position), check, readSupport);
+}
+
+export async function placeAgainstSupport(bot, support, face, check, readSupport) {
+  const actor = bot.entity;
   if (!bot.pathfinder?.movements?.interactableBlocks?.has(support.name)) {
     await bot.placeBlock(support, face);
     return true;
@@ -157,10 +161,10 @@ export async function placeAboveVisibleSupport(bot, target, check) {
   try {
     // 先潜行再瞄准交互方块，转向完成后重新核对脚位、支撑面和准入。
     if (startSneaking) bot.setControlState('sneak', true);
-    await bot.lookAt(target.offset(0.5, 0, 0.5), true);
+    await bot.lookAt(support.position.offset(0.5 + face.x / 2, 0.5 + face.y / 2, 0.5 + face.z / 2), true);
     check();
     const current = readSupport();
-    if (current?.name !== support.name) return false;
+    if (bot.entity !== actor || current?.name !== support.name || !current.position.equals(support.position)) return false;
     await bot._placeBlockWithOptions(current, face, {swingArm: 'right', forceLook: 'ignore'});
     check();
   } finally {

@@ -5013,6 +5013,38 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
     store.close()
 
 
+def test_s4_reconnect_retries_only_a_confirmed_closed_window_at_same_worksite(tmp_path):
+    from voxkin.agent.goals import goal_for_stage
+
+    store = TaskStore(tmp_path / "furnace_window.db")
+    store.initialize()
+    goal = goal_for_stage("S4", budget_mode="adaptive")
+    supervisor = GoalSupervisor(goal, store, lambda *a, **kw: None, modern_state)
+    supervisor.state = supervisor._new_state()
+    monitor = {"reason": "budget_recovery_exhausted", "failed_tool": "smelt_batch",
+               "dispatches": 48, "hard_deadline_at": time.time() + 1000, "failed_action_id": "stale-window"}
+    supervisor.state["autonomy"] = monitor
+    old = modern_state(revision=25, food=16, position={"x": 107.3, "y": 49, "z": 24.5})
+    args = {"item": "raw_iron", "count": 3, "output": "iron_ingot", "fuel": "oak_planks"}
+    verify = {"type": "inventory", "items": {"iron_ingot": 3}}
+    row = {"action_id": "stale-window", "session_id": old["session_id"], "revision": 20, "goal_id": goal.goal_id,
+           "tool": "smelt_batch", "status": "failed", "receipt_confirmed": True, "method_key": "s4:smelt_batch:raw_iron",
+           "result_detail": "已有容器打开，无法确认熔炉窗口归属", "arguments": args, "expected_condition": verify,
+           "result_data": {"observation": old, "progress": 0}}
+    supervisor.state["action_history"] = [row]
+    world = {**old, "session_id": "world-2", "revision": 5, "container_window_open": False,
+             "surface_access": {"covered_footing": True}, "overworld_mining_hostiles": [],
+             "inventory": {"raw_iron": 3, "oak_planks": 3}}
+    assert supervisor._s4_furnace_window_before_review({**world, "container_window_open": True}, monitor) is None
+    assert supervisor._s4_furnace_window_before_review({**world, "session_id": old["session_id"]}, monitor) is None
+    assert supervisor._s4_furnace_window_before_review({**world, "inventory": {"raw_iron": 2}}, monitor) is None
+    step, method = supervisor._s4_furnace_window_before_review(world, monitor)
+    assert (step.tool, step.arguments, step.verify, step.retries) == ("smelt_batch", args, verify, 0)
+    supervisor.state["action_history"].append({"method_key": method, "status": "failed"})
+    assert supervisor._s4_furnace_window_before_review(world, monitor) is None
+    store.close()
+
+
 @pytest.mark.asyncio
 async def test_s3_failed_food_search_below_a_bright_shaft_uses_observed_exit(tmp_path):
     store = TaskStore(tmp_path / "food_surface.db")

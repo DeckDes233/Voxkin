@@ -288,6 +288,7 @@ export function createObservation(bot, options) {
     revision,
     ready: Boolean(ready),
     executor: { ...executor },
+    container_window_open: Boolean(bot?.currentWindow),
     ...(navigation ? {navigation} : {}),
     alive: Number.isFinite(health) ? health > 0 : null,
     ...(typeof playerFlags === 'number' || defaultPlayerFlags ? {on_fire: ((playerFlags ?? 0) & 1) !== 0} : {}),
