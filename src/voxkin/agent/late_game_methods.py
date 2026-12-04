@@ -1082,7 +1082,9 @@ def _s5_nearby_food_stock(state: dict, ledger: dict) -> StepSpec | None:
 def late_method_key(stage: str, step: StepSpec, position: dict | None = None) -> str:
     prefix = stage.lower()
     if step.verify.get("site") == S5_CARRIED_KELP:
-        return f"{prefix}:carried_kelp:{step.arguments['item']}"
+        item = step.arguments["item"]
+        output = step.arguments.get("output")
+        return f"{prefix}:carried_kelp:{item}:{output}" if output else f"{prefix}:carried_kelp:{item}"
     if step.verify.get("site") == _S5_FLINT_SURFACE:
         return f"{prefix}:flint_surface:{step.verify['leg']}:{step.verify['cell']}"
     if step.verify.get("site") == _S5_GRAVEL_RECOVERY:

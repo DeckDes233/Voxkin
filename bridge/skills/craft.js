@@ -25,6 +25,7 @@ export const SMELT_MAP = {
   mutton: 'cooked_mutton',
   chicken: 'cooked_chicken',
   potato: 'baked_potato',
+  kelp: 'dried_kelp',
   clay_ball: 'brick',
   cod: 'cooked_cod',
   salmon: 'cooked_salmon',

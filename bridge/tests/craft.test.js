@@ -111,6 +111,25 @@ test('smelt_batch synchronizes inventory before verifying furnace output', async
   assert.match(result.detail, /背包共 3 个cooked_beef/);
 });
 
+test('smelt_batch cooks kelp into dried kelp with the requested fuel', async () => {
+  const inventory = {kelp: 5, oak_planks: 4, dried_kelp: 0};
+  const furnace = {name: 'furnace'};
+  const result = await skills.smelt_batch.handler({item: 'kelp', count: 5, output: 'dried_kelp', fuel: 'oak_planks'}, {
+    countItem: name => inventory[name] || 0,
+    prepareFurnace: async () => furnace,
+    async smeltItem(recipe, station) {
+      assert.deepEqual(recipe, {item: 'kelp', count: 5, output: 'dried_kelp', fuel: 'oak_planks'});
+      assert.equal(station, furnace);
+      inventory.kelp -= 5;
+      inventory.oak_planks -= 4;
+      inventory.dried_kelp += 5;
+      return {detail: '熔炼出 5 个干海带'};
+    },
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(inventory, {kelp: 0, oak_planks: 0, dried_kelp: 5});
+});
+
 test('smelt_batch pins one furnace and a sufficient non-oak fuel preference through each round', async () => {
   const inventory = { raw_iron: 9, iron_ingot: 0, coal: 1, spruce_planks: 7 };
   const calls = [];
