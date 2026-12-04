@@ -7,6 +7,7 @@ from voxkin.agent.cognitive_recovery import (
     COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY, fortress_move_verified, next_fortress_recovery_survey,
     unspent_fortress_recovery,
 )
+from voxkin.agent.goal_methods import FOOD_ITEMS
 from voxkin.agent.goals import dimension_id
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation
 from voxkin.agent.resource_policy import choose_supply_opportunity
@@ -121,6 +122,37 @@ def _consume_s4_retreat_failures(state: dict, session: str) -> None:
         state.pop("cognitive_signal")
 
 
+def _s4_resume_inventory_matches(previous: dict, world: dict, events: list[dict], goal_id: str) -> bool:
+    original, current = previous.get("inventory"), world.get("inventory")
+    if not isinstance(original, dict) or not isinstance(current, dict):
+        return False
+    if original == current:
+        return True
+    changed = [item for item in original.keys() | current.keys() if original.get(item, 0) != current.get(item, 0)]
+    if len(changed) != 1 or changed[0] not in FOOD_ITEMS or world.get("food") != previous.get("food"):
+        return False
+    item = changed[0]
+    before, after = original.get(item, 0), current.get(item, 0)
+    if type(before) is not int or type(after) is not int or after < 0 or before != after + 1:
+        return False
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if event["kind"] != "goal_action_started":
+            continue
+        started = event["payload"]
+        action_id, revision = started.get("action_id"), started.get("revision")
+        if (started.get("tool") != "eat_if_hungry" or started.get("goal_id") != goal_id or not action_id
+                or started.get("session_id") != previous.get("session_id")
+                or type(revision) is not int or revision >= previous["revision"]
+                or (started.get("arguments") or {}).get("item") not in (None, item)):
+            return False
+        # 旧版进食回执验收饥饿值，最后一份食物的扣减可能比这一帧晚到。
+        return any(r["kind"] == "goal_action_finished" and r["payload"].get("action_id") == action_id
+                   and r["payload"].get("tool") == "eat_if_hungry" and r["payload"].get("status") == "succeeded"
+                   for r in events[index + 1:])
+    return False
+
+
 def restore_s4_retreat_window(state: dict, world: dict, events: list[dict]) -> None:
     monitor = state.get("autonomy") or {}
     checkpoint = state.get("cognitive_checkpoint") or {}
@@ -141,18 +173,20 @@ def restore_s4_retreat_window(state: dict, world: dict, events: list[dict]) -> N
             or (session == old_session and revision <= old_revision)
             or previous.get("ready") is not True or previous.get("alive") is not True
             or dimension_id(previous.get("dimension")) != "minecraft:overworld"
-            or not _cell(old_feet) or not _s4_dry_retreat_footing(world)
-            or not isinstance(previous.get("inventory"), dict) or world.get("inventory") != previous["inventory"]):
+            or not _cell(old_feet) or not _s4_dry_retreat_footing(world)):
         return
     old_cell = {axis: math.floor(old_feet[axis]) for axis in "xyz"}
     if facts.get("position") != old_cell or any(math.floor(feet[axis]) != old_cell[axis] for axis in "xyz"):
         return
     # 旧账本只存撤离进度和最终验收。这里的 skip 证明原帧已通过有顶干地的诊断安全检查。
-    if not any(e["kind"] == "cognitive_call_skipped" and e["payload"].get("reason") == "missing_brain"
-               and e["payload"].get("fault") == checkpoint.get("fault")
-               and e["payload"].get("session_id") == old_session and e["payload"].get("revision") == old_revision
-               and e["payload"].get("action_id") == facts.get("failed_action_id") for e in events):
+    diagnosis = next((i for i, event in enumerate(events)
+                      if event["kind"] == "cognitive_call_skipped" and event["payload"].get("reason") == "missing_brain"
+                      and event["payload"].get("fault") == checkpoint.get("fault")
+                      and event["payload"].get("session_id") == old_session and event["payload"].get("revision") == old_revision
+                      and event["payload"].get("action_id") == facts.get("failed_action_id")), None)
+    if diagnosis is None:
         return
+    events = events[:diagnosis]
     for index, event in enumerate(events):
         started = event["payload"]
         action_id = started.get("action_id")
@@ -172,7 +206,8 @@ def restore_s4_retreat_window(state: dict, world: dict, events: list[dict]) -> N
             origin = route.get("origin")
             if (payload.get("status") == "succeeded" and payload.get("condition") == "已在新鲜观察中确认换矿区"
                     and destination == old_cell and _cell(origin)
-                    and math.hypot(feet["x"] - origin["x"], feet["z"] - origin["z"]) >= 12):
+                    and math.hypot(feet["x"] - origin["x"], feet["z"] - origin["z"]) >= 12
+                    and _s4_resume_inventory_matches(previous, world, events[index + 1:], state["goal_id"])):
                 _consume_s4_retreat_failures(state, session)
                 return
             break
