@@ -8,7 +8,7 @@ from voxkin.agent.cognitive_recovery import FORTRESS_PASSAGE
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.actions import ActionError
 from voxkin.agent.goals import GOALS, goal_for_stage
-from voxkin.agent.progress_budget import observe_progress, record_action_progress, s2_wool_recovery_ready
+from voxkin.agent.progress_budget import observe_progress, record_action_progress, reopen_s2_survival_window, s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, restore_s4_retreat_window, review
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.run_manager import RunManager
@@ -221,6 +221,36 @@ def test_an_unsealed_or_outside_bed_does_not_resume_wool_recovery():
     shelter["sealed"] = True
     observation["nearby_beds"] = [{"x": 3, "y": 65, "z": 0}]
     assert s2_wool_recovery_ready(state, observation) is False
+
+
+@pytest.mark.parametrize("reason", ["budget_recovery_exhausted", "budget_method_attempts", "preemption_budget"])
+def test_wool_revisit_uses_fresh_safe_ground_without_granting_hard_budget(reason):
+    state = monitored("S2")
+    origin = {**world(201), "position": {"x": 9, "y": 65, "z": 3}}
+    observe_progress(state, origin, 1)
+    state.update(status="blocked", block_reason=reason, last_observation=origin, deadline_at=10)
+    monitor = state["autonomy"]
+    monitor.update(objective="wool", phase="SUSPENDED", review_reason="NAV_LIVELOCK",
+                   ineffective_actions=24, dispatches=20, escalations=2)
+    state["counters"]["actions"] = 20
+    hard_deadline, hard_actions = monitor["hard_deadline_at"], state["budget"]["hard_actions"]
+    observation = {**world(202), "position": {"x": 48, "y": 70, "z": 3}, "is_day": True,
+                   "overworld_search_hostiles": [],
+                   "surface_access": {"dry_footing": True, "connected_land": True}}
+    assert s2_wool_recovery_ready(state, {**observation, "is_day": False}) is False
+    assert s2_wool_recovery_ready(state, {**observation, "overworld_search_hostiles": [{}]}) is False
+    assert s2_wool_recovery_ready(state, {**observation, "position": origin["position"]}) is False
+    assert s2_wool_recovery_ready(state, observation) is True
+
+    reopen_s2_survival_window(state, observation, 11)
+    assert state["s2_wool_search_region"] == 1
+    assert review(state, observation, 11) == ("", None)
+    assert state["progress_watchdog"]["action_limit"] == 24
+    assert (monitor["verified_progress"], monitor["ineffective_actions"], monitor["escalations"]) == (0, 24, 2)
+    assert (monitor["hard_deadline_at"], state["budget"]["hard_actions"]) == (hard_deadline, hard_actions)
+    reopen_s2_survival_window(state, observation, hard_deadline)
+    assert state["s2_wool_search_region"] == 1
+    assert review(state, observation, hard_deadline) == ("budget_hard_limit", None)
 
 
 def test_wool_search_progress_requires_a_truly_new_scanned_chunk():

@@ -317,6 +317,11 @@ class StudioServer:
                     (action for action in executor.get("actions", []) if action["action_id"] == active), None
                 )
             return web.json_response(payload, headers={"Cache-Control": "no-store"})
+        if view == "survival":
+            payload = manager.status()
+            idle = getattr(self.runtime, "player_idle", None)
+            payload["survival"] = idle.status() if idle is not None else None
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
         if view == "studio":
             return web.json_response(manager.status(studio=True))
         return web.json_response(manager.status())
@@ -390,7 +395,17 @@ class StudioServer:
         if player_idle is None:
             raise web.HTTPServiceUnavailable(text="当前服务未开启玩家版自主生存")
         try:
-            status = await player_idle.start_survival()
+            body = await request.json() if request.can_read_body else {}
+        except ValueError as error:
+            raise web.HTTPBadRequest(text="自主生存启动参数必须是有效的 JSON") from error
+        if not isinstance(body, dict) or ("task_id" in body and
+                (type(body["task_id"]) is not int or body["task_id"] <= 0)):
+            raise web.HTTPBadRequest(text="任务 ID 必须是正整数")
+        try:
+            resume = {"task_id": body["task_id"]} if "task_id" in body else {}
+            status = await player_idle.start_survival(**resume)
+        except KeyError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
         except ValueError as error:
             raise web.HTTPConflict(text=str(error)) from error
         return web.json_response(status, status=202)

@@ -10,18 +10,20 @@ from voxkin.agent.goal_methods import (
 )
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 from voxkin.agent.late_game_methods import S5_FURNACE_RETREAT
-from voxkin.agent.progress_monitor import record_terminal, stage_progress
+from voxkin.agent.progress_monitor import _open_recovery_window, absolute_deadline, record_terminal, stage_progress
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_WOOD_RELOCATION, s2_wool_search_receipt, s2_wool_survey_positions,
 )
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
+from voxkin.agent.strategy_choices import safe_to_deliberate
+from voxkin.bridge.protocol import safety_holds_executor
 
 
 # 物资按阶段需求封顶；丢下再捡、反复合成同一个工具不能刷新窗口。
 _MILESTONES = {
     "S0": {**GOALS["S0"].acceptance["items"], "stick": 4},
     "S1": {**GOALS["S1"].acceptance["items"], "cobblestone": 32},
-    "S2": {"wool": 3, "bed": 1},
+    "S2": {"wool": 3, "bed": 1, "iron_ingot": 2, "shears": 1},
     "S3": {**GOALS["S3"].acceptance["items"], "raw_iron": 9, "iron_ingot": 9, "coal": 12},
     "S4": {**GOALS["S4"].acceptance["items"], "diamond": 3},
     "S5": {"obsidian": 10, "flint_and_steel": 1, "water_bucket": 1, "blaze_rod": 12, "ender_pearl": 24},
@@ -41,7 +43,7 @@ def s2_wool_recovery_ready(state: dict, observation: dict) -> bool | None:
     """返回 None 时，沿用该目标的常规自动恢复判断。"""
     monitor = state.get("autonomy") or {}
     if (state.get("stage") != "S2" or state.get("status") != "blocked"
-            or state.get("block_reason") != "budget_recovery_exhausted"
+            or state.get("block_reason") not in {"budget_recovery_exhausted", "budget_method_attempts", "preemption_budget"}
             or (monitor.get("objective") != "wool" and monitor.get("failed_tool") != "shear_sheep")):
         return None
 
@@ -57,6 +59,7 @@ def s2_wool_recovery_ready(state: dict, observation: dict) -> bool | None:
     session, revision = observation.get("session_id"), observation.get("revision")
     if (not peaks or not session or type(revision) is not int or type(previous_revision) is not int
             or observation.get("ready") is not True or observation.get("alive") is not True
+            or safety_holds_executor(observation)
             or dimension_id(observation.get("dimension")) != "minecraft:overworld"
             or (watchdog.get("session_id") == session and revision <= previous_revision)):
         return False
@@ -66,7 +69,45 @@ def s2_wool_recovery_ready(state: dict, observation: dict) -> bool | None:
         (inventory_count(inventory, "wool") >= 3 and peaks.get("wool", 0) < 3)
         or (inventory_count(inventory, "bed") >= 1 and peaks.get("bed", 0) < 1)
         or (_s2_shelter_bed(observation) and not peaks.get("shelter_bed"))
+        or any(inventory_count(inventory, item) >= count > max(peaks.get(item, 0), inventory_count(previous_inventory, item))
+               for item, count in (("iron_ingot", 2), ("shears", 1)))
+        or _new_wool_search_site(state, observation)
     )
+
+
+def _new_wool_search_site(state: dict, observation: dict) -> bool:
+    access = observation.get("surface_access") or {}
+    if (not safe_to_deliberate(observation) or observation.get("overworld_search_hostiles") != []
+            or access.get("dry_footing") is not True):
+        return False
+    origin = (state.get("last_observation") or {}).get("position") or {}
+    position = observation["position"]
+    if not all(type(origin.get(axis)) in (int, float) and math.isfinite(origin[axis]) for axis in "xz"):
+        return False
+    x, z = position["x"], position["z"]
+    visited = (state.get("progress_watchdog") or {}).get("regions") or []
+    return (math.hypot(x - origin["x"], z - origin["z"]) >= 32
+            and f"minecraft:overworld:{math.floor(x / 32)}:{math.floor(z / 32)}" not in visited
+            and all(math.hypot(x - point["x"], z - point["z"]) >= 24
+                    for point in state.get("s2_wool_avoid_positions") or []))
+
+
+def reopen_s2_survival_window(state: dict, observation: dict, now: float) -> None:
+    if s2_wool_recovery_ready(state, observation) is not True:
+        return
+    budget, monitor = state.get("budget") or {}, state["autonomy"]
+    used = (state.get("counters") or {}).get("actions", 0)
+    if (budget.get("mode") != "adaptive" or not budget.get("hard_actions")
+            or now >= absolute_deadline(state) or max(used, monitor.get("dispatches", 0)) >= budget["hard_actions"]):
+        return
+    if _new_wool_search_site(state, observation):
+        state["s2_wool_search_region"] = int(state.get("s2_wool_search_region", 0)) + 1
+    _open_recovery_window(state, monitor, budget, state["progress_watchdog"], "s2_survival_revisit", used, now)
+    # 旧地点的失败仍保留。仅清理上次暂停时的连续失败信号，按现有硬预算重评。
+    monitor.update(phase="PROGRESSING", incident_open=False, failed_streak=0, recent_routes=[],
+                   window_end=used + budget["batch_actions"], window_failures=monitor["ineffective_actions"],
+                   window_progress=monitor["verified_progress"])
+    state.pop("cognitive_signal", None)
 
 
 def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:

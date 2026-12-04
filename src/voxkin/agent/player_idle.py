@@ -8,7 +8,8 @@ from typing import Any, Callable
 from voxkin.agent.actions import ActionError
 from voxkin.agent.arbiter import ActionArbiter
 from voxkin.agent.cognitive_recovery import FORTRESS_SAFETY_WAIT_REASON
-from voxkin.agent.progress import STAGES, next_stage, stage_by_id
+from voxkin.agent.goals import inventory_count
+from voxkin.agent.progress import STAGES, stage_by_id
 from voxkin.agent.run_manager import RunManager
 from voxkin.bridge.protocol import safety_holds_executor
 from voxkin.intent import is_stop
@@ -33,7 +34,7 @@ ACTION_ACTIVITY = {
 
 
 class PlayerIdle:
-    """空闲时逐阶段通关，收到玩家肯定答复后才交回执行权。"""
+    """按真实前置依赖推进生存目标，收到玩家肯定答复后才交回执行权。"""
 
     def __init__(
         self,
@@ -53,13 +54,14 @@ class PlayerIdle:
         self._seen_world = False
         self._idle_delay_s = SURVIVAL_AFTER_S
         self._takeover_offers: dict[str, float] = {}
-        self._stage = STAGES[0].id
+        self._start_stage = self._stage = STAGES[0].id
         self._task_id: int | None = None
+        self._tasks: dict[str, int] = {}
         self._pursuit_stopped = False
         saved = self._runs.status()
+        if (saved.get("goal") or {}).get("survival_plan") or saved.get("goal_status") == "paused_by_user":
+            self._load_checkpoint(saved)
         if saved.get("goal_status") == "paused_by_user":
-            self._stage = saved["stage"]
-            self._task_id = saved["task_id"]
             if saved.get("blocked_reason") == "player_interaction":
                 self._idle_delay_s = RESUME_AFTER_S
             else:
@@ -77,7 +79,15 @@ class PlayerIdle:
     def driving_survival(self) -> bool:
         return not self._pursuit_stopped and (self._survival_requested or (self.owns_run and self._runs.running))
 
+    def _required_stages(self) -> list[str]:
+        stages = [stage.id for stage in STAGES]
+        return stages[stages.index(self._start_stage):]
+
     def status(self) -> dict[str, Any]:
+        goals = {stage: self._runs.survival_goal_progress(task_id) for stage, task_id in self._tasks.items()}
+        shelter = goals.get("S2")
+        if shelter and self._runs.s2_wool_recovery_ready(shelter["task_id"], self._world() or {}) is False:
+            shelter["status"] = "deferred"
         return {
             "enabled": True,
             "phase": self._phase,
@@ -86,14 +96,19 @@ class PlayerIdle:
             "survival_requested": self._survival_requested,
             "survival_stage": self._stage if self._task_id is not None else None,
             "survival_task_id": self._task_id,
+            "required_stages": self._required_stages(),
+            "goals": goals,
         }
 
-    async def start_survival(self) -> dict[str, Any]:
-        if self._runs.running and not self.owns_run:
+    async def start_survival(self, *, task_id: int | None = None) -> dict[str, Any]:
+        if self._runs.running and (not self.owns_run or task_id not in (None, self._task_id)):
             raise ValueError("另一个 Minecraft 任务正在运行")
-        if not self._stage:
+        if task_id is not None:
+            self._load_checkpoint(self._runs.survival_checkpoint(task_id))
+        elif not self._stage:
             return self.status()
-        self._restore_checkpoint()
+        else:
+            self._restore_checkpoint()
         self._takeover_offers.clear()
         self._survival_requested = True
         self._resume_requested = not self._runs.running
@@ -110,12 +125,21 @@ class PlayerIdle:
         self._pursuit_stopped = True
         self._phase = "survival_paused"
 
+    def _load_checkpoint(self, saved: dict[str, Any]) -> None:
+        task_id, stage = saved.get("task_id"), saved.get("stage", "")
+        if not saved.get("goal_status") or task_id is None or stage_by_id(stage) is None:
+            return
+        plan = (saved.get("goal") or {}).get("survival_plan") or {}
+        start_stage = plan.get("start_stage")
+        self._start_stage = start_stage if stage_by_id(start_stage) else stage
+        self._stage, self._task_id = stage, task_id
+        self._tasks = {key: value for key, value in (plan.get("tasks") or {}).items()
+                       if stage_by_id(key) is not None and type(value) is int and value > 0}
+        self._tasks[stage] = task_id
+
     def _restore_checkpoint(self) -> None:
-        if self._task_id is None and self._stage:
-            saved = self._runs.status()
-            if saved.get("goal_status") and saved.get("task_id") is not None and stage_by_id(saved.get("stage", "")):
-                self._stage = saved["stage"]
-                self._task_id = saved["task_id"]
+        if not self._tasks and self._stage:
+            self._load_checkpoint(self._runs.status())
 
     async def player_turn(self, text: str, player: str) -> tuple[str, dict[str, Any] | None]:
         answer = text.casefold().replace("，", "").replace(",", "").strip(" \t\r\n。！？、!?.")
@@ -203,53 +227,71 @@ class PlayerIdle:
             self._survival_requested = True
         await self._advance_survival(world, after_idle=after_idle)
 
+    def _next_work(self, world: dict[str, Any]) -> tuple[str, int | None]:
+        shelter_pending = False
+        for stage in self._required_stages():
+            task_id = self._tasks.get(stage)
+            if task_id is None:
+                if stage == "S3" and shelter_pending:
+                    inventory = world.get("inventory") or {}
+                    if not any(inventory_count(inventory, item)
+                               for item in ("stone_pickaxe", "iron_pickaxe", "raw_iron", "iron_ingot")):
+                        return "", None
+                return stage, None
+            outcome, _ = self._runs.goal_outcome(task_id)
+            if outcome == "done":
+                continue
+            # S2 是保留的过夜目标，S3 的真实前置只有 S1 的工具。
+            if stage == "S2" and self._runs.s2_wool_recovery_ready(task_id, world) is False:
+                shelter_pending = True
+                continue
+            return stage, task_id
+        return "", None
+
     async def _advance_survival(self, world: dict[str, Any], *, after_idle: bool = False) -> None:
         resume_requested = self._resume_requested
         self._resume_requested = False
-        if self._task_id is not None:
-            outcome, reason = self._runs.goal_outcome(self._task_id)
-            if (not resume_requested and self._stage == "S2"
-                    and outcome == "blocked" and reason == "budget_recovery_exhausted"):
-                wool_ready = self._runs.s2_wool_recovery_ready(self._task_id, world)
-                if wool_ready is False:
-                    self._phase = "survival_blocked"
-                    return
-                resume_requested = wool_ready is True
-            resume_requested = resume_requested or (after_idle and outcome in {
-                "active", "waiting", "recovering", "blocked", "failed", "disconnected", "preempted", "dead", "unknown",
-            })
-            if outcome == "done":
-                following = next_stage(self._stage)
-                self._stage = following.id if following else ""
-                self._task_id = None
-                self._blocked_at = None
-                if not self._stage:
-                    self._survival_requested = False
-                    self._phase = "complete"
-                    return
-            elif outcome == "waiting" and reason == FORTRESS_SAFETY_WAIT_REASON:
-                self._phase = "survival" if self._runs.on_state_update(world) else "survival_blocked"
-                return
-            elif resume_requested or (outcome == "paused_by_user" and reason == "player_interaction"):
-                self._phase = "survival"
-                await self._runs.resume(self._task_id)
-                return
-            elif outcome in {"blocked", "failed", "disconnected", "preempted", "recovering", "waiting"}:
-                evidence = self._evidence(world)
-                if self._blocked_at is None:
-                    self._blocked_at = evidence
-                elif self._blocked_at != evidence:
-                    self._blocked_at = None
-                    self._phase = "survival"
-                    await self._runs.resume(self._task_id)
-                    return
+        stage, task_id = self._next_work(world)
+        if not stage:
+            if all(s in self._tasks and self._runs.goal_outcome(self._tasks[s])[0] == "done"
+                   for s in self._required_stages()):
+                self._stage, self._task_id = "", None
+                self._survival_requested = False
+                self._phase = "complete"
+            else:
+                self._phase = "survival_blocked"
+            return
+        if (stage, task_id) != (self._stage, self._task_id):
+            self._stage, self._task_id = stage, task_id
+            self._blocked_at = None
+        plan = {"start_stage": self._start_stage, "tasks": dict(self._tasks)}
+        if task_id is None:
+            saved = await self._runs.start(stage, budget_mode="adaptive", survival_plan=plan)
+            self._task_id = saved.get("task_id")
+            if self._task_id is not None:
+                self._tasks[stage] = self._task_id
+            self._phase = "survival"
+            return
+
+        outcome, reason = self._runs.goal_outcome(task_id)
+        wool_ready = stage == "S2" and self._runs.s2_wool_recovery_ready(task_id, world) is True
+        resume_requested = resume_requested or wool_ready or (after_idle and outcome in {
+            "active", "waiting", "recovering", "blocked", "failed", "disconnected", "preempted", "dead", "unknown",
+        })
+        if outcome == "waiting" and reason == FORTRESS_SAFETY_WAIT_REASON and not resume_requested:
+            self._phase = "survival" if self._runs.on_state_update(world) else "survival_blocked"
+            return
+        if not resume_requested and outcome in {"blocked", "failed", "disconnected", "preempted", "recovering", "waiting"}:
+            evidence = self._evidence(world)
+            resume_requested = self._blocked_at is not None and self._blocked_at != evidence
+            self._blocked_at = None if resume_requested else evidence
+            if not resume_requested:
                 self._phase = "survival_blocked"
                 return
-            else:
-                self._survival_requested = False
-                self._pursuit_stopped = outcome in {"paused_by_user", "cancelled"}
-                self._phase = "survival_paused"
-                return
-        self._phase = "survival"
-        saved = await self._runs.start(self._stage, budget_mode="adaptive")
-        self._task_id = saved.get("task_id")
+        if resume_requested or (outcome == "paused_by_user" and reason == "player_interaction"):
+            self._phase = "survival"
+            await self._runs.resume(task_id, survival_plan=plan)
+            return
+        self._survival_requested = False
+        self._pursuit_stopped = outcome in {"paused_by_user", "cancelled"}
+        self._phase = "survival_paused"

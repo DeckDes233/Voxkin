@@ -19,21 +19,36 @@ class Runs:
         self.resumed = []
         self.saved = {}
         self.goal_state = {}
+        self.tasks = {}
 
-    async def start(self, stage, *, budget_mode):
+    async def start(self, stage, *, budget_mode, survival_plan):
         self.started.append((stage, budget_mode))
-        self.current_task_id = len(self.started)
+        if self.saved:
+            self.tasks[self.saved["task_id"]] = self.saved
+        self.current_task_id = max(self.tasks, default=0) + 1
         self.running = True
-        self.saved = {"task_id": self.current_task_id, "goal_status": "active"}
+        self.saved = {"task_id": self.current_task_id, "stage": stage, "goal_status": "active",
+                      "goal": {"survival_plan": survival_plan}}
+        self.tasks[self.current_task_id] = self.saved
         return self.saved
 
+    def survival_checkpoint(self, task_id):
+        if self.saved["task_id"] == task_id:
+            return self.saved
+        return self.tasks[task_id]
+
     def goal_outcome(self, task_id):
-        assert self.saved["task_id"] == task_id
-        return self.saved["goal_status"], self.saved.get("blocked_reason", "")
+        goal = self.survival_checkpoint(task_id)
+        return goal["goal_status"], goal.get("blocked_reason", "")
+
+    def survival_goal_progress(self, task_id):
+        outcome, reason = self.goal_outcome(task_id)
+        return {"task_id": task_id, "status": outcome, "block_reason": reason, "stage_complete": outcome == "done"}
 
     def s2_wool_recovery_ready(self, task_id, world):
-        assert self.saved["task_id"] == task_id
-        return s2_wool_recovery_ready(self.goal_state, world)
+        if self.goal_outcome(task_id)[0] == "blocked":
+            return s2_wool_recovery_ready(self.goal_state, world)
+        return None
 
     def status(self):
         return self.saved
@@ -44,11 +59,12 @@ class Runs:
         self.saved.update(goal_status="paused_by_user", blocked_reason="user_stop" if explicit else "player_interaction")
         return "goal-action"
 
-    async def resume(self, task_id):
+    async def resume(self, task_id, *, survival_plan):
         self.resumed.append(task_id)
         self.current_task_id = task_id
         self.running = True
-        self.saved["goal_status"] = "active"
+        self.saved = self.survival_checkpoint(task_id)
+        self.saved.update(goal_status="active", goal={"survival_plan": survival_plan})
 
 
 def fixture():
@@ -261,3 +277,55 @@ async def test_idle_resumes_the_same_wool_task_when_matching_wool_is_available_a
     await timer.tick()
     assert runs.resumed == [3] and not runs.started
     assert timer.status()["survival_task_id"] == 3
+
+
+async def test_survival_works_on_iron_with_shelter_owed_then_resumes_same_shelter():
+    timer, _, runs, world, _ = fixture()
+    wool_exhausted(runs, world)
+    world.update(revision=202, inventory={"stone_pickaxe": 1, "furnace": 1})
+    await timer.start_survival(task_id=3)
+    await timer.tick()
+    assert runs.started == [("S3", "adaptive")]
+    assert timer.status()["goals"]["S2"] == {
+        "task_id": 3, "status": "deferred", "block_reason": "budget_recovery_exhausted", "stage_complete": False,
+    }
+    assert timer.status()["survival_task_id"] == 4
+
+    world.update(revision=208, inventory={"stone_pickaxe": 1, "furnace": 1, "iron_ingot": 2})
+    await timer.tick()
+    assert not runs.resumed
+    runs.running = False
+    runs.saved.update(goal_status="done")
+    await timer.tick()
+    assert runs.resumed == [3]
+    assert timer.status()["goals"]["S3"]["task_id"] == 4
+    assert timer.status()["goals"]["S3"]["stage_complete"]
+
+    runs.running = False
+    runs.saved.update(goal_status="done")
+    restarted = PlayerIdle(Actions(), runs, lambda: world, lambda: 0)
+    await restarted.start_survival()
+    await restarted.tick()
+    assert runs.started == [("S3", "adaptive"), ("S4", "adaptive")]
+
+
+async def test_survival_does_not_complete_with_shelter_deferred_after_later_work():
+    timer, _, runs, world, _ = fixture()
+    wool_exhausted(runs, world)
+    runs.saved["goal"] = {"survival_plan": {"start_stage": "S2",
+                                         "tasks": {f"S{i}": i + 1 for i in range(2, 7)}}}
+    for i in range(3, 7):
+        runs.tasks[i + 1] = {"task_id": i + 1, "stage": f"S{i}", "goal_status": "done"}
+    await timer.start_survival(task_id=3)
+    await timer.tick()
+    assert timer.status()["phase"] == "survival_blocked"
+    assert timer.status()["survival_requested"] is True
+    assert not runs.started and not runs.resumed
+
+    world.update(revision=202, inventory={"white_wool": 3})
+    await timer.tick()
+    assert runs.resumed == [3]
+    runs.running = False
+    runs.saved.update(goal_status="done")
+    await timer.tick()
+    assert timer.status()["phase"] == "complete"

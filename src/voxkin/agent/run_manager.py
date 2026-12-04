@@ -19,7 +19,7 @@ from voxkin.agent.goals import (
     inventory_count,
 )
 from voxkin.agent.progress import is_complete, stage_by_id
-from voxkin.agent.progress_budget import s2_wool_recovery_ready
+from voxkin.agent.progress_budget import reopen_s2_survival_window, s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import absolute_deadline
 from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption, confirmed_dragon_combat_window
 from voxkin.agent.runlog import RunLogger
@@ -95,6 +95,32 @@ class RunManager:
     def goal_outcome(self, task_id: int) -> tuple[str, str]:
         checkpoint = self._store.load_goal_state(task_id) or {}
         return checkpoint.get("status") or "", checkpoint.get("block_reason") or ""
+
+    def survival_checkpoint(self, task_id: int) -> dict[str, Any]:
+        task = self._store.get_task(task_id)
+        goal = self._store.load_goal_state(task_id)
+        if goal is None or stage_by_id(task.stage) is None:
+            raise ValueError(f"任务 {task_id} 不是可恢复的生存目标")
+        latest = self._store.latest_task(dispatched_only=True)
+        if latest is not None and latest.id != task.id:
+            recent_goal = self._store.load_goal_state(latest.id) or {}
+            plan = recent_goal.get("survival_plan") or {}
+            if (plan.get("tasks") or {}).get(task.stage) == task.id:
+                goal["survival_plan"] = {**plan, "tasks": {**plan["tasks"], latest.stage: latest.id}}
+        return {"task_id": task.id, "stage": task.stage, "goal_status": goal.get("status"),
+                "blocked_reason": goal.get("block_reason"), "goal": goal}
+
+    def survival_goal_progress(self, task_id: int) -> dict[str, Any]:
+        task = self._store.get_task(task_id)
+        goal = self._store.load_goal_state(task_id) or {}
+        status = goal.get("status") or task.status
+        started = goal.get("created_at") or task.created_at
+        updated = goal.get("updated_at") or task.updated_at
+        return {"task_id": task_id, "status": status, "stage_complete": status == "done",
+                "block_reason": goal.get("block_reason") or "", "detail": goal.get("detail") or "",
+                "actions": (goal.get("counters") or {}).get("actions", 0),
+                "started_at": started, "finished_at": updated if status in GOAL_AUTO_TERMINAL_STATES else None,
+                "elapsed_s": max(0, updated - started)}
 
     def s2_wool_recovery_ready(self, task_id: int, world: dict[str, Any]) -> bool | None:
         state = self._store.load_goal_state(task_id) or {}
@@ -339,7 +365,8 @@ class RunManager:
         if self._queue_waiting and not self._closed and not finished.cancelled() and finished is self._task:
             self._schedule_queued(self._state_provider() or {})
 
-    async def start(self, stage: str = "S0", *, budget_mode: str = "acceptance") -> dict[str, Any]:
+    async def start(self, stage: str = "S0", *, budget_mode: str = "acceptance",
+                    survival_plan: dict[str, Any] | None = None) -> dict[str, Any]:
         goal = goal_for_stage(stage, budget_mode=budget_mode)
         if self.running:
             return self.status()
@@ -348,6 +375,7 @@ class RunManager:
             task = self._store.create_task(goal.title, stage=stage, initial_goal_state={
                 "goal_id": goal.goal_id, "stage": stage, "title": goal.title,
                 "status": "active", "budget": asdict(goal.budget),
+                **({"survival_plan": survival_plan} if survival_plan is not None else {}),
             })
             return await self._launch_goal(goal, task.id, resume=False)
         steps = PLANS.get(stage) or AUX_PLANS.get(stage)
@@ -359,7 +387,8 @@ class RunManager:
         task = self._store.create_task(stage, stage=stage)
         return await self._launch(steps, task.id, from_checkpoint=False)
 
-    async def resume(self, task_id: int | None = None) -> dict[str, Any]:
+    async def resume(self, task_id: int | None = None, *,
+                     survival_plan: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.running:
             return self.status()
         task = self._store.get_task(task_id) if task_id is not None else self._store.latest_resumable()
@@ -394,6 +423,9 @@ class RunManager:
                     monitor = goal_state.get("autonomy") or {}
                     if type(monitor.get("hard_deadline_at")) in (float, int):
                         monitor["hard_deadline_at"] += paused_s
+            if survival_plan is not None:
+                goal_state["survival_plan"] = survival_plan
+                reopen_s2_survival_window(goal_state, self._state_provider() or {}, time.time())
             goal_state["status"] = "recovering"
             goal_state["block_reason"] = ""
             goal_state.setdefault("recovery", {})["needs_reconcile"] = True
