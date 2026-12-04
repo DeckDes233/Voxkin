@@ -163,6 +163,18 @@ def _progress_evidence(state: dict, observation: dict) -> dict[str, int]:
     return evidence
 
 
+_S5_REBUILD_ITEMS = {
+    "wood_log", "planks", "food_stock", "stick", "wooden_pickaxe", "stone_pickaxe", "crafting_table",
+    "furnace", "raw_iron", "iron_ingot", "coal", "iron_pickaxe", "iron_sword", "shield",
+    "bucket", "diamond", "diamond_pickaxe",
+}
+
+
+def observe_s5_rebuild_baseline(state: dict, observation: dict) -> None:
+    milestones = _progress_evidence(state, observation)
+    state["progress_watchdog"]["s5_rebuild_peaks"] = {name: milestones[name] for name in _S5_REBUILD_ITEMS if name in milestones}
+
+
 def _extend(state: dict, reason: str, now: float) -> None:
     budget = state["budget"]
     watchdog = state["progress_watchdog"]
@@ -231,20 +243,24 @@ def observe_progress(state: dict, observation: dict, now: float) -> None:
     watchdog.update(session_id=session, revision=revision)
     peaks = watchdog["milestone_peaks"]
     gained = [item for item, count in milestones.items() if count > peaks.get(item, 0)]
-    if gained:
-        peaks.update({item: milestones[item] for item in gained})
-        for item in gained:
-            if stage_progress(state, item):
-                watchdog["exploration_credits"] = 0
-                _extend(state, "milestone:" + item, now)
-                break
+    peaks.update({item: milestones[item] for item in gained})
+    rebuild = watchdog.get("s5_rebuild_peaks") or {}
+    rebuilt = [item for item, count in milestones.items() if item in rebuild and count > rebuild[item]]
+    rebuild.update({item: milestones[item] for item in rebuilt})
+    for item in dict.fromkeys([*gained, *rebuilt]):
+        if stage_progress(state, item):
+            watchdog["exploration_credits"] = 0
+            _extend(state, ("milestone:" if item in gained else "rebuild:") + item, now)
+            break
+    if rebuild and (milestones.get("diamond_pickaxe") or dimension == "minecraft:the_nether"):
+        watchdog.pop("s5_rebuild_peaks", None)
     # 仅越过区块边界可能只移动了一步；新区域还须有实际水平位移。
     site = watchdog["last_site"]
     if (region and region not in watchdog["regions"] and watchdog["exploration_credits"] < 3
             and (site is None or site[0] != dimension or math.hypot(x - site[1], z - site[2]) >= 24)):
         watchdog["regions"].append(region)
         watchdog["last_site"] = [dimension, x, z]
-        if not gained:
+        if not gained and not rebuilt:
             watchdog["exploration_credits"] += 1
             _extend(state, "region:" + region, now)
 

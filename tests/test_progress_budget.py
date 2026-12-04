@@ -8,7 +8,7 @@ from voxkin.agent.cognitive_recovery import FORTRESS_PASSAGE
 from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.actions import ActionError
 from voxkin.agent.goals import GOALS, goal_for_stage
-from voxkin.agent.progress_budget import observe_progress, record_action_progress, reopen_s2_survival_window, s2_wool_recovery_ready
+from voxkin.agent.progress_budget import observe_progress, observe_s5_rebuild_baseline, record_action_progress, reopen_s2_survival_window, s2_wool_recovery_ready
 from voxkin.agent.progress_monitor import initialize_monitor, record_terminal, restore_s4_retreat_window, review
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.run_manager import RunManager
@@ -251,6 +251,21 @@ def test_wool_revisit_uses_fresh_safe_ground_without_granting_hard_budget(reason
     reopen_s2_survival_window(state, observation, hard_deadline)
     assert state["s2_wool_search_region"] == 1
     assert review(state, observation, hard_deadline) == ("budget_hard_limit", None)
+
+
+def test_s5_verified_rebuild_can_reach_predeath_stock_only_once():
+    state = monitored("S5")
+    observe_progress(state, {**world(2), "inventory": {"iron_pickaxe": 1}}, 2)
+    observe_s5_rebuild_baseline(state, {**world(3), "inventory": {}})
+    monitor = state["autonomy"]
+    verified = monitor["verified_progress"]
+    state["counters"]["actions"] = 25
+    observe_progress(state, {**world(4), "inventory": {"iron_pickaxe": 1}}, 4)
+    assert state["progress_watchdog"]["last_progress"] == "rebuild:iron_pickaxe"
+    assert monitor["verified_progress"] == verified + 1
+    observe_progress(state, {**world(5), "inventory": {}}, 5)
+    observe_progress(state, {**world(6), "inventory": {"iron_pickaxe": 1}}, 6)
+    assert monitor["verified_progress"] == verified + 1
 
 
 def test_wool_search_progress_requires_a_truly_new_scanned_chunk():

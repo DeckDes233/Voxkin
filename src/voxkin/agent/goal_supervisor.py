@@ -26,7 +26,9 @@ from voxkin.agent.late_game_methods import (
     prepare_late_action, s5_furnace_retreat, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
-from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY, _extend, observe_progress, record_action_progress
+from voxkin.agent.progress_budget import (
+    SURVIVAL_SHELTER_READY, _extend, observe_progress, observe_s5_rebuild_baseline, record_action_progress,
+)
 from voxkin.agent.progress_monitor import (
     _open_recovery_window, absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method,
 )
@@ -806,6 +808,12 @@ class GoalSupervisor:
                 or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
                 or now >= absolute_deadline(self.state)):
             return
+        if (self.state.get("s5_recovered_lost_worksite") and "s5_rebuild_peaks" not in watchdog
+                and watchdog.get("last_progress") == "s5_new_landfall_without_tools"
+                and inventory_count(world.get("inventory") or {}, "stone_pickaxe")):
+            # 旧记录已走到重生重建阶段。存档中真实重做的石镐作为这次恢复窗口的证据。
+            self._start_s5_rebuild_window(world, "s5_verified_rebuild", now)
+            return
         failed_id = monitor.get("failed_action_id")
         if not failed_id or failed_id == self.state.get("s5_recovered_lost_worksite"):
             return
@@ -826,14 +834,19 @@ class GoalSupervisor:
                 or surface.get("connected_land") is not True or surface.get("in_water")):
             return
         # 已确认角色回到远处干地且丢失工具。旧地点的路线结论失效，动作数和硬上限仍保留。
+        self.state["s5_recovered_lost_worksite"] = failed_id
+        self._start_s5_rebuild_window(world, "s5_new_landfall_without_tools", now)
+
+    def _start_s5_rebuild_window(self, world: dict, reason: str, now: float) -> None:
+        monitor, budget = self.state["autonomy"], self.state["budget"]
         used = self.state["counters"]["actions"]
-        monitor.update(phase="PROGRESSING", reason="", review_reason="", incident_open=False, failed_streak=0,
+        monitor.update(phase="PROGRESSING", reason="", objective="", review_reason="", incident_open=False, failed_streak=0,
                        recent_routes=[], window_end=used + budget["batch_actions"],
                        window_failures=monitor["ineffective_actions"], window_progress=monitor["verified_progress"])
         self.state.pop("cognitive_signal", None)
         self.state.pop("cognitive_checkpoint", None)
-        self.state["s5_recovered_lost_worksite"] = failed_id
-        _extend(self.state, "s5_new_landfall_without_tools", now)
+        observe_s5_rebuild_baseline(self.state, world)
+        _extend(self.state, reason, now)
         self._save()
 
     def _s5_covered_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
