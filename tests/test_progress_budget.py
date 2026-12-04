@@ -702,6 +702,52 @@ async def test_explicit_s4_resume_replans_from_old_verified_retreat_in_new_sessi
         store.close()
 
 
+def test_s4_verified_return_stair_can_reach_nearby_safe_exit_at_soft_limit(tmp_path):
+    store = TaskStore(tmp_path / "exit.db")
+    store.initialize()
+    try:
+        target = {"x": -17, "y": 68, "z": 74}
+        current = world(29, inventory={"shield": 1, "mutton": 2})
+        current.update(position={"x": -16.5, "y": 57, "z": 74.5}, on_fire=False, food=17,
+                       surface_access={"covered_footing": True, "sky_light": 10, "exit": target},
+                       overworld_search_hostiles=[])
+        supervisor = GoalSupervisor(goal_for_stage("S4", budget_mode="adaptive"), store, None, lambda: current)
+        supervisor.task_id = store.create_task("钻石", "S4").id
+        supervisor.state = ledger = supervisor._new_state()
+        initialize_monitor(ledger)
+        observe_progress(ledger, current, ledger["created_at"])
+        monitor = ledger["autonomy"]
+        monitor.update(review_reason="STAGNATION", escalations=2)
+        ledger["deadline_at"] = time.time() - 1
+        assert supervisor._s4_supply_exit_before_review(current, monitor) is None
+        store.log_event(supervisor.task_id, "goal_action_started", {"action_id": "last-climb", "tool": "goto",
+                         "method_key": "s4:return_stair:-17:58:75", "arguments": {"x": -17, "y": 58, "z": 75, "dry_only": True}})
+        store.log_event(supervisor.task_id, "goal_action_finished", {"action_id": "last-climb", "tool": "goto", "status": "succeeded"})
+        exit_step, method = supervisor._s4_supply_exit_before_review(current, monitor)
+        assert exit_step.arguments == {**target, "dry_only": True}
+        assert supervisor._s4_supply_exit_before_review({**current, "overworld_search_hostiles": [{"name": "skeleton"}]}, monitor) is None
+        hard_limit = monitor["hard_deadline_at"]
+        monitor["hard_deadline_at"] = time.time() - 1
+        assert supervisor._s4_supply_exit_before_review(current, monitor) is None
+        monitor["hard_deadline_at"] = hard_limit
+
+        observed = {**current, "revision": 30, "position": target}
+        pending = {"tool": "goto", "action_id": "exit", "expected_condition": exit_step.verify,
+                   "session_id": current["session_id"], "revision": 29, "receipt_confirmed": True}
+        data = {"observation": observed}
+        assert not supervisor._verify_pending_method_condition(exit_step.verify, observed, pending, "succeeded", data)[0]
+        observed["surface_access"] = {"sky_light": 15, "dry_footing": True}
+        assert supervisor._verify_pending_method_condition(exit_step.verify, observed, pending, "succeeded", data)[0]
+        record_action_progress(ledger, pending, data, time.time(), verified=True)
+        assert ledger["progress_watchdog"]["last_progress"] == "s4_surface_supply"
+        assert monitor["escalations"] == 2 and monitor["hard_deadline_at"] == hard_limit
+        store.log_event(supervisor.task_id, "goal_action_started", {"action_id": "exit", "method_key": method})
+        monitor["review_reason"] = "STAGNATION"
+        assert supervisor._s4_supply_exit_before_review(current, monitor) is None
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("paid", [False, True])
 async def test_fortress_escalation_accepts_only_fresh_footing_and_preserves_budget(tmp_path, paid):
