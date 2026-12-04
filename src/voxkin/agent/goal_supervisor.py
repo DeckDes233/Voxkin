@@ -384,6 +384,22 @@ class GoalSupervisor:
             if await self._resample_fortress_footing(checkpoint, world) or time.time() >= absolute_deadline(self.state):
                 return None
         options = recovery_diagnoses(plan, world, self.state)
+        attempt = checkpoint.get("diagnosis_attempt") or {}
+        retry = attempt.pop("survey_admission_retry", None)
+        survey = options.get("survey_routes")
+        if (retry and survey and self._state_usable(world)[0]
+                and fortress_survey_site(world) == retry["site"] and type(world.get("revision")) is int
+                and world["revision"] >= retry["revision"]
+                and (world.get("executor") or {}).get("epoch") == retry["epoch"]
+                and world.get("inventory") == retry["inventory"] and world["health"] >= retry["health"]
+                and time.time() < min(self.state["deadline_at"], absolute_deadline(self.state))):
+            attempt["survey_retry_used"] = True
+            self.store.log_event(self.task_id, "cognitive_diagnosis_resumed", {
+                "request_id": attempt.get("request_id"), "event_key": attempt["event_key"],
+                "action_id": retry["action_id"], "session_id": world["session_id"], "revision": world["revision"],
+            })
+            self._save()
+            return survey, attempt["method_key"], None
         if not options:
             skip = "unsafe_context"
         elif checkpoint.get("diagnosis_attempt"):
@@ -1682,7 +1698,9 @@ class GoalSupervisor:
             monitor["dispatches"] = max(0, monitor["dispatches"] - 1)
         if not safety and retry_count < MAX_ADMISSION_RETRIES:
             self._hold_fortress_admission(pending, data)
-            self._release_unstarted_fortress_survey(pending, data)
+            survey_retry_revision = self._release_unstarted_fortress_survey(pending, data)
+            if survey_retry_revision is not None:
+                baseline_revision = survey_retry_revision - 1
 
         recovery = self.state.setdefault("recovery", {})
         recovery.update(
@@ -1805,21 +1823,35 @@ class GoalSupervisor:
             return None
         return StepSpec(**retry["step"]), retry["method_key"]
 
-    def _release_unstarted_fortress_survey(self, pending: dict, data: dict) -> None:
+    def _release_unstarted_fortress_survey(self, pending: dict, data: dict) -> int | None:
         reserved = pending.get("fortress_survey_reservation")
         admission = data["admission"]
         if (not reserved or pending.get("receipt_confirmed") is not True
                 or admission.get("source") not in (None, "bridge") or admission["started"] is not False
                 or admission["reason"] != "stale_observation"):
-            return
+            return None
         observed = _fresh_terminal_observation(pending, data) or {}
         if fortress_survey_site(observed) != reserved or not diagnosis_ready(observed, self.state):
-            return
+            return None
         surveyed = self.state.get("s5_recovery_survey_sites") or []
-        if reserved in surveyed:
-            surveyed.remove(reserved)
-            surveyed[:0] = pending.get("fortress_survey_trimmed", [])
-            pending["survey_reservation_released"] = True
+        if reserved not in surveyed:
+            return None
+        surveyed.remove(reserved)
+        surveyed[:0] = pending.get("fortress_survey_trimmed", [])
+        pending["survey_reservation_released"] = True
+        probe = pending.get("cognitive_probe") or {}
+        attempt = (self.state.get("cognitive_checkpoint") or {}).get("diagnosis_attempt") or {}
+        epoch = (observed.get("executor") or {}).get("epoch")
+        if (probe and attempt.get("candidate") == "survey_routes" and not attempt.get("survey_retry_used")
+                and all(probe.get(key) == attempt.get(key) for key in ("method_key", "event_key", "request_id"))
+                and type(epoch) is int and type(observed.get("revision")) is int and isinstance(observed.get("inventory"), dict)):
+            # Bridge 还未执行选中的补查。保留原决策，仅允许在同一安全上下文再准入一次。
+            attempt["survey_admission_retry"] = {
+                "action_id": pending["action_id"], "site": reserved, "revision": observed["revision"],
+                "epoch": epoch, "inventory": dict(observed["inventory"]), "health": observed["health"],
+            }
+            return observed["revision"]
+        return None
 
     def _hold_fortress_admission(self, pending: dict, data: dict) -> None:
         tag = pending.get("cognitive_recovery") or {}
