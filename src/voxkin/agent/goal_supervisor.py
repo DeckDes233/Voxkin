@@ -29,6 +29,7 @@ from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, nether_site, restore_s4_retreat_window, review, site_method
 from voxkin.agent.recovery_evidence import (
+    S4_SURFACE_SUPPLY_ASCENT,
     S4_SURFACE_SUPPLY_EXIT,
     SURFACE_IRON_RELOCATION,
     SurfaceWoodEvidence,
@@ -753,7 +754,15 @@ class GoalSupervisor:
             return None
         key = f"s4:surface_supply_exit:{started['action_id']}"
         if any(row["kind"] == "goal_action_started" and row["payload"].get("method_key") == key for row in events):
-            return None
+            blocked = next((row for row in reversed(self.state.get("action_history") or [])
+                            if row.get("method_key") == key and row.get("receipt_confirmed") is True), {})
+            if blocked.get("status") != "failed" or failure_reason(blocked) != "coordinate_unreachable":
+                return None
+            ascent, ascent_key = self._surface_ascent(world, key, target)
+            if ascent.tool != "strip_mine" or any(row["kind"] == "goal_action_started"
+                                                   and row["payload"].get("method_key") == ascent_key for row in events):
+                return None
+            return replace(ascent, verify={**ascent.verify, "site": S4_SURFACE_SUPPLY_ASCENT}), ascent_key
         destination = dict(target)
         return StepSpec("沿已走的矿道到现场看见的露天出口", "goto", {**destination, "dry_only": True},
                         {"type": "position", "target": destination, "radius": 1.5, "site": S4_SURFACE_SUPPLY_EXIT},
@@ -2247,12 +2256,16 @@ class GoalSupervisor:
         status: str,
         data: dict[str, Any],
     ) -> tuple[bool, str]:
-        if condition.get("site") == S4_SURFACE_SUPPLY_EXIT:
+        if condition.get("site") in {S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT}:
             observation = _fresh_terminal_observation(pending, data) or {}
+            access = observation.get("surface_access") or {}
+            safe_footing = dry_overworld_surface(observation) or (condition["site"] == S4_SURFACE_SUPPLY_ASCENT
+                and access.get("covered_footing") is True and not access.get("in_water"))
             if (status != "succeeded" or pending.get("receipt_confirmed") is not True
-                    or not _fresh_terminal_state(pending, status, state) or not dry_overworld_surface(observation)
+                    or not _fresh_terminal_state(pending, status, state) or not safe_footing
+                    or dimension_id(observation.get("dimension")) != "minecraft:overworld"
                     or observation.get("overworld_search_hostiles") != []):
-                return False, "尚未确认抵达主世界安全干地出口"
+                return False, "返程后尚未确认计划高度上的安全干地"
             return self.verifier.check(condition, observation, data)
         if condition.get("site") == _S5_FLINT_SURFACE and condition.get("leg") != "gravel":
             observation = _fresh_terminal_observation(pending, data)

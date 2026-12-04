@@ -2983,6 +2983,12 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, p
     let moved = false;
     const candidates = preferConnectedSurface ? await connectedSurfaceAscents(ctx, feet, headings, visited)
       : headings.map(heading => ({heading, rise: 1}));
+    if (clearByHand && !nether && !preferConnectedSurface) {
+      // 空手每挖一格都会停很久。先试原矿道里需要清理方块最少的上行台阶。
+      const excavation = ({heading, rise}) => stairOpening(feet, offsetPos(feet, heading.x, rise, heading.z), rise)
+        .filter(cell => !isPassableBlock(blockAtPos(bot, cell))).length;
+      candidates.sort((a, b) => excavation(a) - excavation(b));
+    }
     if (!preferConnectedSurface && lateral < 8) {
       const preferredSide = !nether && await findDryStairDetour(ctx, feet, headings, 8 - lateral, visited);
       const sides = preferredSide ? [preferredSide, ...headings.filter(heading => heading !== preferredSide)] : headings;

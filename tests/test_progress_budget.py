@@ -744,6 +744,12 @@ def test_s4_verified_return_stair_can_reach_nearby_safe_exit_at_soft_limit(tmp_p
         store.log_event(supervisor.task_id, "goal_action_started", {"action_id": "exit", "method_key": method})
         monitor["review_reason"] = "STAGNATION"
         assert supervisor._s4_supply_exit_before_review(current, monitor) is None
+        ledger["action_history"] = [{"action_id": "exit", "method_key": method, "status": "failed", "receipt_confirmed": True,
+                                     "result_data": {"reason": "coordinate_unreachable"}}]
+        ascent, ascent_key = supervisor._s4_supply_exit_before_review(current, monitor)
+        assert ascent.tool == "strip_mine" and ascent.arguments["clear_by_hand"] is True and ascent.arguments["rise"] == 2
+        store.log_event(supervisor.task_id, "goal_action_started", {"action_id": "ascent", "method_key": ascent_key})
+        assert supervisor._s4_supply_exit_before_review(current, monitor) is None
     finally:
         store.close()
 

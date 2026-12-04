@@ -116,6 +116,7 @@ def _same_ground(a: dict, b: dict) -> bool:
 
 SURFACE_IRON_RELOCATION = "surface_iron_relocation"
 S4_SURFACE_SUPPLY_EXIT = "s4_surface_supply_exit"
+S4_SURFACE_SUPPLY_ASCENT = "s4_surface_supply_ascent"
 
 
 def dry_overworld_surface(state: dict) -> bool:
