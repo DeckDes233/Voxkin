@@ -701,6 +701,12 @@ Paper Java 1.21.1 实机试验 `agent3_20261204_cognition_native_exits_14` 与 `
 
 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_16` 的真实 OpenCode Go `deepseek-v4.1-flash` 请求 `fd6c4d756cf1` 返回 HTTP 200。SQLite 核验首 token 1653.54 ms、总时长 1773.54 ms、输入／输出 844／23 token，供应商账本 USD 0。真实动作 `acf7f3c6e027` 从派发到持久化成功回执约 2.549 秒，实际到达模型选中的干地。原 S5 后继同请求采棒 0→0，原物资恢复证据为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#cdc9223-模型选中的走廊真实到达接续采棒仍为零)
 
+### 29ec150 真实模型恢复后再次采棒
+
+Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_17` 的真实 OpenCode Go `deepseek-v4.1-flash` 请求 `00103e38c0eb` 返回 HTTP 200，选择 `survey_corridor`。SQLite 记录首 token 1988.95 ms、总时长 2116.93 ms、输入／输出 868／22 token，供应商账本 USD 0。
+
+同请求的实际 Bridge `fde6e8c9cc5c goto` 在派发后 2.434 秒取得持久化成功回执，到了模型选择的脚格。原任务接续的真采棒 `93a0e232a3e1` 部分完成，烈焰棒库存 0→0，该请求的原物资恢复为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#29ec150-实际模型改道复验)
+
 ### 6fbfe6e 两侧原生出口的模型重验
 
 真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
