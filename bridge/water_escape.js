@@ -33,8 +33,16 @@ export function waterRecoveryCanRelease(bot, dryBreathingConfirmed = false) {
   const feet = bot?.entity?.position;
   if (!feet || bot.entity.onGround !== true || !hasBreathingReserve(bot, 19, dryBreathingConfirmed)) return false;
   const eye = bot.blockAt(feet.offset(0, bot.entity.eyeHeight ?? 1.62, 0), false);
-  return breathingAir(eye) &&
-    dryStandingSpot(bot, Math.floor(feet.x), Math.floor(feet.y), Math.floor(feet.z), feet);
+  if (!breathingAir(eye)) return false;
+  const x = Math.floor(feet.x), y = Math.floor(feet.y), z = Math.floor(feet.z);
+  if (dryStandingSpot(bot, x, y, z, feet)) return true;
+  if (feet.y === y) return false;
+  // 泥地等较矮的碰撞面与脚位同格。核对真实承重面及上方净空。
+  const support = bot.blockAt(feet, false);
+  const dx = feet.x - x, dy = feet.y - y, dz = feet.z - z;
+  const supported = support?.shapes?.some(([minX, , minZ, maxX, maxY, maxZ]) =>
+    Math.abs(maxY - dy) < 0.001 && dx >= minX && dx <= maxX && dz >= minZ && dz <= maxZ);
+  return supported === true && dryStandingSpot(bot, x, y + 1, z, feet);
 }
 export function avoidWaterScaffolding(bot, block) {
   if (!block?.position || waterLike(block)) return 1000;

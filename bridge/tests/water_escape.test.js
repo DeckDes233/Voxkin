@@ -289,6 +289,32 @@ test('井内眼睛已呼吸仍要确认站上干地才放行工位动作', () =>
   assert.equal(waterRecoveryCanRelease(bot), true);
 });
 
+
+test('水中自救确认站稳在不足一格高的干燥泥地后放行', () => {
+  const mud = { ...block('mud', 'block'), shapes: [[0, 0, 0, 1, 0.875, 1]] };
+  let ground = mud;
+  const entity = { position: new Vec3(19.9024, 62.875, -10.1991), onGround: true, eyeHeight: 1.62 };
+  const bot = { entity, oxygenLevel: 20, blockAt(p) {
+    if (Math.floor(p.x) !== 19 || Math.floor(p.z) !== -11) return null;
+    if (Math.floor(p.y) === 62) return ground;
+    if (p.y >= 63) return air;
+    return null;
+  } };
+
+  assert.equal(touchesWater(bot), false);
+  assert.equal(waterRecoveryCanRelease(bot), true);
+  bot.oxygenLevel = 8;
+  assert.equal(waterRecoveryCanRelease(bot), false);
+  bot.oxygenLevel = 20;
+  entity.onGround = false;
+  assert.equal(waterRecoveryCanRelease(bot), false);
+  entity.onGround = true;
+  ground = { ...mud, getProperties: () => ({ waterlogged: true }) };
+  assert.equal(waterRecoveryCanRelease(bot), false);
+  ground = { ...mud, shapes: [[0, 0, 0, 0.5, 0.875, 1]] };
+  assert.equal(waterRecoveryCanRelease(bot), false);
+});
+
 test('低氧未恢复时只允许观察、停止和自救动作', () => {
   for (const tool of ['stop','chat','inventory','observe','locate_block','locate_entity','swim_escape','swim_out']) assert.equal(allowedDuringWaterEscape(tool),true,tool);
   for (const tool of ['safe_travel','leave_shelter','sleep_safe','mine_collect','goto']) assert.equal(allowedDuringWaterEscape(tool),false,tool);
