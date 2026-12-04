@@ -959,7 +959,8 @@ class GoalSupervisor:
         self.task_id = task_id
         task_status = self.store.get_task(task_id).status
         task_was_dead = task_status == "dead"
-        saved = self.store.load_goal_state(task_id) if resume or task_was_dead else None
+        persisted = self.store.load_goal_state(task_id)
+        saved = persisted if resume or task_was_dead else None
         # Studio 的手动恢复先将任务总表标为 active，原恢复请求保存在目标账本中。
         explicit_resume = (saved and saved.get("status") == "recovering"
                            and (saved.get("recovery") or {}).get("reason") == "explicit_resume")
@@ -1039,6 +1040,8 @@ class GoalSupervisor:
                 and search.get("resume_allowed") is True
             )
         self.state = saved or self._new_state()
+        if persisted and "survival_plan" in persisted:
+            self.state["survival_plan"] = persisted["survival_plan"]
         self.state["schema_version"] = GOAL_STATE_VERSION
         self.state["goal_id"] = self.goal.goal_id
         self.state["stage"] = self.goal.stage

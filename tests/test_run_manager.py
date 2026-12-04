@@ -137,6 +137,39 @@ async def test_explicit_resume_persists_active_task_before_core_restart(tmp_path
     reopened.close()
 
 
+@pytest.mark.asyncio
+async def test_latest_goal_keeps_the_pending_shelter_checkpoint_after_completion_and_restart(tmp_path):
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    store.initialize()
+    shelter = store.create_task("准备过夜", "S2", initial_goal_state={
+        "status": "blocked", "block_reason": "budget_recovery_exhausted",
+    })
+    store.set_status(shelter.id, "blocked")
+    plan = {"start_stage": "S2", "tasks": {"S2": shelter.id}}
+    world = modern_state({"iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "bucket": 1})
+
+    def manager(task_store):
+        return RunManager(lambda *a, **kw: pytest.fail("铁装已满足"), lambda: world,
+                          lambda text: asyncio.sleep(0), task_store, runs_dir=tmp_path / "runs")
+
+    first = manager(store)
+    started = await first.start("S3", budget_mode="adaptive", survival_plan=plan)
+    assert (await first.wait())["stage_complete"]
+    assert store.load_goal_state(started["task_id"])["survival_plan"] == plan
+    await first.close()
+    store.close()
+
+    reopened = TaskStore(path)
+    reopened.initialize()
+    restored = manager(reopened).survival_checkpoint(shelter.id)
+    assert restored["goal_status"] == "blocked"
+    assert restored["goal"]["survival_plan"] == {
+        "start_stage": "S2", "tasks": {"S2": shelter.id, "S3": started["task_id"]},
+    }
+    reopened.close()
+
+
 def test_status_reports_absolute_adaptive_limit_after_extensions(tmp_path):
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()
