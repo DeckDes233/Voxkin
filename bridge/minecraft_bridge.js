@@ -2066,7 +2066,7 @@ async function craftItem(args, token = executor.active?.token) {
     } else {
       table = nearbyBlock('crafting_table', carried ? 3 : 32);
     }
-    if (!check && carried && table && !bot.canSeeBlock(table)) table = null;
+    if (!check && carried && table && (!bot.canSeeBlock(table) || !bot.canDigBlock(table))) table = null;
     if (!table) {
       if (!carried) {
         throw new Error('附近 32 格内没有工作台，背包里也没有');

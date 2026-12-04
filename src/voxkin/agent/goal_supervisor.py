@@ -140,6 +140,7 @@ from voxkin.agent.goal_methods import (
     start_s3_ore_region,
     choose_s4_preflight_action,
     choose_s4_resource_action,
+    early_craft,
     mark_s4_known_no_safe_stair,
     normalize_s5_portal_transition,
     record_s4_descent_success,
@@ -795,6 +796,38 @@ class GoalSupervisor:
             return None
         return replace(step, verify={**step.verify, "furnace_incident": failed_id}), key
 
+    def _s4_portable_table_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        if self.goal.stage != "S4":
+            return None
+        budget = self.state["budget"]
+        access, bag = world.get("surface_access") or {}, world.get("inventory") or {}
+        stations = access.get("stationary_work")
+        if (max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state) or _s3_relocation_emergency(world)
+                or world.get("overworld_mining_hostiles") != [] or access.get("covered_footing") is not True
+                or access.get("in_water") or not isinstance(stations, list) or "crafting_table" in stations
+                or inventory_count(bag, "iron_ingot") < 3 or inventory_count(bag, "stick") < 2):
+            return None
+        history = self.state.get("action_history") or []
+        failure = next((row for row in reversed(history[-12:]) if row.get("method_key") == "s4:craft:iron_pickaxe"
+                        and row.get("receipt_confirmed") is True and row.get("status") == "blocked"
+                        and "还没有找到能使用工作台的站位" in str(row.get("result_detail") or "")), {})
+        feet = world.get("position")
+        old_feet = (_fresh_terminal_observation(failure, {}) or {}).get("position")
+        if (not self._finite_position(feet) or not self._finite_position(old_feet)
+                or math.dist([feet[a] for a in "xyz"], [old_feet[a] for a in "xyz"]) > 2):
+            return None
+        step = (_s4_ensure_mining_pickaxe(bag, world, self.state) if inventory_count(bag, "crafting_table")
+                else early_craft(bag, "crafting_table"))
+        if step is None or step.tool != "craft":
+            return None
+        item = step.arguments["item"]
+        method = f"s4:recover_pickaxe:{item}"
+        if self._method_failure_count(method) >= 2:
+            return None
+        verify = {**step.verify, "site": "s4_pickaxe_rebuilt_at_portable_table"} if item == "iron_pickaxe" else step.verify
+        return replace(step, verify=verify, retries=1), method
+
     def _s4_furnace_window_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         budget = self.state["budget"]
         if (self.goal.stage != "S4" or monitor.get("reason") != "budget_recovery_exhausted"
@@ -1290,6 +1323,7 @@ class GoalSupervisor:
                     await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
                     continue
                 stage_repair = (self._s4_furnace_window_before_review(state, monitor)
+                                or self._s4_portable_table_before_review(state, monitor)
                                 or self._s4_supply_exit_before_review(state, monitor)
                                 or self._s4_wood_relocation_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
@@ -4094,7 +4128,8 @@ class GoalSupervisor:
                                  "cursor": self.state.get("method_index", 0), "action_id": pending.get("action_id")})
             self.state.pop("cognitive_checkpoint", None)
         record_action_progress(self.state, pending, data, time.time(), verified=True)
-        if pending.get("method_key") == S4_FURNACE_RESUME and pending.get("receipt_confirmed") is True:
+        if (pending.get("method_key") in {S4_FURNACE_RESUME, "s4:recover_pickaxe:iron_pickaxe"}
+                and pending.get("receipt_confirmed") is True):
             self._clear_s4_furnace_fault()
         if "s3_probe_wood_stock" in pending:
             self._save_recovered_wood(pending, data)

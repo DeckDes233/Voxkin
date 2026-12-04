@@ -274,7 +274,8 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
         if state["stage"] == "S2":
             _record_wool_search_progress(state, pending, receipt, data, now)
         supply_site = condition.get("site")
-        if (state["stage"] == "S4" and verified and supply_site in {S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_WOOD_RELOCATION}
+        if (state["stage"] == "S4" and verified and supply_site in {
+                S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_WOOD_RELOCATION, "s4_pickaxe_rebuilt_at_portable_table"}
                 and stage_progress(state, "s4_surface_supply")):
             if state.get("cognitive_signal") in {"STAGNATION", "RECOVERY_FAILED"}:
                 state.pop("cognitive_signal")

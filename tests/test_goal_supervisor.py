@@ -5013,6 +5013,32 @@ async def test_s3_horizontal_arrival_below_exit_switches_to_stairs(tmp_path):
     store.close()
 
 
+def test_s4_blocked_workbench_rebuilds_a_portable_table_for_confirmed_iron(tmp_path):
+    from voxkin.agent.goals import goal_for_stage
+
+    store = TaskStore(tmp_path / "portable_table.db")
+    store.initialize()
+    goal = goal_for_stage("S4", budget_mode="adaptive")
+    supervisor = GoalSupervisor(goal, store, lambda *a, **kw: None, modern_state)
+    supervisor.state = supervisor._new_state()
+    world = modern_state(revision=20, food=16, position={"x": 107.3, "y": 49, "z": 24.5},
+                         surface_access={"covered_footing": True, "stationary_work": ["furnace"]},
+                         overworld_mining_hostiles=[], inventory={"iron_ingot": 3, "oak_log": 4, "oak_planks": 1, "stick": 8})
+    supervisor.state["action_history"] = [{
+        "method_key": "s4:craft:iron_pickaxe", "status": "blocked", "receipt_confirmed": True, "revision": 18,
+        "session_id": world["session_id"], "result_detail": "还没有找到能使用工作台的站位",
+        "result_data": {"observation": world},
+    }]
+    monitor = {"dispatches": 53, "hard_deadline_at": time.time() + 600}
+    for item, added in (("oak_planks", {"oak_planks": 5}), ("crafting_table", {"crafting_table": 1}), ("iron_pickaxe", {})):
+        step, _ = supervisor._s4_portable_table_before_review(world, monitor)
+        assert step.tool == "craft" and step.arguments["item"] == item
+        world = {**world, "inventory": {**world["inventory"], **added}}
+    assert step.verify["site"] == "s4_pickaxe_rebuilt_at_portable_table"
+    assert supervisor._s4_portable_table_before_review({**world, "overworld_mining_hostiles": [{}]}, monitor) is None
+    store.close()
+
+
 @pytest.mark.parametrize("signal", ["REPEATED_FAILURE", "STAGNATION"])
 def test_s4_reconnect_retries_only_a_confirmed_closed_window_at_same_worksite(tmp_path, signal):
     from voxkin.agent.goals import goal_for_stage
