@@ -821,11 +821,12 @@ async function runAction(message, token) {
         } else if (args.nether_safe === true) {
           const avoid = Array.isArray(args.nether_avoid) ? args.nether_avoid.filter(p => p && [p.x, p.y, p.z].every(Number.isFinite)) : null;
           const ctx = buildSkillContext(null, token, message);
-          const guard = args.nether_retreat === true ? {
+          const requireTarget = args.nether_route_target === true;
+          const guard = args.nether_retreat === true || requireTarget ? {
             exposedAt: feet => exposedBlaze(bot, feet),
             takeCover: target => retreatFromBlaze(ctx, target),
           } : null;
-          detail = await returnToNetherWaypoint(ctx, vec(args.x, args.y, args.z), args.nether_toward === true, avoid, guard);
+          detail = await returnToNetherWaypoint(ctx, vec(args.x, args.y, args.z), args.nether_toward === true, avoid, guard, requireTarget);
         } else {
           const walk = () => goTo(Number(args.x), Number(args.y), Number(args.z));
           detail = args.dry_only === true ? await withDryGroundMovement(bot, walk, true) : await walk();

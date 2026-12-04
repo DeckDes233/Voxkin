@@ -292,6 +292,13 @@
           "description": "配合 nether_safe 走短程退路，逐格检查支撑、崖边和烈焰人火线。"
         },
         {
+          "name": "nether_route_target",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "配合 nether_safe 确认抵达选定走廊，先落到掩体时继续检查余下安全路段。"
+        },
+        {
           "name": "nether_avoid",
           "type": "array",
           "required": false,
