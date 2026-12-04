@@ -6,7 +6,7 @@ import math
 import re
 import time
 import uuid
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Awaitable, Callable
 
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
@@ -168,6 +168,19 @@ def _safety_rejection(pending: dict, data: dict) -> tuple[bool, int | None]:
     return (data.get("admission") or {}).get("reason") in {"safety_active", "mining_hostiles"}, None
 
 
+@dataclass(frozen=True)
+class _StrategySelection:
+    event_key: str
+    request_id: str
+    candidate: str
+    original_method: str
+    step: StepSpec
+    context: dict[str, Any]
+    revision: int
+    expires_at: float
+    retry_of_action_id: str | None = None
+
+
 class GoalSupervisor:
     """持久化目标闭环：观察、选择方法动作、核验、依赖修复与对账。"""
 
@@ -206,6 +219,8 @@ class GoalSupervisor:
         self._fortress_decision = False
         self._diagnosing_recovery = False
         self._wood_prefetch: WoodPrefetch | None = None
+        self._strategy_selection: _StrategySelection | None = None
+        self._strategy_admission_retry: _StrategySelection | None = None
         self._decision_after: tuple[str, int | None] | None = None
         self._s6_reflex_generation = 0
         self.task_id: int | None = None
@@ -501,6 +516,8 @@ class GoalSupervisor:
             self.invalidate_decision()
 
     def interrupt_decision(self, event: dict) -> None:
+        self._strategy_selection = None
+        self._strategy_admission_retry = None
         if self.goal.stage == "S6":
             self._s6_reflex_generation += 1
         if self._deciding:
@@ -518,6 +535,8 @@ class GoalSupervisor:
         self, step: StepSpec, method_key: str, step_index: int | None, world: dict,
     ) -> tuple[StepSpec, str, int | None] | None:
         default = (step, method_key, step_index)
+        retry, self._strategy_admission_retry = self._strategy_admission_retry, None
+        self._strategy_selection = None
         if self.state.get("cognitive_signal") or self.interrupts_enabled:
             plan = interrupt_plan(self.goal.stage, world, self.state, step, method_key)
             if plan is not None:
@@ -531,11 +550,19 @@ class GoalSupervisor:
                                           "session_id": world.get("session_id"), "revision": world.get("revision")})
         limit = self.goal.budget.max_attempts_per_method
         exhausted = self._method_failure_count(method_key) >= limit
-        fork = major_fork(self.goal.stage, step, method_key, world, self.state, include_resolved=exhausted)
+        retry_here = retry is not None and retry.original_method == method_key and not self.state.get("cognitive_signal")
+        fork = major_fork(self.goal.stage, step, method_key, world, self.state, include_resolved=exhausted or retry_here)
         if fork is None:
             self.invalidate_decision()
             return default
         choices = fork.choices(self._method_failure_count, method_key, limit)
+        if (retry_here and fork.key == retry.event_key and retry.candidate in choices
+                and fork.options[retry.candidate] == retry.step and self._strategy_admission_matches(retry, world)):
+            self._strategy_selection = retry
+            return retry.step, f"{method_key}:{retry.candidate}", None
+        if not exhausted and fork.resolved(self.state):
+            self.invalidate_decision()
+            return default
         if not choices or choices.keys() == {"continue_task"}:
             self.invalidate_decision()
             return default
@@ -587,16 +614,52 @@ class GoalSupervisor:
                     self._save()
             selected = selected if selected in choices else None
             chosen = selected or next(iter(choices))
+            failed_action_id = fork.facts.get("wood_failure_action_id")
+            request_id = None
+            if selected:
+                decision_id, _, admitted = brain.attempt(fork.key)
+                request_id = decision_id if admitted else None
             self.store.log_event(self.task_id, "goal_strategy_selected", {
                 "reason": fork.facts["reason"], "candidates": list(choices), "choice": chosen,
                 "source": "llm" if selected else "local", "method_key": method_key,
-                "prefetched": reusable, "wood_failure_action_id": fork.facts.get("wood_failure_action_id"),
+                "prefetched": reusable, "wood_failure_action_id": failed_action_id,
+                "event_key": fork.key, "request_id": request_id,
+                "session_id": fresh.get("session_id"), "revision": fresh.get("revision"),
             })
+            if request_id and chosen != "continue_task" and failed_action_id and any(
+                row.get("action_id") == failed_action_id and row.get("receipt_confirmed") is True
+                for row in self.state.get("action_history", [])
+            ):
+                context = self._strategy_admission_context(fresh)
+                if context is not None and type(fresh.get("revision")) is int:
+                    self._strategy_selection = _StrategySelection(
+                        fork.key, request_id, chosen, method_key, fork.options[chosen], context, fresh["revision"],
+                        time.time() + min(brain.config.result_ttl_s, MAX_READY_WAIT_S),
+                    )
             if chosen != "continue_task":
                 return fork.options[chosen], f"{method_key}:{chosen}", None
             return default
         finally:
             self.invalidate_decision()
+
+    @staticmethod
+    def _strategy_admission_context(world: dict) -> dict | None:
+        executor = world.get("executor") or {}
+        surface = world.get("surface_access") or {}
+        if (not safe_to_deliberate(world) or safety_holds_executor(world) or world.get("on_fire") is not False
+                or surface.get("dry_footing") is not True or type(executor.get("epoch")) is not int
+                or not isinstance(world.get("inventory"), dict) or not world.get("session_id")):
+            return None
+        return {"session_id": world["session_id"], "dimension": world["dimension"],
+                "position": dict(world["position"]), "inventory": dict(world["inventory"]),
+                "health": world["health"], "food": world["food"], "epoch": executor["epoch"]}
+
+    def _strategy_admission_matches(self, selection: _StrategySelection, world: dict) -> bool:
+        revision = world.get("revision")
+        return (not self._stop_requested
+                and time.time() < min(selection.expires_at, self.state["deadline_at"], absolute_deadline(self.state))
+                and type(revision) is int and revision >= selection.revision and self._state_usable(world)[0]
+                and self._strategy_admission_context(world) == selection.context)
 
     def _prefetch_stalled_wood(self, pending: dict, world: dict, progress: dict) -> None:
         args = pending.get("arguments") or {}
@@ -1826,6 +1889,7 @@ class GoalSupervisor:
         method_key: str,
         *,
         s6_admission_baseline: tuple[dict[str, Any], int] | None = None,
+        strategy_selection: _StrategySelection | None = None,
     ) -> str | None:
         admission = data.get("admission")
         if not isinstance(admission, dict) or not (
@@ -1878,6 +1942,7 @@ class GoalSupervisor:
             # 本地拦截发生在 WebSocket 发送之前，保留未启动回执，但不占用传输次数。
             monitor["dispatches"] = max(0, monitor["dispatches"] - 1)
         if not safety and retry_count < MAX_ADMISSION_RETRIES:
+            self._hold_strategy_admission(strategy_selection, pending, data)
             self._hold_fortress_admission(pending, data)
             survey_retry_revision = self._release_unstarted_fortress_survey(pending, data)
             if survey_retry_revision is not None:
@@ -1903,6 +1968,7 @@ class GoalSupervisor:
                 "session_id": baseline_session,
                 "revision": baseline_revision,
                 **({"survey_retry_available": True} if pending.get("survey_reservation_released") else {}),
+                **(pending.get("strategy_selection") or {}),
             },
         )
         if deferral == "fortress_safety_wait":
@@ -1963,6 +2029,21 @@ class GoalSupervisor:
         self.state["block_reason"] = ""
         self._save()
         return "retry"
+
+    def _hold_strategy_admission(self, selection: _StrategySelection | None, pending: dict, data: dict) -> None:
+        admission = data["admission"]
+        if (selection is None or selection.retry_of_action_id or pending.get("receipt_confirmed") is not True
+                or admission.get("source") not in (None, "bridge") or admission["reason"] != "stale_observation"):
+            return
+        requested, expected = data.get("requested_revision"), data.get("expected_revision")
+        observed = _fresh_terminal_observation(pending, data)
+        if (type(requested) is not int or requested != pending["revision"] or type(expected) is not int
+                or expected <= requested or observed is None or type(observed.get("revision")) is not int
+                or observed["revision"] < expected or not self._strategy_admission_matches(selection, observed)):
+            return
+        # 仅保留本轮已付费的分岔选择；下一轮仍由普通规划、预算和 Bridge 准入决定。
+        self._strategy_admission_retry = replace(selection, revision=observed["revision"],
+                                                 retry_of_action_id=pending["action_id"])
 
     def _same_blaze_admission_context(self, world: dict, context: dict) -> bool:
         return (self._state_usable(world)[0] and diagnosis_ready(world, self.state)
@@ -5792,6 +5873,8 @@ class GoalSupervisor:
         return False
 
     async def _execute_step(self, step: StepSpec, method_key: str, step_index: int | None) -> str:
+        strategy, self._strategy_selection = self._strategy_selection, None
+        self._strategy_admission_retry = None
         counters = self.state.get("counters") or {}
         if int(counters.get("recovery_budget_version", 0) or 0) < RECOVERY_BUDGET_VERSION:
             self._initialize_recovery_budgets()
@@ -5809,6 +5892,11 @@ class GoalSupervisor:
             return "blocked"
         action_id = uuid.uuid4().hex[:12]
         state_before = dict(self.state_provider() or {})
+        if strategy and (method_key != f"{strategy.original_method}:{strategy.candidate}" or step != strategy.step
+                         or not self._strategy_admission_matches(strategy, state_before)):
+            if strategy.retry_of_action_id:
+                return "retry"
+            strategy = None
         dragon_window = self.state.get("s6_dragon_window") or {}
         dragon_retry = step.tool == "fight_dragon" and dragon_window.get("waiting") is True
         if dragon_retry and not self._new_safe_dragon_opportunity(state_before, dragon_window):
@@ -5854,6 +5942,11 @@ class GoalSupervisor:
             pending["cognitive_recovery"] = dict(recovery)
         if is_probe:
             pending["cognitive_probe"] = dict(diagnosis)
+        if strategy:
+            pending["strategy_selection"] = {"event_key": strategy.event_key, "request_id": strategy.request_id,
+                                             "strategy_candidate": strategy.candidate}
+            if strategy.retry_of_action_id:
+                pending["strategy_selection"]["retry_of_action_id"] = strategy.retry_of_action_id
         bind_original_attempt(self.state, pending, state_before)
         followup = (pending.get("cognitive_followup") or {}).get("evidence") or {}
         epoch = (state_before.get("executor") or {}).get("epoch")
@@ -5948,6 +6041,7 @@ class GoalSupervisor:
         if cognitive:
             action_event.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
                                 diagnosis_request_id=cognitive.get("diagnosis_request_id"))
+        action_event.update(pending.get("strategy_selection") or {})
         self.store.log_event(self.task_id, "goal_action_started", action_event)
         try:
             outcome = await self._dispatch_step(step, action_id)
@@ -5974,7 +6068,7 @@ class GoalSupervisor:
                     return "done" if consumed == "continue" else "blocked"
             if status == "blocked":
                 admission_outcome = await self._handle_admission_rejection(
-                    pending, data, method_key, s6_admission_baseline=s6_admission_baseline,
+                    pending, data, method_key, s6_admission_baseline=s6_admission_baseline, strategy_selection=strategy,
                 )
                 if admission_outcome is not None:
                     return admission_outcome
@@ -6050,7 +6144,7 @@ class GoalSupervisor:
             pending["result_detail"] = detail
         if status == "blocked":
             admission_outcome = await self._handle_admission_rejection(
-                pending, data, method_key, s6_admission_baseline=s6_admission_baseline,
+                pending, data, method_key, s6_admission_baseline=s6_admission_baseline, strategy_selection=strategy,
             )
             if admission_outcome is not None:
                 return admission_outcome
