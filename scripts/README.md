@@ -25,6 +25,14 @@
 
 满足运行前条件后，默认连接本机 `25565`；可通过 `--host`、`--port` 指定目标。`--resume-current` 只用于同一世界已有任务的恢复，不能用来绕过 blocked 或未完成清理。
 
+在已连接真实 Bridge 的玩家模式 Studio 中点击「连续生存」。当前阶段实际验收后，Core 会自行启动下一阶段。自动化检查可向同一入口提交一次请求，端口换成正在使用的本机 Studio 地址。
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/api/run/survival/start' -ContentType 'application/json' -Body '{}'
+```
+
+HTTP 202 表示开始请求已接收。后续在 Studio 或任务账本里查看阶段验收、新任务与动作回执。 [实机跨阶段凭据](../docs/evidence/HEADLESS_VALIDATION_20261203.md#713800d-的-studio-连续生存入口)
+
 ## 评测入口
 
 ```powershell
@@ -51,6 +59,32 @@
 如需启用已配置的 API，可在上一条命令追加 `--brain-config $privateYaml`。该文件由隔离 Studio 子进程读取。只采用 `llm` 和可选的 `brain` 段，凭据不写入副本配置、进程命令行或运行日志。省略参数时，隔离 Studio 不使用上游模型凭据。
 
 原始任务账本在副本的 `.voxkin-studio/data/tasks.db`。Paper 控制台在 `logs/run_stage_console.log`，Bridge 和 Studio 日志在 `.voxkin-studio/logs/`，汇总默认在 `.voxkin-studio/runs/registry/`，也可通过 `--output` 指定路径。
+
+### 复核一轮自然运行
+
+在独立 Git 工作区可用已安装依赖的同一 Python 启动评测。隔离 Studio 使用这次运行的解释器和本工作区的代码。没有本地配置时，自然运行读取仓库的示例配置。Bridge 仍需要本区可解析的 npm 依赖。跨工作区启动前同时核对主项目的活动标记、本次工作区的活动标记和测试端口。
+
+关服后从结果文件复算本轮账本。归档时连同 SQLite 文件、Paper 控制台和回执日志保存，勿修改原件。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\report_runtime_trials.py --run paper_headless=work/acceptance/TRIAL_ID/stage_summary.json
+```
+
+新汇总保留试验编号、实际 Paper 和 Minecraft 版本、运行前后 commit 与工作区状态、开局观察、逐关正式验收与背包、未启动阶段和结束保存结果。收集统计按有验收回执的动作汇总其已记录的采集进度，完整的物品持有以每关世界观察和阶段验收快照为准。动作次数按账本中的派发 ID 去重。
+
+认知调用行按同轮任务时间窗口读取。可用的请求标识、模型、HTTP 状态、时长及 token 原样保留。历史账本没有的字段保持为空。认知决策是否变成有效的游戏行动，需继续核对动作回执和原目标的恢复记录。
+
+`natural_chain_evidence.complete_evidence` 只核对一轮 S0–S6 的证据是否齐备。它需要同一个自然新世界、空背包开局、七个顺序阶段的验收和持久化证据、受检工作区身份及正常存档。该字段供 Agent 3 独立复核。模拟和离线回放的结果应独立出具。
+
+### 在存档地形上复现单阶段故障
+
+对仍有可用预算的原任务，使用下面的自然续跑入口。需要在同一地形上创建新故障对照时，从已正常保存并关闭的世界复制三界和玩家数据，在副本上建立新任务和 SQLite 账本。例如用过去停在要塞里的存档复现 S5 的选路。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_stage.py --saved-world-fixture --stage S5 --budget-mode adaptive --isolate-from work/mc/closed_fortress --isolate-target work/mc/fortress_repro --output work/acceptance/fortress_repro/stage_summary.json
+```
+
+来源端口必须已释放，Paper 日志必须记录正常停服和三界保存。复现只跑一个阶段，汇总以 `world_start: saved_world_fixture` 区分复制地形的试验。原存档及原任务账本留在原处。需要验证真实 DeepSeek 时，再明确指定准备好的私有 `--brain-config`。受控布景可以重复传 `--fixture-command`。只有本次运行拥有的隔离副本接收命令，每条命令在启动阶段前执行一次。Paper 的原始回执和时间保存在 `fixture_setup` 中。这些试验仍归类为存档故障复现。自然通关入口拒绝此参数。
 
 ### 从正常关服的自然世界续跑到 S6
 

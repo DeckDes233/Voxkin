@@ -76,6 +76,16 @@ STT 单次识别使用文件。播放按声卡写入时标计。文字回合、W
 
 前两轮正常清理。截至此次读取，未查到批次开始之后的 Kernel-Power 41 或 WER 1001。回执快照位于 `work/sol_retest_20261129/honor_dec03_real5/`，包括 `summary.json`、`trial_1/result.json` 和 `trial_2/result.json`。
 
+## S5 受控要塞真实模型诊断（2026-12-04）
+
+`agent3_20261203_cognition_branch_corridor_01` 跑在提交 `60a97c3490393a418f95d39153f61c2827180dfd`、真实 Paper Java 1.21.1 和 Mineflayer。由隔离副本在要塞实景中布置可观察走廊，Launcher 用真实 OpenCode Go 的 `deepseek-v4.1-flash`。本轮实际只有一次 L2 请求。
+
+| 请求 ID | HTTP | 首 token | 完成响应 | 输入／输出 token | 提供商费用 | 候选 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `6e5fac3078df` | 200 | 3.375 s | 3.454 s | 636／22 | 0 USD | `observe_here` |
+
+在模型响应后，Core 记录 `observation_changed`，该请求没有触发 Bridge 动作。此后新观测下由本地选择同名补查，实机观测验收成功，仍未恢复原 S5 目标。本行记录单次请求及分阶段结果。Paper、请求账本和实机回执的核验口径见 [Agent 3 实机验收](evidence/HEADLESS_VALIDATION_20261203.md)。
+
 ## S5 两种恢复策略的真实模型对照（2026-12-03）
 
 读取 Paper 存档 `local_dec03_live_cognitive_13` 的 S5 失败观察，在离线回放中将角色放在相邻的实测掩体 `(270,56,250)`。生产调度器从“先到连通要塞走廊巡查”和“守刷怪笼，确认新棒入包”中选择。三次分别使用同一真实模型 `deepseek-v4.1-flash`，每行一次 API 请求，游戏派发均为 0。耗时从进入调度器选择函数计到取得可执行候选，包括模型、传输、验证和回退。结果适用于此次回放。
@@ -627,3 +637,101 @@ GPU 模型峰值 allocated 显存约 874 MiB，整卡采样峰值 2,146 MiB（�
 原始记录在 `work/quickstart_player/playable_dec03/`，包括 `bridge.out.log`、`data/tasks.db`、`continuous_survival_river_route_receipt.json`、`survival_handoff_active_live.json` 和 `user_paused_for_revision_receipt.json`。炉窗回放细节见 [回归证据](evidence/COGNITIVE_RUNTIME_TESTS.md)。
 
 机制核对见 [步行](https://minecraft.wiki/w/Walking)、[交互距离](https://minecraft.wiki/w/Interaction_range)、[掉落物](https://minecraft.wiki/w/Item_%28entity%29)、[腐肉](https://minecraft.wiki/w/Rotten_Flesh)、[树苗](https://minecraft.wiki/w/Sapling)、[烧炼](https://minecraft.wiki/w/Smelting)、[铁矿石](https://minecraft.wiki/w/Iron_Ore)、[钻石矿石](https://minecraft.wiki/w/Diamond_Ore)、[燧石](https://minecraft.wiki/w/Flint)、[砂砾](https://minecraft.wiki/w/Gravel) 和 [河流](https://minecraft.wiki/w/River)。
+
+## 16. 受控要塞安全停点的真实模型请求（2026-12-04）
+
+Paper Java 1.21.1、真实 Bridge、OpenCode Go 的 DeepSeek V4.1 Flash。两次用同一冻结代码 `11144c6a886b8db93acfc85889d9f8877f9b8170` 与相同隔离故障布景。每次只发 1 个真实请求，无测试模型服务。数据来自本轮 SQLite `cognitive_calls`。
+
+| 试验尾号／请求 | 结果 | 首 token | 总时长 | 输入／输出 token |
+| --- | --- | ---: | ---: | ---: |
+| `closed_corridor_03`／`59195608ce7e` | 请求超时，无 HTTP 状态、无模型结果 | — | 4225.29 ms | — |
+| `closed_corridor_05`／`0975ce1816a4` | HTTP 200，选择 `suspend_goal`，供应商记录 USD 0 | 2033.35 ms | 2192.81 ms | 772／22 |
+
+超时后真实 Bridge 的成功补查由本地选择，成功调用后执行的是挂起。两轮都未取得原目标物资。两次观测单列，不估计常态延迟或成功率。 [独立实机复核](evidence/HEADLESS_VALIDATION_20261203.md#封闭安全点的模型请求复验)
+
+### ebc8d3b 走廊受控复验
+
+两次使用完整候选 `ebc8d3b42c08e8816589fbc91adfeb015d275c48`、相同供应商及真实 Paper，两个布景及实际门时序见 [独立实机复核](evidence/HEADLESS_VALIDATION_20261203.md#ebc8d3b-双走廊模型与动态门时序)。每轮各一个请求。
+
+| 试验／请求 | 模型选择 | 首 token | 总时长 | 输入／输出 token |
+| --- | --- | ---: | ---: | ---: |
+| `branch_options_06`／`fe9e75e507dc` | HTTP 200，`suspend_goal` | 1888.02 ms | 2280.47 ms | 763／22 |
+| `dynamic_gates_07`／`31cd41ff48f9` | HTTP 200，`suspend_goal` | 2166.59 ms | 3142.84 ms | 775／22 |
+
+以上请求都挂起了原任务，未产生相关游戏移动或新增烈焰棒。双走廊场景较早的真实移动由本地选择。
+
+### fcba5c3 预先开门的真实模型复验
+
+`agent3_20261204_cognition_dynamic_pre_scout_08` 用真实 Paper Java 1.21.1 和配置的真实 OpenCode Go DeepSeek V4.1 Flash，共 1 个请求。`cbc4fd7ed402` 返回 HTTP 200，选择 `survey_corridor`。首 token 为 2429.32 ms，模型回合用时 2626.75 ms，输入／输出 845／22 token，供应商记录 USD 0。
+
+同请求的 Bridge 动作 `67b7a8368379` 用时 1.554 秒，真走约 4.92 格，按动作范围核验。后续同一 S5 重新采集烈焰棒时没有物资增加，阶段未通过。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#fcba5c3-实际模型选择路线并走到目标)
+
+### fcba5c3 两处原生出口的模型复验
+
+`agent3_20261204_cognition_native_exits_09` 使用真实 Paper Java 1.21.1 和真实 OpenCode Go DeepSeek V4.1 Flash。SQLite 的两次真实请求均返回 HTTP 200。下表的游戏动作根据同一请求键和真实 Bridge 回执关联。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#fcba5c3-两侧原生出口的实机复验)
+
+| 请求 | 首 token | 总时长 | 输入／输出 token | 同请求游戏动作 |
+| --- | ---: | ---: | ---: | --- |
+| `8e87d7f20d15` | 3052.82 ms | 3213.35 ms | 835／24 | `ef1b2aa18008`，2.476 s，位移核验通过 |
+| `2e268bcf9fb5` | 2131.16 ms | 2321.05 ms | 826／23 | `a66a653d7751`，2.501 s，位移核验通过 |
+
+两次供应商费用均列 USD 0。第二次动作有对应原资源复核，库存维持 0，结果为失败。
+
+### 4a2425a 要塞准入拒绝后的真实模型请求
+
+在 Paper Java 1.21.1 实机试验 `agent3_20261204_s5_fortress_safety_wait_01` 中，OpenCode Go 的 `deepseek-v4.1-flash` 实际请求 `656d02f160e6` 返回 HTTP 200。SQLite `cognitive_calls` 记录首 token 1494.90 ms、总时长 1608.86 ms、输入 909 token、输出 22 token、供应商账本 USD 0。模型选择 `suspend_goal`，账本以此挂起。该请求发生在标记烈焰人已清理、侦察恢复和后续真实采棒失败之后。该轮没有模型派发的物理动作，也没有烈焰棒增加。 [独立实机证据](evidence/HEADLESS_VALIDATION_20261203.md#4a2425a-延迟旧要塞侦察触发真实安全拒绝)
+
+### 0a2f675 双原生出口的真实模型复验
+
+Paper Java 1.21.1 实机试验 `agent3_20261204_cognition_native_exits_13` 只发送一次真实 OpenCode Go `deepseek-v4.1-flash` 请求。`3b6f1e86a3a5` 返回 HTTP 200，SQLite 实测首 token 1765.02 ms、完成响应 1872.23 ms、输入 846 token、输出 26 token，供应商账本 USD 0。模型选择 `survey_corridor` 后，真实 Bridge `2af30429ab35` 在 2.477 秒核验走位成功。原任务另一次实际采棒 `5b17c6e6b4a5` 的真实库存 0→0，恢复证据为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#0a2f675-真实模型再次改道原任务物资为零)
+
+### 8901de9 提前开门的真实模型复验
+
+Paper Java 1.21.1 实机试验 `agent3_20261204_cognition_native_exits_14` 与 `agent3_20261204_cognition_native_exits_15` 的 SQLite `cognitive_calls` 有三条真实 OpenCode Go `deepseek-v4.1-flash` 响应，均返回 HTTP 200，供应商账本均为 USD 0。
+
+| 试验 | 请求 | 首 token | 总时长 | 输入／输出 token | 实际结果 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `_14` | `68d6b2beab86` | 1367.22 ms | 1471.79 ms | 847／23 | 选择 `suspend_goal`，无物理动作。 |
+| `_15` | `1dd39134db08` | 2375.40 ms | 2463.12 ms | 922／21 | 同请求实际走约 1.90 格，未到所选走廊，Core 拒绝核验。 |
+| `_15` | `956810bb5fb0` | 1416.86 ms | 1529.41 ms | 929／20 | 选择 `survey_routes`，补查在启动前被 Bridge 拒绝。 |
+
+两轮烈焰棒库存均为 0。 [独立世界和动作证据](evidence/HEADLESS_VALIDATION_20261203.md#8901de9-提前开门的真实模型复验)
+
+### cdc9223 模型到达实际走廊的真实请求
+
+Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_16` 的真实 OpenCode Go `deepseek-v4.1-flash` 请求 `fd6c4d756cf1` 返回 HTTP 200。SQLite 核验首 token 1653.54 ms、总时长 1773.54 ms、输入／输出 844／23 token，供应商账本 USD 0。真实动作 `acf7f3c6e027` 从派发到持久化成功回执约 2.549 秒，实际到达模型选中的干地。原 S5 后继同请求采棒 0→0，原物资恢复证据为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#cdc9223-模型选中的走廊真实到达接续采棒仍为零)
+
+### 29ec150 真实模型恢复后再次采棒
+
+Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_17` 的真实 OpenCode Go `deepseek-v4.1-flash` 请求 `00103e38c0eb` 返回 HTTP 200，选择 `survey_corridor`。SQLite 记录首 token 1988.95 ms、总时长 2116.93 ms、输入／输出 868／22 token，供应商账本 USD 0。
+
+同请求的实际 Bridge `fde6e8c9cc5c goto` 在派发后 2.434 秒取得持久化成功回执，到了模型选择的脚格。原任务接续的真采棒 `93a0e232a3e1` 部分完成，烈焰棒库存 0→0，该请求的原物资恢复为失败。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#29ec150-实际模型改道复验)
+
+### 29ec150 原 S4 恢复的真实模型复验
+
+两轮均为真实 Paper Java 1.21.1 和真实 OpenCode Go `deepseek-v4.1-flash`，每轮各一条 SQLite 供应商请求。两次均返回 HTTP 200，供应商账本费用均为 USD 0。
+
+| 试验／请求 | 层级和选择 | 首 token | 总时长 | 输入／输出 token | 实机结果 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `_20`／`4fbc3efc728f` | L2 `observe_here` | 1993.52 ms | 2166.48 ms | 623／23 | 同请求真实补查通过，原铁库存不变。 |
+| `_21`／`b898d7e3376b` | L3 `eat_before_travel` | 2290.34 ms | 2464.59 ms | 255／24 | 实际派发，旧观察使 Bridge 在动作开始前拒绝。 |
+
+两轮均未完成 S4。 `_20` 的 15 根橡木在调用模型之前已经由本地策略取得。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#29ec150-原-s4-补木及模型分岔复验)
+
+### e5a245f 真实 L3 执行复验
+
+Paper Java 1.21.1 的 `agent3_20261204_cognition_s4_l3_readmission_22` 使用真实 OpenCode Go `deepseek-v4.1-flash`。请求 `c24bdfc9d80f` 返回 HTTP 200，首 token 2092.33 ms，总时长 2249.32 ms，输入／输出 257／25 token，供应商账本 USD 0。实际进食 `9e4b75cd809f` 从派发到持久化成功回执为 1.748 秒，饥饿 17→19。原 S4 同任务继续换位并找木，橡木入包增量 0。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#e5a245f-实机复验-l3-所选动作)
+
+同候选 `agent3_20261204_cognition_s4_l3_relay_23` 只延迟首条生产进食请求。真实 L3 请求 `f4f6bc7a5292` 返回 HTTP 200，首 token 2617.62 ms，总时长 2707.37 ms，输入／输出 256／25 token，供应商账本 USD 0。首派经本机透传延迟 4.157 秒后因观察过期未运行，同请求重派的实际进食 `e9fd7c9df777` 用时 1.700 秒并验证饥饿 17→19。模型响应时间独立于游戏消息延迟和动作时间。
+
+原任务实际收获 5 根橡木并制作石镐。随后另一处铁矿路径故障触发真实 L2 请求 `99488c32a76a`，HTTP 200，首 token 1811.13 ms，总时长 1991.18 ms，输入／输出 610／22 token，供应商账本 USD 0。该请求只通过同请求现场补查，铁料无新增。 [独立证据](evidence/HEADLESS_VALIDATION_20261203.md#e5a245f-实机复验-l3-所选动作)
+
+### 6fbfe6e 两侧原生出口的模型重验
+
+真实 Paper Java 1.21.1 试验 `agent3_20261204_cognition_native_exits_10` 共发一次真实 OpenCode Go DeepSeek V4.1 Flash 请求。`3d6b566092de` 得到 HTTP 200，首 token 3212.10 ms，总时长 3361.98 ms，输入／输出 845／22 token，供应商账本 USD 0。
+
+同请求的旧观察在动作启动前被拒，重验后 `84631e6bdcd4` 从启动到持久化成功回执用时 2.820 秒。实际走到选定干地并恢复原 S5。后续侦察确认火线，库存仍为 0。 [独立核验](evidence/HEADLESS_VALIDATION_20261203.md#6fbfe6e-两侧原生出口的模型准入重验)
+
+### bb9d789 真实玩家接管后恢复原任务
+
+Paper Java 1.21.1 实机试验 `agent3_20261204_handoff_natural_navigation_04` 使用真实第二玩家聊天和 `SilentTTS`，无外部模型。玩家确认至原 S0 task 1 恢复的独立单调时钟为 300.812 秒，Core 计空闲 301.1 秒。随后 `4a47dedc4b68 mine_collect` 的实际成功在恢复约 34.6 秒后被观察到，原生背包橡木 4。实测不含 600 秒初次自然起跑。 [接管与库存证据](evidence/HEADLESS_VALIDATION_20261203.md#bb9d789-真实第二玩家接管后恢复原任务)
