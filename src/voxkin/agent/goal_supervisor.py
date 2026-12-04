@@ -23,7 +23,7 @@ from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
 from voxkin.agent.late_game_methods import (
     S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT, _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key,
-    prepare_late_action, s5_carried_kelp_meal, s5_furnace_retreat, s5_supply_ascent_detour,
+    S5_DRY_SURFACE_RETREAT, prepare_late_action, s5_carried_kelp_meal, s5_dry_surface_retreat, s5_furnace_retreat, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import (
@@ -861,6 +861,23 @@ class GoalSupervisor:
         _extend(self.state, reason, now)
         self._save()
 
+    def _s5_surface_retreat_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        budget = self.state["budget"]
+        if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
+                or not str(monitor.get("last_method") or "").startswith("s5:leave_threat:")
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            return None
+        last_method = monitor["last_method"]
+        row = next((row for row in reversed((self.state.get("action_history") or [])[-12:])
+                    if row.get("method_key") == last_method and row.get("goal_id") == self.goal.goal_id
+                    and failure_reason(row) == "no_safe_excavation"), {})
+        step = s5_dry_surface_retreat(world, row)
+        if step is None:
+            return None
+        method = late_method_key("S5", step)
+        return (step, method) if not self._method_failure_count(method) else None
+
     def _s5_covered_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
         if self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted":
             return None
@@ -1433,6 +1450,7 @@ class GoalSupervisor:
                                 or self._s4_supply_exit_before_review(state, monitor)
                                 or self._s4_wood_relocation_before_review(state, monitor)
                                 or s5_exit
+                                or self._s5_surface_retreat_before_review(state, monitor)
                                 or self._carried_kelp_before_review(state, monitor)
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
@@ -2716,8 +2734,8 @@ class GoalSupervisor:
             observation = _fresh_terminal_observation(pending, data)
             if status != "succeeded" or pending.get("receipt_confirmed") is not True or observation is None or not _fresh_terminal_state(pending, status, state):
                 return False, "换矿区缺少成功回执及同 session 新鲜观察"
-            if condition.get("site") == SURFACE_IRON_RELOCATION and not dry_overworld_surface(observation):
-                return False, "未在主世界确认新的干地采铁点"
+            if condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT} and not dry_overworld_surface(observation):
+                return False, "未在主世界确认新的露天干地落点"
             if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
                 return False, "未在主世界确认新的露天找木落脚点"
             if condition.get("mining_threat") and observation.get("overworld_mining_hostiles") != []:

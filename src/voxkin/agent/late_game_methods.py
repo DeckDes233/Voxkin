@@ -11,7 +11,7 @@ from voxkin.agent.goal_methods import (
 )
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.plans import S5_STEPS, S6_STEPS
-from voxkin.agent.recovery_evidence import _fresh_terminal_observation, _position
+from voxkin.agent.recovery_evidence import _fresh_terminal_observation, _position, dry_overworld_surface
 from voxkin.agent.runner import StepSpec
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -30,6 +30,7 @@ _S5_FLINT_SURFACE = "s5_flint_surface"
 S5_FURNACE_RETREAT = "s5_furnace_retreat"
 S5_COVERED_EXIT_ASCENT = "s5_covered_exit_ascent"
 S5_CARRIED_KELP = "s5_carried_kelp"
+S5_DRY_SURFACE_RETREAT = "s5_dry_surface_retreat"
 
 
 def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
@@ -305,6 +306,33 @@ def _s5_exit_retreat(state: dict, ledger: dict) -> StepSpec | None:
                         {"type": "late_threat_relocation", "min_distance": 8},
                         retries=1, timeout_s=160, effect_class="replan")
     return None
+
+
+def s5_dry_surface_retreat(state: dict, failure: dict) -> StepSpec | None:
+    data = failure.get("result_data") or {}
+    rule = failure.get("expected_condition") or {}
+    args = failure.get("arguments") or {}
+    terminal = _fresh_terminal_observation(failure, data) or {}
+    hazard = next(iter(args.get("avoid_positions") or []), None)
+    feet, last = state.get("position"), terminal.get("position")
+    if (failure.get("tool") != "explore_mining_site" or failure.get("status") not in {"failed", "blocked"}
+            or failure.get("receipt_confirmed") is not True or rule.get("type") != "late_threat_relocation"
+            or args.get("covered_escape") is not True or data.get("reason") != "no_safe_excavation"
+            or not terminal.get("overworld_mining_hostiles") or not dry_overworld_surface(terminal)
+            or not dry_overworld_surface(state) or not all(_position(pos) for pos in (feet, last, hazard))
+            or not state.get("session_id") or (state.get("executor") or {}).get("active_action_id")
+            or safety_holds_executor(state) or state.get("on_fire") is not False
+            or not (state.get("health") or 0) >= 16 or not (state.get("food") or 0) >= 14
+            or math.dist(tuple(feet[a] for a in "xyz"), tuple(last[a] for a in "xyz")) > 8
+            or feet["y"] - hazard["y"] < 2):
+        return None
+    # 地面已经有落脚点，改用已加载的干路离开洞口，桥接仍负责逐格避敌。
+    return StepSpec("已经上地面，沿另一条干路绕开有敌怪的洞口", "explore_mining_site",
+                    {"min_distance": 8, "avoid_positions": [hazard], "covered_escape": True,
+                     "connected_route": True, "surface_route": True, "allow_supported_drop": True},
+                    {"type": "late_threat_relocation", "site": S5_DRY_SURFACE_RETREAT, "min_distance": 8,
+                     "mining_threat": True},
+                    retries=1, timeout_s=120, effect_class="replan")
 
 
 def s5_supply_ascent_detour(state: dict, ledger: dict) -> StepSpec | None:
@@ -1103,7 +1131,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         return f"{prefix}:portal_approach:{start}:{target}:{bool(step.arguments.get('nether_toward'))}"
     if step.verify.get("type") == "late_threat_relocation":
         hazard = step.arguments["avoid_positions"][0]
-        method = "furnace_retreat" if step.verify.get("site") == S5_FURNACE_RETREAT else "leave_threat"
+        method = {S5_FURNACE_RETREAT: "furnace_retreat", S5_DRY_SURFACE_RETREAT: "dry_surface_retreat"}.get(
+            step.verify.get("site"), "leave_threat")
         return f"{prefix}:{method}:{math.floor(hazard['x'] / 8)}:{math.floor(hazard['y'] / 4)}:{math.floor(hazard['z'] / 8)}"
     if step.verify.get("type") == "late_material_relocation":
         site = step.arguments["avoid_positions"][0]
