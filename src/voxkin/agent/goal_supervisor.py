@@ -796,29 +796,32 @@ class GoalSupervisor:
             return None
         return replace(step, verify={**step.verify, "furnace_incident": failed_id}), key
 
-    def _s5_covered_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+    def _s5_covered_exit_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
         if self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted":
             return None
         budget = self.state["budget"]
         surface = world.get("surface_access") or {}
         if (max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
-                or time.time() >= absolute_deadline(self.state) or not self._can_climb_for_supply(world)
-                or world.get("overworld_mining_hostiles") != [] or safety_holds_executor(world)
+                or time.time() >= absolute_deadline(self.state)
                 or surface.get("covered_footing") is not True or surface.get("in_water")):
             return None
-        failed_id = monitor.get("failed_action_id")
         history = self.state.get("action_history") or []
-        row = next((entry for entry in reversed(history) if entry.get("action_id") == failed_id), {})
+        row = next((entry for entry in reversed(history[-12:])
+                    if (entry.get("expected_condition") or {}).get("type") == "late_threat_relocation"
+                    and entry.get("status") == "blocked" and entry.get("receipt_confirmed") is True), {})
         data = row.get("result_data") or {}
         feet = world.get("position")
         old_feet = (_fresh_terminal_observation(row, data) or {}).get("position")
-        if (not failed_id or row.get("status") != "blocked" or row.get("receipt_confirmed") is not True
-                or row.get("tool") != "explore_mining_site"
-                or (row.get("expected_condition") or {}).get("type") != "late_threat_relocation"
+        if (row.get("tool") != "explore_mining_site"
                 or not (data.get("relocation") or {}).get("attempted_positions")
                 or not self._finite_position(feet) or not self._finite_position(old_feet)
                 or math.dist([feet[a] for a in "xyz"], [old_feet[a] for a in "xyz"]) > 2):
             return None
+        exit_point = surface.get("exit")
+        near_opening = self._finite_position(exit_point) and exit_point["y"] - feet["y"] <= 8
+        if (not self._can_climb_for_supply(world, require_daylight=near_opening)
+                or world.get("overworld_mining_hostiles") != [] or safety_holds_executor(world)):
+            return None, "留在掩护内，等待近处敌怪清空再开上行台阶"
         step, key = self._surface_ascent(world, "s5:covered_exit")
         if step.tool != "strip_mine" or self._method_failure_count(key) >= 2:
             return None
@@ -1350,11 +1353,17 @@ class GoalSupervisor:
                         self._save()
                     await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
                     continue
+                s5_exit = self._s5_covered_exit_before_review(state, monitor) if monitor is not None else None
+                if s5_exit is not None and s5_exit[0] is None:
+                    self.state.update(status="waiting", block_reason=s5_exit[1])
+                    self._save()
+                    await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
+                    continue
                 stage_repair = (self._s4_furnace_window_before_review(state, monitor)
                                 or self._s4_portable_table_before_review(state, monitor)
                                 or self._s4_supply_exit_before_review(state, monitor)
                                 or self._s4_wood_relocation_before_review(state, monitor)
-                                or self._s5_covered_exit_before_review(state, monitor)
+                                or s5_exit
                                 or self._flint_surface_before_review(state, monitor)) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if local_repair:
