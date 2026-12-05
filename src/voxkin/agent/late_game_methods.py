@@ -685,6 +685,22 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             return replace(step, arguments={**step.arguments, "radius": 24, "walk_only": True,
                                             "nearby_only": True, "min_health": 2},
                            retries=1, timeout_s=45), None
+        if (ledger.get("stage") == "S5" and step.tool == "hunt_animal" and 2 < state["health"]
+                and 12 <= state.get("food", 20) < 18 and state.get("nearby_food_animal") is False
+                and state.get("is_day") is True and not _hunt_closing(state) and dry_overworld_surface(state)
+                and state.get("on_fire") is False and surface.get("connected_land") is True
+                and state.get("overworld_search_hostiles") == [] and not safety_holds_executor(state)
+                and _position(state.get("position"))):
+            nearby = replace(step, description="差一点饱食才能回血，沿已确认的短干路找一份食物",
+                             arguments={**step.arguments, "radius": 24, "walk_only": True,
+                                        "nearby_only": True, "short_dry_search": True, "min_health": 2},
+                             retries=1, timeout_s=55)
+            failures = (ledger.get("counters") or {}).get("method_failures") or {}
+            attempts = sum(row.get("receipt_confirmed") is True and row.get("status") != "rejected_before_start"
+                           and (row.get("arguments") or {}).get("short_dry_search") is True
+                           for row in (ledger.get("action_history") or [])[-12:])
+            if attempts < 3 and not failures.get(late_method_key("S5", nearby, state["position"])):
+                return nearby, None
         ledger["late_game_wait_reason"] = "血量不足，先由安全控制撤离并等待恢复"
         return None, None
     if ledger.get("stage") in {"S5", "S6"} and step.tool in {"hunt_material", "collect_flint"}:
@@ -1221,6 +1237,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         if step.verify.get("site") == "s5_meal_stock" and position and all(
                 isinstance(position.get(axis), (int, float)) and math.isfinite(position[axis]) for axis in "xz"):
             return f"{prefix}:meal_stock:{math.floor(position['x'] / 48)}:{math.floor(position['z'] / 48)}"
+        if step.arguments.get("short_dry_search") and _position(position):
+            return f"{prefix}:hunt_animal:dry:{math.floor(position['x'] / 8)}:{math.floor(position['z'] / 8)}"
         if step.arguments.get("nearby_only"):
             return f"{prefix}:hunt_animal:nearby:{step.verify['count']}"
         mode = "walking" if step.arguments.get("walk_only") else "stock"

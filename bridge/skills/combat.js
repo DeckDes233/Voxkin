@@ -1747,10 +1747,34 @@ async function huntAnimal(args, ctx) {
   return withDryGroundMovement(ctx.bot, async () => {
     if (!walking) return await huntForMeat(args, ctx, HUNT_SEARCH_MAX_STEPS, 8);
     if (nearbyOnly) {
-      return await huntForMeat({...args, radius: Math.min(Number(args.radius) || 24, 24)}, ctx, 0, 0);
+      const searches = args.short_dry_search === true ? 1 : 0;
+      return await huntForMeat({...args, radius: Math.min(Number(args.radius) || 24, 24)}, ctx, searches, 0);
     }
     return await huntForMeat({...args, radius: args.radius ?? 24}, ctx, 4, 0);
   }, walking);
+}
+
+async function lookFromNearbyDryGround(ctx, minHealth) {
+  const {bot} = ctx;
+  const check = () => assertCombatSearchSafe(ctx, minHealth, '短程干地寻食');
+  check();
+  if (!bot.entity.onGround || typeof bot.setControlState !== 'function' || typeof bot.look !== 'function') return false;
+  const start = dryFootCell(bot, bot.entity.position);
+  const dry = feet => surfaceSkyLight(bot, feet) >= 12 && dryMiningFooting(bot, feet) && !besideDrop(bot, feet);
+  if (!dry(start)) return false;
+  const ground = await reachableDryGround(ctx, 640, 12, false, true, start.y - 1, false, null, true,
+    {allowStep: (_, to) => dry(to)});
+  const target = ground.points.filter(p => Math.hypot(p.x - start.x, p.z - start.z) >= 8)
+    .sort((a, b) => b.y - a.y || a.distanceTo(start) - b.distanceTo(start))[0];
+  check();
+  if (!target) return false;
+  const result = await followDryGroundCells(ctx, ground.parents, target, check, null, (_, to) => {
+    check();
+    return dry(to);
+  });
+  if (result !== 'reached') return false;
+  ctx.log?.('应急寻食：沿干路抵达新观察点', target.toString());
+  return true;
 }
 
 async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
@@ -1805,6 +1829,10 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     const target = findHuntable(ctx, speciesList, radius, args.nearby_only === true, unreachable, args.walk_only ? 5 : Infinity);
     if (args.nearby_only === true) {
       assertCombatSearchSafe(ctx, minHealth, '就近寻食');
+      if (!target && args.short_dry_search === true && searchSteps < maxSearchSteps) {
+        searchSteps += 1;
+        if (await lookFromNearbyDryGround(ctx, minHealth)) continue;
+      }
       if (!target || !dryMiningFooting(ctx.bot, ctx.bot.entity.position)) {
         note = '，附近没有可从干地接近的猎物';
         break;
@@ -3421,6 +3449,7 @@ export const skills = {
       { name: 'min_kills', type: 'number', required: false, default: 0, description: '至少击杀多少只目标动物；大于 0 时按击杀数收手。' },
       { name: 'walk_only', type: 'boolean', required: false, default: false, description: '缺粮时步行就近搜索，禁用疾跑、跑酷和开挖。' },
       { name: 'nearby_only', type: 'boolean', required: false, default: false, description: '只步行接近附近干地上已感知的猎物，附近无目标时立即返回。' },
+      { name: 'short_dry_search', type: 'boolean', required: false, default: false, description: '应急就近寻食无猎物时允许沿已验实的干路短移一次。' },
       { name: 'species', type: 'string', required: false, default: null, description: '指定生物，例如 cow、pig、sheep。' },
       { name: 'exclude_species', type: 'array', required: false, default: [], description: '排除的生物名称，避免猎取羊等保留资源。' },
       { name: 'radius', type: 'number', required: false, default: 32, description: '搜索半径。' },

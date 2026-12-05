@@ -1329,6 +1329,20 @@ def test_daylight_emergency_hunt_only_uses_nearby_prey_on_dry_land():
         assert prepare_late_action(*choose_s5_action(unsafe, ledger), unsafe, ledger)[0] is None
 
 
+def test_s5_short_dry_food_survey_when_low_health_blocks_regeneration():
+    state = world()
+    state.update(health=3.666, food=17, time=900, on_fire=False, nearby_food_animal=False,
+                 overworld_search_hostiles=[], surface_access={"sky_light": 15, "dry_footing": True, "connected_land": True})
+    ledger = {"stage": "S5", "counters": {"method_failures": {}}}
+    hunt, index = choose_s5_action(state, ledger)
+    survey, _ = prepare_late_action(hunt, index, state, ledger)
+    assert survey.arguments["nearby_only"] and survey.arguments["short_dry_search"]
+    assert not prepare_late_action(hunt, index,
+                                   {**state, "overworld_search_hostiles": [{"name": "skeleton"}]}, ledger)[0]
+    ledger["counters"]["method_failures"][late_method_key("S5", survey, state["position"])] = 1
+    assert not prepare_late_action(hunt, index, state, ledger)[0]
+
+
 def test_late_hunt_builds_cover_before_dark_and_leaves_in_daylight():
     state = world(cobblestone=25)
     state.update(time=11300, day=3, food=16, health=18, surface_access={"connected_land": True})

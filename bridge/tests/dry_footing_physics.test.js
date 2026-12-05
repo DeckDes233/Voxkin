@@ -1745,6 +1745,26 @@ test('高处原木旁有一级台阶，角色实走到能采到原木的站位',
   assert.ok(mined);
 });
 
+test('低血寻食只在已核对的短干路换一次观察点', async () => {
+  const {ctx, bot, controls} = stairWorld(p => p.y <= 60 ? 'grass_block' : 'air');
+  const at = bot.blockAt;
+  bot.blockAt = p => Object.assign(at(p), {skyLight: 15});
+  bot.health = 3.666;
+  bot.food = 17;
+  bot.pathfinder = {movements: {}};
+  ctx.countItem = () => 0;
+  ctx.nearbyHostiles = () => [];
+  ctx.walkOnce = () => assert.fail('低血短程寻食不应交给普通寻路');
+  const start = bot.entity.position.clone();
+  await assert.rejects(combatSkills.hunt_animal.handler({
+    nearby_only: true, short_dry_search: true, walk_only: true, min_health: 2,
+  }, ctx), /附近没有可从干地接近的猎物/);
+  assert.ok(bot.entity.position.distanceTo(start) >= 7.7);
+  assert.ok(bot.entity.position.distanceTo(start) <= 12.5);
+  assert.equal(bot.entity.onGround, true);
+  assert.ok(Object.values(controls).every(value => !value));
+});
+
 test('上方洞穴有苦力怕，先沿已打通的矿道步行撤离', async () => {
   const {ctx, bot, controls} = stairWorld();
   const origin = bot.entity.position.clone();
