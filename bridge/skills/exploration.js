@@ -192,7 +192,7 @@ async function exploreMiningSite(args, ctx) {
         candidates = [...shore, ...candidates.filter(p => !banks.has(p))];
       }
       const needsCrossing = toward && (!candidates.length || horizontal(origin, toward) - horizontal(candidates[0], toward) < minimum);
-      if (!preferRiverbank && (needsCrossing || args.search_surface_bank === true)) {
+      if (!preferRiverbank && args.search_surface_bank !== false && (needsCrossing || args.search_surface_bank === true)) {
         const route = await findSurfaceCrossing(ctx, ground, toward, minimum, avoid);
         if (route) {
           attempted.push(point(route.bank));

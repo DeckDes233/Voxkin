@@ -1312,6 +1312,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
             step.verify.get("site"), "leave_threat")
         return f"{prefix}:{method}:{math.floor(hazard['x'] / 8)}:{math.floor(hazard['y'] / 4)}:{math.floor(hazard['z'] / 8)}"
     if step.verify.get("type") == "late_material_relocation":
+        if (worksite := step.verify.get("wood_worksite")):
+            return f"{prefix}:{S5_FOOD_REARM}:approach:{worksite}"
         site = step.arguments["avoid_positions"][0]
         key = f"{prefix}:relocate_material:{step.verify['item']}:{math.floor(site['x'] / 32)}:{math.floor(site['z'] / 32)}"
         return f"{key}:shore" if step.verify["min_distance"] == 8 else key
@@ -1329,6 +1331,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
             return key + ":hand"
         return key + ":fill" if step.arguments.get("fill_gaps") else key
     if step.verify.get("site") == S5_FOOD_REARM:
+        if (worksite := step.verify.get("wood_worksite")):
+            return f"{prefix}:{S5_FOOD_REARM}:return:{worksite}"
         if step.tool == "mine_collect" and _position(position):
             return (f"{prefix}:{S5_FOOD_REARM}:wood:{math.floor(position['x'] / 16)}:"
                     f"{math.floor(position['z'] / 16)}:{step.arguments['range']}")
@@ -1426,7 +1430,27 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
                     and state.get("nearby_food_animal") is False):
                 local = replace(step, description="先补一根伸手够得到的原木，留力气做剑",
                                 arguments={**step.arguments, "range": 8, "within_reach": True}, timeout_s=30)
-                return None if failures.get(late_method_key("S5", local, feet)) else local
+                if not failures.get(late_method_key("S5", local, feet)):
+                    return local
+                worksite = ledger.get("s5_food_wood_worksite") or {}
+                origin = worksite.get("position")
+                if outside and not surface.get("exit") and _position(origin) and worksite.get("action_id"):
+                    distance = math.dist([origin[a] for a in "xyz"], [feet[a] for a in "xyz"])
+                    if 96 < distance <= 192 and surface.get("connected_land") is True:
+                        known = StepSpec("沿干地靠近实际采过木的区域", "explore_mining_site",
+                                         {"min_distance": 20, "avoid_positions": [feet], "toward": origin,
+                                          "search_surface_bank": False, "connected_route": True, "surface_route": True},
+                                         {"type": "late_material_relocation", "min_distance": 20, "item": "wood_log",
+                                          "site": S5_FOOD_REARM, "wood_worksite": worksite["action_id"],
+                                          "mining_threat": True}, retries=1, timeout_s=60, effect_class="replan")
+                        if not failures.get(late_method_key("S5", known, feet)):
+                            return known
+                    elif distance <= 96:
+                        known = replace(step, description="把实际采过木的地方纳入下一次搜索",
+                                        arguments={**step.arguments, "range": max(24, math.ceil(distance) + 4), "surface_wood": True},
+                                        verify={**step.verify, "wood_worksite": worksite["action_id"]}, timeout_s=90)
+                        if not failures.get(late_method_key("S5", known, feet)):
+                            return known
             return None
         if (not outside or surface.get("exit") or surface.get("connected_land") is not True
                 or state.get("nearby_food_animal") is not False):

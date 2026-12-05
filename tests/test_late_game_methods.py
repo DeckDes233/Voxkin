@@ -1266,6 +1266,40 @@ def test_s5_uses_bag_materials_in_safe_cover_before_another_hungry_search():
     assert choose_s5_action({**state, "food": 7, "nearby_food_animal": True}, ledger)[0].tool == "hunt_animal"
 
 
+def test_s5_reuses_only_a_worksite_from_an_actual_successful_wood_receipt(tmp_path):
+    state = world(crafting_table=1)
+    state.update(is_day=True, time=5100, health=11.3333, food=7, on_fire=False, nearby_food_animal=False,
+                 position={"x": 43.5, "y": 72, "z": 80.5},
+                 surface_access={"sky_light": 15, "connected_land": True, "dry_footing": True},
+                 overworld_search_hostiles=[], overworld_mining_hostiles=[])
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S5", stage="S5")
+    supervisor = GoalSupervisor(GOALS["S5"], store, None, lambda: state)
+    ledger = supervisor.state
+    ledger.update(stage="S5", s5_rebuilding_field_gear=True, action_history=[
+        {"tool": "hunt_animal", "status": "failed", "receipt_confirmed": True},
+        {"tool": "hunt_animal", "status": "failed", "receipt_confirmed": True},
+    ])
+    local, _ = choose_s5_action(state, ledger)
+    ledger["counters"] = {"method_failures": {late_method_key("S5", local, state["position"]): 1}}
+    trunk = {"x": 108, "y": 72, "z": 24}
+    store.log_event(task.id, "goal_action_started", {"action_id": "wood", "method_key": "s5:s5_food_rearm:wood:1:5:128"})
+    store.log_event(task.id, "goal_action_progress", {"action_id": "wood", "data": {"surface_trunk": trunk}})
+    supervisor._restore_s5_food_wood_worksite(task.id)
+    assert choose_s5_action(state, ledger)[0].tool == "hunt_animal"
+    store.log_event(task.id, "goal_action_finished", {"action_id": "wood", "tool": "mine_collect", "status": "succeeded"})
+    supervisor._restore_s5_food_wood_worksite(task.id)
+    known, _ = choose_s5_action(state, ledger)
+    assert known.tool == "mine_collect" and known.arguments["range"] == 90 and known.arguments["surface_wood"]
+    state["position"] = {"x": 25.9, "y": 71, "z": 142.0}
+    local, _ = choose_s5_action(state, ledger)
+    ledger["counters"]["method_failures"][late_method_key("S5", local, state["position"])] = 1
+    approach, _ = choose_s5_action(state, ledger)
+    assert approach.tool == "explore_mining_site" and approach.arguments["toward"] == trunk
+    assert approach.arguments["search_surface_bank"] is False
+
+
 def test_s5_can_make_the_bow_without_searching_for_wood_at_night():
     state = world(cooked_porkchop=4, feather=9, flint=8, arrow=2, string=3, stick=3, oak_planks=2,
                   crafting_table=1)

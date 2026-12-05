@@ -1525,6 +1525,9 @@ class GoalSupervisor:
                 self._restore_s4_furnace_progress(state)
             if resume and self.goal.stage == "S5" and not has_pending_action:
                 self._restore_s5_after_lost_worksite(state)
+            if (resume and self.goal.stage == "S5" and self.state.get("s5_rebuilding_field_gear")
+                    and not self.state.get("s5_food_wood_worksite")):
+                self._restore_s5_food_wood_worksite(task_id)
             if has_pending_action and time.time() >= float(self.state.get("deadline_at") or 0):
                 self._record_observation(state)
             if time.time() >= absolute_deadline(self.state):
@@ -2966,6 +2969,12 @@ class GoalSupervisor:
                     return False, "换矿区仍在已尝试区域"
             except (TypeError, ValueError, KeyError):
                 return False, "换矿区坐标无效"
+            if condition.get("site") == S5_FOOD_REARM and condition.get("wood_worksite"):
+                target = (pending.get("arguments") or {}).get("toward")
+                if (not self._finite_position(target)
+                        or math.hypot(origin["x"] - target["x"], origin["z"] - target["z"])
+                        - math.hypot(actual["x"] - target["x"], actual["z"] - target["z"]) < 12):
+                    return False, "尚未实走到更靠近已知木材的干地"
             return True, "已在新鲜观察中确认换矿区"
         if self._method_stage == "S4" and condition.get("type") == "s4_depth_reached":
             if status not in {"succeeded", "blocked", "failed"}:
@@ -3099,6 +3108,26 @@ class GoalSupervisor:
         self.state["s5_portal_checkpoint"] = checkpoint
         self.state["s5_prior_portal_hint"] = True
         self.store.log_event(task_id, "goal_prior_portal_hint", {"source_task_id": previous_task, "distance": round(distance, 1)})
+
+    def _restore_s5_food_wood_worksite(self, task_id: int) -> None:
+        succeeded = set()
+        trunks = {}
+        for event in reversed(self.store.events(task_id, limit=128)):
+            entry = event["payload"]
+            action = entry.get("action_id")
+            if not action:
+                continue
+            if (event["kind"] == "goal_action_finished" and entry.get("tool") == "mine_collect"
+                    and entry.get("status") == "succeeded"):
+                succeeded.add(action)
+            elif event["kind"] == "goal_action_progress" and action in succeeded:
+                trunk = (entry.get("data") or {}).get("surface_trunk")
+                if self._finite_position(trunk):
+                    trunks.setdefault(action, trunk)
+            elif event["kind"] == "goal_action_started" and action in trunks:
+                if str(entry.get("method_key") or "").startswith(f"s5:{S5_FOOD_REARM}:wood:"):
+                    self.state["s5_food_wood_worksite"] = {"position": trunks[action], "action_id": action}
+                    return
 
     async def _wait_for_s4_depth_observation(
         self,
