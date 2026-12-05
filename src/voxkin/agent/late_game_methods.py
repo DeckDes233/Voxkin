@@ -718,6 +718,29 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
                                 "strip_mine", {"rise": 3, "clear_by_hand": True, "emergency_food_ascent": True},
                                 {"type": "min_height", "y": math.floor(state["position"]["y"]) + 3},
                                 retries=1, timeout_s=100, effect_class="replan"), None
+        if (ledger.get("stage") == "S5" and step.tool == "hunt_animal" and 2 < state["health"]
+                and 12 <= state.get("food", 20) < 18 and state.get("is_day") is True and not _hunt_closing(state)
+                and surface.get("covered_footing") is True and not surface.get("in_water")
+                and state.get("on_fire") is False and state.get("overworld_search_hostiles") == []
+                and not safety_holds_executor(state)):
+            feet, opening = state.get("position"), surface.get("exit")
+            if _position(feet) and _position(opening) and 1 <= opening["y"] - feet["y"] <= 8:
+                for row in reversed((ledger.get("action_history") or [])[-12:]):
+                    if (row.get("receipt_confirmed") is not True
+                            or (row.get("arguments") or {}).get("emergency_food_ascent") is not True):
+                        continue
+                    old_feet = row.get("baseline_position")
+                    if (_position(old_feet) and 2 <= feet["y"] - old_feet["y"] < 12
+                            and math.hypot(old_feet["x"] - feet["x"], old_feet["z"] - feet["z"]) <= 12
+                            and math.hypot(opening["x"] - feet["x"], opening["z"] - feet["z"]) <= 5):
+                        rise = min(3, math.floor(opening["y"] - feet["y"]))
+                        ascent = StepSpec("已爬回较高位置，沿短台阶继续靠近已看到的出口",
+                                          "strip_mine", {"rise": rise, "clear_by_hand": True, "emergency_food_ascent": True},
+                                          {"type": "min_height", "y": math.floor(feet["y"]) + rise},
+                                          retries=1, timeout_s=100, effect_class="replan")
+                        if not ((ledger.get("counters") or {}).get("method_failures") or {}).get(late_method_key("S5", ascent)):
+                            return ascent, None
+                    break
         ledger["late_game_wait_reason"] = "血量不足，先由安全控制撤离并等待恢复"
         return None, None
     if ledger.get("stage") in {"S5", "S6"} and step.tool in {"hunt_material", "collect_flint"}:
