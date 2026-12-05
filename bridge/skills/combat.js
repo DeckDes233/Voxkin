@@ -308,11 +308,11 @@ function sheepCandidates(ctx, radius, color, processed) {
   return candidates.sort((left, right) => left.distance - right.distance);
 }
 
-function assertSafeSheepSearchConditions(ctx, minFood) {
+function assertSafeSheepSearchConditions(ctx, minFood, minHealth) {
   const bot = ctx.bot;
   if (ctx.interrupted) throw new Error('寻找羊时被新的指令打断');
   const health = Number(bot.health);
-  if (!Number.isFinite(health) || health <= 12) {
+  if (!Number.isFinite(health) || health <= minHealth) {
     throw new Error(`血量未知或不足（血量 ${Number.isFinite(health) ? health : '未知'}），停止寻找羊`);
   }
   const food = bot.food;
@@ -331,8 +331,8 @@ function assertSafeSheepSearchConditions(ctx, minFood) {
   }
 }
 
-async function ensureSafeSheepSearch(ctx, recovery, minFood = 8) {
-  assertSafeSheepSearchConditions(ctx, minFood);
+async function ensureSafeSheepSearch(ctx, recovery, minFood = 8, minHealth = 12) {
+  assertSafeSheepSearchConditions(ctx, minFood, minHealth);
   if (typeof ctx.nearbyHostiles !== 'function') {
     throw new Error('附近有敌对生物或无法确认安全，停止外出寻找羊');
   }
@@ -349,7 +349,7 @@ async function ensureSafeSheepSearch(ctx, recovery, minFood = 8) {
   }
 
   while (recovery.attempts < SHEEP_HOSTILE_RECOVERY_MAX_ATTEMPTS) {
-    assertSafeSheepSearchConditions(ctx, minFood);
+    assertSafeSheepSearchConditions(ctx, minFood, minHealth);
     const target = ctx.findHostile(16);
     if (!target || !target.position) {
       throw new Error('附近有敌对生物或无法确认安全，停止外出寻找羊');
@@ -362,7 +362,7 @@ async function ensureSafeSheepSearch(ctx, recovery, minFood = 8) {
     for (let check = 0; check < SHEEP_HOSTILE_RECHECK_ATTEMPTS; check += 1) {
       if (ctx.interrupted) throw new Error('寻找羊时被新的指令打断');
       await ctx.sleep(750);
-      assertSafeSheepSearchConditions(ctx, minFood);
+      assertSafeSheepSearchConditions(ctx, minFood, minHealth);
       const remainingHostiles = ctx.nearbyHostiles(COMBAT_SEARCH_HOSTILE_RADIUS);
       if (!remainingHostiles) {
         throw new Error('附近有敌对生物或无法确认安全，停止外出寻找羊');
@@ -1845,7 +1845,7 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     }
     if (!target) {
       if (searchSteps < maxSearchSteps && typeof ctx.walkOnce === 'function') {
-        await ensureSafeSheepSearch(ctx, safetyRecovery, minFood);
+        await ensureSafeSheepSearch(ctx, safetyRecovery, minFood, Math.max(10, minHealth));
         const position = ctx.bot.entity.position;
         const waypoint = nextSheepSearchWaypoint(
           ctx,
@@ -1880,7 +1880,7 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
           if (outcome !== 'reached' && outcome !== 'unreachable') {
             throw new Error(`搜索动物时移动未完成（${outcome || '未知状态'}），停止搜索`);
           }
-          await ensureSafeSheepSearch(ctx, safetyRecovery, minFood);
+          await ensureSafeSheepSearch(ctx, safetyRecovery, minFood, Math.max(10, minHealth));
           if (outcome === 'reached') {
             searchedSince = Date.now();
             continue;

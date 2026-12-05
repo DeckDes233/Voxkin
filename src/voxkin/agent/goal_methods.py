@@ -281,7 +281,7 @@ def early_planks(inventory: dict[str, Any], target: int, label: str) -> StepSpec
 
 def early_craft(inventory: dict[str, Any], item: str, table_available: bool = False) -> StepSpec:
     # 每次只修复一个直接依赖，下一回合按新背包重新决策，死亡或消耗不会留下失效游标。
-    costs = {"crafting_table": (4, 0, 0), "wooden_pickaxe": (3, 2, 0),
+    costs = {"crafting_table": (4, 0, 0), "wooden_pickaxe": (3, 2, 0), "wooden_sword": (2, 1, 0),
              "stone_pickaxe": (0, 2, 3), "stone_sword": (0, 1, 2), "furnace": (0, 0, 8)}
     planks, sticks, cobble = costs[item]
     if item != "crafting_table" and inventory_count(inventory, "crafting_table") < 1 and not table_available:

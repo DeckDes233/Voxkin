@@ -23,7 +23,8 @@ from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
 from voxkin.agent.late_game_methods import (
     S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT, _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key,
-    S5_DRY_SURFACE_RETREAT, prepare_late_action, s5_carried_kelp_meal, s5_dry_surface_retreat, s5_emergency_food_exit, s5_furnace_retreat, s5_supply_ascent_detour,
+    S5_DRY_SURFACE_RETREAT, prepare_late_action, s5_carried_kelp_meal, s5_dry_surface_retreat, s5_emergency_food_exit, s5_furnace_retreat,
+    s5_rearm_for_food, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import (
@@ -932,6 +933,16 @@ class GoalSupervisor:
         step = s5_carried_kelp_meal(world, self.state)
         return (step, late_method_key("S5", step)) if step else None
 
+    def _s5_food_rearm_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        budget = self.state["budget"]
+        if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
+                or monitor.get("failed_tool") != "hunt_animal"
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state)):
+            return None
+        step = s5_rearm_for_food(world, self.state)
+        return (step, late_method_key("S5", step, world.get("position"))) if step else None
+
     def _furnace_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
         budget = self.state["budget"]
         if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
@@ -1616,6 +1627,7 @@ class GoalSupervisor:
                                 or self._s5_surface_retreat_before_review(state, monitor)
                                 or self._s5_emergency_food_exit_before_review(state, monitor)
                                 or self._carried_kelp_before_review(state, monitor)
+                                or self._s5_food_rearm_before_review(state, monitor)
                                 or self._s5_wood_ledge_before_review(state, monitor)
                                 or self._s5_wood_new_ground_before_review(state, monitor)
                                 or self._s5_wood_frontier_before_review(state, monitor)

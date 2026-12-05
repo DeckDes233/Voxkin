@@ -840,6 +840,18 @@ test('hunt_animal stops when a waypoint is stopped without cancellation metadata
   assert.equal(walked.length, 1);
 });
 
+test('狩猎搜索按动作血量下限停手，并保持至少十点血的远行保护', async () => {
+  const args = {count: 1, species: 'pig', min_health: 10};
+  const {ctx, walked} = makeAnimalSearchContext();
+  ctx.bot.health = 11.3333;
+  ctx.onWalk = () => 'stopped';
+  await assert.rejects(skills.hunt_animal.handler(args, ctx), /搜索动物时移动已停止/);
+  assert.equal(walked.length, 1);
+  ctx.bot.health = 10;
+  await assert.rejects(skills.hunt_animal.handler({...args, min_health: 2}, ctx), /血量未知或不足/);
+  assert.equal(walked.length, 1);
+});
+
 test('hunt_animal reports a finite search result without claiming the full radius is empty', async () => {
   const { ctx, walked } = makeAnimalSearchContext();
   const realNow = Date.now;

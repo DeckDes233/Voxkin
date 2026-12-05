@@ -10,7 +10,7 @@ from voxkin.agent.goal_methods import (
 )
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 from voxkin.agent.late_game_methods import (
-    S5_CARRIED_KELP, S5_COVERED_EXIT_ASCENT, S5_DRY_SURFACE_RETREAT, S5_EMERGENCY_FOOD_EXIT, S5_FURNACE_RETREAT,
+    S5_CARRIED_KELP, S5_COVERED_EXIT_ASCENT, S5_DRY_SURFACE_RETREAT, S5_EMERGENCY_FOOD_EXIT, S5_FOOD_REARM, S5_FURNACE_RETREAT,
 )
 from voxkin.agent.progress_monitor import _open_recovery_window, absolute_deadline, record_terminal, stage_progress
 from voxkin.agent.recovery_evidence import (
@@ -314,6 +314,13 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
             _extend(state, supply_site, now)
         if (state["stage"] == "S5" and verified and supply_site == S5_EMERGENCY_FOOD_EXIT
                 and pending["tool"] == "strip_mine" and stage_progress(state, supply_site)):
+            _extend(state, supply_site, now)
+        if (state["stage"] == "S5" and verified and supply_site == S5_FOOD_REARM
+                and pending["tool"] in {"mine_collect", "craft"} and stage_progress(state, supply_site)):
+            state.pop("cognitive_signal", None)
+            state.pop("cognitive_checkpoint", None)
+            if not watchdog.get("s5_rebuild_peaks"):
+                observe_s5_rebuild_baseline(state, receipt)
             _extend(state, supply_site, now)
         if kelp_recovery and (monitor["verified_progress"] > progress_before or stage_progress(state, "food_stock")):
             checkpoint = state.get("cognitive_checkpoint") or {}

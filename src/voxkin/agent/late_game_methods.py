@@ -32,6 +32,7 @@ S5_COVERED_EXIT_ASCENT = "s5_covered_exit_ascent"
 S5_CARRIED_KELP = "s5_carried_kelp"
 S5_EMERGENCY_FOOD_EXIT = "s5_emergency_food_exit"
 S5_DRY_SURFACE_RETREAT = "s5_dry_surface_retreat"
+S5_FOOD_REARM = "s5_food_rearm"
 
 
 def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
@@ -1326,6 +1327,10 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         if step.arguments.get("clear_by_hand"):
             return key + ":hand"
         return key + ":fill" if step.arguments.get("fill_gaps") else key
+    if step.verify.get("site") == S5_FOOD_REARM:
+        if step.tool == "mine_collect" and _position(position):
+            return f"{prefix}:{S5_FOOD_REARM}:wood:{math.floor(position['x'] / 16)}:{math.floor(position['z'] / 16)}"
+        return f"{prefix}:{S5_FOOD_REARM}:{step.arguments.get('item', 'wood')}"
     if step.tool == "eat_if_hungry":
         return f"{prefix}:eat_to:{step.verify['min']}"
     if step.tool == "hunt_animal":
@@ -1385,6 +1390,35 @@ def _s5_pick_replacement(inventory: dict[str, Any], table_available: bool = Fals
 
 
 _S5_FIELD_SWORDS = ("netherite_sword", "diamond_sword", "iron_sword")
+
+
+def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
+    bag = state.get("inventory") or {}
+    feet = state.get("position")
+    if (ledger.get("stage") != "S5" or not ledger.get("s5_rebuilding_field_gear")
+            or not _position(feet) or not dry_overworld_surface(state)
+            or state.get("is_day") is not True or _hunt_closing(state)
+            or not 10 < (state.get("health") or 0) <= 16 or not 12 <= (state.get("food") or 0) < 18
+            or state.get("on_fire") is not False or _danger_now(state)
+            or state.get("overworld_search_hostiles") != [] or state.get("overworld_mining_hostiles") != []
+            or (state.get("executor") or {}).get("active_action_id") or safety_holds_executor(state)
+            or any(inventory_count(bag, item) for item in (*_S5_FIELD_SWORDS, "stone_sword", "wooden_sword", "golden_sword", *FOOD_ITEMS))):
+        return None
+    history = (ledger.get("action_history") or [])[-16:]
+    misses = sum(row.get("tool") == "hunt_animal" and row.get("receipt_confirmed") is True
+                 and row.get("status") in {"failed", "blocked", "partial"} for row in history)
+    if misses < 2:
+        return None
+    step = early_craft(bag, "wooden_sword", _nearby_crafting_table(state))
+    if step.tool == "mine_collect":
+        surface = state["surface_access"]
+        if surface.get("exit") or surface.get("connected_land") is not True or state.get("nearby_food_animal") is not False:
+            return None
+        step = replace(step, description="沿附近干地取木材，先做木剑再继续狩猎",
+                       arguments={**step.arguments, "range": 24, "surface_wood": True}, timeout_s=60)
+    step = replace(step, verify={**step.verify, "site": S5_FOOD_REARM}, retries=1)
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    return None if failures.get(late_method_key("S5", step, feet)) else step
 
 
 def _s5_can_scout_with_shield(inventory: dict) -> bool:
@@ -1482,6 +1516,8 @@ def _s5_respawn_loadout(state: dict, ledger: dict, cursor: int) -> StepSpec | No
                     return pickup
     table = _nearby_crafting_table(state)
     if supply:
+        if supply.tool == "hunt_animal" and (rearm := s5_rearm_for_food(state, ledger)):
+            return rearm
         if (supply.tool == "hunt_animal" and not has_pick
                 and not any(inventory_count(inventory, tool) for tool in ("wooden_pickaxe", "golden_pickaxe"))):
             bootstrap = _s5_bootstrap_pick_on_dry_land(state, ledger, table)

@@ -1207,6 +1207,27 @@ def test_s5_wounded_after_eating_seals_cover_before_foraging_or_work():
     assert "庇护所内" in ledger["late_game_wait_reason"]
 
 
+def test_s5_changes_from_repeated_empty_hunts_to_building_a_hunting_weapon():
+    state = world(dirt=23)
+    state.update(is_day=True, time=4832, health=11.3333, food=15, on_fire=False, nearby_food_animal=False,
+                 position={"x": 30.59, "y": 71, "z": 146.50},
+                 surface_access={"sky_light": 15, "connected_land": True, "dry_footing": True},
+                 overworld_search_hostiles=[], overworld_mining_hostiles=[])
+    ledger = {"stage": "S5", "s5_rebuilding_field_gear": True, "action_history": [
+        {"tool": "hunt_animal", "status": "failed", "receipt_confirmed": True},
+        {"tool": "hunt_animal", "status": "partial", "receipt_confirmed": True},
+    ]}
+    wood, _ = choose_s5_action(state, ledger)
+    assert wood.tool == "mine_collect" and wood.arguments["range"] == 24 and wood.arguments["surface_wood"]
+    assert choose_s5_action({**state, "nearby_food_animal": True}, ledger)[0].tool == "hunt_animal"
+    assert choose_s5_action({**state, "overworld_search_hostiles": [{"name": "creeper"}]}, ledger)[0].tool == "hunt_animal"
+    state["inventory"].update(crafting_table=1, stick=2, oak_planks=2)
+    sword, _ = choose_s5_action(state, ledger)
+    assert sword.tool == "craft" and sword.arguments["item"] == "wooden_sword"
+    state["inventory"]["wooden_sword"] = 1
+    assert choose_s5_action(state, ledger)[0].tool == "hunt_animal"
+
+
 def test_s5_can_make_the_bow_without_searching_for_wood_at_night():
     state = world(cooked_porkchop=4, feather=9, flint=8, arrow=2, string=3, stick=3, oak_planks=2,
                   crafting_table=1)
