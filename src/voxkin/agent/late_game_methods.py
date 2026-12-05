@@ -1238,7 +1238,7 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
                 isinstance(position.get(axis), (int, float)) and math.isfinite(position[axis]) for axis in "xz"):
             return f"{prefix}:meal_stock:{math.floor(position['x'] / 48)}:{math.floor(position['z'] / 48)}"
         if step.arguments.get("short_dry_search") and _position(position):
-            return f"{prefix}:hunt_animal:dry:{math.floor(position['x'] / 8)}:{math.floor(position['z'] / 8)}"
+            return f"{prefix}:hunt_animal:dry:{math.floor(position['x'] / 4)}:{math.floor(position['z'] / 4)}:short"
         if step.arguments.get("nearby_only"):
             return f"{prefix}:hunt_animal:nearby:{step.verify['count']}"
         mode = "walking" if step.arguments.get("walk_only") else "stock"

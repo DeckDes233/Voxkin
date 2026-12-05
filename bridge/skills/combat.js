@@ -1761,10 +1761,13 @@ async function lookFromNearbyDryGround(ctx, minHealth) {
   if (!bot.entity.onGround || typeof bot.setControlState !== 'function' || typeof bot.look !== 'function') return false;
   const start = dryFootCell(bot, bot.entity.position);
   const dry = feet => surfaceSkyLight(bot, feet) >= 12 && dryMiningFooting(bot, feet) && !besideDrop(bot, feet);
-  if (!dry(start)) return false;
+  if (!dryMiningFooting(bot, start) || surfaceSkyLight(bot, start) < 12) return false;
   const ground = await reachableDryGround(ctx, 640, 12, false, true, start.y - 1, false, null, true,
     {allowStep: (_, to) => dry(to)});
-  const target = ground.points.filter(p => Math.hypot(p.x - start.x, p.z - start.z) >= 8)
+  const extent = p => Math.hypot(p.x - start.x, p.z - start.z);
+  const candidates = ground.points.filter(p => extent(p) >= 4);
+  const preferred = candidates.filter(p => extent(p) >= 8);
+  const target = (preferred.length ? preferred : candidates)
     .sort((a, b) => b.y - a.y || a.distanceTo(start) - b.distanceTo(start))[0];
   check();
   if (!target) return false;
