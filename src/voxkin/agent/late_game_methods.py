@@ -262,10 +262,10 @@ def _late_material_night_camp(state: dict, ledger: dict) -> StepSpec | None:
     return None if failures.get(late_method_key(ledger.get("stage", ""), camp)) else camp
 
 
-def _s5_night_wood(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
+def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> StepSpec | None:
     shelter = state.get("shelter") or {}
     if shelter.get("inside") is True and shelter.get("sealed") is True:
-        ledger["late_game_wait_reason"] = "在已确认封闭的庇护所里等天亮，再继续补木"
+        ledger["late_game_wait_reason"] = "在已确认封闭的庇护所里等天亮，再继续补给"
         return None
     surface = state.get("surface_access") or {}
     feet = state.get("position")
@@ -280,15 +280,21 @@ def _s5_night_wood(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None
             or surface.get("in_water") or (state.get("executor") or {}).get("active_action_id")
             or type(food) not in (int, float) or not 12 <= food <= 20
             or type(health) not in (int, float) or not 14 <= health <= 20):
-        ledger["late_game_wait_reason"] = "复查夜间脚位和生存状态，再决定是否能就地补木"
+        ledger["late_game_wait_reason"] = "复查夜间脚位和生存状态，再决定是否能就地行动"
         return None
 
     night = {"night_wood_day": state.get("day"), "cell": tuple(math.floor(feet[a] / 8) for a in "xyz")}
     failures = (ledger.get("counters") or {}).get("method_failures") or {}
-    local = replace(step, description="确认周围安全，只取伸手够得到的木头",
-                    arguments={**step.arguments, "range": 8, "surface_wood": True, "within_reach": True},
-                    verify={**step.verify, **night}, retries=1, timeout_s=25)
-    if not failures.get(late_method_key("S5", local)):
+    local = None
+    if work and work.tool == "craft":
+        local = replace(work, verify={**work.verify, **night}, retries=1, timeout_s=30)
+    elif work and work.tool == "mine_collect" and work.arguments.get("block") in {"wood_log", "stone"}:
+        args = {**work.arguments, "range": 8, "within_reach": True}
+        if args["block"] == "wood_log":
+            args["surface_wood"] = True
+        local = replace(work, description="确认周围安全，只采伸手够得到的材料", arguments=args,
+                        verify={**work.verify, **night}, retries=1, timeout_s=25)
+    if local and not failures.get(late_method_key("S5", local)):
         return local
     stock = sum(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)
     if stock:
@@ -304,7 +310,7 @@ def _s5_night_wood(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None
                           retries=1, timeout_s=45, effect_class="replan")
         if not failures.get(late_method_key("S5", route)):
             return route
-    ledger["late_game_block_reason"] = "夜间当前位置缺少可采近木、封闭庇护所或已确认的干路"
+    ledger["late_game_block_reason"] = "夜间当前位置缺少可用材料、封闭庇护所或已确认的干路"
     return None
 
 
@@ -647,6 +653,14 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
                                 retries=1, timeout_s=180, effect_class="replan")
                 if not failures.get(late_method_key(ledger.get("stage", ""), camp)):
                     return camp, None
+            if ledger.get("stage") == "S5" and state.get("is_day") is False and dry_overworld_surface(state):
+                work = None
+                inventory = state.get("inventory") or {}
+                if (ledger.get("s5_rebuilding_field_gear") and (state.get("food") or 0) >= 18
+                        and not any(inventory_count(inventory, item) for item in S3_MINING_PICKAXES)):
+                    # 饱食充足时先就地恢复工具，额外储备等安全时再补。
+                    work = _s5_pick_replacement(inventory, _nearby_crafting_table(state))
+                return _s5_night_exposure(work, state, ledger), None
     foraging = (ledger.get("stage") == "S5" and step.tool == "mine_collect"
                 and step.arguments.get("block") in ("red_mushroom", "brown_mushroom", "crimson_stem", "warped_stem")
                 and str(state.get("dimension") or "").removeprefix("minecraft:") == "the_nether"
@@ -818,7 +832,7 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             return None, None
     if (ledger.get("stage") == "S5" and step.tool == "mine_collect" and step.arguments.get("block") == "wood_log"
             and overworld and route is None and state.get("is_day") is False):
-        return _s5_night_wood(step, state, ledger), None
+        return _s5_night_exposure(step, state, ledger), None
     if route is not None:
         for previous in reversed(ledger.get("action_history") or []):
             if previous.get("status") == "rejected_before_start":
@@ -1156,7 +1170,9 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
     prefix = stage.lower()
     if "night_wood_day" in step.verify:
         x, y, z = step.verify["cell"]
-        return f"{prefix}:night_wood:{step.tool}:{step.verify['night_wood_day']}:{x}:{y}:{z}"
+        resource = step.arguments.get("item") or step.arguments.get("block")
+        tool = f"{step.tool}:{resource}" if resource else step.tool
+        return f"{prefix}:night_wood:{tool}:{step.verify['night_wood_day']}:{x}:{y}:{z}"
     if step.verify.get("site") == S5_CARRIED_KELP:
         item = step.arguments["item"]
         output = step.arguments.get("output")

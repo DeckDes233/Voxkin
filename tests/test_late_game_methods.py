@@ -1167,6 +1167,25 @@ def test_s5_uses_local_wood_or_moves_to_safety_when_night_falls_in_the_open():
     assert route.arguments["min_distance"] == 8
 
 
+def test_s5_can_bootstrap_tools_outdoors_at_night_before_retrying_food_reserve():
+    state = world(crafting_table=1, oak_planks=2, stick=4)
+    state.update(is_day=False, day=9, food=20, health=18, on_fire=False,
+                 position={"x": 259.5, "y": 63, "z": -41.5},
+                 surface_access={"sky_light": 15, "connected_land": True, "dry_footing": True},
+                 overworld_search_hostiles=[], overworld_mining_hostiles=[])
+    ledger = {"stage": "S5", "s5_rebuilding_field_gear": True}
+    hunt, index = choose_s5_action(state, ledger)
+    assert hunt.tool == "hunt_animal"
+    local, _ = prepare_late_action(hunt, index, state, ledger)
+    assert local.tool == "mine_collect" and local.arguments["block"] == "wood_log" and local.arguments["within_reach"]
+    ready = {**state, "inventory": {**state["inventory"], "oak_planks": 4}}
+    craft, _ = prepare_late_action(hunt, index, ready, ledger)
+    assert craft.tool == "craft" and craft.arguments["item"] == "wooden_pickaxe"
+    sheltered = {**ready, "shelter": {"inside": True, "sealed": True}}
+    assert prepare_late_action(hunt, index, sheltered, ledger)[0] is None
+    assert "庇护所内" in ledger["late_game_wait_reason"]
+
+
 def test_s5_can_make_the_bow_without_searching_for_wood_at_night():
     state = world(cooked_porkchop=4, feather=9, flint=8, arrow=2, string=3, stick=3, oak_planks=2,
                   crafting_table=1)
