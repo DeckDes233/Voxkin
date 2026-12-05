@@ -2989,8 +2989,17 @@ async function findDryStairDetour(ctx, origin, headings, limit, visited) {
   return null;
 }
 
-async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, preferConnectedSurface = false) {
+async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, preferConnectedSurface = false, emergencyFood = false) {
   const bot = ctx.bot;
+  const check = () => {
+    requireConnected(ctx);
+    checkInterrupted(ctx);
+    checkHealth(ctx, emergencyFood ? 2 : LOW_HEALTH);
+    checkNearbyHostiles(ctx, '', emergencyFood ? COMBAT_SEARCH_HOSTILE_RADIUS : MINE_HOSTILE_RADIUS);
+    if (emergencyFood && (bot.time?.isDay !== true || !dryMiningFooting(bot, bot.entity.position))) {
+      throw new Error('应急上行需要白天和实际干燥的脚位');
+    }
+  };
   const headings = [preferred, ...CARDINAL_HEADINGS.filter(h => h.name !== preferred.name)];
   const visited = new Set();
   const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension);
@@ -2998,10 +3007,7 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, p
   let lateral = 0;
   let surfaceAscent;
   while (climbed < count) {
-    requireConnected(ctx);
-    checkInterrupted(ctx);
-    checkHealth(ctx);
-    checkNearbyHostiles(ctx);
+    check();
     const feet = floorPos(bot.entity.position, bot);
     visited.add(formatPosition(feet));
     let moved = false;
@@ -3013,14 +3019,15 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, p
         .filter(cell => !isPassableBlock(blockAtPos(bot, cell))).length;
       candidates.sort((a, b) => excavation(a) - excavation(b));
     }
-    if (!preferConnectedSurface && lateral < 8) {
-      const preferredSide = !nether && await findDryStairDetour(ctx, feet, headings, 8 - lateral, visited);
+    const lateralLimit = emergencyFood ? 2 : 8;
+    if (!preferConnectedSurface && lateral < lateralLimit) {
+      const preferredSide = !emergencyFood && !nether && await findDryStairDetour(ctx, feet, headings, lateralLimit - lateral, visited);
       const sides = preferredSide ? [preferredSide, ...headings.filter(heading => heading !== preferredSide)] : headings;
       candidates.push(...sides.map(heading => ({heading, rise: 0})));
     }
     for (const {heading, rise} of candidates) {
       const landing = offsetPos(feet, heading.x, rise, heading.z);
-      if (visited.has(formatPosition(landing))) continue;
+      if (visited.has(formatPosition(landing)) || (emergencyFood && besideDrop(bot, toVec3(bot, landing)))) continue;
       const floorAt = offsetPos(landing, 0, -1, 0);
       const support = blockAtPos(bot, floorAt);
       const solidBelow = ['stone', 'sandstone', 'dirt', 'deepslate', 'cobblestone'].includes(
@@ -3038,6 +3045,7 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, p
         checkInterrupted(ctx);
         if (isPassableBlock(blockAtPos(bot, cell))) continue;
         if (!safeStairOpening(bot, cell)) throw new Error('上行开口旁的方块或流体发生变化');
+        if (emergencyFood) check();
         const dug = await digAt(ctx, cell, {clearByHand});
         if (!dug.ok) break;
       }
@@ -3054,7 +3062,14 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, p
         if (placedSupport?.name !== 'cobblestone' || placedSupport.boundingBox !== 'block') continue;
       }
       if (nether && fillGaps && !await widenNetherLanding(ctx, toVec3(bot, landing))) continue;
-      const outcome = await stepForward(ctx, landing, true);
+      const next = toVec3(bot, landing);
+      if (emergencyFood) check();
+      const outcome = emergencyFood
+        ? await walkDryCell(ctx, next, 'overworld', false, null, () => {
+          checkNearbyHostiles(ctx, '', COMBAT_SEARCH_HOSTILE_RADIUS);
+          return bot.health > 2 && !besideDrop(bot, next);
+        })
+        : await stepForward(ctx, landing, true);
       const actual = floorPos(bot.entity.position, bot);
       if (actual.x === landing.x && actual.y === landing.y && actual.z === landing.z) {
         if (!dryMiningFooting(bot, bot.entity.position)) throw new Error('上行后无法确认落点仍是干地');
@@ -3125,8 +3140,11 @@ async function stripMine(args, ctx) {
   const rise = clampInt(args.rise, 0, 0, 8);
   if (rise > 0) {
     const heading = directionFromName(args.direction) || directionFromYaw(bot.entity.yaw) || CARDINAL_HEADINGS[0];
+    const emergencyFood = args.emergency_food_ascent === true && rise <= 3 && args.clear_by_hand === true &&
+      !args.fill_gaps && ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) &&
+      typeof bot.look === 'function' && typeof bot.setControlState === 'function';
     return withDryMiningMovement(ctx, () => climbMiningStairs(ctx, rise, heading, args.fill_gaps === true,
-      args.clear_by_hand === true, args.prefer_connected_surface === true), {surfaceOnly: true});
+      args.clear_by_hand === true, args.prefer_connected_surface === true, emergencyFood), {surfaceOnly: true});
   }
   const length = clampInt(args.length, 32, 1, 128);
   const branchCount = clampInt(args.branches, 2, 0, 8);

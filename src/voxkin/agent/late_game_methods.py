@@ -696,11 +696,24 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
                                         "nearby_only": True, "short_dry_search": True, "min_health": 2},
                              retries=1, timeout_s=55)
             failures = (ledger.get("counters") or {}).get("method_failures") or {}
-            attempts = sum(row.get("receipt_confirmed") is True and row.get("status") != "rejected_before_start"
-                           and (row.get("arguments") or {}).get("short_dry_search") is True
-                           for row in (ledger.get("action_history") or [])[-12:])
-            if attempts < 3 and not failures.get(late_method_key("S5", nearby, state["position"])):
+            history = (ledger.get("action_history") or [])[-12:]
+            surveys = [row for row in history if row.get("receipt_confirmed") is True
+                       and row.get("status") != "rejected_before_start"
+                       and (row.get("arguments") or {}).get("short_dry_search") is True]
+            if len(surveys) < 3 and not failures.get(late_method_key("S5", nearby, state["position"])):
                 return nearby, None
+            travelled = 0
+            for row in surveys:
+                start = row.get("baseline_position")
+                end = (_fresh_terminal_observation(row, row.get("result_data") or {}) or {}).get("position")
+                if _position(start) and _position(end) and math.hypot(end["x"] - start["x"], end["z"] - start["z"]) >= 3:
+                    travelled += 1
+            if travelled >= 2 and not any((row.get("arguments") or {}).get("emergency_food_ascent") is True
+                                         for row in history):
+                return StepSpec("短干路没有食物，沿安全台阶上到较宽地面再看",
+                                "strip_mine", {"rise": 3, "clear_by_hand": True, "emergency_food_ascent": True},
+                                {"type": "min_height", "y": math.floor(state["position"]["y"]) + 3},
+                                retries=1, timeout_s=100, effect_class="replan"), None
         ledger["late_game_wait_reason"] = "血量不足，先由安全控制撤离并等待恢复"
         return None, None
     if ledger.get("stage") in {"S5", "S6"} and step.tool in {"hunt_material", "collect_flint"}:
