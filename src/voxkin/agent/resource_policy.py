@@ -38,7 +38,7 @@ def batch_resource_step(stage: str, step: StepSpec, state: dict) -> StepSpec:
         return step
     if isinstance(state.get("health"), (int, float)) and state["health"] <= 10:
         return step
-    if step.tool != "mine_collect":
+    if step.tool != "mine_collect" or "night_wood_day" in step.verify:
         return step
     block = str(step.arguments.get("block") or "")
     resource = "wood_log" if block.endswith("_log") else block.replace("deepslate_", "")

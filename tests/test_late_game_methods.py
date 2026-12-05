@@ -1141,6 +1141,32 @@ def test_s5_prepares_ranged_gear_before_using_observed_portal():
     assert choose_s5_action(state, ledger)[0].arguments == {"x": -2, "y": 66, "z": 3}
 
 
+def test_s5_uses_local_wood_or_moves_to_safety_when_night_falls_in_the_open():
+    state = world(crafting_table=1, oak_planks=2, stick=4, porkchop=1)
+    state.update(is_day=False, day=9, food=18, health=20, on_fire=False,
+                 position={"x": 258.5, "y": 64, "z": -67.5},
+                 surface_access={"sky_light": 15, "connected_land": True, "dry_footing": True},
+                 overworld_search_hostiles=[], overworld_mining_hostiles=[])
+    ledger = {"stage": "S5", "s5_rebuilding_field_gear": True, "counters": {"method_failures": {}}}
+    wood, index = choose_s5_action(state, ledger)
+    local, _ = prepare_late_action(wood, index, state, ledger)
+    assert local.tool == "mine_collect" and local.arguments["within_reach"] and local.arguments["count"] == 1
+    assert "late_game_wait_reason" not in ledger
+    assert prepare_late_action(wood, index, {**state, "overworld_search_hostiles": [{"name": "zombie"}]}, ledger)[0] is None
+    assert "威胁" in ledger["late_game_wait_reason"]
+    assert prepare_late_action(wood, index, {**state, "shelter": {"inside": True, "sealed": True}}, ledger)[0] is None
+    assert "封闭的庇护所" in ledger["late_game_wait_reason"]
+
+    failures = ledger["counters"]["method_failures"]
+    failures[late_method_key("S5", local)] = 1
+    camp, _ = prepare_late_action(wood, index, state, ledger)
+    assert camp.tool == "make_shelter" and camp.arguments["use_ground"]
+    failures[late_method_key("S5", camp)] = 1
+    route, _ = prepare_late_action(wood, index, state, ledger)
+    assert route.tool == "explore_mining_site" and route.arguments["connected_route"]
+    assert route.arguments["min_distance"] == 8
+
+
 def test_s5_can_make_the_bow_without_searching_for_wood_at_night():
     state = world(cooked_porkchop=4, feather=9, flint=8, arrow=2, string=3, stick=3, oak_planks=2,
                   crafting_table=1)
