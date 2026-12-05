@@ -1329,7 +1329,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         return key + ":fill" if step.arguments.get("fill_gaps") else key
     if step.verify.get("site") == S5_FOOD_REARM:
         if step.tool == "mine_collect" and _position(position):
-            return f"{prefix}:{S5_FOOD_REARM}:wood:{math.floor(position['x'] / 16)}:{math.floor(position['z'] / 16)}"
+            return (f"{prefix}:{S5_FOOD_REARM}:wood:{math.floor(position['x'] / 16)}:"
+                    f"{math.floor(position['z'] / 16)}:{step.arguments['range']}")
         return f"{prefix}:{S5_FOOD_REARM}:{step.arguments.get('item', 'wood')}"
     if step.tool == "eat_if_hungry":
         return f"{prefix}:eat_to:{step.verify['min']}"
@@ -1410,14 +1411,27 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
     if misses < 2:
         return None
     step = early_craft(bag, "wooden_sword", _nearby_crafting_table(state))
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    step = replace(step, verify={**step.verify, "site": S5_FOOD_REARM}, retries=1)
     if step.tool == "mine_collect":
         surface = state["surface_access"]
         if surface.get("exit") or surface.get("connected_land") is not True or state.get("nearby_food_animal") is not False:
             return None
+        checked = set()
+        for row in history:
+            if ((row.get("expected_condition") or {}).get("site") != S5_FOOD_REARM
+                    or row.get("receipt_confirmed") is not True or row.get("status") != "blocked"):
+                continue
+            data = row.get("result_data") or {}
+            origin = (data.get("resource_search") or {}).get("origin")
+            if data.get("reason") == "resource_not_found" and _position(origin) and math.dist(
+                    [origin[a] for a in "xyz"], [feet[a] for a in "xyz"]) <= 3:
+                checked.add((row.get("arguments") or {}).get("range"))
+        reach = 64 if 24 in checked else 24
+        if reach in checked:
+            return None
         step = replace(step, description="沿附近干地取木材，先做木剑再继续狩猎",
-                       arguments={**step.arguments, "range": 24, "surface_wood": True}, timeout_s=60)
-    step = replace(step, verify={**step.verify, "site": S5_FOOD_REARM}, retries=1)
-    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+                       arguments={**step.arguments, "range": reach, "surface_wood": True}, timeout_s=60)
     return None if failures.get(late_method_key("S5", step, feet)) else step
 
 

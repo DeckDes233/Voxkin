@@ -23,7 +23,7 @@ from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.obsidian_return import next_obsidian_waypoint, record_obsidian_trip, restore_obsidian_trip
 from voxkin.agent.late_game_methods import (
     S5_COVERED_EXIT_ASCENT, S5_FURNACE_RETREAT, _S5_FLINT_SURFACE, _S5_GRAVEL_RECOVERY, choose_s5_action, choose_s6_action, late_method_key,
-    S5_DRY_SURFACE_RETREAT, prepare_late_action, s5_carried_kelp_meal, s5_dry_surface_retreat, s5_emergency_food_exit, s5_furnace_retreat,
+    S5_DRY_SURFACE_RETREAT, S5_FOOD_REARM, prepare_late_action, s5_carried_kelp_meal, s5_dry_surface_retreat, s5_emergency_food_exit, s5_furnace_retreat,
     s5_rearm_for_food, s5_supply_ascent_detour,
 )
 from voxkin.agent.plans import S6_STEPS
@@ -936,7 +936,8 @@ class GoalSupervisor:
     def _s5_food_rearm_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         budget = self.state["budget"]
         if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
-                or monitor.get("failed_tool") != "hunt_animal"
+                or not (monitor.get("failed_tool") == "hunt_animal"
+                        or str(monitor.get("last_method") or "").startswith(f"s5:{S5_FOOD_REARM}:"))
                 or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
                 or time.time() >= absolute_deadline(self.state)):
             return None
@@ -2056,6 +2057,7 @@ class GoalSupervisor:
                 s1_wood_recovery = self.goal.stage == "S1"
                 if (self.goal.stage in {"S1", "S2", "S3", "S4", "S5", "S6"} and step.tool == "mine_collect"
                         and step.arguments.get("block") == "wood_log" and not step.arguments.get("within_reach")
+                        and step.verify.get("site") != S5_FOOD_REARM
                         and (not s1_wood_recovery or self._method_failure_count(method_key))):
                     step = replace(step, arguments={**step.arguments, "surface_wood": True})
                     if self.goal.stage in {"S1", "S2", "S5", "S6"}:
@@ -2138,7 +2140,8 @@ class GoalSupervisor:
                             return self._result(False, "blocked", self.state["detail"])
                         continue
                     step, method_key, step_index = selection
-                step = batch_resource_step(self.goal.stage, step, state)
+                if step.verify.get("site") != S5_FOOD_REARM:
+                    step = batch_resource_step(self.goal.stage, step, state)
                 if step.tool == "strip_mine" and str(state.get("dimension", "")).removeprefix("minecraft:") == "overworld":
                     mining = self._mining_threat_handoff(step, method_key, step_index, state)
                     if mining is None:
