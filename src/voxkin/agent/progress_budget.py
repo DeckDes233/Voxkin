@@ -9,7 +9,9 @@ from voxkin.agent.goal_methods import (
     _bed_inside, _fresh_terminal_observation, _shelter_structurally_ready,
 )
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
-from voxkin.agent.late_game_methods import S5_CARRIED_KELP, S5_COVERED_EXIT_ASCENT, S5_DRY_SURFACE_RETREAT, S5_FURNACE_RETREAT
+from voxkin.agent.late_game_methods import (
+    S5_CARRIED_KELP, S5_COVERED_EXIT_ASCENT, S5_DRY_SURFACE_RETREAT, S5_EMERGENCY_FOOD_EXIT, S5_FURNACE_RETREAT,
+)
 from voxkin.agent.progress_monitor import _open_recovery_window, absolute_deadline, record_terminal, stage_progress
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_WOOD_RELOCATION, s2_wool_search_receipt, s2_wool_survey_positions,
@@ -309,6 +311,9 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
             if str(checkpoint.get("original_method") or "").startswith("s5:leave_threat:"):
                 state.pop("cognitive_signal", None)
                 state.pop("cognitive_checkpoint", None)
+            _extend(state, supply_site, now)
+        if (state["stage"] == "S5" and verified and supply_site == S5_EMERGENCY_FOOD_EXIT
+                and pending["tool"] == "strip_mine" and stage_progress(state, supply_site)):
             _extend(state, supply_site, now)
         if kelp_recovery and (monitor["verified_progress"] > progress_before or stage_progress(state, "food_stock")):
             checkpoint = state.get("cognitive_checkpoint") or {}
