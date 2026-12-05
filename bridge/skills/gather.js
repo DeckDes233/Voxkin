@@ -11,7 +11,7 @@
 import { findBlocksWithExploration, resourceCandidates } from '../resource_search.js';
 import { besideDrop, dryFootCell, dryMiningFooting, dryNetherRoof, exposedMagmaCube, followDryGround, followDryGroundCells, followNetherPath, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, walkDryCell, walkNetherCell, withDryGroundMovement } from '../dry_footing.js';
 import { blockInReach } from '../pathfinder_control.js';
-import { blazeBehindCover, MINE_HOSTILE_RADIUS } from '../combat_encounter.js';
+import { blazeBehindCover, COMBAT_SEARCH_HOSTILE_RADIUS, MINE_HOSTILE_RADIUS } from '../combat_encounter.js';
 import { surfaceSkyLight, waterLike } from '../water_escape.js';
 import { ironApproaches, ironFaceInReach, scanIron, supportsMiningFooting } from '../iron_approach.js';
 import { scanLoadedBlockStates } from '../loaded_block_scan.js';
@@ -321,12 +321,12 @@ function checkHealth(ctx, limit = LOW_HEALTH) {
   }
 }
 
-function checkNearbyHostiles(ctx, detail) {
+function checkNearbyHostiles(ctx, detail, radius = MINE_HOSTILE_RADIUS) {
   if (typeof ctx.nearbyHostiles !== 'function') return;
-  const hostiles = ctx.nearbyHostiles(MINE_HOSTILE_RADIUS);
+  const hostiles = ctx.nearbyHostiles(radius);
   if (hostiles.length > 0) {
     const names = hostiles.map((hostile) => hostile.name).join('、');
-    const error = new Error(detail || `附近 ${MINE_HOSTILE_RADIUS} 格内有敌对生物（${names}），停止采矿`);
+    const error = new Error(detail || `附近 ${radius} 格内有敌对生物（${names}），停止采矿`);
     error.data = {phase: 'safe_stop', reason: 'nearby_hostiles', hostiles};
     throw error;
   }
@@ -433,8 +433,39 @@ async function useBucketOn(ctx, bucketName, block, face = null, aim = null) {
   if (typeof ctx.syncInventory === 'function') await ctx.syncInventory();
 }
 
-async function moveNearBlock(ctx, position, action, needsSight = false, acceptsFeet = () => true) {
+async function moveNearBlock(ctx, position, action, {
+  needsSight = false, acceptsFeet = () => true, guarded = false,
+} = {}) {
   const bot = ctx.bot;
+  if (guarded && typeof bot.setControlState === 'function' && typeof bot.look === 'function') {
+    const holds = feet => dryMiningFooting(bot, feet) && !besideDrop(bot, feet);
+    const check = () => {
+      checkInterrupted(ctx);
+      checkHealth(ctx, 12);
+      checkNearbyHostiles(ctx, '', COMBAT_SEARCH_HOSTILE_RADIUS);
+    };
+    const canWork = feet => {
+      const standing = feet.offset(0.5, 0, 0.5);
+      if (!acceptsFeet(feet) || !holds(feet) || distanceBetween(standing, position) > MINE_REACH) return false;
+      if (!needsSight || !bot.world?.raycast) return true;
+      const block = blockAtPos(bot, position);
+      return block?.name === 'water' ? Boolean(sourceBucketAim(bot, position, standing)) : blockInReach(bot, block, standing);
+    };
+    check();
+    const from = dryFootCell(bot, bot.entity.position);
+    if (bot.entity.onGround === true && canWork(from)) return;
+    if (bot.entity.onGround === true && dryMiningFooting(bot, from)) {
+      // 哪怕目标很近，也只走经过逐格核对的干路。排除容易被一箭推落的边缘。
+      const radius = Math.min(44, Math.abs(from.x - position.x) + Math.abs(from.z - position.z) + 8);
+      const route = await reachableDryGround(ctx, 1600, radius, false, false, -Infinity, false, null, true,
+        {destination: position, accept: canWork, allowStep: (_, to) => holds(to)});
+      if (route.target && await followDryGroundCells(ctx, route.parents, route.target, check, null, (_, to) => {
+        check();
+        return holds(to);
+      }) === 'reached' && bot.entity.onGround === true && canWork(dryFootCell(bot, bot.entity.position))) return;
+    }
+    throw new Error(`没有连通且远离落差的干地可以接近${action}`);
+  }
   if (bot.pathfinder?.movements && typeof ctx.walkOnce === 'function') {
     const origin = bot.entity.position;
     const usable = () => acceptsFeet(bot.entity.position.floored()) && dryMiningFooting(bot, bot.entity.position) && distanceBetween(bot.entity.position, position) <= MINE_REACH &&
@@ -575,7 +606,7 @@ async function fillWaterFromBank(args, ctx) {
       checkHealth(ctx);
       if (ctx.bot.pathfinder?.movements && !isAirBlock(blockAtPos(ctx.bot, position.offset(0, 1, 0)))) continue;
       try {
-        await moveNearBlock(ctx, position, '取水', true);
+        await moveNearBlock(ctx, position, '取水', {needsSight: true, guarded: args.guarded === true});
         const block = blockAtPos(ctx.bot, position);
         if (block?.name !== 'water' || !isSourceFluid(block)) {
           failures.push(`${formatPosition(position)} 已不是静止水源`);
@@ -590,6 +621,7 @@ async function fillWaterFromBank(args, ctx) {
         failures.push(`${formatPosition(position)} 交互后背包没有水桶`);
       } catch (error) {
         checkInterrupted(ctx);
+        if (error.data?.reason === 'nearby_hostiles' || error.data?.reason === 'low_health') throw error;
         failures.push(`${formatPosition(position)} ${error.message}`);
       }
     }
@@ -876,9 +908,10 @@ async function castOneObsidian(ctx, range, visited, searchState, loadedOnly) {
       // 两层岩浆池的上层即使浇成黑曜石，下层也会烧掉挖出的物品。
       if (!obsidianHasSolidBase(bot, position)) continue;
       try {
-        await moveNearBlock(ctx, position, '岩浆源');
+        await moveNearBlock(ctx, position, '岩浆源', {guarded: true});
       } catch (error) {
         requireConnected(ctx);
+        if (error.data?.reason === 'nearby_hostiles' || error.data?.reason === 'low_health') throw error;
         checkHealth(ctx, LOW_HEALTH + 2);
         checkNearbyHostiles(ctx, '寻路后发现敌对生物，停止浇铸');
         if (/被取消|取消|血量不足|低血|断开/.test(error.message)) throw error;
@@ -962,7 +995,7 @@ async function collectObsidianOnLand(args, ctx) {
   }
   const want = clampInt(args.count, 10, 1, 10);
   const range = clampInt(args.range, 32, 8, 64);
-  if (args.water_only === true) return fillWaterFromBank({range}, ctx);
+  if (args.water_only === true) return fillWaterFromBank({range, guarded: true}, ctx);
   if (ctx.countItem('obsidian') >= want) {
     return { detail: `背包已有 ${ctx.countItem('obsidian')} 个黑曜石`, status: 'succeeded' };
   }
@@ -985,7 +1018,7 @@ async function collectObsidianOnLand(args, ctx) {
     if (error.data?.reason === 'nearby_hostiles') throw error;
   }
   if (ctx.countItem('water_bucket') < 1 && ctx.countItem('bucket') > 0) {
-    await fillWaterFromBank({ range }, ctx);
+    await fillWaterFromBank({range, guarded: true}, ctx);
   }
   if (ctx.countItem('water_bucket') < 1) throw new Error('需要一个空桶和附近的静水源才能浇铸黑曜石');
   while (ctx.countItem('obsidian') < want) {
@@ -2503,10 +2536,12 @@ async function mineCollect(args, ctx, knownBlocksOnly = false) {
         continue;
       }
       try {
-        await moveNearBlock(ctx, position, '开采黑曜石', true, feet => !feet.equals(position.offset(0, 1, 0)));
+        await moveNearBlock(ctx, position, '开采黑曜石', {needsSight: true, guarded: true,
+          acceptsFeet: feet => !feet.equals(position.offset(0, 1, 0))});
       } catch (error) {
         requireConnected(ctx);
         checkInterrupted(ctx);
+        if (error.data?.reason === 'nearby_hostiles' || error.data?.reason === 'low_health') throw error;
         failures.push(error.message);
         continue;
       }

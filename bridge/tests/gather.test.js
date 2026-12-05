@@ -1525,6 +1525,25 @@ test('已有黑曜石有实底时先从目标顶面移到干燥侧台，再开�
   assert.equal(ctx.countItem('obsidian'), 1);
 });
 
+test('collect_obsidian 对可够到却临深坑的矿面也会先检查落脚地形和敌情', async () => {
+  const {ctx, blocks, inventory, lavaSource} = makeBucketContext();
+  blocks.set('4,1,0', {...blocks.get('4,1,0'), name: 'obsidian'});
+  ctx.bot.pathfinder = {movements: {}};
+  ctx.bot.entity.position = new Vec3(4.5, 2, 0.5);
+  ctx.bot.entity.onGround = true;
+  ctx.bot.setControlState = () => assert.fail('不应移动到未经确认的落脚点');
+  ctx.bot.look = () => assert.fail('不应瞄准危险采集位');
+  ctx.walkOnce = () => assert.fail('不应交给普通寻路');
+  ctx.nearbyHostiles = radius => radius >= 12 ? [{name: 'skeleton'}] : [];
+  await assert.rejects(skills.collect_obsidian.handler({count: 1, range: 16}, ctx), error =>
+    error.data?.reason === 'nearby_hostiles');
+  ctx.nearbyHostiles = () => [];
+  inventory.water_bucket = 0;
+  inventory.bucket = 0;
+  await assert.rejects(skills.collect_obsidian.handler({count: 1, range: 16}, ctx), /需要一个空桶/);
+  assert.equal(ctx.bot.blockAt(lavaSource).name, 'obsidian');
+});
+
 test('collect_obsidian water_only 装满桶即停止，无需钻石镐或搜索岩浆', async () => {
   const {ctx} = makeBucketContext();
   ctx.inventory.diamond_pickaxe = 0;
