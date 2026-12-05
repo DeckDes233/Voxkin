@@ -854,7 +854,7 @@ async function runAction(message, token) {
           } : null;
           detail = await returnToNetherWaypoint(ctx, vec(args.x, args.y, args.z), args.nether_toward === true, avoid, guard, requireTarget);
         } else {
-          const walk = () => goTo(Number(args.x), Number(args.y), Number(args.z));
+          const walk = () => goTo(Number(args.x), Number(args.y), Number(args.z), args.exact_surface === true);
           detail = args.dry_only === true ? await withDryGroundMovement(bot, walk, true) : await walk();
         }
         break;
@@ -1030,8 +1030,11 @@ async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = true} = {
   throw error;
 }
 
-async function goTo(x, y, z) {
-  const result = await travelTo(x, y, z, 2, {allowHorizontalArrival: false});
+async function goTo(x, y, z, exactSurface = false) {
+  const result = await travelTo(x, y, z, exactSurface ? 0 : 2, {allowHorizontalArrival: false});
+  if (exactSurface && (!bot.entity.onGround || !dryMiningFooting(bot, bot.entity.position))) {
+    throw new Error('尚未在观察到的地面出口站稳');
+  }
   return `已到达 (${x}, ${y}, ${z}) 附近，距离 ${result.distance.toFixed(1)} 格`;
 }
 

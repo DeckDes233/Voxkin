@@ -922,9 +922,16 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             return None, None
     exit_position = surface.get("exit")
     route = None
-    if outdoor and overworld and state.get("is_day") is True and isinstance(exit_position, dict):
-        route = StepSpec("先到已观察的露天地面再搜索", "goto", dict(exit_position),
-                         {"type": "position", "target": dict(exit_position), "radius": 2.0, "site": "surface_exit"},
+    if outdoor and overworld and state.get("is_day") is True and _position(exit_position):
+        target = dict(exit_position)
+        arguments = dict(target)
+        radius = 2.0
+        if ledger.get("stage") == "S5":
+            arguments["exact_surface"] = True
+            target = {**target, "x": target["x"] + 0.5, "z": target["z"] + 0.5}
+            radius = 0.8
+        route = StepSpec("先到已观察的露天地面再搜索", "goto", arguments,
+                         {"type": "position", "target": target, "radius": radius, "site": "surface_exit"},
                          retries=2, timeout_s=90, effect_class="replan")
     elif outdoor and overworld and surface.get("sky_light", 0) < 12 and _s3_needs_surface_route(state):
         ledger.pop("s3_preflight_terminal_reason", None)

@@ -28,6 +28,13 @@ test('指定三维坐标时，站在出口下方同列不能结束寻路', async
   await gotoWithTimeout(pathfinder, strictGoals[0], 50, '', () => new Vec3(126.5, 72, 93.5));
 });
 
+test('精确地面出口拒绝相邻的台阶', async () => {
+  const [goal] = travelCompletionGoals(-9, 79, 96, 0, false);
+  const pathfinder = {goto: async () => {}};
+  await assert.rejects(gotoWithTimeout(pathfinder, goal, 50, '', () => new Vec3(-8.7, 78, 96.5)), {name: 'NoPath'});
+  await gotoWithTimeout(pathfinder, goal, 50, '', () => new Vec3(-8.7, 79, 96.5));
+});
+
 test('半砖上的实际脚位能通过通行格验收，悬空与错层仍会拒绝', async () => {
   const pathfinder = {goto: async () => {}};
   const goal = {isEnd: p => p.equals(new Vec3(2, 64, -3))};

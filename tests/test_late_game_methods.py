@@ -10,7 +10,7 @@ from voxkin.agent.goal_supervisor import GoalSupervisor
 from voxkin.agent.goals import GOALS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import initialize_monitor
-from voxkin.agent.runner import StepSpec
+from voxkin.agent.runner import StepSpec, Verifier
 from voxkin.agent.tasks import TaskStore
 
 
@@ -66,7 +66,7 @@ def test_s5_retries_flint_at_the_observed_surface_exit_after_a_failed_gravel_sit
         "result_data": {"observation": {"position": state["position"], "revision": 8, "session_id": "old-session"}},
     }]}
     step, _ = prepare_late_action(flint, 1, state, ledger)
-    assert step.tool == "goto" and step.arguments == state["surface_access"]["exit"]
+    assert step.tool == "goto" and step.arguments == {**state["surface_access"]["exit"], "exact_surface": True}
     previous_key = late_method_key("S5", flint, state["position"])
     state["inventory"]["gravel"] = 8
     state["is_day"] = False
@@ -1721,6 +1721,18 @@ def test_daytime_hunt_uses_observed_surface_above_a_cave_at_normal_surface_eleva
     assert late_method_key("S5", step) == "s5:ascent:62:hand"
     state["surface_access"] = {"sky_light": 15, "exit": None}
     assert prepare_late_action(*choose_s5_action(state, {}), state, {})[0].tool == "hunt_animal"
+
+
+def test_s5_shelter_exit_does_not_accept_feet_below_the_surface():
+    state = world()
+    state.update(position={"x": -8.7, "y": 77.001, "z": 96.49},
+                 surface_access={"sky_light": 15, "exit": {"x": -9, "y": 79, "z": 96}})
+    ledger = {"stage": "S5", "s5_rebuilding_field_gear": True}
+    route, _ = prepare_late_action(*choose_s5_action(state, ledger), state, ledger)
+    assert route.tool == "goto" and route.arguments["exact_surface"] is True
+    assert not Verifier().check(route.verify, state)[0]
+    state["position"]["y"] = 79
+    assert Verifier().check(route.verify, state)[0]
 
 
 def test_s5_can_start_a_verified_ascent_when_the_shelter_is_far_from_the_mine():
