@@ -1432,9 +1432,9 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
                 checked.add(scanned)
             if scanned == 64:
                 empty_sites[(math.floor(origin["x"] / 16), math.floor(origin["z"] / 16))] = origin
-        reach = 64 if 24 in checked else 24
+        reach = 128 if len(empty_sites) >= 3 else 64 if 24 in checked else 24
         if reach in checked:
-            if len(empty_sites) >= 3:
+            if reach == 128:
                 return None
             avoid = [feet, *empty_sites.values()]
             step = StepSpec("这一带没有树，沿连通干地换地方找食物或木材", "explore_mining_site",

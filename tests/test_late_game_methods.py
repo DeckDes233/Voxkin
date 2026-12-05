@@ -1229,6 +1229,12 @@ def test_s5_changes_from_repeated_empty_hunts_to_building_a_hunting_weapon():
     relocate, _ = choose_s5_action(state, ledger)
     assert relocate.tool == "explore_mining_site" and relocate.arguments["connected_route"]
     assert relocate.verify["min_distance"] == 20
+    for x in (61.0, 92.0):
+        ledger["action_history"].append({**empty, "arguments": wider.arguments,
+                                         "result_data": {"reason": "resource_not_found", "resource_search": {
+                                             "origin": {**state["position"], "x": x}}}})
+    frontier, _ = choose_s5_action(state, ledger)
+    assert frontier.tool == "mine_collect" and frontier.arguments["range"] == 128
     assert choose_s5_action({**state, "nearby_food_animal": True}, ledger)[0].tool == "hunt_animal"
     assert choose_s5_action({**state, "overworld_search_hostiles": [{"name": "creeper"}]}, ledger)[0].tool == "hunt_animal"
     state["inventory"].update(crafting_table=1, stick=2, oak_planks=2)

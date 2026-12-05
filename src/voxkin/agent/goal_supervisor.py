@@ -942,6 +942,12 @@ class GoalSupervisor:
                 or time.time() >= absolute_deadline(self.state)):
             return None
         step = s5_rearm_for_food(world, self.state)
+        if step is None:
+            planned = dict(self.state)
+            intended, index = choose_s5_action(world, planned)
+            prepared, _ = prepare_late_action(intended, index, world, planned)
+            if prepared and prepared.tool == "make_shelter" and prepared.arguments.get("ground_only") is True:
+                step = replace(prepared, verify={**prepared.verify, "site": S5_FOOD_REARM})
         return (step, late_method_key("S5", step, world.get("position"))) if step else None
 
     def _furnace_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:

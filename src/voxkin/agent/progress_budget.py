@@ -316,7 +316,8 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
                 and pending["tool"] == "strip_mine" and stage_progress(state, supply_site)):
             _extend(state, supply_site, now)
         if (state["stage"] == "S5" and verified and supply_site == S5_FOOD_REARM
-                and pending["tool"] in {"mine_collect", "craft", "explore_mining_site"} and stage_progress(state, supply_site)):
+                and pending["tool"] in {"mine_collect", "craft", "explore_mining_site", "make_shelter"}
+                and stage_progress(state, supply_site)):
             state.pop("cognitive_signal", None)
             state.pop("cognitive_checkpoint", None)
             if not watchdog.get("s5_rebuild_peaks"):
