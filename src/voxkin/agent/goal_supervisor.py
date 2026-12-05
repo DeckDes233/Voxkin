@@ -2916,7 +2916,7 @@ class GoalSupervisor:
             observation = _fresh_terminal_observation(pending, data)
             if status != "succeeded" or pending.get("receipt_confirmed") is not True or observation is None or not _fresh_terminal_state(pending, status, state):
                 return False, "换矿区缺少成功回执及同 session 新鲜观察"
-            if (condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT, S5_WOOD_NEW_GROUND}
+            if (condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT, S5_WOOD_NEW_GROUND, S5_FOOD_REARM}
                     and not dry_overworld_surface(observation)):
                 return False, "未在主世界确认新的露天干地落点"
             if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):

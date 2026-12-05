@@ -1418,20 +1418,33 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
         if surface.get("exit") or surface.get("connected_land") is not True or state.get("nearby_food_animal") is not False:
             return None
         checked = set()
+        empty_sites = {}
         for row in history:
             if ((row.get("expected_condition") or {}).get("site") != S5_FOOD_REARM
                     or row.get("receipt_confirmed") is not True or row.get("status") != "blocked"):
                 continue
             data = row.get("result_data") or {}
             origin = (data.get("resource_search") or {}).get("origin")
-            if data.get("reason") == "resource_not_found" and _position(origin) and math.dist(
-                    [origin[a] for a in "xyz"], [feet[a] for a in "xyz"]) <= 3:
-                checked.add((row.get("arguments") or {}).get("range"))
+            if data.get("reason") != "resource_not_found" or not _position(origin):
+                continue
+            scanned = (row.get("arguments") or {}).get("range")
+            if math.dist([origin[a] for a in "xyz"], [feet[a] for a in "xyz"]) <= 3:
+                checked.add(scanned)
+            if scanned == 64:
+                empty_sites[(math.floor(origin["x"] / 16), math.floor(origin["z"] / 16))] = origin
         reach = 64 if 24 in checked else 24
         if reach in checked:
-            return None
-        step = replace(step, description="沿附近干地取木材，先做木剑再继续狩猎",
-                       arguments={**step.arguments, "range": reach, "surface_wood": True}, timeout_s=60)
+            if len(empty_sites) >= 3:
+                return None
+            avoid = [feet, *empty_sites.values()]
+            step = StepSpec("这一带没有树，沿连通干地换地方找食物或木材", "explore_mining_site",
+                            {"min_distance": 20, "avoid_positions": avoid, "connected_route": True,
+                             "surface_route": True, "allow_supported_drop": True},
+                            {"type": "late_material_relocation", "site": S5_FOOD_REARM, "item": "wood_log",
+                             "min_distance": 20, "mining_threat": True}, retries=1, timeout_s=70, effect_class="replan")
+        else:
+            step = replace(step, description="沿附近干地取木材，先做木剑再继续狩猎",
+                           arguments={**step.arguments, "range": reach, "surface_wood": True}, timeout_s=60)
     return None if failures.get(late_method_key("S5", step, feet)) else step
 
 
