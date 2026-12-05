@@ -1989,14 +1989,14 @@ function availableLogFace(bot, block, feet) {
   return Boolean(bot.world?.raycast && block?.shapes && blockInReach(bot, block, feet));
 }
 
-async function approachWoodOnDryGround(ctx, target) {
+async function approachWoodOnDryGround(ctx, target, {sunlitOnly = true} = {}) {
   const {bot} = ctx;
   target = toVec3(bot, target);
   const block = blockAtPos(bot, target);
   if (availableLogFace(bot, block)) return 'reached';
   const feet = dryFootCell(bot, bot.entity.position);
   const radius = Math.abs(feet.x - target.x) + Math.abs(feet.z - target.z) + 12;
-  if (radius > 72 || !dryMiningFooting(bot, feet) || !(surfaceSkyLight(bot, feet) > 0)) return null;
+  if (radius > 72 || !dryMiningFooting(bot, feet) || (sunlitOnly && !(surfaceSkyLight(bot, feet) > 0))) return null;
   const route = await reachableDryGround(ctx, 1800, radius, false, false, -Infinity, false, null, true,
     {destination: target, accept: p => !p.offset(0, -1, 0).equals(target) && availableLogFace(bot, block, p.offset(0.5, 0, 0.5))});
   if (!route.target) return null;
@@ -2068,7 +2068,7 @@ async function walkToSurfaceLog(target, ctx) {
   if (horizontal(bot.entity.position) > 24) return 'unreachable';
   // 高处树干需要能看见且够得着的干地站位。复用近木搜索，允许沿干地绕开地势落差。
   if (bot.world?.raycast && target.y >= bot.entity.position.y + 3 && horizontal(bot.entity.position) <= 16) {
-    return await approachWoodOnDryGround(ctx, target) ?? 'unreachable';
+    return await approachWoodOnDryGround(ctx, target, {sunlitOnly: false}) ?? 'unreachable';
   }
   const outcome = await ctx.travelToBlock(target, 30000);
   if (outcome === 'unreachable' && reachableWood(bot, target)) return 'reached';

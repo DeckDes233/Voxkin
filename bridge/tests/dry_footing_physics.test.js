@@ -1729,7 +1729,7 @@ test('高处原木旁有一级台阶，角色实走到能采到原木的站位',
     return p.y <= 60 || p.equals(new Vec3(1, 61, 0)) ? 'dirt' : 'air';
   });
   ctx.registry = minecraftData('1.21.1');
-  bot.world = {raycast: () => bot.blockAt(target)};
+  bot.world = {raycast: () => ({...bot.blockAt(target), intersect: target.offset(0.5, 0.5, 0.5)})};
   bot.findBlocks = () => mined ? [] : [target];
   bot.canSeeBlock = () => true;
   bot.dig = async () => {
