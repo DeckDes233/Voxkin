@@ -1197,6 +1197,8 @@ def test_s5_wounded_after_eating_seals_cover_before_foraging_or_work():
     assert hunt.tool == "hunt_animal"
     camp, _ = prepare_late_action(hunt, index, state, ledger)
     assert camp.tool == "make_shelter" and camp.arguments["ground_only"]
+    starved_camp, _ = prepare_late_action(hunt, index, {**state, "food": 7}, ledger)
+    assert starved_camp == camp
 
     fed = {**state, "food": 20, "inventory": {"dirt": 9, "cooked_porkchop": 3}}
     work, index = choose_s5_action(fed, ledger)
@@ -1242,6 +1244,26 @@ def test_s5_changes_from_repeated_empty_hunts_to_building_a_hunting_weapon():
     assert sword.tool == "craft" and sword.arguments["item"] == "wooden_sword"
     state["inventory"]["wooden_sword"] = 1
     assert choose_s5_action(state, ledger)[0].tool == "hunt_animal"
+
+
+def test_s5_uses_bag_materials_in_safe_cover_before_another_hungry_search():
+    state = world(oak_log=1)
+    state.update(is_day=True, time=1298, health=11.3333, food=10, on_fire=False, nearby_food_animal=False,
+                 position={"x": 108.5, "y": 64, "z": 19.5},
+                 surface_access={"sky_light": 0, "covered_footing": True, "exit": {"x": 108, "y": 67, "z": 19}},
+                 overworld_search_hostiles=[], overworld_mining_hostiles=[])
+    ledger = {"stage": "S5", "s5_rebuilding_field_gear": True, "action_history": [
+        {"tool": "hunt_animal", "status": "failed", "receipt_confirmed": True},
+        {"tool": "hunt_animal", "status": "partial", "receipt_confirmed": True},
+    ]}
+    boards, _ = choose_s5_action(state, ledger)
+    assert boards.tool == "craft" and boards.arguments["item"] == "oak_planks"
+    state["inventory"] = {"crafting_table": 1}
+    wood, index = choose_s5_action(state, ledger)
+    assert wood.tool == "mine_collect" and wood.arguments["within_reach"]
+    assert prepare_late_action(wood, index, state, ledger)[0] == wood
+    assert choose_s5_action({**state, "food": 7}, ledger)[0] == wood
+    assert choose_s5_action({**state, "food": 7, "nearby_food_animal": True}, ledger)[0].tool == "hunt_animal"
 
 
 def test_s5_can_make_the_bow_without_searching_for_wood_at_night():

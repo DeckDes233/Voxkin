@@ -305,7 +305,7 @@ def _s5_low_health_dusk(step: StepSpec, state: dict, ledger: dict) -> StepSpec |
     if (ledger.get("stage") != "S5" or step.tool == "eat_if_hungry" or not _position(feet)
             or not (state.get("is_day") is False or _hunt_closing(state))
             or type(health) not in (int, float) or not 2 < health < 14
-            or type(food) not in (int, float) or not 12 <= food <= 20
+            or type(food) not in (int, float) or not 0 <= food <= 20
             or not dry_overworld_surface(state) or state.get("on_fire") is not False
             or (shelter.get("sealed") is True and shelter.get("inside") is True)
             or (state.get("executor") or {}).get("active_action_id")
@@ -313,7 +313,7 @@ def _s5_low_health_dusk(step: StepSpec, state: dict, ledger: dict) -> StepSpec |
         return None
     failures = (ledger.get("counters") or {}).get("method_failures") or {}
     night = {"night_wood_day": state.get("day"), "cell": tuple(math.floor(feet[a] / 8) for a in "xyz")}
-    if (step.tool == "hunt_animal" and health <= 10 and food < 18 and state.get("is_day") is True
+    if (step.tool == "hunt_animal" and health <= 10 and 12 <= food < 18 and state.get("is_day") is True
             and state["time"] % 24000 < 12200 and state.get("nearby_food_animal") is True):
         local = replace(step, description="就近拿一份口粮回血，天黑前收手",
                         arguments={**step.arguments, "radius": 8, "walk_only": True, "nearby_only": True,
@@ -891,6 +891,7 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             return None, None
     outdoor = flint_exit or step.tool in {"hunt_animal", "hunt_material", "hunt_enderman", "prepare_bow_arrows"} or (
         step.tool == "mine_collect" and step.arguments.get("block") == "wood_log"
+        and not (step.verify.get("site") == S5_FOOD_REARM and step.arguments.get("within_reach") is True)
     ) or (
         step.tool == "goto" and step.verify.get("site") == "nether_portal_approach"
     )
@@ -1396,10 +1397,16 @@ _S5_FIELD_SWORDS = ("netherite_sword", "diamond_sword", "iron_sword")
 def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
     bag = state.get("inventory") or {}
     feet = state.get("position")
+    surface = state.get("surface_access") or {}
+    outside = dry_overworld_surface(state)
+    covered = surface.get("covered_footing") is True and not surface.get("in_water")
+    food = state.get("food") or 0
     if (ledger.get("stage") != "S5" or not ledger.get("s5_rebuilding_field_gear")
-            or not _position(feet) or not dry_overworld_surface(state)
+            or not _position(feet) or not (outside or covered)
+            or not (state.get("ready") is True and state.get("alive") is True)
+            or str(state.get("dimension")).removeprefix("minecraft:") != "overworld"
             or state.get("is_day") is not True or _hunt_closing(state)
-            or not 10 < (state.get("health") or 0) <= 16 or not 12 <= (state.get("food") or 0) < 18
+            or not 10 < (state.get("health") or 0) <= 16 or not 0 < food < 18
             or state.get("on_fire") is not False or _danger_now(state)
             or state.get("overworld_search_hostiles") != [] or state.get("overworld_mining_hostiles") != []
             or (state.get("executor") or {}).get("active_action_id") or safety_holds_executor(state)
@@ -1414,8 +1421,15 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
     failures = (ledger.get("counters") or {}).get("method_failures") or {}
     step = replace(step, verify={**step.verify, "site": S5_FOOD_REARM}, retries=1)
     if step.tool == "mine_collect":
-        surface = state["surface_access"]
-        if surface.get("exit") or surface.get("connected_land") is not True or state.get("nearby_food_animal") is not False:
+        if food < 12:
+            if ((_nearby_crafting_table(state) or inventory_count(bag, "crafting_table"))
+                    and state.get("nearby_food_animal") is False):
+                local = replace(step, description="先补一根伸手够得到的原木，留力气做剑",
+                                arguments={**step.arguments, "range": 8, "within_reach": True}, timeout_s=30)
+                return None if failures.get(late_method_key("S5", local, feet)) else local
+            return None
+        if (not outside or surface.get("exit") or surface.get("connected_land") is not True
+                or state.get("nearby_food_animal") is not False):
             return None
         checked = set()
         empty_sites = {}
