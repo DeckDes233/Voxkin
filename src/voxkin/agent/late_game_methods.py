@@ -708,9 +708,13 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
                 end = (_fresh_terminal_observation(row, row.get("result_data") or {}) or {}).get("position")
                 if _position(start) and _position(end) and math.hypot(end["x"] - start["x"], end["z"] - start["z"]) >= 3:
                     travelled += 1
-            if travelled >= 2 and not any((row.get("arguments") or {}).get("emergency_food_ascent") is True
-                                         for row in history):
-                return StepSpec("短干路没有食物，沿安全台阶上到较宽地面再看",
+            ascents = [row for row in history if row.get("receipt_confirmed") is True
+                       and row.get("status") != "rejected_before_start"
+                       and (row.get("arguments") or {}).get("emergency_food_ascent") is True]
+            prior = (ascents[0].get("result_data") or {}) if len(ascents) == 1 else {}
+            changed_route = prior.get("reason") == "no_safe_ascent" and (prior.get("lateral") or 0) > 0
+            if travelled >= 2 and (not ascents or changed_route):
+                return StepSpec("短干路没有食物，先确认侧路能接上台阶再出发",
                                 "strip_mine", {"rise": 3, "clear_by_hand": True, "emergency_food_ascent": True},
                                 {"type": "min_height", "y": math.floor(state["position"]["y"]) + 3},
                                 retries=1, timeout_s=100, effect_class="replan"), None

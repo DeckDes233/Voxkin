@@ -2956,11 +2956,11 @@ async function connectedSurfaceAscents(ctx, feet, headings, visited) {
   return choices.sort((a, b) => a.excavations - b.excavations || b.extent - a.extent);
 }
 
-async function findDryStairDetour(ctx, origin, headings, limit, visited) {
+async function findDryStairDetour(ctx, origin, headings, limit, visited, {check, allows = () => true} = {}) {
   const bot = ctx.bot;
   const canOpen = (from, heading, rise) => {
     const landing = offsetPos(from, heading.x, rise, heading.z);
-    return !visited.has(formatPosition(landing))
+    return !visited.has(formatPosition(landing)) && allows(landing)
       && dryStairSupport(blockAtPos(bot, offsetPos(landing, 0, -1, 0)))
       && stairOpening(from, landing, rise).every(cell => dryStairOpening(bot, cell));
   };
@@ -2971,9 +2971,12 @@ async function findDryStairDetour(ctx, origin, headings, limit, visited) {
   for (let i = 0; i < queue.length; i++) {
     if (i && i % 16 === 0) {
       await new Promise(resolve => setImmediate(resolve));
-      checkInterrupted(ctx);
-      checkHealth(ctx);
-      checkNearbyHostiles(ctx);
+      if (check) check();
+      else {
+        checkInterrupted(ctx);
+        checkHealth(ctx);
+        checkNearbyHostiles(ctx);
+      }
     }
     const {feet, steps, first} = queue[i];
     if (first && headings.some(heading => canOpen(feet, heading, 1))) return first;
@@ -3021,7 +3024,9 @@ async function climbMiningStairs(ctx, count, preferred, fillGaps, clearByHand, p
     }
     const lateralLimit = emergencyFood ? 2 : 8;
     if (!preferConnectedSurface && lateral < lateralLimit) {
-      const preferredSide = !emergencyFood && !nether && await findDryStairDetour(ctx, feet, headings, lateralLimit - lateral, visited);
+      const screening = emergencyFood ? {check, allows: p => !besideDrop(bot, toVec3(bot, p))} : undefined;
+      const preferredSide = !nether &&
+        await findDryStairDetour(ctx, feet, headings, lateralLimit - lateral, visited, screening);
       const sides = preferredSide ? [preferredSide, ...headings.filter(heading => heading !== preferredSide)] : headings;
       candidates.push(...sides.map(heading => ({heading, rise: 0})));
     }
