@@ -750,7 +750,8 @@ async function runAction(message, token) {
   if (message.tool === 'goto' && args.nether_safe === true && args.nether_retreat === true) token.retreatStartHealth = bot.health;
   token.seekingEmergencyFood = (message.tool === 'hunt_animal' && args.nearby_only === true) ||
     (INDEPENDENT && message.tool === 'strip_mine' && args.emergency_food_ascent === true &&
-      args.clear_by_hand === true && Number.isInteger(args.rise) && args.rise >= 1 && args.rise <= 3);
+      args.clear_by_hand === true && Number.isInteger(args.rise) && args.rise >= 1 && args.rise <= 3) ||
+    (INDEPENDENT && message.tool === 'make_shelter' && args.use_ground === true && args.ground_only === true && args.size === 3);
   token.leavingMiningThreat = message.tool === 'explore_mining_site'
     && (args.covered_escape === true || args.wool_search_recovery === true || args.furnace_threat_recovery === true);
   interrupted = false;

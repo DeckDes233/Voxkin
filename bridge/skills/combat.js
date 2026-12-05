@@ -1809,7 +1809,8 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     };
   }
 
-  const deadline = Date.now() + HUNT_TIMEOUT_MS;
+  const lateContact = args.nearby_only === true && args.late_food_contact === true && radius <= 8;
+  const deadline = Date.now() + (lateContact ? 16000 : HUNT_TIMEOUT_MS);
   let killed = 0;
   let attempts = 0;
   let found = 0;
@@ -1825,7 +1826,8 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
   while (Date.now() < deadline) {
     throwIfInterrupted(ctx, '狩猎动物');
     const daylight = daylightLeft(ctx.bot.time);
-    if (daylight !== null && daylight < 2000) {
+    const shortWindow = lateContact && ctx.bot.time?.isDay === true && ctx.bot.time.timeOfDay < 12300;
+    if (!shortWindow && daylight !== null && daylight < 2000) {
       note = `，天快黑了（第 ${ctx.bot.time.day ?? '?'} 天），先回去`;
       break;
     }
@@ -3453,6 +3455,7 @@ export const skills = {
       { name: 'walk_only', type: 'boolean', required: false, default: false, description: '缺粮时步行就近搜索，禁用疾跑、跑酷和开挖。' },
       { name: 'nearby_only', type: 'boolean', required: false, default: false, description: '只步行接近附近干地上已感知的猎物，附近无目标时立即返回。' },
       { name: 'short_dry_search', type: 'boolean', required: false, default: false, description: '应急就近寻食无猎物时允许沿已验实的干路短移一次。' },
+      { name: 'late_food_contact', type: 'boolean', required: false, default: false, description: '日落前只取八格内已有猎物并限时返回。' },
       { name: 'species', type: 'string', required: false, default: null, description: '指定生物，例如 cow、pig、sheep。' },
       { name: 'exclude_species', type: 'array', required: false, default: [], description: '排除的生物名称，避免猎取羊等保留资源。' },
       { name: 'radius', type: 'number', required: false, default: 32, description: '搜索半径。' },

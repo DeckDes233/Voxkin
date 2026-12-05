@@ -5,6 +5,8 @@
 import { shaftFlowBarrier, shallowSurfaceExit, waterLike } from '../water_escape.js';
 import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
 import { isDryPlacementTarget } from '../placement.js';
+import { besideDrop, dryMiningFooting, followDryGroundCells, reachableDryGround } from '../dry_footing.js';
+import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
 
 /* ============================ 纯逻辑：可以单独测试 ============================ */
 
@@ -829,9 +831,7 @@ function assertShelterSealed(ctx, plan, center) {
   }
 }
 
-async function groundShelter(ctx) {
-  const start = botPosition(ctx);
-  if (!start || typeof ctx.breakBlock !== 'function' || typeof ctx.placeBlock !== 'function') return null;
+function groundShelterPlan(ctx, start) {
   const center = { ...start, y: start.y - 4 };
   const plan = shelterPlan(3);
   const solid = (x, y, z) => {
@@ -843,8 +843,41 @@ async function groundShelter(ctx) {
   const levels = [start.y - 1, start.y - 2, start.y - 3];
   const soil = /^(grass_block|dirt|coarse_dirt|stone|andesite|diorite|granite|cobblestone|sandstone|terracotta)$/;
   if (!levels.every(y => soil.test(blockAt(ctx.bot, start.x, y, start.z)?.name))) return null;
+  return {center, plan, levels};
+}
+
+async function groundShelter(ctx, nearbyOnly = false) {
+  const {bot} = ctx;
+  let start = botPosition(ctx);
+  if (!start || typeof ctx.breakBlock !== 'function' || typeof ctx.placeBlock !== 'function') return null;
   const roof = inventoryItems(ctx).find(item => isShelterBlock(ctx, item.name));
   if (!roof) return null;
+  const check = () => {
+    assertNotInterrupted(ctx, '挖掘就地庇护所');
+    if (!nearbyOnly) return;
+    const hostiles = ctx.nearbyHostiles?.(COMBAT_SEARCH_HOSTILE_RADIUS);
+    if (!Array.isArray(hostiles) || hostiles.length || !(bot.health > 2)) {
+      throw new Error('附近威胁或低血量中止就地掩护施工');
+    }
+  };
+  check();
+  let site = groundShelterPlan(ctx, start);
+  if (!site && nearbyOnly && bot.entity.onGround && bot.setControlState && bot.look) {
+    const safeFooting = feet => dryMiningFooting(bot, feet) && !besideDrop(bot, feet);
+    const ground = await reachableDryGround(ctx, 120, 4, false, false, -Infinity, false, null, true,
+      {allowStep: (_, to) => safeFooting(to)});
+    const target = ground.points.sort((a, b) => a.distanceTo(ground.here) - b.distanceTo(ground.here))
+      .find(p => groundShelterPlan(ctx, p));
+    if (target && await followDryGroundCells(ctx, ground.parents, target, check, null, (_, to) => {
+      check();
+      return safeFooting(to);
+    }) === 'reached') {
+      start = botPosition(ctx);
+      site = groundShelterPlan(ctx, start);
+    }
+  }
+  if (!site) return null;
+  const {center, plan, levels} = site;
   const centered = () => Math.hypot(ctx.bot.entity.position.x - start.x - 0.5, ctx.bot.entity.position.z - start.z - 0.5) <= 0.18;
   if (!centered()) {
     const feet = ctx.bot.entity.position;
@@ -863,7 +896,7 @@ async function groundShelter(ctx) {
   }
   if (!centered()) return null;
   for (const y of levels) {
-    assertNotInterrupted(ctx, '挖掘就地庇护所');
+    check();
     await ctx.breakBlock({ x: start.x, y, z: start.z });
     for (let tick = 0; tick < 12 && botPosition(ctx)?.y > y; tick++) await waitMs(ctx, 50);
     const actual = botPosition(ctx);
@@ -1204,6 +1237,8 @@ export const skills = {
         default: false,
         description: '先尝试利用脚下已确认干燥结实的方块和现成墙地封住一格。',
       },
+      {name: 'ground_only', type: 'boolean', required: false, default: false,
+        description: '只在脚下或四格干路内经逐格核验的地形中封闭营地。'},
       {
         name: 'block',
         type: 'string',
@@ -1221,8 +1256,9 @@ export const skills = {
       }
       const size = requestedSize;
       if (size === 3 && args.use_ground === true) {
-        const dug = await groundShelter(ctx);
+        const dug = await groundShelter(ctx, args.ground_only === true);
         if (dug) return dug;
+        if (args.ground_only === true) throw new Error('脚下和短干路都没有满足逐格检查的地下庇护所位置');
       }
       const plan = shelterPlan(size);
       const remembered = ctx.getRememberedShelter?.();

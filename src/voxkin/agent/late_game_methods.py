@@ -298,6 +298,35 @@ def s5_emergency_food_exit(state: dict, ledger: dict) -> StepSpec | None:
     return None
 
 
+def _s5_low_health_dusk(hunt: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
+    shelter = state.get("shelter") or {}
+    food, health, feet = state.get("food"), state.get("health"), state.get("position")
+    if (ledger.get("stage") != "S5" or hunt.tool != "hunt_animal" or not _position(feet)
+            or not (state.get("is_day") is False or _hunt_closing(state))
+            or type(health) not in (int, float) or not 2 < health <= 10
+            or type(food) not in (int, float) or not 12 <= food < 18
+            or not dry_overworld_surface(state) or state.get("on_fire") is not False
+            or (shelter.get("sealed") is True and shelter.get("inside") is True)
+            or state.get("overworld_search_hostiles") != [] or safety_holds_executor(state)):
+        return None
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    night = {"night_wood_day": state.get("day"), "cell": tuple(math.floor(feet[a] / 8) for a in "xyz")}
+    if state.get("is_day") is True and state["time"] % 24000 < 12200 and state.get("nearby_food_animal") is True:
+        local = replace(hunt, description="就近拿一份口粮回血，天黑前收手",
+                        arguments={**hunt.arguments, "radius": 8, "walk_only": True, "nearby_only": True,
+                                   "late_food_contact": True, "min_health": 2},
+                        verify={**hunt.verify, **night}, retries=1, timeout_s=20)
+        if not failures.get(late_method_key("S5", local)):
+            return local
+    if any(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS):
+        camp = StepSpec("血量不足，先在附近可封闭的干地过夜", "make_shelter",
+                        {"size": 3, "use_ground": True, "ground_only": True},
+                        {"type": "sealed_camp", **night}, retries=1, timeout_s=60, effect_class="replan")
+        if not failures.get(late_method_key("S5", camp)):
+            return camp
+    return None
+
+
 def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> StepSpec | None:
     shelter = state.get("shelter") or {}
     if shelter.get("inside") is True and shelter.get("sealed") is True:
@@ -643,6 +672,8 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             return detour, None
     if step is None:
         return None, index
+    if dusk := _s5_low_health_dusk(step, state, ledger):
+        return dusk, None
     if (ledger.get("stage") == "S5" and step.tool == "smelt_batch"
             and str(state.get("dimension") or "").removeprefix("minecraft:") == "overworld"
             and state.get("overworld_search_hostiles")):
