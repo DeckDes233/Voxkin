@@ -298,24 +298,26 @@ def s5_emergency_food_exit(state: dict, ledger: dict) -> StepSpec | None:
     return None
 
 
-def _s5_low_health_dusk(hunt: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
+def _s5_low_health_dusk(step: StepSpec, state: dict, ledger: dict) -> StepSpec | None:
     shelter = state.get("shelter") or {}
     food, health, feet = state.get("food"), state.get("health"), state.get("position")
-    if (ledger.get("stage") != "S5" or hunt.tool != "hunt_animal" or not _position(feet)
+    if (ledger.get("stage") != "S5" or step.tool == "eat_if_hungry" or not _position(feet)
             or not (state.get("is_day") is False or _hunt_closing(state))
-            or type(health) not in (int, float) or not 2 < health <= 10
-            or type(food) not in (int, float) or not 12 <= food < 18
+            or type(health) not in (int, float) or not 2 < health < 14
+            or type(food) not in (int, float) or not 12 <= food <= 20
             or not dry_overworld_surface(state) or state.get("on_fire") is not False
             or (shelter.get("sealed") is True and shelter.get("inside") is True)
+            or (state.get("executor") or {}).get("active_action_id")
             or state.get("overworld_search_hostiles") != [] or safety_holds_executor(state)):
         return None
     failures = (ledger.get("counters") or {}).get("method_failures") or {}
     night = {"night_wood_day": state.get("day"), "cell": tuple(math.floor(feet[a] / 8) for a in "xyz")}
-    if state.get("is_day") is True and state["time"] % 24000 < 12200 and state.get("nearby_food_animal") is True:
-        local = replace(hunt, description="就近拿一份口粮回血，天黑前收手",
-                        arguments={**hunt.arguments, "radius": 8, "walk_only": True, "nearby_only": True,
+    if (step.tool == "hunt_animal" and health <= 10 and food < 18 and state.get("is_day") is True
+            and state["time"] % 24000 < 12200 and state.get("nearby_food_animal") is True):
+        local = replace(step, description="就近拿一份口粮回血，天黑前收手",
+                        arguments={**step.arguments, "radius": 8, "walk_only": True, "nearby_only": True,
                                    "late_food_contact": True, "min_health": 2},
-                        verify={**hunt.verify, **night}, retries=1, timeout_s=20)
+                        verify={**step.verify, **night}, retries=1, timeout_s=20)
         if not failures.get(late_method_key("S5", local)):
             return local
     if any(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS):
