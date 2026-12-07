@@ -3572,7 +3572,34 @@
           "type": "number",
           "required": false,
           "default": 0,
-          "description": "开始前先挖多深的垂直竖井。"
+          "description": "开始前先沿可返程台阶下探的层数。"
+        },
+        {
+          "name": "known_unsupported_landings",
+          "type": "array",
+          "required": false,
+          "default": [],
+          "description": "同一世界中已确认四向缺支撑的井底脚位，最多 12 个。继续下探前重新读取支撑。",
+          "items": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "integer"
+              },
+              "y": {
+                "type": "integer"
+              },
+              "z": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "z"
+            ],
+            "additionalProperties": false
+          }
         },
         {
           "name": "require_exit_bank",

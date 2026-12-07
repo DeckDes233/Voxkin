@@ -16,7 +16,9 @@ function levelGround(start = new Vec3(0.5, 79, 0.5)) {
   const controls = {forward: false, back: false, left: false, right: false, jump: false, sprint: false, sneak: false};
   const world = {getBlock(point) {
     const position = point.floored();
-    const name = edits.get(position.toString()) ?? (position.y > 78 ? 'air' : position.y === 78 ? 'grass_block' : 'dirt');
+    const key = position.toString();
+    const name = edits.has(key) ? edits.get(key) : position.y > 78 ? 'air' : position.y === 78 ? 'grass_block' : 'dirt';
+    if (!name) return null;
     const result = Block.fromStateId(registry.blocksByName[name].defaultState, 0);
     result.position = position;
     return result;
@@ -101,4 +103,74 @@ test('已经走过的返程支撑消失时停在当前脚位', async () => {
     return true;
   });
   assert.deepEqual(dug, [new Vec3(1, 78, 0)]);
+});
+
+const oldLanding = {x: 1, y: 78, z: 0};
+const retryDescent = {shaft: 2, length: 0, direction: 'east', torchInterval: 0, known_unsupported_landings: [oldLanding]};
+
+function oldPit(start) {
+  const ground = levelGround(start);
+  for (const [x, z] of [[0, 0], [2, 0], [1, -1], [1, 1]]) ground.setBlock(x, 76, z, 'air');
+  return ground;
+}
+
+test('从两个井口遇到同一无支撑井底时先改走其他阶梯', async () => {
+  for (const [start, direction] of [[new Vec3(0.5, 79, 0.5), 'east'], [new Vec3(1.5, 79, -0.5), 'south']]) {
+    const {ctx, bot, dug} = oldPit(start);
+    const result = await skills.strip_mine.handler({...retryDescent, direction}, ctx);
+    assert.equal(result.status, 'succeeded');
+    assert.equal(bot.entity.position.y, 77);
+    assert.ok(dug.length > 0);
+    assert.equal(bot.blockAt(new Vec3(oldLanding.x, oldLanding.y, oldLanding.z)).name, 'grass_block');
+  }
+});
+
+test('唯一可进的井底仍无下一级支撑时不再开挖', async () => {
+  const {ctx, bot, dug, setBlock} = oldPit();
+  for (const [x, z] of [[-1, 0], [0, -1], [0, 1]]) setBlock(x, 77, z, 'air');
+  await assert.rejects(skills.strip_mine.handler(retryDescent, ctx), error => {
+    assert.equal(error.data.reason, 'no_safe_stair');
+    const candidate = error.data.candidates.find(({direction}) => direction === 'east');
+    assert.equal(candidate.reason, 'known_unsupported_landing');
+    assert.deepEqual(candidate.landing_position, oldLanding);
+    return true;
+  });
+  assert.equal(dug.length, 0);
+  assert.equal(bot.entity.position.y, 79);
+});
+
+test('旧井底的一个支撑回填后按实时地形重验并继续下探', async () => {
+  const {ctx, bot, setBlock} = oldPit();
+  setBlock(2, 76, 0, 'dirt');
+  assert.equal((await skills.strip_mine.handler(retryDescent, ctx)).status, 'succeeded');
+  assert.deepEqual(bot.entity.position.floored(), new Vec3(2, 77, 0));
+  assert.equal(bot.blockAt(new Vec3(2, 76, 0)).name, 'dirt');
+});
+
+test('旧坐标在另一世界有支撑时允许照常下探', async () => {
+  const {ctx, bot} = levelGround();
+  ctx.worldId = 'second-world';
+  assert.equal((await skills.strip_mine.handler(retryDescent, ctx)).status, 'succeeded');
+  assert.deepEqual(bot.entity.position.floored(), new Vec3(2, 77, 0));
+});
+
+test('旧井底恰好是本动作目标高度时仍可安全站入', async () => {
+  const {ctx, bot, dug} = oldPit();
+  const result = await skills.strip_mine.handler({...retryDescent, y: oldLanding.y}, ctx);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(bot.entity.position.floored(), new Vec3(oldLanding.x, oldLanding.y, oldLanding.z));
+  assert.deepEqual(dug, [new Vec3(oldLanding.x, oldLanding.y, oldLanding.z)]);
+});
+
+test('未来支撑未加载时用普通落点检查，避免把未知写成已确认死路', async () => {
+  const {ctx, bot, dug, setBlock} = oldPit();
+  setBlock(2, 76, 0, null);
+  await assert.rejects(skills.strip_mine.handler(retryDescent, ctx), error => {
+    assert.equal(error.data.reason, 'no_safe_stair');
+    assert.deepEqual(error.data.position, oldLanding);
+    assert.equal(error.data.candidates.find(({direction}) => direction === 'east').reason, 'unknown_terrain');
+    return true;
+  });
+  assert.deepEqual(bot.entity.position.floored(), new Vec3(oldLanding.x, oldLanding.y, oldLanding.z));
+  assert.deepEqual(dug, [new Vec3(oldLanding.x, oldLanding.y, oldLanding.z)]);
 });

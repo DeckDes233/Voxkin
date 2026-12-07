@@ -1652,7 +1652,8 @@ async function placeTorch(ctx, cell, state, notes) {
 }
 
 // 沿有支撑的阶梯下降；不跨空腔、流体或未加载区块。
-async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY = null, returnable = false, heading = null) {
+async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY = null, returnable = false, heading = null,
+  knownUnsupportedLandings = null) {
   const bot = ctx.bot;
   let preferred = heading || directionFromYaw(bot.entity.yaw) || CARDINAL_HEADINGS[0];
   const triedStairs = new Set();
@@ -1755,6 +1756,17 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
         candidateEvidence.push(candidate);
         continue;
       }
+      if (step + 1 < depth && (targetY === null || footPosition.y > targetY) &&
+          knownUnsupportedLandings?.has(formatPosition(footPosition)) && CARDINAL_HEADINGS.every(({x, z}) => {
+            const support = blockAtPos(bot, offsetPos(footPosition, x, -2, z));
+            return support?.boundingBox === 'empty' && isPassableBlock(support) && !waterLike(support);
+          })) {
+        // 从不同井口也可能走回同一个井底。只按当前已加载的下一级支撑重验，无支撑时先换候选。
+        candidate.reason = 'known_unsupported_landing';
+        candidate.landing_position = footPosition;
+        candidateEvidence.push(candidate);
+        continue;
+      }
 
       for (const position of opening) {
         const block = blockAtPos(bot, position);
@@ -1821,6 +1833,7 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       await recoverMiningDrops(ctx, state, clearedOres, lowHealth);
       await gatherNearbyOres(ctx, state, lowHealth);
       checkReturnStair();
+      if (targetY !== null && landed.y === targetY) return;
       descended = true;
       break;
     }
@@ -3221,6 +3234,12 @@ function miningEdgeExhausted(detail) {
 async function stripMine(args, ctx) {
   const bot = ctx.bot;
   requireConnected(ctx);
+  const unsupportedLandings = args.known_unsupported_landings ?? [];
+  if (!Array.isArray(unsupportedLandings) || unsupportedLandings.length > 12 ||
+      unsupportedLandings.some(position => ![position?.x, position?.y, position?.z].every(Number.isSafeInteger))) {
+    throw new Error('known_unsupported_landings 必须是最多 12 个整数脚位');
+  }
+  const knownUnsupportedLandings = unsupportedLandings.length ? new Set(unsupportedLandings.map(formatPosition)) : null;
   if (ctx.harvestTask) ctx.harvestTask.policy = JSON.stringify({
     clearByHand: args.clear_by_hand === true, coveredOnly: args.covered_only === true, keepRoof: args.keep_roof === true,
   });
@@ -3267,7 +3286,8 @@ async function stripMine(args, ctx) {
   }
   if (shaft > 0 && args.length === 0) {
     const preferred = directionFromName(args.direction);
-    await withDryMiningMovement(ctx, () => digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY, true, preferred), {surfaceOnly: true});
+    await withDryMiningMovement(ctx, () => digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY, true, preferred,
+      knownUnsupportedLandings), {surfaceOnly: true});
     const end = floorPos(bot.entity.position, bot);
     if (targetY !== null && end.y !== targetY) throw new Error(`下探停在 Y=${end.y}，目标 Y=${targetY}`);
     return {status: 'succeeded', detail: `已下行 ${start.y - end.y} 层并留出返程净空，落点 ${formatPosition(end)}`, ...orePickupReceipt(state)};
@@ -3280,9 +3300,9 @@ async function stripMine(args, ctx) {
 
   // 先挖竖井到目标高度。
   if (shaft > 0) {
-    await digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY);
+    await digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY, false, null, knownUnsupportedLandings);
   } else if (targetY !== null && start.y > targetY) {
-    await digShaftDown(ctx, start.y - targetY, state, LOW_HEALTH, targetY);
+    await digShaftDown(ctx, start.y - targetY, state, LOW_HEALTH, targetY, false, null, knownUnsupportedLandings);
   }
 
   let heading = args.direction ? directionFromName(args.direction) : directionFromYaw(bot.entity.yaw);
@@ -3956,7 +3976,11 @@ export const skills = {
       { name: 'length', type: 'number', required: false, default: 32, description: '主巷道长度（格）。有 shaft 时传 0 表示只挖可原路返回的台阶。' },
       { name: 'branches', type: 'number', required: false, default: 2, description: '支巷数量。' },
       { name: 'branchLength', type: 'number', required: false, default: 8, description: '每条支巷的长度（格）。' },
-      { name: 'shaft', type: 'number', required: false, default: 0, description: '开始前先挖多深的垂直竖井。' },
+      { name: 'shaft', type: 'number', required: false, default: 0, description: '开始前先沿可返程台阶下探的层数。' },
+      { name: 'known_unsupported_landings', type: 'array', required: false, default: [],
+        description: '同一世界中已确认四向缺支撑的井底脚位，最多 12 个。继续下探前重新读取支撑。',
+        items: { type: 'object', properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+          required: ['x', 'y', 'z'], additionalProperties: false } },
       { name: 'require_exit_bank', type: 'boolean', required: false, default: false, description: '下界下探前先确认目标高度有相连的干地。' },
       { name: 'rise', type: 'number', required: false, default: 0, description: '只沿有支撑的干地向上开挖台阶，最多 8 层。' },
       { name: 'prefer_connected_surface', type: 'boolean', required: false, default: false, description: '主世界上行时选可连通至少 8 格干地且少开挖的方向，并核对实际落点。' },
