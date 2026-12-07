@@ -119,6 +119,7 @@ export function inspectNavigationEdge(bot, from, to, {policy = 'cruise', jump = 
   }
   const dx = to.x - from.x, dz = to.z - from.z;
   const length = Math.hypot(dx, dz);
+  const rise = to.y - from.y;
   const steps = Math.ceil(length / 0.2);
   // 台阶先腾空上升，落差先穿过上缘再下降。抽样沿用真实脚位与实体碰撞宽度。
   const top = Math.max(from.y, to.y);
@@ -137,8 +138,11 @@ export function inspectNavigationEdge(bot, from, to, {policy = 'cruise', jump = 
       if (sweep.reason) return {allowed: false, reason: sweep.reason, cost: Infinity};
     }
   }
-  if (to.y > from.y + 0.6 || jump) {
-    const lift = clearance(bot, from.offset(0, Math.max(1.25, to.y - from.y), 0), policy);
+  if (rise > 0.6 || jump) {
+    // 近处升阶只需抬脚到台面。低顶可以缩短跳高，跨沟仍需原有的跳跃净空。
+    const gapJump = jump && (rise <= 0 || length > 1.55);
+    const height = gapJump ? Math.max(1.25, rise) : rise;
+    const lift = clearance(bot, from.offset(0, height, 0), policy);
     if (lift.reason) return {allowed: false, reason: lift.reason, cost: Infinity};
   }
   const threat = checkThreats ? exposure(bot, from, to, policy) : {cost: 0};

@@ -54,7 +54,7 @@ class ExploreBridge:
         return self.manager.on_state_update(self.world)
 
     def receipt(self, frame, position, *, status="partial", started=True, continuation=None,
-                session_id=None, world_id=None):
+                session_id=None, world_id=None, reason=None):
         # Bridge 真实入站路径使用同一个协议解析、派发器与目标对账入口。
         if session_id is None:
             self.world.update(revision=self.world["revision"] + 1, position=position)
@@ -64,7 +64,7 @@ class ExploreBridge:
             "type": "action_result", "action_id": frame["action_id"], "status": status,
             "ok": status == "succeeded", "skill_id": frame["tool"],
             "session_id": observation["session_id"], "state_revision": observation["revision"],
-            "started": started, "reason": "segment_" + status, "data": {"observation": observation},
+            "started": started, "reason": reason or "segment_" + status, "data": {"observation": observation},
             "observed": {"position": {**position, "dimension": observation["dimension"]}},
             "effects": {"visited_cells": [position]}, "continuation": continuation or {},
         })
@@ -471,5 +471,77 @@ async def test_explore_returns_once_and_does_not_double_count_retraced_distance(
         await asyncio.wait_for(manager.wait(), 2)
         assert manager.get_explore(goal_id)["status"] == "done"
         assert manager.get_explore(goal_id)["net_direction_blocks"] == 36
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_frontier_waits_on_identical_live_observations_until_ttl(explore_bridge, monkeypatch):
+    bridge = explore_bridge
+    manager = bridge.manager
+    monkeypatch.setattr("voxkin.agent.exploration_policy.ROUTE_RECHECK_S", 0.25)
+    goal_id = (await manager.create_explore(REQUEST))["goal_id"]
+    try:
+        for attempt in (1, 2):
+            segment = await bridge.next_frame()
+            bridge.receipt(segment, bridge.world["position"], status="blocked", reason="exploration_frontier_blocked")
+            for _ in range(30):
+                view = manager.get_explore(goal_id)
+                if view["status"] == "waiting":
+                    break
+                await asyncio.sleep(0.005)
+            assert view["segments"] == attempt
+            assert view["block_reason"] == "no_new_exploration_evidence"
+            bridge.update()
+            bridge.update()
+            assert bridge.frames.empty()
+        assert (await manager.cancel_explore(goal_id))["status"] == "cancelled"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_explore_tries_another_frontier_after_an_actual_edge_failure(explore_bridge):
+    bridge = explore_bridge
+    manager = bridge.manager
+    goal_id = (await manager.create_explore(REQUEST))["goal_id"]
+    try:
+        first = await bridge.next_frame()
+        failure = {"from": {"x": 0, "y": 64, "z": 0}, "to": {"x": 3, "y": 64, "z": 0}}
+        bridge.receipt(first, bridge.world["position"], status="blocked", reason="exploration_edge_blocked",
+                       continuation={"failed_edges": [failure]})
+        second = await bridge.next_frame()
+        assert second["arguments"]["continuation"]["failed_edges"] == [failure]
+        bridge.receipt(second, {"x": 0, "y": 64, "z": 3}, status="partial")
+        third = await bridge.next_frame()
+        assert third["goal_id"] == second["goal_id"]
+        stopping = asyncio.create_task(manager.cancel_explore(goal_id))
+        await bridge.next_frame("action_cancel")
+        bridge.receipt(third, {"x": 0, "y": 64, "z": 3}, status="cancelled")
+        await stopping
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_changed_footing_wakes_empty_frontier_without_waiting_for_ttl(explore_bridge):
+    bridge = explore_bridge
+    manager = bridge.manager
+    goal_id = (await manager.create_explore(REQUEST))["goal_id"]
+    try:
+        first = await bridge.next_frame()
+        bridge.receipt(first, bridge.world["position"], status="blocked", reason="exploration_frontier_blocked")
+        for _ in range(30):
+            if manager.get_explore(goal_id)["status"] == "waiting":
+                break
+            await asyncio.sleep(0.005)
+        assert bridge.frames.empty()
+        bridge.update(surface_access={"dry_footing": True, "exit": {"x": 1, "y": 65, "z": 0}})
+        next_segment = await bridge.next_frame()
+        assert next_segment["goal_id"] == first["goal_id"]
+        stopping = asyncio.create_task(manager.cancel_explore(goal_id))
+        await bridge.next_frame("action_cancel")
+        bridge.receipt(next_segment, bridge.world["position"], status="cancelled")
+        await stopping
     finally:
         await manager.close()

@@ -34,7 +34,12 @@ def _retry_context(world: dict) -> dict:
         "session_id": world.get("session_id"),
         "connected_land": footing.get("connected_land"),
         "dry_ground_extent": footing.get("dry_ground_extent"),
+        "dry_footing": footing.get("dry_footing"),
+        "surface_exit": footing.get("exit"),
         "in_water": footing.get("in_water"),
+        "on_fire": world.get("on_fire"),
+        "hostile_nearby": bool(world.get("overworld_search_hostiles") or world.get("nether_mining_hostiles")
+                               or world.get("end_dragon_hazard")),
     }
 
 
@@ -302,6 +307,10 @@ class ExplorePolicy:
             route["no_progress"] += 1
         request = checkpoint["request"]
         limit = MAX_FAILED_SEGMENTS if request["allow_detours"] else 1
-        if route["no_progress"] >= limit:
+        # 已经扫完整片可用地形却没选到候选时，当前观察下再扫一次不会换出路线。
+        # 实际尝试过某条候选时仍允许在新记录的失败边以外寻找另一条。
+        exhausted_frontier = (reason == "exploration_frontier_blocked"
+                              and pending.get("status") == "blocked" and not newly_visited)
+        if exhausted_frontier or route["no_progress"] >= limit:
             route["retry_context"] = _retry_context(world)
             route["retry_after"] = time.time() + ROUTE_RECHECK_S
