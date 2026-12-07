@@ -28,6 +28,11 @@ def world(session="old-bridge", revision=14, andesite=22):
         "on_fire": False, "overworld_mining_hostiles": [], "shelter": {"inside": False},
         "surface_access": {"sky_light": 0, "covered_footing": True, "exit": {"x": 50, "y": 69, "z": 236}},
         "executor": {"active_action_id": None, "safety_active": False, "safety_handoff_pending": False},
+        "overworld_mining_exits": {"origin": dict(STOP), "retreat": None, "candidates": [
+            {"direction": name, "position": {"x": STOP["x"] + dx, "y": STOP["y"], "z": STOP["z"] + dz},
+             "loaded": True, "feasible": True, "reason": "covered_opening"}
+            for name, (dx, dz) in OFFSETS.items()
+        ]},
         "inventory": {"iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "stick": 9, "water_bucket": 1,
                       "mutton": 7, "cobblestone": 330, "andesite": andesite, "oak_planks": 1, "crafting_table": 1},
     }
@@ -239,4 +244,109 @@ async def test_expired_soft_window_uses_remaining_local_recovery_once_for_the_sa
     else:
         assert result["status"] == "unknown" and calls == [("strip_mine", "east")]
         assert progress["dispatches"] == 31 and saved["counters"]["actions"] == 27
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "dry_retreat", "missing_scan", "unknown_support", "wrong_path", "wrong_world_history",
+    "already_used", "old_action_window_empty", "hard_expired", "can_dig_but_soft_expired",
+])
+async def test_paid_horizontal_recovery_can_only_finish_on_verified_terrain(tmp_path, scenario):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S4", stage="S4")
+    goal = goal_for_stage("S4", budget_mode="adaptive")
+    snapshot = world(session="new-bridge", revision=2, andesite=23)
+    target, step_up = {"x": 50, "y": 53, "z": 234}, {"x": 50, "y": 52, "z": 235}
+    exits = snapshot["overworld_mining_exits"]
+    exits["retreat"] = {"position": target, "path": [STOP, step_up, target]}
+    for direction in exits["candidates"]:
+        direction.update(feasible=False, reason="unsafe_opening")
+        if direction["direction"] == "north":
+            direction.update(up_step=step_up, reason="up_stair_support")
+
+    end = world(session="old-bridge", revision=12, andesite=22)
+    descent = {
+        "tool": "strip_mine", "action_id": "walked-down", "goal_id": "stage:s4", "receipt_confirmed": True,
+        "expected_condition": {"type": "s4_depth_reached", "target_y": 41},
+        "session_id": "old-bridge", "revision": 9, "status": "partial",
+        "baseline_world_id": WORLD_ID, "baseline_position": target,
+        "result_data": {"observation": end, "observed": {
+            "origin": target, "position": STOP, "dimension": "overworld",
+            "processed": [{"stand": target, "confirmed": True}, {"stand": step_up, "confirmed": True}],
+        }},
+    }
+    last = archived()
+    last.update(action_id="failed-east", method_key="s4:explore_mining_site:horizontal:east", status="failed")
+    calls = []
+    during = []
+
+    async def dispatch(tool, args, timeout, *, action_id, **kwargs):
+        calls.append((tool, args))
+        during.append(store.load_goal_state(task.id))
+        if tool == "goto":
+            snapshot.update(position=target, revision=3)
+            snapshot.pop("overworld_mining_exits")
+            return ActionResult(action_id, True, status="succeeded", data={"observation": dict(snapshot)})
+        return ActionResult(action_id, False, status="unknown")
+
+    runtime = GoalRuntime(goal, store, dispatch, lambda: snapshot)
+    checkpoint = runtime._new_state()
+    initialize_monitor(checkpoint)
+    observe_progress(checkpoint, end, time.time())
+    checkpoint.update(status="blocked", block_reason="budget_recovery_exhausted", s4_food_reserve_ready=True,
+                      s4_safe_route_fallback_pending=True, s4_descent_segments=4, s4_horizontal_stop=STOP,
+                      deadline_at=time.time() - 30, action_history=[descent, last])
+    checkpoint["counters"]["actions"] = 27
+    checkpoint["progress_watchdog"]["action_limit"] = 31
+    checkpoint[S4_HORIZONTAL_HAZARD] = {
+        "action_id": "failed-east", "incident_action_id": "first-south", "position": STOP, "anchor": STOP,
+        "world_id": WORLD_ID, "dimension": "minecraft:overworld", "tried_directions": ["south", "east"],
+        "overhead": False, "inventory_net": {}, "tunnel_steps": 0,
+    }
+    monitor = checkpoint["autonomy"]
+    monitor.update(phase="SUSPENDED", reason="budget_recovery_exhausted", review_reason="RECOVERY_FAILED",
+                   incident_open=True, failed_action_id="failed-east", failed_tool="strip_mine",
+                   local_recoveries=1, escalations=2, dispatches=31, s4_horizontal_recovery_incident="first-south")
+    if scenario == "missing_scan":
+        snapshot.pop("overworld_mining_exits")
+    elif scenario == "unknown_support":
+        exits["retreat"] = None
+        exits["candidates"][0].update(loaded=False, feasible=False, reason="unknown_terrain")
+    elif scenario == "wrong_path":
+        exits["retreat"]["path"] = [STOP, {**step_up, "x": 51}, target]
+    elif scenario == "wrong_world_history":
+        descent["baseline_world_id"] = "paper:other"
+    elif scenario == "already_used":
+        monitor["s4_horizontal_late_retreat_incident"] = "first-south"
+    elif scenario == "old_action_window_empty":
+        checkpoint["progress_watchdog"]["action_limit"] = 27
+    elif scenario == "hard_expired":
+        monitor["hard_deadline_at"] = time.time() - 1
+    elif scenario == "can_dig_but_soft_expired":
+        exits["retreat"] = None
+        exits["candidates"][1].update(feasible=True, reason="covered_opening")
+    store.save_goal_state(task.id, checkpoint, task_status="blocked",
+                          action_outcome=("goal_action_recovered", {"action_id": last["action_id"]}))
+
+    result = await asyncio.wait_for(runtime.run(task.id, resume=True), timeout=3)
+
+    saved = store.load_goal_state(task.id)
+    assert saved["autonomy"]["hard_deadline_at"] == monitor["hard_deadline_at"]
+    assert saved["autonomy"]["local_recoveries"] == 1 and saved["autonomy"]["escalations"] == 2
+    assert saved[S4_HORIZONTAL_HAZARD]["tried_directions"] == ["south", "east"]
+    assert saved["s4_descent_segments"] == 4
+    if scenario == "dry_retreat":
+        assert calls[0] == ("goto", {**target, "dry_only": True, "exact_surface": True})
+        assert calls[1][0] == "explore_mining_site" and STOP in calls[1][1]["avoid_positions"]
+        assert calls[1][1]["covered_escape"] is True and calls[1][1]["min_distance"] == 12
+        assert during[0]["deadline_at"] == checkpoint["deadline_at"]
+        assert during[0]["progress_watchdog"]["action_limit"] == 31
+        assert saved[S4_HORIZONTAL_HAZARD]["retreated_to"] == target
+        assert saved["autonomy"]["dispatches"] == 33 and saved["counters"]["actions"] == 29
+        assert result["status"] == "unknown"
+    else:
+        assert calls == [] and result["status"] == "blocked"
+        assert saved["deadline_at"] == checkpoint["deadline_at"] and saved["counters"]["actions"] == 27
     store.close()

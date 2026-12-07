@@ -126,6 +126,7 @@ from voxkin.agent.progress_monitor import (
     _open_recovery_window,
     absolute_deadline,
     nether_site,
+    record_s4_hazard_retreat,
     restore_s4_ledge_bypass_window,
     restore_s4_retreat_window,
     site_method,
@@ -143,7 +144,13 @@ from voxkin.agent.recovery_evidence import (
     failure_reason,
 )
 from voxkin.agent.s4_horizontal_recovery import (
-    S4_HORIZONTAL_FALLBACK, S4_HORIZONTAL_HAZARD, confirmed_s4_horizontal_hazard, remember_s4_horizontal_hazard,
+    S4_HORIZONTAL_FALLBACK,
+    S4_HORIZONTAL_HAZARD,
+    S4_HORIZONTAL_RETREAT,
+    confirmed_s4_horizontal_hazard,
+    remember_s4_horizontal_hazard,
+    s4_hazard_step_matches_footing,
+    verified_s4_hazard_retreat,
 )
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.runner import StepSpec, Verifier
@@ -1367,10 +1374,14 @@ class GoalRuntime:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
                         max(monitor["dispatches"], self.state["counters"]["actions"]) >= budget["hard_actions"]):
+                    review_time = time.time()
                     disposition, recovery_step = self._progress.review(
-                        self.state, state, time.time(),
+                        self.state, state, review_time,
                         terrain_detour=lambda: self._s4_horizontal_terrain_detour(state)
                         or stage_policy._s5_terrain_detour(state),
+                        terrain_followup=lambda: self._s4_horizontal_terrain_detour(
+                            state, followup=True, soft_elapsed=review_time >= self.state["deadline_at"],
+                        ),
                     )
                     if disposition == "interrupt":
                         self.request_cognitive_interrupt(monitor["reason"])
@@ -2190,6 +2201,9 @@ class GoalRuntime:
             reached = (status == "succeeded" and _fresh_terminal_state(pending, status, state)
                        and fortress_move_verified(pending, data))
             return reached, "已实际抵达选中的要塞干地" if reached else "缺少更新后的要塞落脚点或未到达所选走廊"
+        if self._method_stage == "S4" and condition.get("site") == S4_HORIZONTAL_RETREAT:
+            settled = verified_s4_hazard_retreat(pending, status, data, state)
+            return settled, "已确认退回原来走过的干燥检查点" if settled else "缺少在旧干地脚位落脚的终态证据"
         if (self._method_stage, condition.get("type")) in {
             ("S4", "s4_water_bypass"), ("S4", "s4_ledge_bypass"),
             ("S5", "s5_shaft_displacement"), ("S5", "s5_nether_portal_detour"), ("S5", "s5_nether_short_retreat"),
@@ -3819,7 +3833,12 @@ class GoalRuntime:
                                  "diagnosis_request_id": recovery.get("diagnosis_request_id"),
                                  "cursor": self.state.get("method_index", 0), "action_id": pending.get("action_id")})
             self.state.pop("cognitive_checkpoint", None)
-        self._progress.record(self.state, pending, data, time.time(), verified=True)
+        now = time.time()
+        self._progress.record(self.state, pending, data, now, verified=True)
+        if (pending.get("expected_condition") or {}).get("site") == S4_HORIZONTAL_RETREAT:
+            receipt = _fresh_terminal_observation(pending, data)
+            if receipt:
+                record_s4_hazard_retreat(self.state, pending, receipt, now)
         if (pending.get("method_key") in {S4_FURNACE_RESUME, "s4:recover_pickaxe:iron_pickaxe"}
                 and pending.get("receipt_confirmed") is True):
             self._clear_s4_furnace_fault()
@@ -4068,7 +4087,9 @@ class GoalRuntime:
             self._mark_attempt(row["method_key"], pending=row)
         return handled
 
-    def _s4_horizontal_terrain_detour(self, current: dict) -> tuple[StepSpec, str] | None:
+    def _s4_horizontal_terrain_detour(
+        self, current: dict, *, followup: bool = False, soft_elapsed: bool = False,
+    ) -> tuple[StepSpec, str] | None:
         if self._method_stage != "S4" or self.task_id is None:
             return None
         monitor = self.state["autonomy"]
@@ -4076,16 +4097,27 @@ class GoalRuntime:
         incident = fact.get("incident_action_id")
         action_id = fact.get("action_id")
         history = self.state.get("action_history") or []
-        if (not incident or not action_id or monitor.get("s4_horizontal_recovery_incident") == incident
+        paid = incident and monitor.get("s4_horizontal_recovery_incident") == incident
+        if (not incident or not action_id or bool(paid) != followup or fact.get("retreated_to")
                 or not history or history[-1].get("action_id") != action_id
-                or not self.store.has_action_outcome(self.task_id, action_id)):
+                or not self.store.has_action_outcome(self.task_id, action_id)
+                or (soft_elapsed and monitor.get("s4_horizontal_late_retreat_incident") == incident)):
             return None
         decision = self._stage_policy._choose_s4(current)
-        if (decision.step is None or not decision.method_key
-                or decision.step.verify.get("site") != S4_HORIZONTAL_HAZARD):
+        if decision.step is None or not decision.method_key:
             return None
-        # review 只在有剩余的局部恢复额度时选择这一步；同一事故保留已试方向及原预算。
-        monitor["s4_horizontal_recovery_incident"] = incident
+        site = decision.step.verify.get("site")
+        if site not in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT} or (soft_elapsed and site != S4_HORIZONTAL_RETREAT):
+            return None
+        tried = monitor.get("s4_horizontal_recovery_methods") or []
+        if not followup:
+            monitor["s4_horizontal_recovery_incident"] = incident
+            tried = []
+        if decision.method_key in tried:
+            return None
+        monitor["s4_horizontal_recovery_methods"] = [*tried, decision.method_key]
+        if soft_elapsed:
+            monitor["s4_horizontal_late_retreat_incident"] = incident
         return decision.step, decision.method_key
 
     def _record_s4_horizontal_stop(
@@ -4944,6 +4976,9 @@ class GoalRuntime:
         if self._stop_requested or self.state.get("pending_action"):
             return "cancelled" if self._stop_requested else "waiting"
         state_before = dict(self.state_provider() or {})
+        if (step.verify.get("site") in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT}
+                and not s4_hazard_step_matches_footing(step.verify, state_before)):
+            return "retry"
         if step.arguments.get("known_unsupported_landings"):
             current_scope = (_s4_stable_world_id(state_before), dimension_id(state_before.get("dimension")))
             # 等待策略选择期间世界可能重连；坐标只在已核验的原世界和维度有效。
@@ -5052,7 +5087,7 @@ class GoalRuntime:
         if (step.verify.get("type") in {"cognitive_relocation", "cognitive_fortress_move"} or (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and step.tool == "explore_mining_site")
                 or step.verify.get("type") in {"s4_water_bypass", "s4_ledge_bypass", "s5_shaft_displacement", "s4_depth_reached"}
                 or method_key == S4_HORIZONTAL_FALLBACK
-                or step.verify.get("site") == "s5_nether_portal_approach"
+                or step.verify.get("site") in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT}
                 or (self.goal.stage == "S5" and step.tool == "strip_mine" and step.verify.get("dimension") == "the_nether")):
             pending["baseline_position"] = dict(state_before.get("position") or {})
         if step.tool == "explore_segment":

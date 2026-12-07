@@ -12,6 +12,7 @@ from voxkin.agent.goals import dimension_id
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation
 from voxkin.agent.resource_policy import choose_supply_opportunity
 from voxkin.agent.runner import StepSpec
+from voxkin.agent.s4_horizontal_recovery import S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT
 from voxkin.agent.strategy_choices import safe_to_deliberate
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -443,8 +444,28 @@ def site_method(monitor: dict, step: StepSpec, key: str, world: dict) -> str:
     return f"{key}:recovery_site:{site['attempt']}"
 
 
+def record_s4_hazard_retreat(state: dict, pending: dict, observation: dict, now: float) -> None:
+    fact = state.get(S4_HORIZONTAL_HAZARD) or {}
+    rule = pending.get("expected_condition") or {}
+    if (rule.get("site") != S4_HORIZONTAL_RETREAT or not fact or fact.get("retreated_to")
+            or not rule.get("incident_action_id") or fact.get("incident_action_id") != rule["incident_action_id"]):
+        return
+    fact["retreated_to"] = dict(rule["target"])
+    if (monitor := state.get("autonomy")) is None:
+        return
+    if monitor.get("s4_horizontal_recovery_incident") != rule["incident_action_id"]:
+        return
+    _consume_s4_retreat_failures(state, observation["session_id"])
+    monitor.update(phase="PROGRESSING", reason="", review_reason="", incident_open=False, recent_routes=[])
+    watchdog = state.get("progress_watchdog")
+    if watchdog and (now >= state["deadline_at"] or state["counters"]["actions"] >= watchdog["action_limit"]):
+        _open_recovery_window(state, monitor, state["budget"], watchdog, "s4_verified_horizontal_retreat",
+                              state["counters"]["actions"], now)
+
+
 def review(state: dict, world: dict, now: float, *,
-           terrain_detour: Callable[[], tuple[StepSpec, str] | None] | None = None) -> tuple[str, StepSpec | None]:
+           terrain_detour: Callable[[], tuple[StepSpec, str] | None] | None = None,
+           terrain_followup: Callable[[], tuple[StepSpec, str] | None] | None = None) -> tuple[str, StepSpec | None]:
     monitor = state["autonomy"]
     budget = state["budget"]
     used = state["counters"]["actions"]
@@ -490,6 +511,22 @@ def review(state: dict, world: dict, now: float, *,
         supply = choose_supply_opportunity(state["stage"], world, state)
         if supply and supply[0].verify.get("type") == "inventory_free_slots":
             local, local_method = supply
+    hazard = state.get(S4_HORIZONTAL_HAZARD) or {}
+    paid_horizontal = hazard.get("incident_action_id")
+    if (local is None and due == "RECOVERY_FAILED" and monitor["incident_open"] and terrain_followup
+            and state.get("stage") == "S4" and paid_horizontal
+            and monitor.get("s4_horizontal_recovery_incident") == paid_horizontal):
+        if (0 < monitor["local_recoveries"] <= budget["max_local_recoveries"]
+                and used < watchdog.get("action_limit", budget["max_actions"])):
+            continuation = terrain_followup()
+            if continuation:
+                local, local_method = continuation
+                # 续用已支付窗口的剩余动作，不再消耗一次局部恢复额度或刷新期限。
+                monitor.update(phase="RECOVERING", reason=due, review_reason="", local_stage_method=local_method)
+                return "", local
+        # 没有新路线时仍保留旧事故，避免用一般升级重新派同一片矿地。
+        monitor["reason"] = due
+        return "budget_recovery_exhausted", None
     eligible = ((due and not monitor["incident_open"] and monitor["local_recoveries"] < budget["max_local_recoveries"])
                 or (not due and monitor["phase"] == "RECOVERING"))
     recovery_tool = monitor["failed_tool"] or monitor.get("last_search_tool")

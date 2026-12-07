@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 
 from voxkin.agent.goals import dimension_id, inventory_count
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation
@@ -11,6 +12,7 @@ from voxkin.bridge.protocol import safety_holds_executor
 
 S4_HORIZONTAL_FALLBACK = "s4:ore_horizontal_fallback"
 S4_HORIZONTAL_HAZARD = "s4_horizontal_hazard"
+S4_HORIZONTAL_RETREAT = "s4_horizontal_retreat"
 _OVERWORLD = "minecraft:overworld"
 _CARDINAL = {"east": (1, 0), "west": (-1, 0), "north": (0, -1), "south": (0, 1)}
 _HEADINGS = {**_CARDINAL, "north-east": (1, -1), "north-west": (-1, -1),
@@ -102,7 +104,8 @@ def confirmed_s4_horizontal_hazard(action: dict, status: str, data: dict, curren
     return {
         "action_id": action["action_id"], "world_id": world_id, "dimension": _OVERWORLD,
         "position": stop, "origin": origin, "danger": danger, "direction": failure["direction"],
-        "requested_direction": args.get("direction"), "inventory_net": delta, "tunnel_steps": steps,
+        "requested_direction": args.get("direction"), "incident_action_id": rule.get("incident_action_id"),
+        "inventory_net": delta, "tunnel_steps": steps,
         "overhead": offset == (0, 0),
     }
 
@@ -111,7 +114,8 @@ def remember_s4_horizontal_hazard(goal_state: dict, fact: dict) -> None:
     previous = goal_state.get(S4_HORIZONTAL_HAZARD) or {}
     same_route = (fact["world_id"] == previous.get("world_id")
                   and fact["dimension"] == previous.get("dimension")
-                  and fact["origin"] == previous.get("position"))
+                  and (fact["origin"] == previous.get("position")
+                       or fact.get("incident_action_id") == previous.get("incident_action_id")))
     skipped = list(previous.get("tried_directions") or []) if same_route else []
     skipped.extend(d for d in (fact["direction"], fact["requested_direction"]) if d in _HEADINGS)
     goal_state[S4_HORIZONTAL_HAZARD] = {
@@ -121,6 +125,54 @@ def remember_s4_horizontal_hazard(goal_state: dict, fact: dict) -> None:
     }
     goal_state["s4_horizontal_stop"] = fact["position"]
     goal_state["s4_safe_route_fallback_pending"] = True
+
+
+def _retreat_target(
+    history: list[dict], world: dict, origin: dict, exits: dict,
+) -> tuple[dict, str] | None:
+    retreat = exits.get("retreat") or {}
+    path = retreat.get("path")
+    if not isinstance(path, list) or not 2 <= len(path) <= 24:
+        return None
+    if path[0] != origin:
+        path = [origin, *path]
+    if path[-1] != retreat.get("position") or any(_cell(p) != p for p in path):
+        return None
+    for row in reversed(history):
+        if (row.get("tool") != "strip_mine" or (row.get("expected_condition") or {}).get("type") != "s4_depth_reached"
+                or row.get("receipt_confirmed") is not True or row.get("status") not in {"partial", "succeeded"}
+                or row.get("baseline_world_id") != world.get("world_id") or not row.get("action_id")):
+            continue
+        data = row.get("result_data") or {}
+        end = _fresh_terminal_observation(row, data)
+        observed = data.get("observed") or {}
+        start = _cell(row.get("baseline_position"))
+        if (end is None or not _safe_footing(end) or end.get("world_id") != world["world_id"]
+                or _cell(end.get("position")) != origin or observed.get("position") != origin
+                or not start or observed.get("origin") != start or dimension_id(observed.get("dimension")) != _OVERWORLD):
+            continue
+        # 准许沿原始回执中真实站过的格子回走。开挖但没踩过的格子不能充当退路。
+        stands = [start]
+        for processed in observed.get("processed") or []:
+            if not isinstance(processed, dict) or processed.get("confirmed") is not True:
+                continue
+            stand = _cell(processed.get("stand"))
+            if stand and stand != stands[-1]:
+                stands.append(stand)
+        if origin != stands[-1]:
+            stands.append(origin)
+        if len(stands) < 2 or not all(a["y"] - b["y"] == 1
+                                     and abs(a["x"] - b["x"]) + abs(a["z"] - b["z"]) == 1
+                                     for a, b in zip(stands, stands[1:])):
+            continue
+        matched = []
+        for known, fresh in zip(reversed(stands), path):
+            if known != fresh:
+                break
+            matched.append(known)
+        if len(matched) > 1:
+            return matched[-1], row["action_id"]
+    return None
 
 
 def choose_s4_horizontal_hazard_route(
@@ -133,20 +185,68 @@ def choose_s4_horizontal_hazard_route(
         return None
     anchor = fact["anchor"]
     route = f"{method}:horizontal:{anchor['x']}:{anchor['y']}:{anchor['z']}"
+    if (fact.get("retreated_to") and _cell(world.get("position")) == fact["retreated_to"]):
+        # 已验收返程后，从实际干燥落脚重新选矿区，避免再次从原井底开挖。
+        return replace(step, arguments={**step.arguments, "covered_escape": True}), route + ":from_dry_checkpoint"
+
     access = world.get("surface_access") or {}
-    if (not fact["overhead"] and _safe_footing(world) and _cell(world.get("position")) == fact["position"]
+    exits = world.get("overworld_mining_exits") or {}
+    origin = _cell(world.get("position"))
+    if (origin == fact["position"] and exits.get("origin") == origin and _safe_footing(world)
+            and world.get("on_fire") is not True and world.get("overworld_mining_hostiles") == []
             and access.get("sky_light") == 0 and access.get("covered_footing") is True):
-        for direction in _CARDINAL:
-            key = f"{route}:tunnel:{direction}:{anchor['x']}:{anchor['z']}"
-            if direction in fact["tried_directions"] or failures(key):
-                continue
-            return StepSpec(
-                "从未受阻的一侧开挖有顶短巷",
-                "strip_mine",
-                {"direction": direction, "shaft": False, "length": 8, "branches": 0,
-                 "torchInterval": 0, "keep_roof": True, "covered_only": True},
-                {"type": "s4_ledge_bypass", "hazard": dict(fact["position"]), "site": S4_HORIZONTAL_HAZARD},
-                retries=0, timeout_s=160, effect_class="non_replayable",
-            ), key
-    # 四向按单个矿点归账。换区后由新脚位重新规划。
+        handoff = _retreat_target(goal_state.get("action_history") or [], world, origin, exits)
+        if handoff is not None:
+            target, proof = handoff
+            key = f"{route}:retreat:{target['x']}:{target['y']}:{target['z']}"
+            if not failures(key):
+                return StepSpec(
+                    "沿已走过且重新确认有支撑的阶梯退回干燥检查点",
+                    "goto", {**target, "dry_only": True, "exact_surface": True},
+                    {"type": "position", "target": target, "radius": 1, "site": S4_HORIZONTAL_RETREAT,
+                     "world_id": fact["world_id"], "origin": origin, "incident_action_id": fact["incident_action_id"],
+                     "route_proof": proof},
+                    retries=0, timeout_s=75, effect_class="replan",
+                ), key
+        if not fact["overhead"]:
+            samples = exits.get("candidates") or []
+            for direction, (dx, dz) in _CARDINAL.items():
+                key = f"{route}:tunnel:{direction}:{anchor['x']}:{anchor['z']}"
+                front = {"x": origin["x"] + dx, "y": origin["y"], "z": origin["z"] + dz}
+                if direction in fact["tried_directions"] or failures(key) or not any(
+                    isinstance(candidate, dict) and candidate.get("direction") == direction
+                    and candidate.get("position") == front and candidate.get("feasible") is True
+                    and not candidate.get("up_step") for candidate in samples
+                ):
+                    continue
+                return StepSpec(
+                    "从确认能安全开挖的一侧开有顶短巷",
+                    "strip_mine",
+                    {"direction": direction, "shaft": False, "length": 8, "branches": 0,
+                     "torchInterval": 0, "keep_roof": True, "covered_only": True},
+                    {"type": "s4_ledge_bypass", "hazard": dict(fact["position"]), "site": S4_HORIZONTAL_HAZARD,
+                     "world_id": fact["world_id"], "origin": origin, "incident_action_id": fact["incident_action_id"]},
+                    retries=0, timeout_s=160, effect_class="non_replayable",
+                ), key
     return step, route
+
+
+def s4_hazard_step_matches_footing(verify: dict, world: dict) -> bool:
+    return (verify.get("world_id") == world.get("world_id")
+            and verify.get("origin") == _cell(world.get("position"))
+            and _safe_footing(world) and world.get("overworld_mining_hostiles") == []
+            and world.get("on_fire") is not True)
+
+
+def verified_s4_hazard_retreat(action: dict, status: str, data: dict, current: dict) -> bool:
+    target = (action.get("expected_condition") or {}).get("target")
+    rule = action.get("expected_condition") or {}
+    end = _fresh_terminal_observation(action, data)
+    return bool(status == "succeeded" and action.get("receipt_confirmed") is True
+                and action.get("tool") == "goto" and (action.get("arguments") or {}).get("dry_only") is True
+                and rule.get("site") == S4_HORIZONTAL_RETREAT and target and target != rule.get("origin")
+                and action.get("baseline_world_id") == rule.get("world_id") == current.get("world_id")
+                and _cell(action.get("baseline_position")) == rule.get("origin")
+                and end and end.get("world_id") == current.get("world_id")
+                and _cell(end.get("position")) == target == _cell(current.get("position"))
+                and _safe_footing(end) and _safe_footing(current))
