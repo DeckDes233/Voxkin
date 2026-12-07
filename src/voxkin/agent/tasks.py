@@ -96,6 +96,8 @@ class TaskStore:
                 payload text not null,
                 updated_at real not null
             );
+            create index if not exists goal_states_pending_action
+                on goal_states(case when json_valid(payload) then json_extract(payload, '$.pending_action.action_id') end);
             create table if not exists cognitive_calls (
                 request_id text primary key, task_id integer not null, layer text not null,
                 fault text not null, event_key text not null, started real not null,
@@ -118,6 +120,10 @@ class TaskStore:
             );
             insert or ignore into run_queue_control(id) values(1);
             create table if not exists run_queue_requests (request_id text primary key, task_id integer not null);
+            create table if not exists goal_requests (
+                scope text not null, request_id text not null, task_id integer not null,
+                primary key(scope, request_id)
+            );
             """
         )
         additions = {"input_tokens": "integer", "output_tokens": "integer", "provider": "text",
@@ -228,13 +234,16 @@ class TaskStore:
                     queued: bool = False, request_id: str | None = None) -> Task:
         now = time.time()
         with self._connection:
-            if queued and request_id is not None:
+            if request_id is not None:
                 self._connection.execute("begin immediate")
-                existing = self._connection.execute("select task_id from run_queue_requests where request_id=?", (request_id,)).fetchone()
-                if existing:
-                    task = self.get_task(existing[0])
+                scope = "run_queue" if queued else stage
+                task = self.find_requested_task(request_id, scope=scope)
+                if task is not None:
                     stored = self.load_goal_state(task.id) or {}
-                    if task.stage != stage or (stored.get("budget") or {}).get("mode") != ((initial_goal_state or {}).get("budget") or {}).get("mode"):
+                    initial = initial_goal_state or {}
+                    old_key = (stored.get("budget") or {}).get("mode") if queued else stored.get("request")
+                    new_key = (initial.get("budget") or {}).get("mode") if queued else initial.get("request")
+                    if task.stage != stage or old_key != new_key:
                         raise ValueError("request_id 已用于另一项任务")
                     return task
             cursor = self._connection.execute(
@@ -242,14 +251,26 @@ class TaskStore:
                 "values (?, ?, ?, ?, ?)",
                 (objective, stage, "queued" if queued else "active", now, now),
             )
-            if queued and request_id is not None:
-                self._connection.execute("insert into run_queue_requests values(?,?)", (request_id, cursor.lastrowid))
+            if request_id is not None:
+                if queued:
+                    self._connection.execute("insert into run_queue_requests values(?,?)", (request_id, cursor.lastrowid))
+                else:
+                    self._connection.execute("insert into goal_requests values(?,?,?)", (stage, request_id, cursor.lastrowid))
             if initial_goal_state is not None:
                 self._connection.execute(
                     "insert into goal_states (task_id, payload, updated_at) values (?, ?, ?)",
                     (cursor.lastrowid, json.dumps(initial_goal_state, ensure_ascii=False), now),
                 )
         return self.get_task(int(cursor.lastrowid))
+
+    def find_requested_task(self, request_id: str, *, scope: str = "run_queue") -> Task | None:
+        if scope == "run_queue":
+            row = self._connection.execute("select task_id from run_queue_requests where request_id=?", (request_id,)).fetchone()
+        else:
+            row = self._connection.execute(
+                "select task_id from goal_requests where scope=? and request_id=?", (scope, request_id)
+            ).fetchone()
+        return self.get_task(row[0]) if row else None
 
     def has_queued_runs(self) -> bool:
         return self._connection.execute("select 1 from tasks where status='queued' limit 1").fetchone() is not None
@@ -327,21 +348,18 @@ class TaskStore:
             updated_at=row["updated_at"],
         )
 
-    def latest_task(self, *, dispatched_only: bool = False) -> Task | None:
+    def latest_task(self, *, dispatched_only: bool = False, stage: str | None = None) -> Task | None:
+        clauses = []
+        if dispatched_only:
+            clauses.append("status not in ('queued','queue_cancelled')")
+        if stage is not None:
+            clauses.append("stage=?")
+        where = " where " + " and ".join(clauses) if clauses else ""
         row = self._connection.execute(
-            "select * from tasks " + ("where status not in ('queued','queue_cancelled') " if dispatched_only else "")
-            + "order by updated_at desc, id desc limit 1"
+            "select id from tasks" + where + " order by updated_at desc, id desc limit 1",
+            (stage,) if stage is not None else (),
         ).fetchone()
-        if row is None:
-            return None
-        return Task(
-            id=row["id"],
-            objective=row["objective"],
-            stage=row["stage"],
-            status=row["status"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
+        return self.get_task(row[0]) if row else None
 
     def latest_resumable(self) -> Task | None:
         row = self._connection.execute(
@@ -516,13 +534,19 @@ class TaskStore:
         return int(checkpoint["cursor"]) if checkpoint else 0
 
     def save_goal_state(self, task_id: int, payload: dict[str, Any], *, task_status: str | None = None,
-                        action_outcome: tuple[str, dict] | None = None) -> None:
-        self._persist_goal(task_id, payload, task_status, action_outcome)
+                        action_outcome: tuple[str, dict] | None = None) -> bool:
+        return self._persist_goal(task_id, payload, task_status, action_outcome)
 
     def _persist_goal(self, task_id: int, payload: dict[str, Any], task_status: str | None,
-                      action_outcome: tuple[str, dict] | None = None) -> None:
+                      action_outcome: tuple[str, dict] | None = None) -> bool:
         now = time.time()
         with self._connection:
+            if action_outcome:
+                # 同一回执的效果和去重记录一起提交。重复事务不能覆盖已推进的账本。
+                self._connection.execute("begin immediate")
+                action_id = action_outcome[1].get("action_id")
+                if action_id and self.has_action_outcome(task_id, action_id):
+                    return False
             self._connection.execute(
                 "insert into goal_states (task_id, payload, updated_at) values (?, ?, ?) "
                 "on conflict(task_id) do update set payload=excluded.payload, updated_at=excluded.updated_at",
@@ -533,17 +557,32 @@ class TaskStore:
                     "update tasks set status=?, updated_at=? where id=? and status<>?",
                     (task_status, now, task_id, task_status),
                 )
+            for event, evidence in (payload.get("verified_goal_events") or {}).items():
+                if not self.has_event(task_id, "goal_event", event):
+                    self._connection.execute(
+                        "insert into events (task_id,kind,payload,created_at) values (?,'goal_event',?,?)",
+                        (task_id, json.dumps({"event": event, **evidence}, ensure_ascii=False), now),
+                    )
             if action_outcome:
                 kind, evidence = action_outcome
-                if evidence.get("action_id") and not self.has_action_outcome(task_id, evidence["action_id"]):
+                if evidence.get("action_id"):
                     self._connection.execute("insert into events (task_id,kind,payload,created_at) values (?,?,?,?)",
                                              (task_id, kind, json.dumps(evidence, ensure_ascii=False), now))
+        return True
 
     def has_action_outcome(self, task_id: int, action_id: str) -> bool:
         return self._connection.execute(
             "select 1 from events where task_id=? and kind in ('goal_action_finished', 'goal_action_recovered') "
             "and json_extract(payload,'$.action_id')=? limit 1", (task_id, action_id),
         ).fetchone() is not None
+
+    def task_with_pending_action(self, action_id: str) -> int | None:
+        row = self._connection.execute(
+            "select task_id from goal_states where "
+            "(case when json_valid(payload) then json_extract(payload, '$.pending_action.action_id') end)=?",
+            (action_id,),
+        ).fetchone()
+        return int(row[0]) if row else None
 
     def last_death_observation(self, task_id: int) -> dict[str, Any]:
         row = self._connection.execute(
