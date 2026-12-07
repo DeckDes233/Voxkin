@@ -45,6 +45,7 @@ from voxkin.agent.goal_methods import (
     _fresh_terminal_state,
     _is_day,
     _s3_wood_search_context,
+    _s4_stable_world_id,
     _shelter_structurally_ready,
     canonical_s5_portal_dimension,
     mark_s4_known_no_safe_stair,
@@ -1430,6 +1431,7 @@ class GoalRuntime:
                     step, method_key, step_index = stage_policy.prepare(state, step, method_key, step_index)
                 if monitor is not None and not admission_retry:
                     method_key = site_method(monitor, step, method_key, state)
+                planned_scope = (_s4_stable_world_id(state), dimension_id(state.get("dimension")))
                 if not local_repair and not shelter_before_review and step.verify.get("site") != _S5_FLINT_SURFACE and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
                         or (self.interrupts_enabled and self.state.get("cognitive_failures"))
@@ -1451,7 +1453,7 @@ class GoalRuntime:
                         await self._wait_for_observation()
                         continue
                     step, method_key, step_index = mining
-                outcome = await self._execute_step(step, method_key, step_index)
+                outcome = await self._execute_step(step, method_key, step_index, planned_scope=planned_scope)
                 if outcome == "preempted":
                     preemptions += 1
                     if step.tool == "fight_dragon" and self._record_dragon_damage(state):
@@ -4861,14 +4863,26 @@ class GoalRuntime:
             pending["terminal_saved"] = True
             self._save()
 
-    async def _execute_step(self, step: StepSpec, method_key: str, step_index: int | None) -> str:
+    async def _execute_step(
+        self, step: StepSpec, method_key: str, step_index: int | None, *,
+        planned_scope: tuple[str | None, str] | None = None,
+    ) -> str:
         strategy, self._strategy_selection = self._strategy_selection, None
         self._strategy_admission_retry = None
+        if self._stop_requested or self.state.get("pending_action"):
+            return "cancelled" if self._stop_requested else "waiting"
+        state_before = dict(self.state_provider() or {})
+        if step.arguments.get("known_unsupported_landings"):
+            current_scope = (_s4_stable_world_id(state_before), dimension_id(state_before.get("dimension")))
+            # 等待策略选择期间世界可能重连；坐标只在已核验的原世界和维度有效。
+            if planned_scope != current_scope or not all(current_scope):
+                self.store.log_event(self.task_id, "goal_coordinate_plan_discarded", {
+                    "method_key": method_key, "tool": step.tool, "reason": "landing_world_scope_changed",
+                })
+                return "retry"
         counters = self.state.get("counters") or {}
         if int(counters.get("recovery_budget_version", 0) or 0) < RECOVERY_BUDGET_VERSION:
             self._initialize_recovery_budgets()
-        if self._stop_requested or self.state.get("pending_action"):
-            return "cancelled" if self._stop_requested else "waiting"
         if not self._progress.can_dispatch(self.state, time.time()):
             if self.state.get("autonomy"):
                 self._block("budget_hard_limit", "已到达动作总数上限或剩余时间不足以准入 Bridge 动作")
@@ -4890,7 +4904,6 @@ class GoalRuntime:
             )
             return "blocked"
         action_id = uuid.uuid4().hex[:12]
-        state_before = dict(self.state_provider() or {})
         if strategy and (method_key != f"{strategy.original_method}:{strategy.candidate}" or step != strategy.step
                          or not self._strategy_admission_matches(strategy, state_before)):
             if strategy.retry_of_action_id:
