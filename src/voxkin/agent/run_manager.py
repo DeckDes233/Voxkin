@@ -660,8 +660,11 @@ class RunManager:
                 stopped = goal_state.pop("paused_at", goal_state.get("updated_at"))
                 deadline = goal_state.get("deadline_at")
                 monitor = goal_state.get("autonomy") or {}
-                if (is_goal_budget_paused(goal_state.get("status"), monitor.get("reason"), monitor.get("phase"))
-                        and all(type(v) in (int, float) and math.isfinite(v) for v in (stopped, deadline))):
+                budget_paused = is_goal_budget_paused(
+                    goal_state.get("status"), monitor.get("reason"), monitor.get("phase"),
+                    unresolved_action=goal_state.get("unresolved_action"),
+                )
+                if budget_paused and all(type(v) in (int, float) and math.isfinite(v) for v in (stopped, deadline)):
                     paused_s = max(0.0, time.time() - stopped)
                     goal_state["deadline_at"] = deadline + paused_s
                     if type(monitor.get("hard_deadline_at")) in (float, int):

@@ -379,6 +379,7 @@ def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) 
                 "hard_deadline_at": (goal.get("autonomy") or {}).get("hard_deadline_at"),
                 "autonomy_reason": (goal.get("autonomy") or {}).get("reason"),
                 "autonomy_phase": (goal.get("autonomy") or {}).get("phase"),
+                "unresolved_action": goal.get("unresolved_action"),
                 "paused_at": goal.get("paused_at", goal.get("updated_at"))} if natural else {})}
 
 
@@ -430,7 +431,10 @@ def validate_natural_resume_source(args: argparse.Namespace) -> None:
     counters = manifest["counters"] or {}
     used = (counters.get("actions", 0), manifest["autonomy_dispatches"])
     deadline = manifest["hard_deadline_at"] if mode == "adaptive" else manifest["deadline_at"]
-    paused = is_goal_budget_paused(manifest["goal_status"], manifest.get("autonomy_reason"), manifest.get("autonomy_phase"))
+    paused = is_goal_budget_paused(
+        manifest["goal_status"], manifest.get("autonomy_reason"), manifest.get("autonomy_phase"),
+        unresolved_action=manifest.get("unresolved_action"),
+    )
     stopped = manifest["paused_at"] if paused else time.time()
     if (goal is None or type(action_limit) is not int or not all(type(n) is int and 0 <= n < action_limit for n in used)
             or not all(type(value) in (int, float) and math.isfinite(value) for value in (deadline, stopped))
@@ -2012,7 +2016,10 @@ def stage_outer_timeout(args: argparse.Namespace, stage: str) -> float:
     if getattr(args, "natural_resume", None) and stage == args._source_continuation_manifest["stage"]:
         manifest = args._source_continuation_manifest
         deadline = manifest["hard_deadline_at"] if args.budget_mode == "adaptive" else manifest["deadline_at"]
-        paused = is_goal_budget_paused(manifest["goal_status"], manifest.get("autonomy_reason"), manifest.get("autonomy_phase"))
+        paused = is_goal_budget_paused(
+            manifest["goal_status"], manifest.get("autonomy_reason"), manifest.get("autonomy_phase"),
+            unresolved_action=manifest.get("unresolved_action"),
+        )
         stopped = manifest["paused_at"] if paused else time.time()
         timeout = max(0.0, deadline - stopped) + STAGE_FINISH_GRACE_S
         return min(timeout, args.stage_timeout) if args.stage_timeout is not None else timeout

@@ -19,10 +19,19 @@ def hard_goal_budget_exhausted(state: dict[str, Any]) -> bool:
             or monitor.get("reason") in HARD_GOAL_BUDGET_REASONS or monitor.get("phase") == "EXHAUSTED")
 
 
-def is_goal_budget_paused(status: str | None, autonomy_reason: str | None, autonomy_phase: str | None) -> bool:
+def is_goal_budget_paused(
+    status: str | None,
+    autonomy_reason: str | None,
+    autonomy_phase: str | None,
+    *,
+    unresolved_action: Any = None,
+) -> bool:
     # 已恢复的任务可能保留旧原因，只有仍旧挂起的检查点继续按墙钟计时。
     suspended_recovery = autonomy_reason == "budget_recovery_exhausted" and autonomy_phase in {None, "SUSPENDED"}
-    return status == "paused_by_user" and not suspended_recovery
+    # unresolved_action 是已交权但待对账的终止记录。维护停止可改写顶层状态，不能把等待计入玩家暂停。
+    blocked_on_receipt = (isinstance(unresolved_action, dict)
+                          and unresolved_action.get("action_id") and unresolved_action.get("tool"))
+    return status == "paused_by_user" and not (suspended_recovery or blocked_on_receipt)
 
 
 def goal_state_blocks_automatic_transition(status: Any) -> bool:
