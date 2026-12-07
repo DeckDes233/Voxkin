@@ -1,5 +1,6 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {setImmediate as afterCallbacks, setTimeout as delay} from 'node:timers/promises';
+import physicsModule from 'prismarine-physics';
 import {inspectNavigationEdge, navigationHazard, navigationStandAt} from './navigation_risk.js';
 
 const sessions = new WeakMap();
@@ -13,6 +14,8 @@ const STAIR_CENTER_RADIUS = 0.185;
 const STAIR_CENTER_FRAMES = 20;
 const STAIR_CENTER_HISTORY = 24;
 const MOVEMENT = new Set(['forward', 'back', 'left', 'right', 'jump', 'sprint']);
+const NO_INPUT = Object.freeze(Object.fromEntries([...MOVEMENT, 'sneak'].map(control => [control, false])));
+const PLAYER_MOTION = new Set(['position', 'velocity']);
 const TERRAIN_CHANGE = new Set(['body_collision', 'hazardous_block', 'water', 'unsupported_edge', 'unsupported_landing', 'unsafe_drop']);
 const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
 export const shortestViewTurn = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
@@ -69,6 +72,29 @@ async function verifySettledLanding(bot, verify, token, policy, world, dimension
     if (frame === 6 || remaining <= 0 || !await physicsFrame(bot, Math.min(150, remaining), token?.signal)) {
       checkToken(token);
       return false;
+    }
+  }
+  return false;
+}
+
+function canCoastOntoDryTread(bot, from, to, policy) {
+  const column = to.floored();
+  const inColumn = p => Math.floor(p.x) === column.x && Math.floor(p.z) === column.z;
+  if (policy === 'swimming' || !bot.physics?.simulatePlayer || bot.controlState?.sneak || !inColumn(from) ||
+      from.y - to.y < 0.25 || from.y - to.y > 1.25) return false;
+  // 在同一列已核验的下台落点，先预测撤键后的物理轨迹。保留重力与惯性，不改脚位或速度。
+  let unread = false;
+  const world = {getBlock(p) {
+    const block = bot.blockAt(p, false);
+    if (!block) unread = true;
+    return block;
+  }};
+  const state = new physicsModule.PlayerState(bot, NO_INPUT);
+  for (let frame = 0; frame < 6; frame++) {
+    bot.physics.simulatePlayer(state, world);
+    if (unread || !inColumn(state.pos) || state.isInWater || state.isInLava || state.pos.y < to.y - 0.025) return false;
+    if (state.onGround && Math.abs(state.pos.y - to.y) <= 0.025) {
+      return Boolean(navigationStandAt(bot, state.pos, {rise: 0.025, drop: 0.025, policy}));
     }
   }
   return false;
@@ -230,6 +256,7 @@ class NavigationSession {
       airborne: this.bot.entity.onGround === false};
     const edge = inspectNavigationEdge(this.bot, from, to, options);
     if (edge.reason === 'body_collision' && next === path.nodes[0]) this.stageStairCentering(path, from, to, options);
+    if (edge.allowed && path.nodes.length === 1 && next === path.nodes[0]) edge.coast = canCoastOntoDryTread(this.bot, from, to, path.policy);
     return edge;
   }
 
@@ -405,10 +432,46 @@ function guardNativeInteraction(bot, session, method) {
   };
 }
 
+// 原生 fullStop 会改写脚位和速度。插件可读取它们来规划，但真正的移动只能由物理帧和服务器更新。
+function pathfinderBotView(bot) {
+  const players = new WeakMap();
+  const entities = new WeakMap();
+  const playerView = player => {
+    if (!player) return player;
+    if (!players.has(player)) players.set(player, new Proxy(player, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        return PLAYER_MOTION.has(key) && value ? value.clone?.() ?? {...value} : value;
+      },
+      set(target, key, value) {
+        return PLAYER_MOTION.has(key) || Reflect.set(target, key, value);
+      },
+    }));
+    return players.get(player);
+  };
+  return new Proxy(bot, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (key === 'entity') return playerView(value);
+      if (key === 'entities' && value) {
+        if (!entities.has(value)) entities.set(value, new Proxy(value, {
+          get(table, id) {
+            const entity = Reflect.get(table, id);
+            // Movements 查重时按对象身份排除自身。
+            return entity === bot.entity ? playerView(entity) : entity;
+          },
+        }));
+        return entities.get(value);
+      }
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 export function navigationPathfinderPlugin(plugin, options = {}) {
   return (bot, pluginOptions) => {
     const previousTicks = new Set(bot.listeners('physicsTick'));
-    plugin(bot, pluginOptions);
+    plugin(pathfinderBotView(bot), pluginOptions);
     const session = new NavigationSession(bot, options);
     sessions.set(bot, session);
     managedPathfinders.set(bot.pathfinder, bot);
@@ -479,7 +542,7 @@ export function navigationPathfinderPlugin(plugin, options = {}) {
           if (!path.stairCentering) path.blocked = edge.reason;
           return originalControl(control, false);
         }
-        if (!path.aligned && !bot.pathfinder.isBuilding?.()) return originalControl(control, false);
+        if (edge.coast || !path.aligned && !bot.pathfinder.isBuilding?.()) return originalControl(control, false);
       }
       return originalControl(control, value);
     };

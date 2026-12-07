@@ -136,10 +136,11 @@ async function exploreMiningSite(args, ctx) {
     canDig: movements.canDig, allow1by1towers: movements.allow1by1towers,
     allowParkour: movements.allowParkour, maxDropDown: movements.maxDropDown, liquidCost: movements.liquidCost,
     exclusionAreasStep: movements.exclusionAreasStep,
-    infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
+    infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance, scafoldingBlocks: movements.scafoldingBlocks,
   };
   try {
-    if (movements) Object.assign(movements, { canDig: false, allow1by1towers: false, allowParkour: false, maxDropDown: 2, liquidCost: 100 });
+    if (movements) Object.assign(movements, { canDig: false, allow1by1towers: false, allowParkour: false, maxDropDown: 2,
+      liquidCost: 100, scafoldingBlocks: [] });
     if (movements) {
       movements.exclusionAreasStep = [...(movements.exclusionAreasStep || []), block => miningRouteExclusion(bot, block)];
       movements.infiniteLiquidDropdownDistance = false;

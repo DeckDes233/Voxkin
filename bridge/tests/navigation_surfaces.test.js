@@ -6,8 +6,10 @@ import blockFactory from 'prismarine-block';
 import pathfinder from 'mineflayer-pathfinder';
 import physicsModule from 'prismarine-physics';
 import {Vec3} from 'vec3';
-import {pathfinderGoalPosition, travelCompletionGoals} from '../pathfinder_control.js';
+import {withDryGroundMovement} from '../dry_footing.js';
+import {pathfinderGoalPosition, stopPathfinderAndClearGoal, travelCompletionGoals} from '../pathfinder_control.js';
 import {navigationPathfinderPlugin, navigationViewSnapshot, runNavigationGoal} from '../navigation_session.js';
+import {skills as exploration} from '../skills/exploration.js';
 
 const registry = minecraftData('1.21.1');
 const Block = blockFactory('1.21.1');
@@ -66,7 +68,7 @@ function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5,
     }
     return outcome;
   }
-  return {bot, controls, observed, pathUpdates, reported, reach};
+  return {bot, controls, observed, pathUpdates, reported, reach, frame};
 }
 
 test('实际寻路沿平地走过 90 度弯道，并以真实脚位结束', async () => {
@@ -77,6 +79,80 @@ test('实际寻路沿平地走过 90 度弯道，并以真实脚位结束', asyn
     JSON.stringify(fixture.pathUpdates));
   assert.ok(fixture.observed.every(({position}) => position.y >= 63.99));
   assert.ok(fixture.bot.entity.onGround);
+});
+
+test('悬边停步清除原生目标和控制，真实脚位留在干地', () => {
+  const start = new Vec3(0.432745, 64, 1.917714);
+  const {bot, controls, frame} = terrainFixture(({x, y, z}) => {
+    if (x === 0 && y === 63 && z === 2) return 'stone';
+    return y <= 63 && z < 2 ? 'water' : 'air';
+  }, {start: start.clone()});
+  bot.entity.velocity.y = -0.0784;
+  frame();
+  assert.deepEqual(bot.entity.position, start);
+  bot.pathfinder.setGoal(new pathfinder.goals.GoalNear(0, 64, 2, 0));
+  bot.setControlState('forward', true);
+  assert.equal(stopPathfinderAndClearGoal(bot.pathfinder), true);
+  assert.equal(bot.pathfinder.goal, null);
+  assert.equal(controls.forward || controls.jump, false);
+  assert.deepEqual(bot.entity.position, start);
+  for (let tick = 0; tick < 15; tick++) frame();
+  assert.equal(bot.entity.onGround, true);
+  assert.equal(bot.entity.isInWater, false);
+  assert.deepEqual(bot.entity.position, start);
+});
+
+test('平地取消时保留服务器位移和击退，旧寻路异步完成不会清除新目标', async () => {
+  const {bot, controls} = terrainFixture(({y}) => y < 64 ? 'stone' : 'air');
+  const original = new pathfinder.goals.GoalNear(4, 64, 0, 0);
+  const replacement = new pathfinder.goals.GoalNear(6, 64, 0, 0);
+  const stopped = assert.rejects(runNavigationGoal(bot, original, 500), {name: 'GoalChanged'});
+  const serverPosition = new Vec3(0.83, 64.1, 0.79);
+  const serverVelocity = new Vec3(0.21, 0.24, 0.12);
+  bot.once('path_stop', () => {
+    // 停止回调期间同步接收新的服务器脚位和击退，随后旧原生 fullStop 仍会运行。
+    bot.entity.position = serverPosition.clone();
+    bot.entity.velocity = serverVelocity.clone();
+  });
+  bot.setControlState('sprint', true);
+  stopPathfinderAndClearGoal(bot.pathfinder);
+  bot.pathfinder.setGoal(replacement);
+  await stopped;
+  assert.equal(bot.pathfinder.goal, replacement);
+  assert.equal(controls.sprint || controls.forward || controls.jump, false);
+  assert.deepEqual(bot.entity.position, serverPosition);
+  assert.deepEqual(bot.entity.velocity, serverVelocity);
+  bot.pathfinder.setGoal(null);
+});
+
+test('干地寻路和普通换矿点不给原生寻路器使用横向脚手架', async () => {
+  const {bot} = terrainFixture(({x, y, z}) => y === 63 && z === 0 && (x === 0 || x >= 2 && x <= 16) ? 'stone' : 'air');
+  bot.inventory.items = () => [{type: registry.itemsByName.cobblestone.id, count: 32}];
+  const movements = bot.pathfinder.movements;
+  const original = movements.scafoldingBlocks;
+  const plan = (x, y, z) => bot.pathfinder.getPathTo(movements, new pathfinder.goals.GoalNear(x, y, z, 0));
+  const standard = plan(10, 64, 0);
+  assert.equal(standard.status, 'success');
+  assert.ok(standard.path.some(step => step.toPlace.length > 0));
+
+  const dry = await withDryGroundMovement(bot, () => plan(10, 64, 0), true);
+  assert.equal(dry.status, 'noPath');
+  assert.equal(movements.scafoldingBlocks, original);
+  await withDryGroundMovement(bot, () => {
+    assert.ok(plan(10, 64, 0).path.some(step => step.toPlace.length > 0));
+  }, true, {allowScaffolding: true});
+
+  let attempted = 0;
+  await assert.rejects(() => exploration.explore_mining_site.handler({min_distance: 8}, {
+    bot, async walkOnce(x, y, z) {
+      attempted++;
+      assert.deepEqual(movements.scafoldingBlocks, []);
+      assert.equal(plan(x, y, z).status, 'noPath');
+      return 'unreachable';
+    },
+  }), /当前候选没有完成安全换位/);
+  assert.ok(attempted > 0);
+  assert.equal(movements.scafoldingBlocks, original);
 });
 
 function stairBlocks({x, y, z}) {
@@ -206,6 +282,7 @@ test('实际寻路跳上两级台阶，插件先回报结束，再确认真正�
   const fixture = terrainFixture(stairBlocks);
   const result = await fixture.reach([3, 65, 0]);
   assert.equal(result, 'reached', JSON.stringify({paths: fixture.pathUpdates, last: fixture.observed.at(-1),
+    approach: fixture.observed.slice(-12), reported: fixture.reported,
     events: navigationViewSnapshot(fixture.bot).view_events.filter(event => event.event !== 'view')}));
   assert.ok(fixture.observed.some(({position, onGround}) => onGround && Math.abs(position.y - 66) < 1e-4));
   assert.equal(fixture.reported.at(-1).onGround, false);
