@@ -69,6 +69,7 @@ from voxkin.agent.recovery_evidence import (
 from voxkin.agent.resource_policy import batch_resource_step
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.s2_shoreline_recovery import plan_s2_dirt_shoreline
+from voxkin.agent.s4_horizontal_recovery import choose_s4_horizontal_hazard_route
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -440,6 +441,9 @@ class StageGoalPolicy:
             )
         step_index = None
         method_key = s4_method_key(step, state, self.state)
+        horizontal = choose_s4_horizontal_hazard_route(step, method_key, state, self.state, self._method_failure_count)
+        if horizontal is not None:
+            return PolicyDecision(*horizontal)
         if step.arguments.get("prefer_higher_ground") and self._method_failure_count(method_key):
             step = replace(step, arguments={**step.arguments, "connected_route": False})
             method_key += ":sampled"

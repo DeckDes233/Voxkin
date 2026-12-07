@@ -142,6 +142,9 @@ from voxkin.agent.recovery_evidence import (
     dry_overworld_surface,
     failure_reason,
 )
+from voxkin.agent.s4_horizontal_recovery import (
+    S4_HORIZONTAL_FALLBACK, S4_HORIZONTAL_HAZARD, confirmed_s4_horizontal_hazard, remember_s4_horizontal_hazard,
+)
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.runner import StepSpec, Verifier
 from voxkin.agent.s2_shoreline_recovery import S2_DRY_BANK_RELOCATION, confirmed_s2_shoreline_preemption
@@ -1140,7 +1143,8 @@ class GoalRuntime:
                 terminal = self._saved_terminal_result()
                 if terminal is not None:
                     return terminal
-            elif ((known_s4_stop := self._recover_s4_known_stair_stop(unresolved, current))
+            elif ((known_s4_stop := (self._recover_s4_known_stair_stop(unresolved, current)
+                                     or self._recover_s4_known_horizontal_stop(unresolved, current)))
                   or self._recover_s4_surface_fallback(unresolved, current)
                   or self._recover_s4_interrupted_mining(unresolved, current)
                   or self._late_action_recovery(unresolved, current)):
@@ -1360,8 +1364,11 @@ class GoalRuntime:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
                         max(monitor["dispatches"], self.state["counters"]["actions"]) >= budget["hard_actions"]):
-                    disposition, recovery_step = self._progress.review(self.state, state, time.time(),
-                                                        terrain_detour=lambda: stage_policy._s5_terrain_detour(state))
+                    disposition, recovery_step = self._progress.review(
+                        self.state, state, time.time(),
+                        terrain_detour=lambda: self._s4_horizontal_terrain_detour(state)
+                        or stage_policy._s5_terrain_detour(state),
+                    )
                     if disposition == "interrupt":
                         self.request_cognitive_interrupt(monitor["reason"])
                     elif disposition:
@@ -2490,9 +2497,13 @@ class GoalRuntime:
         pending: dict[str, Any],
         status: str,
         data: dict[str, Any],
+        current: dict[str, Any],
     ) -> tuple[bool, bool]:
         if self._method_stage != "S4":
             return False, False
+        handled, fresh = self._record_s4_horizontal_stop(pending, status, data, current)
+        if handled:
+            return handled, fresh
         if self._s4_action_event_seen(pending, "safe_stop"):
             return True, False
         if (not mark_s4_known_no_safe_stair(self.state, pending, status, data)
@@ -3841,6 +3852,7 @@ class GoalRuntime:
             self.state["s4_surface_stops"] = s4_distinct_surface_stops(sites)
             self.state["s4_safe_route_fallback_pending"] = False
             self.state.pop("s4_horizontal_stop", None)
+            self.state.pop(S4_HORIZONTAL_HAZARD, None)
             self.state["s4_diamond_no_progress"] = 0
         if self._method_stage == "S4" and (pending.get("expected_condition") or {}).get("type") in {"s4_water_relocation", "s4_water_bypass"}:
             self.state.pop("s4_flooded_shaft", None)
@@ -4045,9 +4057,52 @@ class GoalRuntime:
                 return False
         if self._recover_s4_mining_threat(row):
             return True
-        handled, new = self._record_s4_safe_stop(row, row["status"], data)
+        handled, new = self._record_s4_safe_stop(row, row["status"], data, current)
         if new:
             self._mark_attempt(row["method_key"], pending=row)
+        return handled
+
+    def _s4_horizontal_terrain_detour(self, current: dict) -> tuple[StepSpec, str] | None:
+        if self._method_stage != "S4" or self.task_id is None:
+            return None
+        monitor = self.state["autonomy"]
+        fact = self.state.get(S4_HORIZONTAL_HAZARD) or {}
+        incident = fact.get("incident_action_id")
+        action_id = fact.get("action_id")
+        history = self.state.get("action_history") or []
+        if (not incident or not action_id or monitor.get("s4_horizontal_recovery_incident") == incident
+                or not history or history[-1].get("action_id") != action_id
+                or not self.store.has_action_outcome(self.task_id, action_id)):
+            return None
+        decision = self._stage_policy._choose_s4(current)
+        if (decision.step is None or not decision.method_key
+                or decision.step.verify.get("site") != S4_HORIZONTAL_HAZARD):
+            return None
+        # review 只在有剩余的局部恢复额度时选择这一步；同一事故保留已试方向及原预算。
+        monitor["s4_horizontal_recovery_incident"] = incident
+        return decision.step, decision.method_key
+
+    def _record_s4_horizontal_stop(
+        self, pending: dict, status: str, data: dict, current: dict,
+    ) -> tuple[bool, bool]:
+        if self._method_stage != "S4" or not self._state_usable(current)[0]:
+            return False, False
+        fact = confirmed_s4_horizontal_hazard(pending, status, data, current)
+        if fact is None:
+            return False, False
+        if self._s4_action_event_seen(pending, "safe_stop"):
+            return True, False
+        remember_s4_horizontal_hazard(self.state, fact)
+        self._progress.record(self.state, {**pending, "status": status}, data, time.time())
+        self._mark_s4_action_event(pending, "safe_stop")
+        return True, True
+
+    def _recover_s4_known_horizontal_stop(self, pending: dict, current: dict) -> bool:
+        status = str(pending.get("status") or "")
+        data = pending.get("result_data") or {}
+        handled, new = self._record_s4_horizontal_stop(pending, status, data, current)
+        if new:
+            self._mark_attempt(pending["method_key"], pending=pending)
         return handled
 
     @staticmethod
@@ -4066,15 +4121,19 @@ class GoalRuntime:
         # Bridge 重启后 revision 重新起算，只有原 Paper 世界的稳定身份可以续接。
         return bool(end_world and end_world == now_world and end_world != end_session and now_world != now_session)
 
-    @staticmethod
-    def _s4_partial_stop_outcome(pending: dict) -> tuple[str, dict] | None:
+    def _s4_partial_stop_outcome(self, pending: dict) -> tuple[str, dict] | None:
         action_id = pending.get("action_id")
-        if pending.get("status") != "partial" or not action_id:
+        horizontal = self.state.get(S4_HORIZONTAL_HAZARD) or {}
+        horizontal_match = bool(action_id and horizontal.get("action_id") == action_id)
+        if not action_id or (pending.get("status") != "partial" and not horizontal_match):
             return None
-        return ("goal_action_recovered", {
-            "action_id": action_id, "tool": "strip_mine", "status": "partial", "verified": False,
+        evidence = {
+            "action_id": action_id, "tool": "strip_mine", "status": pending["status"], "verified": False,
             "recovery_reason": "known_terminal_s4_safe_stop_replanned",
-        })
+        }
+        if horizontal_match:
+            evidence.update({key: horizontal[key] for key in ("position", "danger", "direction", "inventory_net", "tunnel_steps")})
+        return "goal_action_recovered", evidence
 
     def _recover_s4_mining_threat(self, row: dict) -> bool:
         relocation = (row.get("expected_condition") or {}).get("type") if row.get("tool") == "explore_mining_site" else None
@@ -4120,6 +4179,11 @@ class GoalRuntime:
         terminal = _fresh_terminal_observation(history, data) or {}
         if (history.get("method_key") != "s4:ore_horizontal_fallback" or history.get("status") != "failed"
                 or history.get("receipt_confirmed") is not True or not terminal):
+            return False
+        if (current.get("session_id") != terminal.get("session_id")
+                or (current.get("world_id") and terminal.get("world_id") and current["world_id"] != terminal["world_id"])
+                or (data.get("reason") == "hazard" and any(key in data for key in ("observed", "effects", "continuation")))):
+            # 有结构化回执时必须走完整验证，不能用旧版文字规则放行。
             return False
         if (failure_reason(history) == "hazard" and self._finite_position(terminal.get("position"))
                 and str(current.get("dimension")).removeprefix("minecraft:") == "overworld"
@@ -4770,21 +4834,8 @@ class GoalRuntime:
                 self._mark_reconciliation_active()
             return True
 
-        if s3_water or self._recover_s4_interrupted_mining(history_item, state) or self._recover_s4_mining_threat(history_item) or self._effect_class(tool, str(pending.get("effect_class") or "")) == "replan":
-            recovery.update({"needs_reconcile": False, "reason": f"{status}_replanned_from_observation"})
-            self.state.update(status=resolved_status, block_reason=resolved_reason)
-            self._save()
-            if self.task_id is not None:
-                self._mark_reconciliation_active()
-                self.store.log_event(
-                    self.task_id,
-                    "interrupted_action_replanned",
-                    {"action_id": action_id, "tool": tool, "status": status, "condition": reason},
-                )
-            return True
-
         safe_stop_handled, is_new_safe_stop = self._record_s4_safe_stop(
-            pending, status, data
+            pending, status, data, current
         )
         if safe_stop_handled:
             if is_new_safe_stop:
@@ -4799,6 +4850,19 @@ class GoalRuntime:
                     self.task_id,
                     "goal_action_terminal_s4_safe_stop_replanned",
                     {"action_id": action_id, "tool": tool, "status": status},
+                )
+            return True
+
+        if s3_water or self._recover_s4_interrupted_mining(history_item, state) or self._recover_s4_mining_threat(history_item) or self._effect_class(tool, str(pending.get("effect_class") or "")) == "replan":
+            recovery.update({"needs_reconcile": False, "reason": f"{status}_replanned_from_observation"})
+            self.state.update(status=resolved_status, block_reason=resolved_reason)
+            self._save()
+            if self.task_id is not None:
+                self._mark_reconciliation_active()
+                self.store.log_event(
+                    self.task_id,
+                    "interrupted_action_replanned",
+                    {"action_id": action_id, "tool": tool, "status": status, "condition": reason},
                 )
             return True
 
@@ -4981,6 +5045,7 @@ class GoalRuntime:
             pending["baseline_position"] = dict(state_before.get("position") or {})
         if (step.verify.get("type") in {"cognitive_relocation", "cognitive_fortress_move"} or (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and step.tool == "explore_mining_site")
                 or step.verify.get("type") in {"s4_water_bypass", "s4_ledge_bypass", "s5_shaft_displacement", "s4_depth_reached"}
+                or method_key == S4_HORIZONTAL_FALLBACK
                 or step.verify.get("site") == "s5_nether_portal_approach"
                 or (self.goal.stage == "S5" and step.tool == "strip_mine" and step.verify.get("dimension") == "the_nether")):
             pending["baseline_position"] = dict(state_before.get("position") or {})
