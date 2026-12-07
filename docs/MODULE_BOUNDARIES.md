@@ -17,7 +17,7 @@
 | --- | --- | --- | --- | --- |
 | Python Core | 仓库内 `src/voxkin/` | 单个 Python 3.10+ 服务进程，由 `voxkin serve` 启动 | `Runtime.create()` 组装对象；`StudioServer` 经 aiohttp 对外提供 HTTP 与 WS | 已实现；同一进程中的 package 不是微服务 |
 | Python 对话与语音模块 | 仓库内 `pipeline.py`、`voice/`、`stt/`、`tts/`、`audio/`、`llm/` 等 | Python Core 进程；`WhisperSTT` 在该进程加载模型，VoiceLoop 把转写调用放到工作线程 | 普通 Python 方法/async 方法、队列与适配器接口；LLM/TTS 另有网络边界 | 已实现；package 拆分不代表独立部署 |
-| Python 动作与阶段目标 | 仓库内 `agent/` | Python Core 进程 | 对话动作或 `RunManager`/`GoalSupervisor` → `ActionArbiter`/`ActionDispatcher` → Bridge WebSocket；`goals.py::GOALS` 单一声明 S0–S6 验收条件；`goal_methods.py` 提供阶段策略、资源选择与验收辅助 | 已实现目标监督与持久恢复；方法辅助无外部 I/O，部分会更新传入的 `goal_state` 内存字典；由 `GoalSupervisor` 串行调用并独占派发、对账、SQLite 持久化与预算。无通用 LLM 动态规划；实机范围见状态与证据 |
+| Python 动作与持久目标 | `agent/` | Core 进程 | `RunManager` → `GoalRuntime` → `ActionArbiter` → `ActionDispatcher` | `StageGoalPolicy` 与玩家探索策略选择子任务。运行器独占派发和持久化，阶段验收见 `goals.py`。 |
 | Python Bridge 协议 | 仓库内 `bridge/protocol.py` | Python Core 进程内的类型/解析代码 | JSON 消息结构和动作状态枚举，与 Node Bridge 通过 `/ws/bridge` 交换 | 已实现；字段契约跨语言维护，非独立进程 |
 | Node Minecraft Bridge | 仓库内 `bridge/minecraft_bridge.js` | 独立 Node.js 进程，mineflayer 作为游戏客户端连接 MC 服务端 | 对 Core 使用 `ws` 的 `/ws/bridge`；对 Minecraft 使用 mineflayer/Minecraft 客户端协议 | 已实现；连接 Minecraft 的是 bot，不是 Fabric Mod 或 Core |
 | Bridge 执行队列与本地安全 | 仓库内 `bridge/execution_controller.js`、`minecraft_bridge.js` | Node Bridge 进程内 | `ExecutionController` 管理实际队列、当前动作、有限 action ledger、跟随/闲逛、护甲维护及安全动作抢占；普通动作 `ready` 还要求当前位置区块及 ground/feet/head 方块可读 | 已实现；Bridge 账本限于进程内且有界，重启后不能证明旧动作状态 |
@@ -40,13 +40,13 @@
 | --- | --- | --- | --- |
 | Minecraft 世界、玩家实体、方块与服务端时间 | Minecraft 服务端 | Node mineflayer bot 保存/观察游戏状态；Bridge 每约 5 秒发送摘要；Python Dispatcher 缓存最近一帧 | 服务端权威；Core `state_snapshot()` 对过期（默认 30 秒）快照返回空值。不能把缓存当成世界真相 |
 | 动作实际执行与 Bridge 队列 | Node Bridge | Core Arbiter 的 `ActionTicket`、Dispatcher 的 Future/进度映射 | Node 实际运行/中断动作；Core 保存请求侧状态并按 `action_id` 关联结果。两侧都有生命周期信息，非单一共享状态机 |
-| Core 动作占用/等待队列 | Python `ActionArbiter` | Bridge 有自己的 action queue、`actionBusy` 和反射忙碌标志 | Core 只仲裁进入 Core 的动作；Bridge 本地自动行为可能使用独立门控。没有证据表明任意外部/内部行为统一经过一个锁 |
+| 动作占用与排队 | Node `ExecutionController` | Python `ActionArbiter` 负责准入并关联 ID | Bridge 管理队列、抢占、清理和结果账本。只读查询能在长动作进行时返回。 |
 | 语音回合、generation、句子队列 | Python `ConversationPipeline` | Studio 订阅回合事件；音频 Mod 维护 PCM 播放缓冲 | 回合状态主要在内存；pipeline 打断停止语音播放，但与世界动作取消是分开的操作 |
-| S0–S6 目标、方法位置、在途动作、预算与恢复状态 | Python `GoalSupervisor`/`RunManager`，持久化所有者为 `TaskStore.goal_states` | `goal_methods.py` helper 可修改调用方传入的内存 `goal_state`，但不做外部 I/O；`GoalSupervisor` 串行调用并统一派发、对账、持久化 | SQLite `goal_states.payload` schema_version=2；保存目标状态、pending action、session/revision、最近观察、预算/计数和恢复信息。`tasks.status` 是镜像；done 目标与任务终态由同一事务提交。方法辅助不直接持久化或派发 |
+| S0–S6 与玩家定向探索 | Python `GoalRuntime`、`RunManager`、`TaskStore` | `OutcomeReconciler` 处理待确认动作，`ProgressTracker` 记录预算与实际进展 | `goal_states` v3 与 `tasks.status` 在 SQLite 同一事务提交。恢复读取同一任务、截止时间、累计计数和原回执身份。 |
 | 旧式线性评测任务步骤与检查点 | Python `TaskRunner`，持久化所有者为 `TaskStore.checkpoints` | Bridge 只执行收到的单个动作 | SQLite `checkpoints`；为兼容的线性演练保留，不作为标准 S0–S6 目标恢复权威 |
 | 对话上下文与摘要 | Python `MemoryStore` | Pipeline `ContextBuilder` 读取并组装模型上下文 | 配置所指 SQLite 文件；其目的为对话记忆，不是执行经验/技能版本数据库 |
 | 临时 Studio 事件和回合指标 | Python `EventHub` / `MetricsStore` | 每个 WS 订阅者有自己的有界队列；浏览器消费事件 | 进程内内存，EventHub 队列满时丢弃最旧项；MetricsStore 是有限容量聚合，非事件溯源日志 |
-| 音频播放状态 | 当前 Sink / Core pipeline 与客户端 Mod 分别拥有 | Core 送出 chunks/flush；Mod 缓冲 PCM 并维护流式声源 | WebSocket 连接态；没有跨 Core/Mod 的持久播放检查点 |
+| 音频播放状态 | Python 流与 Fabric 客户端 | PCM、flush、代次、序号和客户端回执 | Core 分别记录发送、客户端收到和引擎开始消费。物理扬声器出声时间需外部测量。 |
 
 ## 跨边界协议目录
 

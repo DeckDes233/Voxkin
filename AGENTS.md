@@ -23,10 +23,10 @@
 | `src/voxkin/stt/` | faster-whisper 识别与能量端点检测 |
 | `src/voxkin/agent/actions.py` | 动作派发：转发给桥接并等待可验证结果 |
 | `src/voxkin/agent/goals.py` | 阶段目标与唯一验收条件声明 |
-| `src/voxkin/agent/goal_methods.py` | 阶段策略、资源选择与验收辅助；无外部 I/O，部分 helper 会更新传入的 `goal_state` 内存字典；由 `GoalSupervisor` 串行调用并统一负责派发、对账、SQLite 持久化与预算 |
-| `src/voxkin/agent/late_game_methods.py` | S5/S6 的库存、维度与生存前置规划；不做外部 I/O，沿用 `GoalSupervisor` 的派发与持久化所有权 |
-| `src/voxkin/agent/resource_policy.py` | 阶段储备软目标、村庄与铁傀儡机会补给；只规划和更新目标内存账本，执行与对账由 `GoalSupervisor` 负责 |
-| `src/voxkin/agent/goal_supervisor.py` | 标准阶段目标的调度、派发、对账、持久化与预算所有权 |
+| `src/voxkin/agent/goal_methods.py` | 阶段策略、资源选择与验收辅助；无外部 I/O，部分 helper 会更新传入的 `goal_state` 内存字典；由 `GoalRuntime` 串行调用并统一负责派发、对账、SQLite 持久化与预算 |
+| `src/voxkin/agent/late_game_methods.py` | S5/S6 的库存、维度与生存前置规划；不做外部 I/O，沿用 `GoalRuntime` 的派发与持久化所有权 |
+| `src/voxkin/agent/resource_policy.py` | 阶段储备软目标、村庄与铁傀儡机会补给；只规划和更新目标内存账本，执行与对账由 `GoalRuntime` 负责 |
+| `src/voxkin/agent/goal_runtime.py`、`goal_policy.py`、`outcome_reconciler.py`、`goal_progress.py` | 唯一目标运行器、阶段策略、回执对账和进度记账。旧导入 `goal_supervisor.py` 兼容已有调用方 |
 | `src/voxkin/agent/strategy_choices.py`、`decision_brain.py` | 前者从世界观察生成可行策略，后者向已配置的 LLM 异步询问候选 ID，由调度器核验并派发 |
 | `src/voxkin/agent/recovery_evidence.py`、`progress_budget.py` | 从已确认的动作回执和世界状态提取恢复证据，计算自主模式的无进展窗口 |
 | `src/voxkin/bridge/protocol.py` | 桥接消息结构 |
