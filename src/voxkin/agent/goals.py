@@ -13,9 +13,16 @@ HARD_GOAL_BUDGET_REASONS = frozenset({"budget_hard_limit", "budget_elapsed", "bu
 GOAL_AUTO_TERMINAL_STATES = frozenset({"done", "paused_by_user", "cancelled", "blocked", "failed"})
 
 
-def is_goal_budget_paused(status: str | None, autonomy_reason: str | None) -> bool:
-    # 停掉已耗尽恢复机会的任务只用于保存现场，不能冻结其硬时限。
-    return status == "paused_by_user" and autonomy_reason != "budget_recovery_exhausted"
+def hard_goal_budget_exhausted(state: dict[str, Any]) -> bool:
+    monitor = state.get("autonomy") or {}
+    return (state.get("block_reason") in HARD_GOAL_BUDGET_REASONS
+            or monitor.get("reason") in HARD_GOAL_BUDGET_REASONS or monitor.get("phase") == "EXHAUSTED")
+
+
+def is_goal_budget_paused(status: str | None, autonomy_reason: str | None, autonomy_phase: str | None) -> bool:
+    # 已恢复的任务可能保留旧原因，只有仍旧挂起的检查点继续按墙钟计时。
+    suspended_recovery = autonomy_reason == "budget_recovery_exhausted" and autonomy_phase in {None, "SUSPENDED"}
+    return status == "paused_by_user" and not suspended_recovery
 
 
 def goal_state_blocks_automatic_transition(status: Any) -> bool:

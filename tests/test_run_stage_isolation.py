@@ -1201,7 +1201,7 @@ def test_natural_resume_of_older_s2_requires_membership_in_latest_adaptive_plan(
 @pytest.mark.parametrize(("failure", "message"), [
     ("detached", "同目录"), ("running", "仍在监听"), ("unclean", "正常关服"),
     ("wal", "检查点"), ("expired", "剩余预算"), ("blocked", "状态不允许"),
-    ("dispatch_limit", "剩余预算"),
+    ("dispatch_limit", "剩余预算"), ("paused_hard_reason", "状态不允许"), ("paused_exhausted_phase", "状态不允许"),
 ])
 def test_natural_resume_refuses_invalid_sources(natural_resume, monkeypatch, failure, message):
     import sqlite3
@@ -1223,6 +1223,10 @@ def test_natural_resume_refuses_invalid_sources(natural_resume, monkeypatch, fai
                 payload["autonomy"]["hard_deadline_at"] = 1000
             elif failure == "dispatch_limit":
                 payload["autonomy"]["dispatches"] = 384
+            elif failure == "paused_hard_reason":
+                payload["autonomy"]["reason"] = "budget_hard_limit"
+            elif failure == "paused_exhausted_phase":
+                payload["autonomy"]["phase"] = "EXHAUSTED"
             else:
                 payload["status"] = "blocked"
             connection.execute("UPDATE goal_states SET payload=?", (json.dumps(payload),))
@@ -1248,19 +1252,26 @@ def test_natural_resume_preserves_a_suspended_tasks_remaining_budget(natural_res
     assert args._source_continuation_manifest["counters"]["actions"] == 4
 
 
-@pytest.mark.parametrize("reason", ["", "budget_recovery_exhausted"])
+@pytest.mark.parametrize(("reason", "phase", "suspended"), [
+    ("", "PROGRESSING", False),
+    ("budget_recovery_exhausted", "STAGNATING", False),
+    ("budget_recovery_exhausted", "SUSPENDED", True),
+    ("budget_recovery_exhausted", None, True),
+])
 @pytest.mark.parametrize("remaining", [-60, 60])
-def test_natural_resume_uses_wall_clock_for_recovery_suspended_before_stop(natural_resume, monkeypatch, reason, remaining):
+def test_natural_resume_uses_wall_clock_for_recovery_suspended_before_stop(
+    natural_resume, monkeypatch, reason, phase, suspended, remaining,
+):
     import sqlite3
 
     _, db, args = natural_resume
     now = 1800
     with sqlite3.connect(db) as connection:
         payload = json.loads(connection.execute("SELECT payload FROM goal_states").fetchone()[0])
-        payload["autonomy"].update(reason=reason, hard_deadline_at=now + remaining)
+        payload["autonomy"].update(reason=reason, phase=phase, hard_deadline_at=now + remaining)
         connection.execute("UPDATE goal_states SET payload=?", (json.dumps(payload),))
     monkeypatch.setattr(run_stage.time, "time", lambda: now)
-    if reason and remaining < 0:
+    if suspended and remaining < 0:
         with pytest.raises(SystemExit, match="剩余预算"):
             run_stage.validate_natural_resume_source(args)
         return
@@ -1269,7 +1280,7 @@ def test_natural_resume_uses_wall_clock_for_recovery_suspended_before_stop(natur
 
     assert args._source_continuation_manifest["hard_deadline_at"] == now + remaining
     assert args._source_continuation_manifest["autonomy_reason"] == reason
-    expected = remaining if reason else now + remaining - payload["paused_at"]
+    expected = remaining if suspended else now + remaining - payload["paused_at"]
     assert run_stage.stage_outer_timeout(args, "S5") == expected + run_stage.STAGE_FINISH_GRACE_S
 
 

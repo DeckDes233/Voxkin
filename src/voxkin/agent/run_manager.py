@@ -27,9 +27,9 @@ from voxkin.agent.exploration_policy import ExplorePolicy
 from voxkin.agent.goal_runtime import GoalRuntime
 from voxkin.agent.goals import (
     GOAL_AUTO_TERMINAL_STATES,
-    HARD_GOAL_BUDGET_REASONS,
     goal_for_stage,
     goal_state_blocks_automatic_transition,
+    hard_goal_budget_exhausted,
     inventory_count,
     is_goal_budget_paused,
 )
@@ -345,6 +345,8 @@ class RunManager:
     def pause_for_player(self, task_id: int | None, *, explicit: bool = False) -> str:
         if task_id != self._task_id or self._goal_supervisor is None or not self.running:
             return ""
+        if hard_goal_budget_exhausted(self._store.load_goal_state(task_id) or {}):
+            return ""
         pending = self._goal_supervisor.snapshot().get("pending_action") or {}
         self._goal_supervisor.stop("user_stop" if explicit else "player_interaction")
         return str(pending.get("action_id") or "")
@@ -637,8 +639,7 @@ class RunManager:
         if task.status in {"queued", "queue_cancelled"}:
             raise ValueError("等待中的任务由队列调度，已退出队列的任务需要重新入队")
         goal_state = self._store.load_goal_state(task.id) or {}
-        if (goal_state.get("status") == "blocked"
-                and goal_state.get("block_reason") in HARD_GOAL_BUDGET_REASONS):
+        if hard_goal_budget_exhausted(goal_state):
             raise ValueError(f"任务 {task.id} 的累计动作或时限预算已用完")
         if goal_state.get("status") == "done":
             self._store.set_status(task.id, "done")
@@ -659,7 +660,7 @@ class RunManager:
                 stopped = goal_state.pop("paused_at", goal_state.get("updated_at"))
                 deadline = goal_state.get("deadline_at")
                 monitor = goal_state.get("autonomy") or {}
-                if (is_goal_budget_paused(goal_state.get("status"), monitor.get("reason"))
+                if (is_goal_budget_paused(goal_state.get("status"), monitor.get("reason"), monitor.get("phase"))
                         and all(type(v) in (int, float) and math.isfinite(v) for v in (stopped, deadline))):
                     paused_s = max(0.0, time.time() - stopped)
                     goal_state["deadline_at"] = deadline + paused_s
@@ -1188,8 +1189,7 @@ class RunManager:
             self._suspend_explore(self._task_id, reason="user_stop", cancel=True)
             return self.status()
         goal_state = self._store.load_goal_state(self._task_id) if self._task_id is not None else None
-        if (goal_state and goal_state.get("status") == "blocked"
-                and goal_state.get("block_reason") in HARD_GOAL_BUDGET_REASONS):
+        if goal_state and hard_goal_budget_exhausted(goal_state):
             return self.status()
         if self._goal_supervisor is not None and self._task is not None and not self._task.done():
             self._goal_supervisor.stop("user_stop")

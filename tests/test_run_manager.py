@@ -343,8 +343,13 @@ def test_resume_preserves_unused_budget_after_an_overnight_pause(tmp_path, times
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("reason", ["", "budget_recovery_exhausted"])
-def test_explicit_resume_freezes_time_only_for_an_active_player_pause(tmp_path, reason):
+@pytest.mark.parametrize(("reason", "phase", "suspended"), [
+    ("", "PROGRESSING", False),
+    ("budget_recovery_exhausted", "STAGNATING", False),
+    ("budget_recovery_exhausted", "SUSPENDED", True),
+    ("budget_recovery_exhausted", None, True),
+])
+def test_explicit_resume_freezes_time_only_for_an_active_player_pause(tmp_path, reason, phase, suspended):
     from voxkin.agent.goal_runtime import GoalRuntime
     from voxkin.agent.goals import goal_for_stage
     from voxkin.agent.progress_monitor import initialize_monitor
@@ -353,7 +358,7 @@ def test_explicit_resume_freezes_time_only_for_an_active_player_pause(tmp_path, 
     store.initialize()
     task = store.create_task("S4", stage="S4")
     goal = goal_for_stage("S4", budget_mode="adaptive")
-    world = modern_state({"diamond_pickaxe": 1} if not reason else {})
+    world = modern_state({"diamond_pickaxe": 1} if not suspended else {})
     runtime = GoalRuntime(goal, store, None, lambda: world)
     now = time.time()
     paused = now - 86400
@@ -361,7 +366,7 @@ def test_explicit_resume_freezes_time_only_for_an_active_player_pause(tmp_path, 
     initialize_monitor(checkpoint)
     checkpoint.update(status="paused_by_user", paused_at=paused, deadline_at=paused + 45)
     checkpoint["counters"]["actions"] = 24
-    checkpoint["autonomy"].update(phase="SUSPENDED" if reason else "PROGRESSING", reason=reason,
+    checkpoint["autonomy"].update(phase=phase, reason=reason,
                                    hard_deadline_at=paused + 80, dispatches=27)
     store.save_goal_state(task.id, checkpoint, task_status="cancelled")
     manager = RunManager(dispatch=lambda *args: pytest.fail("不能凭暂停延长硬截止后再派发"),
@@ -373,13 +378,44 @@ def test_explicit_resume_freezes_time_only_for_an_active_player_pause(tmp_path, 
         result = await asyncio.wait_for(manager.wait(), timeout=3)
         saved = store.load_goal_state(task.id)
         assert saved["counters"]["actions"] == 24 and saved["autonomy"]["dispatches"] == 27
-        if reason:
+        if suspended:
             assert result["result"]["block_reason"] == "budget_hard_limit"
             assert saved["deadline_at"] == paused + 45
             assert saved["autonomy"]["hard_deadline_at"] == paused + 80
         else:
             assert result["stage_complete"]
             assert before + 80 <= saved["autonomy"]["hard_deadline_at"] <= time.time() + 81
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("status", "block_reason", "phase", "reason"), [
+    ("blocked", "budget_hard_limit", "SUSPENDED", "budget_hard_limit"),
+    ("blocked", "", "SUSPENDED", "budget_hard_limit"),
+    ("paused_by_user", "目标由用户停止", "SUSPENDED", "budget_hard_limit"),
+    ("paused_by_user", "目标由用户停止", "EXHAUSTED", ""),
+])
+def test_stop_then_explicit_resume_preserves_hard_budget_verdict(tmp_path, status, block_reason, phase, reason):
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S4", stage="S4")
+    now = time.time()
+    checkpoint = {
+        "status": status, "block_reason": block_reason, "deadline_at": now - 60, "paused_at": now - 3600,
+        "autonomy": {"phase": phase, "reason": reason, "hard_deadline_at": now - 30, "dispatches": 27},
+        "counters": {"actions": 24, "attempts": {"s4:descend:4:41": 1}},
+    }
+    store.save_goal_state(task.id, checkpoint, task_status="blocked" if status == "blocked" else "cancelled")
+    manager = RunManager(dispatch=lambda *args: pytest.fail("硬终态不得再次派发"), state_provider=modern_state,
+                         announce=None, store=store, runs_dir=tmp_path / "runs")
+
+    async def scenario():
+        await manager.stop()
+        with pytest.raises(ValueError, match="累计动作或时限预算已用完"):
+            await manager.resume(task.id)
+        assert store.load_goal_state(task.id) == checkpoint
+        assert not manager.running
         await manager.close()
 
     asyncio.run(scenario())
