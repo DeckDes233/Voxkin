@@ -45,3 +45,20 @@ jar {
         rename { "${it}_${project.base.archivesName.get()}" }
     }
 }
+
+sourceSets {
+    pcmRegression {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath = output + compileClasspath
+    }
+}
+
+tasks.register('pcmRegression', JavaExec) {
+    dependsOn pcmRegressionClasses
+    classpath = sourceSets.pcmRegression.runtimeClasspath
+    mainClass = 'dev.voxkin.audio.PcmStreamRegression'
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('pcmRegression')
+}
