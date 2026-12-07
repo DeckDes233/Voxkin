@@ -1360,6 +1360,10 @@ class GoalRuntime:
                     continue
                 stage_repair = stage_policy.next_repair(state, monitor, s5_exit) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
+                if (local_repair is None and self.goal.stage == "S2" and self.policy is None and monitor is not None
+                        and monitor.get("failed_tool") in {"hunt_material", "shear_sheep"}
+                        and self._progress.can_dispatch(self.state, time.time())):
+                    local_repair = stage_policy.stalled_wool_before_review(state)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
@@ -5055,6 +5059,11 @@ class GoalRuntime:
             pending["baseline_connected_land"] = (state_before.get("surface_access") or {}).get("connected_land") is True
         if self.goal.stage in {"S5", "S6"} and step.tool == "hunt_material":
             pending["baseline_position"] = dict(state_before.get("position") or {})
+        if (self.goal.stage == "S2" and (step.tool == "shear_sheep" or
+                (step.tool == "hunt_material" and step.arguments.get("item") == "wool"))
+                and state_before.get("session_id") and dimension_id(state_before.get("dimension")) == "minecraft:overworld"
+                and self._finite_position(state_before.get("position"))):
+            pending["baseline_position"] = dict(state_before["position"])
         if self.goal.stage == "S3" and step.tool == "mine_collect" and (step.arguments.get("block") in {"iron_ore", "deepslate_iron_ore"}):
             pending["baseline_raw_iron"] = inventory_count(state_before.get("inventory") or {}, "raw_iron")
         if self.goal.stage == "S3" and step.tool == "mine_collect" and step.arguments.get("block") in {*S3_OVERWORLD_WOOD_LOGS, "wood_log"}:

@@ -69,6 +69,7 @@ from voxkin.agent.recovery_evidence import (
 from voxkin.agent.resource_policy import batch_resource_step
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.s2_shoreline_recovery import plan_s2_dirt_shoreline
+from voxkin.agent.s2_wool_recovery import choose_stalled_wool_recovery
 from voxkin.agent.s4_horizontal_recovery import choose_s4_horizontal_hazard_route
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
 from voxkin.bridge.protocol import safety_holds_executor
@@ -274,6 +275,10 @@ class StageGoalPolicy:
         step = choose_s2_action(state, self.state)
         if step is None:
             return PolicyDecision(wait_reason=self.state.get("s2_wait_reason") or "等待下一次夜晚或新鲜状态变化")
+        stalled = choose_stalled_wool_recovery(state, self.state, step)
+        if stalled is not None:
+            return PolicyDecision(step=stalled.step, method_key=stalled.method_key,
+                                  wait_reason=stalled.wait_reason, wait_timeout=15)
         method_key = f"s2:{step.tool}:{step.arguments.get('block') or step.arguments.get('item') or 'default'}"
         if step.verify.get("s2_meal_route"):
             site = ",".join(str(coord) for coord in step.verify["origin"])
@@ -1895,6 +1900,12 @@ class StageGoalPolicy:
                           {"type": "surface_ascent_relocation", "min_distance": 8, "mining_threat": True},
                           retries=0, timeout_s=45, effect_class="replan")
         return retreat, f"{self.goal.stage.lower()}:mining_threat_retreat:{session}:{hold['revision']}", None
+
+    def stalled_wool_before_review(self, world: dict) -> tuple[StepSpec, str] | None:
+        # 先看当前现场是否仍需要找羊，预选替代动作时不改写夜间或等待状态。
+        step = choose_s2_action(world, dict(self.state))
+        stalled = choose_stalled_wool_recovery(world, self.state, step)
+        return (stalled.step, stalled.method_key) if stalled is not None and stalled.step is not None else None
 
     def _plan_s2_wool_threat(self, world: dict) -> tuple[StepSpec | None, str] | None:
         if world.get("is_day") is not True or str(world.get("dimension") or "").removeprefix("minecraft:") != "overworld":
