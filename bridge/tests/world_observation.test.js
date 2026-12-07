@@ -123,6 +123,14 @@ test('主世界取土威胁区分现场敌怪、确认安全和未观察', () =>
   assert.equal(createObservation(bot, {executor: {}}).overworld_mining_hostiles, undefined);
 });
 
+test('主世界弓手火线保留已暴露、已遮挡和未观察三种状态', () => {
+  const {bot} = makeWorld();
+  for (const exposed of [true, false]) {
+    assert.equal(createObservation(bot, {executor: {}, overworldArcherExposed: exposed}).overworld_archer_exposed, exposed);
+  }
+  assert.equal(createObservation(bot, {executor: {}}).overworld_archer_exposed, undefined);
+});
+
 test('End observation attributes health and phase to the same observed dragon and keeps unknown hazards unknown', () => {
   const {bot} = makeWorld();
   bot.game.dimension = 'the_end';

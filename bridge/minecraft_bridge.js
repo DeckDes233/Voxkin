@@ -4688,6 +4688,9 @@ function buildStateObservation() {
       ? nearbyHostiles(MINE_HOSTILE_RADIUS, 1) : null,
     overworldSearchHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('overworld')
       ? nearbyHostiles(COMBAT_SEARCH_HOSTILE_RADIUS) : null,
+    overworldArcherExposed: bot?.entity && terrainReady && bot.entities &&
+      ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)
+      ? Boolean(exposedOverworldArcher(bot)) : undefined,
     netherMiningHostiles: bot?.entity && terrainReady && String(bot.game?.dimension).endsWith('the_nether')
       ? nearbyHostiles(8) : null,
     shelter: !bot?.entity || (rememberedShelter?.dimension && rememberedShelter.dimension !== String(bot.game?.dimension || ''))

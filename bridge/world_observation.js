@@ -331,6 +331,7 @@ export function createObservation(bot, options) {
     surface_access: observeSurfaceAccess(bot, makeVec),
     ...(Array.isArray(options.overworldMiningHostiles) ? {overworld_mining_hostiles: options.overworldMiningHostiles} : {}),
     ...(Array.isArray(options.overworldSearchHostiles) ? {overworld_search_hostiles: options.overworldSearchHostiles} : {}),
+    ...(typeof options.overworldArcherExposed === 'boolean' ? {overworld_archer_exposed: options.overworldArcherExposed} : {}),
     nether_portal_bank: observePortalBank(bot, makeVec),
     ...(netherFeet?.y === Math.floor(position?.y) + 1 ? {nether_footing_y: netherFeet.y} : {}),
     ...(netherFeet && bot.entity.onGround && dryMiningFooting(bot, netherFeet)
