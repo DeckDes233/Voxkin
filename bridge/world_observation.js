@@ -1,4 +1,5 @@
 import { inspectResourceSites } from './resource_sites.js';
+import { observeOverworldMiningExits } from './overworld_mining_exits.js';
 import { coveredWorkFooting, stationarySites } from './stationary_station.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
 import { dryFootCell, dryMiningFooting } from './dry_footing.js';
@@ -265,6 +266,12 @@ export function createObservation(bot, options) {
   } = options;
   const health = Number(bot?.health);
   const position = bot?.entity?.position;
+  const surfaceAccess = observeSurfaceAccess(bot, makeVec);
+  const miningExits = ready && bot?.entity?.onGround === true &&
+    ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) &&
+    surfaceAccess?.covered_footing === true && surfaceAccess.sky_light === 0 &&
+    !executor?.active_action_id && !executor?.safety_active && !executor?.safety_handoff_pending
+    ? observeOverworldMiningExits(bot) : null;
   const netherFeet = ['the_nether', 'minecraft:the_nether'].includes(bot?.game?.dimension)
     && position?.floored && bot.blockAt ? dryFootCell(bot, position) : null;
   const endFeet = ['the_end', 'minecraft:the_end'].includes(bot?.game?.dimension) &&
@@ -328,7 +335,8 @@ export function createObservation(bot, options) {
     ...(nearbyOwnedFurnaceWork ? {nearby_owned_furnace_work: nearbyOwnedFurnaceWork} : {}),
     nearby_food_animal: Boolean(nearbyFoodAnimal),
     nearby_crafting_table: Boolean(nearbyCraftingTable || nearbyOwnedCraftingTable),
-    surface_access: observeSurfaceAccess(bot, makeVec),
+    surface_access: surfaceAccess,
+    ...(miningExits ? {overworld_mining_exits: miningExits} : {}),
     ...(Array.isArray(options.overworldMiningHostiles) ? {overworld_mining_hostiles: options.overworldMiningHostiles} : {}),
     ...(Array.isArray(options.overworldSearchHostiles) ? {overworld_search_hostiles: options.overworldSearchHostiles} : {}),
     ...(typeof options.overworldArcherExposed === 'boolean' ? {overworld_archer_exposed: options.overworldArcherExposed} : {}),

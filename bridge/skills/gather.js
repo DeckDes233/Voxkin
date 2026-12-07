@@ -21,9 +21,10 @@ import { forwardCell } from './movement.js';
 import { setImmediate as yieldToGame } from 'node:timers/promises';
 import { executeHarvest } from '../harvest_task.js';
 import { AIR_NAMES, CARDINAL_HEADINGS, PASSAGE_STONE, blockAtPos, findGravelWorksite, isHazardBlock,
-  isLavaBlock, isWaterBlock, offsetPos, safeStairOpening, toVec3 } from '../mining_site.js';
+  isAirBlock, isLavaBlock, isPassableBlock, isWaterBlock, offsetPos, safeStairOpening, toVec3 } from '../mining_site.js';
+import { inspectOverworldMiningStep } from '../overworld_mining_exits.js';
 
-export { findGravelWorksite, isHazardBlock, isLavaBlock, isWaterBlock, offsetPos } from '../mining_site.js';
+export { findGravelWorksite, isAirBlock, isHazardBlock, isLavaBlock, isPassableBlock, isWaterBlock, offsetPos } from '../mining_site.js';
 
 // 掉落在这一格之外的掉落物就算离得太远，捡不到。
 const COLLECT_DROP_RANGE = 6;
@@ -48,17 +49,6 @@ const NETHER_PASSAGE_STONE = new Set(['netherrack', 'basalt', 'smooth_basalt', '
 const OVERWORLD_LOGS = ['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak', 'mangrove', 'cherry'].map(name => `${name}_log`);
 // 深层必须躲开的两类洞穴怪。
 const DEEP_DANGER_MOBS = new Set(['enderman', 'ghast']);
-
-// 流体在 minecraft-data 里的 boundingBox 也是 empty，但不能当成通路。
-const FLUID_NAMES = new Set(['water', 'lava', 'flowing_water', 'flowing_lava', 'bubble_column']);
-
-// 这些方块在游戏里不挡路，但 boundingBox 不一定是 empty。
-// 走廊判定时按“可以走”处理，主要是我们自己放下去的火把。
-const PASSABLE_NAMES = new Set([
-  'torch', 'redstone_torch', 'soul_torch', 'wall_torch', 'glow_lichen',
-  'rail', 'lever', 'tripwire_hook', 'vine', 'ladder', 'sugar_cane',
-  'tall_grass', 'short_grass', 'dead_bush', 'oak_sign', 'poppy', 'dandelion',
-]);
 
 // 绕行时能选的 8 个朝向：先四个正方向，再四个斜方向。
 const ALL_HEADINGS = [
@@ -97,23 +87,6 @@ export function planTunnelPoints(start, direction, length) {
     points.push(offsetPos(start, direction.x * step, 0, direction.z * step));
   }
   return points;
-}
-
-// 方块判定：是不是空气。区块没加载时返回 false，判定宁可保守也不要误判。
-// 注意水和岩浆的 boundingBox 也是 empty，但它们不是空气。
-export function isAirBlock(block) {
-  if (!block) return false;
-  if (AIR_NAMES.has(block.name)) return true;
-  if (FLUID_NAMES.has(block.name)) return false;
-  return block.boundingBox === 'empty';
-}
-
-// 方块判定：能不能站人或者走过去（空气加上不挡路的装饰方块）。
-export function isPassableBlock(block) {
-  if (!block) return false;
-  if (isAirBlock(block)) return true;
-  if (FLUID_NAMES.has(block.name)) return false;
-  return PASSABLE_NAMES.has(block.name);
 }
 
 // 方块判定：是不是钻石矿（普通矿与深层变体都要认）。
@@ -1498,7 +1471,12 @@ async function digForward(ctx, position, heading, state, options = {}) {
   const frontBlock = blockAtPos(bot, front);
   const nether = ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension);
   const preserveRoof = options.keepRoof || options.coveredOnly || nether;
-  if (options.coveredOnly && [position, front].some(p => surfaceSkyLight(bot, toVec3(bot, p).offset(0, 2, 0)) !== 0)) {
+  const lowOverworld = preserveRoof && ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension);
+  if (lowOverworld) {
+    const {message, ...miningExit} = inspectOverworldMiningStep(bot, toVec3(bot, position), heading,
+      {coveredOnly: options.coveredOnly});
+    if (!miningExit.feasible) return {ok: false, reason: 'hazard', position: front, message, miningExit};
+  } else if (options.coveredOnly && [position, front].some(p => surfaceSkyLight(bot, toVec3(bot, p).offset(0, 2, 0)) !== 0)) {
     return {ok: false, reason: 'hazard', position: front, message: '前方无法确认有遮挡'};
   }
   if (nether) {
@@ -1515,7 +1493,7 @@ async function digForward(ctx, position, heading, state, options = {}) {
       message: `遇到${isLavaBlock(frontBlock) ? '岩浆' : '水'}`,
     };
   }
-  if (options.keepRoof || options.coveredOnly) {
+  if (!lowOverworld && (options.keepRoof || options.coveredOnly)) {
     const support = blockAtPos(bot, offsetPos(front, 0, -1, 0));
     if (!frontBlock || !support || support.boundingBox !== 'block' || waterLike(support) ||
         isHazardBlock(support) || !dryMiningFooting(bot, toVec3(bot, position))) {
@@ -3346,7 +3324,8 @@ async function stripMine(args, ctx) {
         const error = new Error(
           `${result.message}，已停止挖矿：坐标 ${formatPosition(result.position)}（已挖 ${state.steps} 格长度的巷道）`,
         );
-        error.data = {phase: 'safe_stop', reason: 'hazard', position: result.position, progress: state.steps};
+        error.data = {phase: 'safe_stop', reason: 'hazard', position: result.position, progress: state.steps,
+          ...(result.miningExit ? {mining_exit: result.miningExit} : {})};
         throw error;
       }
       if (result.reason === 'unreachable' || result.reason === 'stopped') {

@@ -5,6 +5,34 @@ import {waterLike} from './water_escape.js';
 // 空气的三种 id。
 export const AIR_NAMES = new Set(['air', 'cave_air', 'void_air']);
 
+// 流体在 minecraft-data 里的 boundingBox 也是 empty，但不能当成通路。
+const FLUID_NAMES = new Set(['water', 'lava', 'flowing_water', 'flowing_lava', 'bubble_column']);
+
+// 这些方块在游戏里不挡路，但 boundingBox 不一定是 empty。
+// 走廊判定时按“可以走”处理，主要是我们自己放下去的火把。
+const PASSABLE_NAMES = new Set([
+  'torch', 'redstone_torch', 'soul_torch', 'wall_torch', 'glow_lichen',
+  'rail', 'lever', 'tripwire_hook', 'vine', 'ladder', 'sugar_cane',
+  'tall_grass', 'short_grass', 'dead_bush', 'oak_sign', 'poppy', 'dandelion',
+]);
+
+// 方块判定：是不是空气。区块没加载时返回 false，判定宁可保守也不要误判。
+// 注意水和岩浆的 boundingBox 也是 empty，但它们不是空气。
+export function isAirBlock(block) {
+  if (!block) return false;
+  if (AIR_NAMES.has(block.name)) return true;
+  if (FLUID_NAMES.has(block.name)) return false;
+  return block.boundingBox === 'empty';
+}
+
+// 方块判定：能不能站人或者走过去（空气加上不挡路的装饰方块）。
+export function isPassableBlock(block) {
+  if (!block) return false;
+  if (isAirBlock(block)) return true;
+  if (FLUID_NAMES.has(block.name)) return false;
+  return PASSABLE_NAMES.has(block.name);
+}
+
 export const PASSAGE_STONE = new Set(['stone', 'cobblestone', 'andesite', 'diorite', 'granite', 'tuff', 'deepslate', 'cobbled_deepslate']);
 
 // 候选路线按南、西、北、东枚举。
