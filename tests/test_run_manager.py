@@ -343,6 +343,48 @@ def test_resume_preserves_unused_budget_after_an_overnight_pause(tmp_path, times
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("reason", ["", "budget_recovery_exhausted"])
+def test_explicit_resume_freezes_time_only_for_an_active_player_pause(tmp_path, reason):
+    from voxkin.agent.goal_runtime import GoalRuntime
+    from voxkin.agent.goals import goal_for_stage
+    from voxkin.agent.progress_monitor import initialize_monitor
+
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    task = store.create_task("S4", stage="S4")
+    goal = goal_for_stage("S4", budget_mode="adaptive")
+    world = modern_state({"diamond_pickaxe": 1} if not reason else {})
+    runtime = GoalRuntime(goal, store, None, lambda: world)
+    now = time.time()
+    paused = now - 86400
+    checkpoint = runtime._new_state()
+    initialize_monitor(checkpoint)
+    checkpoint.update(status="paused_by_user", paused_at=paused, deadline_at=paused + 45)
+    checkpoint["counters"]["actions"] = 24
+    checkpoint["autonomy"].update(phase="SUSPENDED" if reason else "PROGRESSING", reason=reason,
+                                   hard_deadline_at=paused + 80, dispatches=27)
+    store.save_goal_state(task.id, checkpoint, task_status="cancelled")
+    manager = RunManager(dispatch=lambda *args: pytest.fail("不能凭暂停延长硬截止后再派发"),
+                         state_provider=lambda: world, announce=None, store=store, runs_dir=tmp_path / "runs")
+
+    async def scenario():
+        before = time.time()
+        await manager.resume(task.id)
+        result = await asyncio.wait_for(manager.wait(), timeout=3)
+        saved = store.load_goal_state(task.id)
+        assert saved["counters"]["actions"] == 24 and saved["autonomy"]["dispatches"] == 27
+        if reason:
+            assert result["result"]["block_reason"] == "budget_hard_limit"
+            assert saved["deadline_at"] == paused + 45
+            assert saved["autonomy"]["hard_deadline_at"] == paused + 80
+        else:
+            assert result["stage_complete"]
+            assert before + 80 <= saved["autonomy"]["hard_deadline_at"] <= time.time() + 81
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
 def test_run_manager_rejects_unknown_stage(tmp_path: Path) -> None:
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()

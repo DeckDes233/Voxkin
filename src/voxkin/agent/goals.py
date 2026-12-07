@@ -13,6 +13,11 @@ HARD_GOAL_BUDGET_REASONS = frozenset({"budget_hard_limit", "budget_elapsed", "bu
 GOAL_AUTO_TERMINAL_STATES = frozenset({"done", "paused_by_user", "cancelled", "blocked", "failed"})
 
 
+def is_goal_budget_paused(status: str | None, autonomy_reason: str | None) -> bool:
+    # 停掉已耗尽恢复机会的任务只用于保存现场，不能冻结其硬时限。
+    return status == "paused_by_user" and autonomy_reason != "budget_recovery_exhausted"
+
+
 def goal_state_blocks_automatic_transition(status: Any) -> bool:
     """终态或用户暂停状态只能由明确入口改变，自动观察/中断不能覆盖。"""
     return str(status or "") in GOAL_AUTO_TERMINAL_STATES

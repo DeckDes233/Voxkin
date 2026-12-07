@@ -1248,6 +1248,31 @@ def test_natural_resume_preserves_a_suspended_tasks_remaining_budget(natural_res
     assert args._source_continuation_manifest["counters"]["actions"] == 4
 
 
+@pytest.mark.parametrize("reason", ["", "budget_recovery_exhausted"])
+@pytest.mark.parametrize("remaining", [-60, 60])
+def test_natural_resume_uses_wall_clock_for_recovery_suspended_before_stop(natural_resume, monkeypatch, reason, remaining):
+    import sqlite3
+
+    _, db, args = natural_resume
+    now = 1800
+    with sqlite3.connect(db) as connection:
+        payload = json.loads(connection.execute("SELECT payload FROM goal_states").fetchone()[0])
+        payload["autonomy"].update(reason=reason, hard_deadline_at=now + remaining)
+        connection.execute("UPDATE goal_states SET payload=?", (json.dumps(payload),))
+    monkeypatch.setattr(run_stage.time, "time", lambda: now)
+    if reason and remaining < 0:
+        with pytest.raises(SystemExit, match="剩余预算"):
+            run_stage.validate_natural_resume_source(args)
+        return
+
+    run_stage.validate_natural_resume_source(args)
+
+    assert args._source_continuation_manifest["hard_deadline_at"] == now + remaining
+    assert args._source_continuation_manifest["autonomy_reason"] == reason
+    expected = remaining if reason else now + remaining - payload["paused_at"]
+    assert run_stage.stage_outer_timeout(args, "S5") == expected + run_stage.STAGE_FINISH_GRACE_S
+
+
 @pytest.mark.parametrize("effect", ["replan", "non_replayable"])
 def test_natural_resume_reconciles_saved_replan_action_after_supervisor_exception(natural_resume, effect):
     import sqlite3

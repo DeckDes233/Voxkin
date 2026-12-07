@@ -31,6 +31,7 @@ from voxkin.agent.goals import (
     goal_for_stage,
     goal_state_blocks_automatic_transition,
     inventory_count,
+    is_goal_budget_paused,
 )
 from voxkin.agent.progress import is_complete, stage_by_id
 from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY, reopen_s2_survival_window, s2_wool_recovery_ready
@@ -657,10 +658,11 @@ class RunManager:
             if goal_state.get("status") == "paused_by_user":
                 stopped = goal_state.pop("paused_at", goal_state.get("updated_at"))
                 deadline = goal_state.get("deadline_at")
-                if all(type(v) in (int, float) and math.isfinite(v) for v in (stopped, deadline)):
+                monitor = goal_state.get("autonomy") or {}
+                if (is_goal_budget_paused(goal_state.get("status"), monitor.get("reason"))
+                        and all(type(v) in (int, float) and math.isfinite(v) for v in (stopped, deadline))):
                     paused_s = max(0.0, time.time() - stopped)
                     goal_state["deadline_at"] = deadline + paused_s
-                    monitor = goal_state.get("autonomy") or {}
                     if type(monitor.get("hard_deadline_at")) in (float, int):
                         monitor["hard_deadline_at"] += paused_s
             if survival_plan is not None:

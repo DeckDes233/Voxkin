@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from voxkin.agent.goals import HARD_GOAL_BUDGET_REASONS
+from voxkin.agent.goals import HARD_GOAL_BUDGET_REASONS, is_goal_budget_paused
 
 ROOT = Path(__file__).resolve().parent.parent
 DESCRIPTION = "在固定 seed 的评测服务器上重复跑一个阶段，统计成功率与用时"
@@ -377,6 +377,7 @@ def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) 
             **({"stage": row[0], "budget_mode": budget_mode,
                 "action_budget": goal.get("budget"), "autonomy_dispatches": (goal.get("autonomy") or {}).get("dispatches", 0),
                 "hard_deadline_at": (goal.get("autonomy") or {}).get("hard_deadline_at"),
+                "autonomy_reason": (goal.get("autonomy") or {}).get("reason"),
                 "paused_at": goal.get("paused_at", goal.get("updated_at"))} if natural else {})}
 
 
@@ -428,7 +429,8 @@ def validate_natural_resume_source(args: argparse.Namespace) -> None:
     counters = manifest["counters"] or {}
     used = (counters.get("actions", 0), manifest["autonomy_dispatches"])
     deadline = manifest["hard_deadline_at"] if mode == "adaptive" else manifest["deadline_at"]
-    stopped = manifest["paused_at"] if manifest["goal_status"] == "paused_by_user" else time.time()
+    stopped = (manifest["paused_at"] if is_goal_budget_paused(manifest["goal_status"], manifest.get("autonomy_reason"))
+               else time.time())
     if (goal is None or type(action_limit) is not int or not all(type(n) is int and 0 <= n < action_limit for n in used)
             or not all(type(value) in (int, float) and math.isfinite(value) for value in (deadline, stopped))
             or deadline <= stopped):
@@ -2009,7 +2011,8 @@ def stage_outer_timeout(args: argparse.Namespace, stage: str) -> float:
     if getattr(args, "natural_resume", None) and stage == args._source_continuation_manifest["stage"]:
         manifest = args._source_continuation_manifest
         deadline = manifest["hard_deadline_at"] if args.budget_mode == "adaptive" else manifest["deadline_at"]
-        stopped = manifest["paused_at"] if manifest["goal_status"] == "paused_by_user" else time.time()
+        stopped = (manifest["paused_at"] if is_goal_budget_paused(manifest["goal_status"], manifest.get("autonomy_reason"))
+                   else time.time())
         timeout = max(0.0, deadline - stopped) + STAGE_FINISH_GRACE_S
         return min(timeout, args.stage_timeout) if args.stage_timeout is not None else timeout
     if args.stage_timeout is not None:
