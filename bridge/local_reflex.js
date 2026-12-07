@@ -609,6 +609,9 @@ const PRIORITIES = Object.freeze({
   hostile_nearby: 4,
   critical_hunger: 5,
 });
+const WATER_PROGRESS_WINDOW_MS = 1500;
+const URGENT_OXYGEN = 2;
+const LOW_OXYGEN = 8;
 
 export function canRunLocalSafety({ botPresent, botReady, health, deathPending, respawnReady }) {
   return Boolean(botPresent && botReady && Number(health) > 0 && (!deathPending || respawnReady));
@@ -627,7 +630,8 @@ export function continuingSafeRetreat(bot, startedAtHealth) {
 }
 
 export class LocalReflexScheduler {
-  constructor({ executor, isReady, run, onCancel = () => {}, idFactory = null }) {
+  constructor({ executor, isReady, run, onCancel = () => {}, idFactory = null,
+    readWaterEscape = () => null, now = () => performance.now() }) {
     if (!executor || typeof executor.enqueue !== 'function') throw new TypeError('reflex scheduler requires an executor');
     if (typeof run !== 'function') throw new TypeError('reflex scheduler requires run()');
     this.executor = executor;
@@ -635,12 +639,46 @@ export class LocalReflexScheduler {
     this.runReflex = run;
     this.onCancel = onCancel;
     this.idFactory = idFactory || ((event) => `reflex-${event}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    this.readWaterEscape = readWaterEscape;
+    this.now = now;
+    this.waterProgress = null;
+  }
+
+  sampleWaterEscape() {
+    const active = this.executor.active;
+    const owner = active?.token;
+    const observation = active?.tool === 'swim_out' && owner?.isCurrent?.() && this.readWaterEscape();
+    if (!observation) {
+      this.waterProgress = null;
+      return null;
+    }
+    const {position, oxygen} = observation;
+    if (![position?.x, position?.y, position?.z].every(Number.isFinite)) {
+      this.waterProgress = null;
+      return {oxygen, progressing: false};
+    }
+    const now = this.now();
+    const previous = this.waterProgress;
+    const rise = previous ? position.y - previous.position.y : 0;
+    const horizontal = previous ? Math.hypot(position.x - previous.position.x, position.z - previous.position.z) : 0;
+    // 向水面上升、保持高度游向岸边、实际回氧都提供进展。下沉不会刷新等待窗口。
+    if (previous?.owner !== owner || rise >= 0.35 || (rise >= -0.15 && horizontal >= 0.7) ||
+        (Number.isFinite(oxygen) && Number.isFinite(previous.oxygen) && oxygen >= previous.oxygen + 2)) {
+      this.waterProgress = {owner, position: {x: position.x, y: position.y, z: position.z}, oxygen, observedAt: now};
+    }
+    return {oxygen, progressing: now - this.waterProgress.observedAt < WATER_PROGRESS_WINDOW_MS};
   }
 
   dispatch(event, data = {}) {
     const priority = PRIORITIES[event];
     if (priority === undefined || !this.isReady()) return null;
     if (this.executor.active?.kind === 'safety' && priority >= this.executor.active.priority) return null;
+    const water = this.sampleWaterEscape();
+    if (water) {
+      if (event !== 'low_oxygen') return null;
+      const oxygen = Number.isFinite(water.oxygen) ? water.oxygen : data.oxygen;
+      if (oxygen > LOW_OXYGEN || (water.progressing && !(oxygen <= URGENT_OXYGEN))) return null;
+    }
     const id = this.idFactory(event);
     const interrupted = this.executor.active;
     const queued = this.executor.enqueue({

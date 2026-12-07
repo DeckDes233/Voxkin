@@ -6,6 +6,7 @@ import {Vec3} from 'vec3';
 import { ExecutionController } from '../execution_controller.js';
 import { CloseThreatWatch, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, digEmergencyPit, evadeOverworldPursuit, isOverworldSpiderThreat, LocalReflexScheduler, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger } from '../local_reflex.js';
 import { validateActionState } from '../action_response.js';
+import { touchesWater } from '../water_escape.js';
 
 test('持续可见的苦力怕在三次反射结束后仍持有执行权，下一次确实脱险才交还', async () => {
   const watch = new CloseThreatWatch();
@@ -347,6 +348,110 @@ test('local reflex runs through the controller with no Core notification channel
     event: 'low_oxygen', oxygen: 4, position: { x: 20, y: 55, z: 62 }, safety_action_id: 'local-low_oxygen',
   });
   assert.equal(controller.status('goal-action').data.preempt_cause, 'safety_priority');
+});
+
+function activeSwimming() {
+  const executor = new ExecutionController();
+  const actions = [];
+  let now = 0;
+  let oxygen = 15;
+  const position = new Vec3(51.7, 51.889, 221.7);
+  const bot = { entity: { position }, blockAt: p => ({ name: p.y >= 54 ? 'air' : p.x < 53 ? 'water' : 'stone' }) };
+  let finishSwim;
+  const swimGate = new Promise(resolve => { finishSwim = resolve; });
+  let finishSafety;
+  const safetyGate = new Promise(resolve => { finishSafety = resolve; });
+  let notifySafetyStarted;
+  const safetyStarted = new Promise(resolve => { notifySafetyStarted = resolve; });
+  const reflex = new LocalReflexScheduler({
+    executor, now: () => now, idFactory: event => `test-${event}`,
+    readWaterEscape: () => touchesWater(bot) ? { position, oxygen } : null,
+    run: async event => {
+      actions.push(event);
+      notifySafetyStarted();
+      await safetyGate;
+      return { status: 'succeeded' };
+    },
+  });
+  const swimResult = new Promise(resolve => executor.enqueue({ id: 'core-water', kind: 'goal', tool: 'swim_out', run: async token => {
+    await swimGate;
+    if (token.isCurrent()) actions.push('swim-finished');
+    return { status: 'succeeded' };
+  }, onResult: resolve }));
+  reflex.sampleWaterEscape();
+  return { executor, reflex, actions, position, swimResult, finishSwim, finishSafety, safetyStarted,
+    setObservation: (ms, nextOxygen, inWater = true) => {
+      now = ms;
+      oxygen = nextOxygen;
+      if (!inWater) { position.x = 53.5; position.y = 54; }
+      reflex.sampleWaterEscape();
+    },
+  };
+}
+
+test('a working core swim_out keeps ownership until dry footing returns hostile priority', async () => {
+  const world = activeSwimming();
+  world.position.y += 0.65;
+  world.setObservation(950, 8);
+  assert.equal(world.reflex.dispatch('hostile_nearby', { entity_id: 67, distance: 6.86 }), null);
+  assert.equal(world.reflex.dispatch('damage', { source_id: 67, health: 10 }), null);
+  assert.equal(world.reflex.dispatch('low_health', { health: 7 }), null);
+  assert.equal(world.reflex.dispatch('low_oxygen', { oxygen: 8 }), null);
+  assert.equal(world.executor.active.token.cancelled, false);
+  assert.deepEqual(world.executor.queue, []);
+  world.setObservation(1300, 20, false);
+  assert.equal(world.reflex.dispatch('hostile_nearby', { entity_id: 67 }), 'test-hostile_nearby');
+  world.finishSwim();
+  assert.equal((await world.swimResult).status, 'preempted');
+  await world.safetyStarted;
+  assert.deepEqual(world.actions, ['hostile_nearby']);
+  world.finishSafety();
+});
+
+test('critical health immediately takes control after the swimmer reaches land', async () => {
+  const world = activeSwimming();
+  world.position.x += 1;
+  world.setObservation(750, 20, false);
+  assert.equal(world.reflex.dispatch('low_health', { health: 5 }), 'test-low_health');
+  world.finishSwim();
+  const previous = await world.swimResult;
+  assert.equal(previous.status, 'preempted');
+  assert.equal(previous.data.safety_interruption.health, 5);
+  await world.safetyStarted;
+  assert.deepEqual(world.actions, ['low_health']);
+  world.finishSafety();
+});
+
+for (const scenario of ['stalled', 'critical']) test(`local drowning rescue takes over a ${scenario} core swim_out`, async () => {
+  const world = activeSwimming();
+  if (scenario === 'critical') world.position.y += 0.55;
+  else world.position.y -= 0.35;
+  const oxygen = scenario === 'critical' ? 2 : 8;
+  world.setObservation(scenario === 'critical' ? 650 : 1800, oxygen);
+  assert.equal(world.reflex.dispatch('hostile_nearby', { entity_id: 67 }), null);
+  assert.equal(world.reflex.dispatch('low_oxygen', { oxygen }), 'test-low_oxygen');
+  world.finishSwim();
+  const previous = await world.swimResult;
+  assert.equal(previous.status, 'preempted');
+  assert.equal(previous.data.safety_interruption.event, 'low_oxygen');
+  await world.safetyStarted;
+  assert.equal(world.executor.active.tool, 'local_low_oxygen');
+  assert.equal(world.reflex.dispatch('hostile_nearby', { entity_id: 67 }), null);
+  assert.equal(world.reflex.dispatch('low_oxygen', { oxygen }), null);
+  assert.deepEqual(world.actions, ['low_oxygen']);
+  world.finishSafety();
+});
+
+for (const status of ['cancelled', 'disconnected']) test(`water protection leaves explicit ${status} intact`, async () => {
+  const world = activeSwimming();
+  assert.equal(world.reflex.dispatch('hostile_nearby'), null);
+  if (status === 'cancelled') world.executor.stop();
+  else world.executor.block('disconnected');
+  assert.equal(world.reflex.sampleWaterEscape(), null);
+  world.finishSwim();
+  assert.equal((await world.swimResult).status, status);
+  assert.deepEqual(world.actions, []);
+  assert.equal(world.executor.snapshot().active_action_id, null);
 });
 
 test('local reflex remains available after respawn before Core lifecycle acknowledgement', () => {

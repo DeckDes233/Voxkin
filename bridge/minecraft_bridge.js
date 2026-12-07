@@ -333,6 +333,8 @@ const executor = new ExecutionController({
 const actionQueue = executor.queue;
 const reflexScheduler = new LocalReflexScheduler({
   executor,
+  readWaterEscape: () => waterEscapeBusy && bot?.entity && touchesWater(bot)
+    ? {position: bot.entity.position, oxygen: bot.oxygenLevel} : null,
   isReady: () => canRunLocalSafety({
     botPresent: Boolean(bot?.entity),
     botReady,
@@ -3321,6 +3323,7 @@ async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12,
 
 function waterTick() {
   if (!bot || !bot.entity) return;
+  reflexScheduler.sampleWaterEscape();
   if (!touchesWater(bot)) {
     if (waterEscapeRequired && waterRecoveryCanRelease(bot)) waterEscapeRequired = false;
     return;
@@ -3344,7 +3347,9 @@ function reportReflexEvent(event, data, cooldownMs = 3000, damageSource) {
   if (event === 'hostile_nearby' && threatOutsideIntactShelter(bot?.entities?.[data?.entity_id])) return false;
   if (bot?.entity?.position) data = { ...data, position: { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z } };
   const now = Date.now();
-  const key = `${event}:${data?.source_id ?? data?.entity_id ?? ''}`;
+  // 极低氧的首次告警无需等待上一次普通低氧告警冷却，同一紧急状态仍会去重。
+  const urgentWater = event === 'low_oxygen' && Number.isFinite(data?.oxygen) && data.oxygen <= 2;
+  const key = `${event}:${urgentWater ? 'urgent' : data?.source_id ?? data?.entity_id ?? ''}`;
   if (now - (reflexSentAt.get(key) || 0) < cooldownMs) return false;
   reflexSentAt.set(key, now);
   if (reflexSentAt.size > 128) {
