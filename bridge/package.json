@@ -17,6 +17,9 @@
     "mineflayer-tool": "^1.2.0",
     "ws": "^8.18.0"
   },
+  "overrides": {
+    "minecraft-protocol": "https://codeload.github.com/PrismarineJS/node-minecraft-protocol/tar.gz/c890558d5ffbc6d3c7d0aa1e0e9f2e89c323148f"
+  },
   "engines": {
     "node": ">=22"
   }

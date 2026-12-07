@@ -35,7 +35,12 @@ test('1.21.1 inline trim material keeps its model index and registry key without
   assert.equal(data.params.items[1].itemCount, 3);
   assert.equal(data.params.items[1].itemId, 805);
   assert.equal(metadata.size, packet.length);
-  assert.deepEqual(protocol.createSerializer({...options, isServer: true}).createPacketBuffer(data), packet);
+  const serializer = protocol.createSerializer({...options, isServer: true});
+  assert.deepEqual(serializer.createPacketBuffer(data), packet);
+  // 用非零初值验证编码器确实写入直接材质的 VarInt 0。
+  const written = Buffer.alloc(packet.length, 0xff);
+  assert.equal(serializer.proto.write(data, written, 0, serializer.mainType), packet.length);
+  assert.deepEqual(written, packet);
   assert.throws(() => protocol.createDeserializer(options).parsePacketBuffer(packet.subarray(0, 34)), /PartialRead|read|buffer/i);
 });
 

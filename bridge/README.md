@@ -6,7 +6,7 @@
 
 ```powershell
 cd bridge
-npm install
+npm ci
 $env:MC_HOST = "127.0.0.1"
 $env:MC_PORT = "25565"
 $env:MC_VERSION = "1.21.1"     # 留空则自动协商
@@ -18,6 +18,8 @@ node minecraft_bridge.js
 ```
 
 Core 必须先启动（`python -m voxkin serve`）。连接恢复后仍需等待世界就绪与新鲜观察，才能准入普通动作；未确认动作由 Core 对账，不直接重放。实机启动前先按 [AGENTS.md](../AGENTS.md) 检查本地活动 marker，当前 Windows 环境的阻塞状态见 [运行环境复核](../docs/evidence/S0_S4_RUNTIME_CHECK_20261028.md)。
+
+`package-lock.json` 固定 Bridge 的依赖树。`minecraft-protocol` 固定到 1.68.0 发布后的上游修复提交，保证内联注册表条目写入协议要求的 VarInt 0。[上游修复](https://github.com/PrismarineJS/node-minecraft-protocol/commit/c890558d5ffbc6d3c7d0aa1e0e9f2e89c323148f)
 
 ## 来源
 
