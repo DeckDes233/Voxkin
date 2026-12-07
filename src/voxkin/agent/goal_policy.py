@@ -71,6 +71,7 @@ from voxkin.agent.runner import StepSpec
 from voxkin.agent.s2_shoreline_recovery import plan_s2_dirt_shoreline
 from voxkin.agent.s2_wool_recovery import choose_stalled_wool_recovery, relevant_stalled_wool_review
 from voxkin.agent.s4_horizontal_recovery import choose_s4_horizontal_hazard_route
+from voxkin.agent.s4_surface_renewal import choose_s4_surface_renewal
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -438,6 +439,11 @@ class StageGoalPolicy:
                 return PolicyDecision.blocked("s4_preflight_blocked", block_reason)
             return PolicyDecision(wait_reason=str(self.state.get("s4_preflight_wait_reason") or "等待 S4 下矿前置条件满足"))
         self.state.pop("s4_resource_block_reason", None)
+        if preflight_step is None and not self.state.get("s4_threat_position"):
+            renewal = choose_s4_surface_renewal(state, self.state, self._method_failure_count)
+            if renewal is not None:
+                proposed, route = renewal
+                return PolicyDecision(proposed, route) if proposed else PolicyDecision(wait_reason=route, wait_timeout=10)
         step = preflight_step or choose_s4_resource_action(state, self.state)
         if step is None:
             return PolicyDecision.blocked(

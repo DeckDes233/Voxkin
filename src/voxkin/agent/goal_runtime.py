@@ -130,6 +130,7 @@ from voxkin.agent.progress_monitor import (
     restore_s4_ledge_bypass_window,
     restore_s4_retreat_window,
     site_method,
+    stage_progress,
 )
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT,
@@ -153,6 +154,16 @@ from voxkin.agent.s4_horizontal_recovery import (
     remember_s4_horizontal_hazard,
     s4_hazard_step_matches_footing,
     verified_s4_hazard_retreat,
+)
+from voxkin.agent.s4_surface_renewal import (
+    S4_RENEWAL_ASCENT,
+    S4_RENEWAL_EXIT,
+    S4_RENEWAL_GROUND,
+    S4_RENEWAL_STEPS,
+    record_s4_surface_renewal,
+    s4_renewal_footing,
+    s4_surface_connected,
+    verify_s4_renewal_achievement,
 )
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.runner import StepSpec, Verifier
@@ -2203,6 +2214,9 @@ class GoalRuntime:
             reached = (status == "succeeded" and _fresh_terminal_state(pending, status, state)
                        and fortress_move_verified(pending, data))
             return reached, "已实际抵达选中的要塞干地" if reached else "缺少更新后的要塞落脚点或未到达所选走廊"
+        if self._method_stage == "S4" and condition.get("site") in {S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}:
+            verified = verify_s4_renewal_achievement(pending, status, data, state)
+            return verified, "已确认上行的新脚位" if verified else "缺少新鲜回执确认上行高度或露天出口"
         if self._method_stage == "S4" and condition.get("site") == S4_HORIZONTAL_RETREAT:
             settled = verified_s4_hazard_retreat(pending, status, data, state)
             return settled, "已确认退回原来走过的干燥检查点" if settled else "缺少在旧干地脚位落脚的终态证据"
@@ -2260,7 +2274,9 @@ class GoalRuntime:
                 return False, "未在主世界确认新的露天干地落点"
             if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
                 return False, "未在主世界确认新的露天找木落脚点"
-            if condition.get("site") == S4_HORIZONTAL_RELOCATION:
+            if condition.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_GROUND}:
+                if condition.get("site") == S4_RENEWAL_GROUND and not s4_surface_connected(observation):
+                    return False, "换矿必须实际到达新的连通露天干地"
                 end = observation.get("position")
                 if (not self._finite_position(end) or condition.get("world_id") != pending.get("baseline_world_id")
                         or state.get("world_id") != observation.get("world_id")):
@@ -2304,7 +2320,7 @@ class GoalRuntime:
                 avoid = args.get("avoid_positions") or []
                 if distance < float(condition.get("min_distance", 16)) or baseline_error > 3 or endpoint_error > 3:
                     return False, "换矿区实际位置或位移未达要求"
-                if condition.get("site") == S4_HORIZONTAL_RELOCATION:
+                if condition.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_GROUND}:
                     avoid = [*avoid, *(p for p in args.get("avoid_mining_landings") or [] if abs(actual["y"] - p["y"]) <= 1)]
                 if any(math.hypot(actual["x"] - p["x"], actual["z"] - p["z"]) < 8 for p in avoid):
                     return False, "换矿区仍在已尝试区域"
@@ -3849,10 +3865,16 @@ class GoalRuntime:
             self.state.pop("cognitive_checkpoint", None)
         now = time.time()
         self._progress.record(self.state, pending, data, now, verified=True)
-        if (pending.get("expected_condition") or {}).get("site") == S4_HORIZONTAL_RETREAT:
+        site = (pending.get("expected_condition") or {}).get("site")
+        if site == S4_HORIZONTAL_RETREAT:
             receipt = _fresh_terminal_observation(pending, data)
             if receipt:
                 record_s4_hazard_retreat(self.state, pending, receipt, now)
+        if site in S4_RENEWAL_STEPS or site == S4_HORIZONTAL_RELOCATION:
+            receipt = _fresh_terminal_observation(pending, data)
+            progress = record_s4_surface_renewal(self.state, pending, receipt) if receipt else None
+            if progress and self.state.get("progress_watchdog") and stage_progress(self.state, progress):
+                _extend(self.state, progress, now)
         if (pending.get("method_key") in {S4_FURNACE_RESUME, "s4:recover_pickaxe:iron_pickaxe"}
                 and pending.get("receipt_confirmed") is True):
             self._clear_s4_furnace_fault()
@@ -3887,7 +3909,7 @@ class GoalRuntime:
             self.state.pop("s4_threat_position", None)
         if self._method_stage == "S4" and (pending.get("expected_condition") or {}).get("type") in {"s4_surface_relocation", "s4_ledge_bypass"}:
             args = pending.get("arguments") or {}
-            if condition.get("site") == S4_HORIZONTAL_RELOCATION:
+            if condition.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_GROUND}:
                 sites = [*(self.state.get("s4_surface_stops") or []), *(args.get("avoid_positions") or []),
                          *(args.get("avoid_mining_landings") or [])]
             else:
@@ -5016,8 +5038,11 @@ class GoalRuntime:
                     "method_key": method_key, "tool": step.tool, "reason": "landing_world_scope_changed",
                 })
                 return "retry"
-        if (step.verify.get("site") in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
+        site = step.verify.get("site")
+        if (site in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
                 and not s4_hazard_step_matches_footing(step.verify, state_before)):
+            return "retry"
+        if site in S4_RENEWAL_STEPS and not s4_renewal_footing(step.verify, state_before):
             return "retry"
         counters = self.state.get("counters") or {}
         if int(counters.get("recovery_budget_version", 0) or 0) < RECOVERY_BUDGET_VERSION:
@@ -5119,7 +5144,7 @@ class GoalRuntime:
         if (step.verify.get("type") in {"cognitive_relocation", "cognitive_fortress_move"} or (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and step.tool == "explore_mining_site")
                 or step.verify.get("type") in {"s4_water_bypass", "s4_ledge_bypass", "s5_shaft_displacement", "s4_depth_reached"}
                 or method_key == S4_HORIZONTAL_FALLBACK
-                or step.verify.get("site") in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT}
+                or site in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT, S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}
                 or (self.goal.stage == "S5" and step.tool == "strip_mine" and step.verify.get("dimension") == "the_nether")):
             pending["baseline_position"] = dict(state_before.get("position") or {})
         if step.tool == "explore_segment":
