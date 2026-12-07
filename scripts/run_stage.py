@@ -51,6 +51,12 @@ NATURAL_CLAIM = "natural_stage_run"
 STAGE_FINISH_GRACE_S = 30.0
 SURVIVAL_STATUS_PATH = "/api/run/status?view=survival"
 SURVIVAL_STAGES = tuple(f"S{i}" for i in range(7))
+EXPLORE_FIXTURE_STAGE = "G2-Explore"
+EXPLORE_DIRECTIONS = {
+    "east": {"x": 1, "z": 0}, "west": {"x": -1, "z": 0},
+    "north": {"x": 0, "z": -1}, "south": {"x": 0, "z": 1},
+}
+EXPLORE_CANCEL_WATCH_S = 6.0
 
 
 def rcon(host: str, port: int, password: str, command: str, timeout: float = 10.0) -> str:
@@ -1652,6 +1658,182 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
     return record
 
 
+def _explore_progress_row(row: dict) -> dict:
+    data = row.get("result_data") or {}
+    observation = data.get("observation") or {}
+    before = row.get("baseline_position") or {}
+    after = observation.get("position") or {}
+    direction = (row.get("arguments") or {}).get("direction") or {}
+    revision = observation.get("revision")
+    baseline_revision = row.get("revision")
+    projection = None
+    if (row.get("receipt_confirmed") is True and data.get("started") is True
+            and observation.get("session_id") == row.get("session_id") and row.get("session_id")
+            and (row.get("baseline_world_id") is None or row["baseline_world_id"] == observation.get("world_id"))
+            and observation.get("dimension") == row.get("dimension") and row.get("dimension")
+            and type(revision) is int and type(baseline_revision) is int and revision > baseline_revision
+            and all(type(point.get(axis)) in (int, float) and math.isfinite(point[axis])
+                    for point in (before, after, direction) for axis in "xz")):
+        projection = round(sum((after[axis] - before[axis]) * direction[axis] for axis in "xz"), 3)
+    return {
+        **{key: row.get(key) for key in ("action_id", "status", "receipt_confirmed", "started_at", "resolved_at")},
+        "started": data.get("started"), "reason": data.get("reason"),
+        "baseline": {"position": before, "session_id": row.get("session_id"), "revision": baseline_revision},
+        "terminal": {"position": after, "session_id": observation.get("session_id"), "revision": revision},
+        "direction_projection_blocks": projection,
+        "observed": data.get("observed"), "effects": data.get("effects"),
+    }
+
+
+def _explore_run_rows(status: dict, goal_id: int) -> list[dict]:
+    if status.get("task_id") != goal_id or status.get("stage") != "explore" or not isinstance(status.get("goal"), dict):
+        raise RuntimeError("运行状态未指向当前探索目标")
+    rows = list(status["goal"].get("action_history") or ())
+    if pending := status.get("pending_action"):
+        rows.append(pending)
+    return rows
+
+
+def _wait_explore_leg(studio: str, url: str, goal_id: int, intent_revision: int, timeout: float) -> dict:
+    end = time.monotonic() + timeout
+    while True:
+        goal = http_json(url, timeout=4.0)
+        status = http_json(f"{studio}/api/run/status", timeout=4.0)
+        rows = [row for row in _explore_run_rows(status, goal_id)
+                if row.get("tool") == "explore_segment"
+                and (row.get("arguments") or {}).get("intent_revision") == intent_revision]
+        receipts = [_explore_progress_row(row) for row in rows if row.get("resolved_at") is not None]
+        verified = (goal.get("goal_id") == goal_id and goal.get("intent_revision") == intent_revision
+                    and goal.get("net_direction_blocks", 0) >= 1
+                    and any(receipt["status"] in {"succeeded", "partial"}
+                            and (receipt["direction_projection_blocks"] or 0) >= 1 for receipt in receipts))
+        remaining = end - time.monotonic()
+        if verified or remaining <= 0 or goal.get("status") in {"blocked", "cancelled", "done", "failed"}:
+            return {
+                "goal": goal, "dispatched_action_ids": [row["action_id"] for row in rows],
+                "receipts": receipts, "movement_verified": verified, "observation": natural_observation(studio),
+            }
+        time.sleep(min(0.5, remaining))
+
+
+def _watch_explore_cancel(studio: str, url: str, goal_id: int, cancelled_at: float) -> dict:
+    end = time.monotonic() + EXPLORE_CANCEL_WATCH_S
+    samples: list[dict] = []
+    baseline_ids: set[str] | None = None
+    new_ids: set[str] = set()
+    revisions: set[tuple[str, int]] = set()
+    while True:
+        goal = http_json(url, timeout=4.0)
+        status = http_json(f"{studio}/api/run/status", timeout=4.0)
+        rows = _explore_run_rows(status, goal_id)
+        ids = {row["action_id"] for row in rows}
+        if baseline_ids is None:
+            baseline_ids = ids
+        new_ids.update(ids - baseline_ids)
+        new_ids.update(row["action_id"] for row in rows
+                       if type(row.get("started_at")) in (int, float) and row["started_at"] > cancelled_at)
+        observation = natural_observation(studio) or {}
+        if observation.get("alive") is True and type(observation.get("revision")) is int:
+            revisions.add((observation["session_id"], observation["revision"]))
+        samples.append({
+            "sampled_at": time.time(), "goal_id": goal.get("goal_id"),
+            "goal_status": goal.get("status"), "running": status.get("running"),
+            "pending_action_id": (status.get("pending_action") or {}).get("action_id"),
+            "actions_used": (status.get("action_budget") or {}).get("used"), "observation": observation,
+        })
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1.0, remaining))
+    return {
+        "verified": not new_ids and len(revisions) >= 2 and len({item[0] for item in revisions}) == 1
+        and all(sample["goal_id"] == goal_id and sample["goal_status"] == "cancelled" and sample["running"] is False
+                for sample in samples)
+        and samples[-1]["pending_action_id"] is None,
+        "new_action_ids": sorted(new_ids), "samples": samples,
+        "receipts": [_explore_progress_row(row) for row in rows
+                     if row.get("tool") == "explore_segment" and row.get("resolved_at") is not None],
+    }
+
+
+def run_explore_fixture(args: argparse.Namespace, index: int) -> dict:
+    if (not getattr(args, "saved_world_fixture", False) or not getattr(args, "isolated_mode", False)
+            or not getattr(args, "_natural_run_token", None)):
+        raise RuntimeError("探索验收只能使用已认领的隔离存档副本")
+    studio = args.studio
+    timeout = args.stage_timeout if args.stage_timeout is not None else 95.0
+    started = time.monotonic()
+    direction = EXPLORE_DIRECTIONS[args.explore_direction]
+    redirect = EXPLORE_DIRECTIONS[args.explore_redirect]
+    initial = natural_observation(studio)
+    request = {
+        "request_id": f"fixture-explore-{secrets.token_hex(8)}", "mode": "directional",
+        "direction": direction, "allow_detours": True, "risk_policy": "survival", "return_anchor": "start",
+        "stop_policy": "player_cancel_or_resource_limit", "max_segments": 120,
+        "max_elapsed_s": min(21600, max(1, 2 * timeout + 60)),
+    }
+    record = {
+        "index": index, "stage": EXPLORE_FIXTURE_STAGE, "difficulty": args.difficulty,
+        "paper_started": True, "request": request, "redirect": redirect, "leg_timeout_s": timeout,
+        "initial_observation": initial, "controls_verified": False, "movement_verified": False,
+        "status": "fixture_unverified", "ok": False,
+    }
+    operations: dict[str, dict] = {}
+    record["operations"] = operations
+    url = ""
+    try:
+        if initial is None or initial.get("alive") is not True or not initial.get("position"):
+            raise RuntimeError("探索开始前缺少存活且位置已确认的 Bridge 观察")
+        create_url = f"{studio}/api/goals/explore"
+        created = operations["create"] = http_json(create_url, request, timeout=8.0)
+        goal_id = created.get("goal_id")
+        if type(goal_id) is not int or goal_id <= 0:
+            raise RuntimeError("创建探索未返回有效目标 ID")
+        url = f"{studio}/api/goals/{goal_id}"
+        operations["duplicate_create"] = http_json(create_url, request, timeout=8.0)
+        queried = operations["query"] = http_json(url, timeout=4.0)
+        if (any(result.get("goal_id") != goal_id or result.get("request_id") != request["request_id"]
+                for result in operations.values()) or queried.get("direction") != direction
+                or type(queried.get("intent_revision")) is not int):
+            raise RuntimeError("创建、重复创建或查询未保留同一探索目标和主方向")
+        intent_revision = queried["intent_revision"]
+        record["initial_leg"] = _wait_explore_leg(studio, url, goal_id, intent_revision, timeout)
+        paused = operations["pause"] = http_json(f"{url}/pause", {}, timeout=8.0)
+        changed = operations["direction"] = http_json(f"{url}/direction", {"direction": redirect}, timeout=8.0)
+        if (paused.get("status") != "paused_by_user" or changed.get("status") != "paused_by_user"
+                or changed.get("direction") != redirect or changed.get("intent_revision") != intent_revision + 1):
+            raise RuntimeError("暂停或改向未保留同一探索目标的可恢复状态")
+        resumed = operations["resume"] = http_json(f"{url}/resume", {}, timeout=8.0)
+        if (resumed.get("status") not in GOAL_RECOVERABLE_STATUSES
+                or resumed.get("direction") != redirect or resumed.get("intent_revision") != intent_revision + 1):
+            raise RuntimeError("恢复未启动已改向的探索目标")
+        record["redirected_leg"] = _wait_explore_leg(studio, url, goal_id, intent_revision + 1, timeout)
+        stopped = operations["cancel"] = http_json(f"{url}/cancel", {}, timeout=8.0)
+        if stopped.get("status") != "cancelled" or any(result.get("goal_id") != goal_id for result in operations.values()):
+            raise RuntimeError("探索生命周期未在同一目标上完成取消")
+        watch = record["after_cancel"] = _watch_explore_cancel(studio, url, goal_id, time.time())
+        record["controls_verified"] = watch["verified"]
+        record["movement_verified"] = (record["initial_leg"]["movement_verified"]
+                                       and record["redirected_leg"]["movement_verified"])
+        if not record["controls_verified"]:
+            record.update(status="cancel_unverified", detail="未证实取消后保持终态且没有新派发")
+        elif not record["movement_verified"]:
+            record.update(status="movement_unverified", detail="探索控制已验证，两段方向上的实际净推进证据不足")
+        else:
+            record.update(status="done", ok=True, detail="同一探索目标完成生命周期，两段净推进及取消后无派发均已核验")
+    except (OSError, ValueError, RuntimeError) as error:
+        record["detail"] = str(error)
+    finally:
+        if url and (operations.get("cancel") or {}).get("status") != "cancelled":
+            try:
+                record["cleanup_cancel"] = http_json(f"{url}/cancel", {}, timeout=8.0)
+            except (OSError, ValueError):
+                record["cleanup_cancel"] = {"status": "unverified"}
+    record["duration_s"] = round(time.monotonic() - started, 1)
+    print(json.dumps(record, ensure_ascii=False), flush=True)
+    return record
+
+
 def run_once(args: argparse.Namespace, index: int) -> dict:
     ensure_runtime_marker_allows_launch(getattr(args, "_natural_run_token", None))
     ensure_studio(args)
@@ -1660,7 +1842,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
     if restart_block is not None:
         return {
             "index": index,
-            "stage": args.stage,
+            "stage": EXPLORE_FIXTURE_STAGE if getattr(args, "fixture_explore", False) else args.stage,
             "difficulty": args.difficulty,
             "ok": False,
             "status": "blocked",
@@ -1687,7 +1869,7 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
         restart_block = getattr(args, "_bridge_restart_blocked", None)
         return {
             "index": index,
-            "stage": args.stage,
+            "stage": EXPLORE_FIXTURE_STAGE if getattr(args, "fixture_explore", False) else args.stage,
             "difficulty": args.difficulty,
             "ok": False,
             "status": "blocked" if restart_block is not None else "bridge_unavailable",
@@ -1698,6 +1880,8 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
             "detail": bridge_restart_failure_detail(restart_block)
             if restart_block is not None else "桥接未连接",
         }
+    if getattr(args, "fixture_explore", False):
+        return run_explore_fixture(args, index)
     if uses_survival_scheduler(args):
         return run_adaptive_survival(args, index, natural_observation(args.studio))
     fixture_setup = prepare_fault_fixture(args)
@@ -1794,6 +1978,8 @@ def run_once(args: argparse.Namespace, index: int) -> dict:
 
 
 def stages_for(args: argparse.Namespace) -> tuple[str, ...]:
+    if getattr(args, "fixture_explore", False):
+        return (EXPLORE_FIXTURE_STAGE,)
     if getattr(args, "natural_resume", None):
         return SURVIVAL_STAGES[SURVIVAL_STAGES.index(args._source_continuation_manifest["stage"]):]
     if getattr(args, "continue_task", None):
@@ -1850,7 +2036,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--studio", default="http://127.0.0.1:8765")
     parser.add_argument("--difficulty", default="normal", choices=["peaceful", "easy", "normal", "hard"])
     parser.add_argument("--stage-timeout", type=float, default=None,
-                        help="单次阶段外层超时（秒）；自然模式默认沿用阶段墙钟预算")
+                        help="单次阶段外层超时（秒）；探索验收中是每个方向的观察时限，默认 95 秒")
     parser.add_argument("--server-timeout", type=float, default=120.0, help="服务器启停超时（秒）")
     parser.add_argument("--java", default=str(DEFAULT_JAVA))
     parser.add_argument(
@@ -1881,6 +2067,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="仅隔离模式：复制已正常关闭的自然世界，从原阶段任务和剩余预算继续至 S6")
     parser.add_argument("--saved-world-fixture", action="store_true",
                         help="仅隔离模式：复制已正常保存的三界和玩家状态，以新账本执行指定阶段的故障复现")
+    parser.add_argument("--fixture-explore", action="store_true",
+                        help="仅存档复现：用真实探索 API 验收创建、暂停、改向、恢复与取消")
+    parser.add_argument("--explore-direction", choices=tuple(EXPLORE_DIRECTIONS), default="east",
+                        help="探索验收的初始方向（默认 east）")
+    parser.add_argument("--explore-redirect", choices=tuple(EXPLORE_DIRECTIONS), default="north",
+                        help="探索验收改向后的方向（默认 north）")
     parser.add_argument("--fixture-command", action="append", default=[],
                         help="仅存档复现：Bridge 就绪后、建新任务前执行一次复制世界的 Paper 布置指令，可重复")
     parser.add_argument("--brain-config", type=Path,
@@ -1908,6 +2100,13 @@ def main() -> int:
     natural_resume = getattr(args, "natural_resume", None)
     saved_world_fixture = getattr(args, "saved_world_fixture", False)
     commands = getattr(args, "fixture_command", ())
+    if getattr(args, "fixture_explore", False):
+        if not saved_world_fixture:
+            raise SystemExit("--fixture-explore 必须与 --saved-world-fixture 同时使用")
+        if commands or args.bridge_entry or args.stage != "S0":
+            raise SystemExit("探索验收只使用标准 Bridge 和已保存的世界，不执行布置指令或 G1 阶段")
+        if args.explore_direction == args.explore_redirect:
+            raise SystemExit("探索验收的初始方向与改向后的方向必须不同")
     if commands and (not saved_world_fixture or len(commands) > 32
                      or any(not command.strip() or len(command) > 1024
                             or any(ord(char) < 32 for char in command) for command in commands)):
@@ -2086,7 +2285,9 @@ def run_configured_stages(args: argparse.Namespace) -> int:
     durations = sorted(item["duration_s"] for item in passed)
     summary = {
         "stage": (
-            "→".join(stages_for(args)) + "（自然续跑）"
+            EXPLORE_FIXTURE_STAGE
+            if getattr(args, "fixture_explore", False)
+            else "→".join(stages_for(args)) + "（自然续跑）"
             if getattr(args, "natural_resume", None)
             else "S3→S4（续跑）"
             if getattr(args, "continue_task", None)
@@ -2146,7 +2347,8 @@ def run_configured_stages(args: argparse.Namespace) -> int:
         else ROOT / "runs/registry"
     )
     registry.mkdir(parents=True, exist_ok=True)
-    target = args.output.resolve() if args.output is not None else registry / f"{args.stage}-{int(time.time())}.json"
+    report_name = EXPLORE_FIXTURE_STAGE if getattr(args, "fixture_explore", False) else args.stage
+    target = args.output.resolve() if args.output is not None else registry / f"{report_name}-{int(time.time())}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     database = registry.parent.parent / "data" / "tasks.db"
     if database.is_file():
