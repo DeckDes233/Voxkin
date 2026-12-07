@@ -1656,13 +1656,43 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
   const bot = ctx.bot;
   let preferred = heading || directionFromYaw(bot.entity.yaw) || CARDINAL_HEADINGS[0];
   const triedStairs = new Set();
+  const returnFootings = [];
+  const returnSupports = new Set();
+  const rememberFooting = position => {
+    returnFootings.push(position);
+    returnSupports.add(formatPosition(offsetPos(position, 0, -1, 0)));
+  };
+  const checkReturnStair = () => {
+    const last = returnFootings.at(-1);
+    if (!last) return;
+    const actual = floorPos(bot.entity.position, bot);
+    if (actual.x !== last.x || actual.y !== last.y || actual.z !== last.z) {
+      const error = new Error(`未留在已核实的阶梯脚位，停止下探（实际 ${formatPosition(actual)}）`);
+      error.data = {phase: 'safe_stop', reason: 'stair_landing_unconfirmed', position: actual, return_footing: last};
+      throw error;
+    }
+    const unsafe = returnFootings.find((position, index) => {
+      if (!dryMiningFooting(bot, toVec3(bot, position))) return true;
+      if (index === 0) return false;
+      const clearance = blockAtPos(bot, offsetPos(position, 0, 2, 0));
+      return !isPassableBlock(clearance) || waterLike(clearance);
+    });
+    if (unsafe) {
+      const error = new Error(`已走过的返程阶梯失去干燥支撑或净空（${formatPosition(unsafe)}），停止下探`);
+      error.data = {phase: 'safe_stop', reason: 'return_route_changed', position: actual, return_footing: unsafe};
+      throw error;
+    }
+  };
   for (let step = 0; step < depth; step += 1) {
     requireConnected(ctx);
     checkHealth(ctx, lowHealth);
     checkNearbyHostiles(ctx);
+    checkReturnStair();
     await gatherNearbyOres(ctx, state, lowHealth);
     const clearedOres = new Map();
     const feet = floorPos(bot.entity.position, bot);
+    if (returnable && !returnFootings.length && dryMiningFooting(bot, toVec3(bot, feet))) rememberFooting(feet);
+    checkReturnStair();
     const headings = [preferred, ...CARDINAL_HEADINGS.filter((item) => item !== preferred)];
     let descended = false;
     const failures = [];
@@ -1707,12 +1737,14 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       const opening = [headPosition, footPosition];
       if (returnable) {
         const clearance = offsetPos(headPosition, 0, 1, 0);
-        if (dryMiningFooting(bot, toVec3(bot, clearance))) {
+        opening.unshift(clearance);
+        // 还没走出一层可返台阶时保留可能的既有出口。此后保护亲自走过的支撑块。
+        if (opening.some(position => returnSupports.has(formatPosition(position))) ||
+            (returnFootings.length < 2 && dryMiningFooting(bot, toVec3(bot, clearance)))) {
           candidate.reason = 'up_stair_support';
           candidateEvidence.push(candidate);
           continue;
         }
-        opening.unshift(clearance);
       }
       if (opening.some(p => {
         const block = blockAtPos(bot, p);
@@ -1727,6 +1759,7 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       for (const position of opening) {
         const block = blockAtPos(bot, position);
         if (isPassableBlock(block)) continue;
+        checkReturnStair();
         const dug = await digMiningBlock(ctx, position, clearedOres);
         checkInterrupted(ctx);
         if (!dug.ok) {
@@ -1735,6 +1768,7 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
         }
         state.mined += 1;
       }
+      checkReturnStair();
       const clearFoot = blockAtPos(bot, footPosition);
       const clearHead = blockAtPos(bot, headPosition);
       if (returnable && !isPassableBlock(blockAtPos(bot, opening[0]))) {
@@ -1751,6 +1785,12 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       const walk = await stepForward(ctx, footPosition, returnable);
       checkInterrupted(ctx);
       if (walk !== 'reached') {
+        const actual = floorPos(bot.entity.position, bot);
+        if (returnable && (actual.x !== feet.x || actual.y !== feet.y || actual.z !== feet.z)) {
+          const error = new Error(`没有确认阶梯落点，保留实际位置 ${formatPosition(actual)}`);
+          error.data = {phase: 'safe_stop', reason: 'stair_landing_unconfirmed', position: actual};
+          throw error;
+        }
         failures.push(`${formatPosition(footPosition)} 无法安全走到阶梯落点`);
         candidate.reason = 'unreachable';
         candidateEvidence.push(candidate);
@@ -1763,6 +1803,7 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       const support = blockAtPos(bot, offsetPos(landed, 0, -1, 0));
       if (
         landed.y !== feet.y - 1 ||
+        (returnable && (landed.x !== footPosition.x || landed.z !== footPosition.z)) ||
         !landedFoot ||
         !landedHead ||
         !support ||
@@ -1775,8 +1816,11 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       ) {
         throw new Error(`挖阶梯后落点未确认安全（原 ${formatPosition(feet)}，现 ${formatPosition(landed)}），已停止`);
       }
+      if (returnFootings.length) rememberFooting(landed);
+      checkReturnStair();
       await recoverMiningDrops(ctx, state, clearedOres, lowHealth);
       await gatherNearbyOres(ctx, state, lowHealth);
+      checkReturnStair();
       descended = true;
       break;
     }
