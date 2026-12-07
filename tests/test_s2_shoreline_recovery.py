@@ -76,7 +76,8 @@ def test_observed_dirt_water_preemptions_change_site_without_changing_target_or_
         "min_distance": 12, "avoid_positions": [point(-88.3324, 61, 143.5), point(-88.5, 61, 142.7), point(-88.5326, 60, 142.5)],
         "connected_route": True, "surface_route": True, "search_surface_bank": False,
     }
-    assert step.verify == {"type": "s2_threat_relocation", "min_distance": 12, "site": S2_DRY_BANK_RELOCATION}
+    assert step.verify == {"type": "s2_threat_relocation", "min_distance": 12, "site": S2_DRY_BANK_RELOCATION,
+                           "shoreline_terrain": {"foot_cell": point(-89, 63, 143), "connected_land": True}}
     assert (state, world, DIRT) == before
 
 
@@ -129,6 +130,77 @@ def test_same_shoreline_relocation_is_not_renewed_by_tile_crossing_or_new_receip
                                                 position=point(-87.9, 61, 144.2), collected=1))
     world["revision"] = 182
     assert plan(state, world)[0] is None
+
+
+def note_recovery_attempt(state, world, action, method):
+    state["action_history"].append({
+        "session_id": world["session_id"], "baseline_world_id": world.get("world_id"), "revision": world["revision"],
+        "method_key": method, "status": "blocked", "result_data": {}, "expected_condition": deepcopy(action.verify),
+    })
+
+
+@pytest.mark.parametrize(("terrain", "improvement", "tool"), [
+    ({"dry_footing": True, "sky_light": 14}, {"connected_land": True}, "explore_mining_site"),
+    ({"dry_footing": True, "sky_light": 14, "exit": None}, {"exit": point(-84, 65, 143)}, "explore_mining_site"),
+    ({"in_water": True, "open_water": False}, {"open_water": True}, "swim_out"),
+    ({"in_water": True, "open_water": False, "exit": point(-86, 66, 143)}, {"exit": point(-85, 66, 143)}, "swim_out"),
+])
+def test_new_connected_land_open_water_or_checked_exit_permits_one_bounded_recheck(terrain, improvement, tool):
+    state, world = state_and_world()
+    world["surface_access"] = dict(terrain)
+    attempted, method = plan(state, world)
+    assert attempted.tool == tool
+    note_recovery_attempt(state, world, attempted, method)
+
+    world["surface_access"].update(improvement)
+    assert plan(state, world)[0] is None  # 同 revision 不能宣布地形变化。
+    world["revision"] += 1
+    recovery, key = plan(state, world)
+    assert recovery.tool == tool and key == method and recovery.retries == 0
+    note_recovery_attempt(state, world, recovery, key)
+
+    world["revision"] += 1
+    world["surface_access"]["exit"] = point(-83, 66, 143)
+    assert plan(state, world)[0] is None  # 不能换一条出口描述就刷新同岸次数。
+    assert state["autonomy"]["dispatches"] == 9
+    assert state["budget"]["hard_actions"] == 384
+
+
+def test_same_world_reconnect_and_sky_changes_do_not_refresh_unchanged_route():
+    state, world = state_and_world()
+    world["world_id"] = "same-save"
+    for row in state["action_history"]:
+        row["result_data"]["observation"]["world_id"] = world["world_id"]
+    original, method = plan(state, world)
+    note_recovery_attempt(state, world, original, method)
+
+    world.update(session_id="reconnected-with-new-revision", revision=1, position=point(-88.25, 63, 143.45))
+    world["surface_access"]["sky_light"] = 15
+    assert plan(state, world)[0] is None
+    world["revision"] += 1
+    assert plan(state, world)[0] is None
+
+
+def test_legacy_swim_attempt_without_foot_or_terrain_snapshot_blocks_recheck():
+    state, world = state_and_world()
+    world["surface_access"] = {"in_water": True, "open_water": True, "exit": point(-86, 65, 143)}
+    state["action_history"].append({
+        "method_key": "s2:shoreline:bank:-12:17", "session_id": SESSION, "status": "blocked", "result_data": {},
+    })
+    assert plan(state, world)[0] is None
+
+
+def test_legacy_terminal_observation_can_supply_comparable_terrain_evidence():
+    state, world = state_and_world()
+    original_world = {**world, "surface_access": {"dry_footing": True, "sky_light": 14}}
+    state["action_history"].append({
+        "method_key": "s2:shoreline:relocate:-12:17", "session_id": SESSION, "revision": 172,
+        "status": "blocked", "receipt_confirmed": True, "baseline_position": deepcopy(world["position"]),
+        "result_data": {"observation": original_world},
+    })
+    assert plan(state, world)[0] is None  # revision 173 仍然是上次动作的结束观察。
+    world["revision"] = 174
+    assert plan(state, world)[0].tool == "explore_mining_site"
 
 
 def test_unstarted_relocation_does_not_spend_the_actual_site_attempt():

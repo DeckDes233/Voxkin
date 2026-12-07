@@ -11,6 +11,9 @@ from voxkin.agent.runner import StepSpec
 S2_DRY_BANK_RELOCATION = "s2_dirt_shoreline"
 _DANGER_RADIUS = 8
 _RELOCATION_DISTANCE = 12
+_TERRAIN_EVIDENCE = "shoreline_terrain"
+# 同岸只有一次初次尝试和一次由地形变化触发的重查。
+_MAX_NEARBY_ATTEMPTS = 2
 
 
 def confirmed_s2_shoreline_preemption(action: dict) -> dict | None:
@@ -49,18 +52,67 @@ def _same_world(observation: dict, terminal: dict) -> bool:
     return observation.get("session_id") == terminal.get("session_id")
 
 
-def _recovery_was_started(history: list[dict], world: dict, feet: dict, kind: str) -> bool:
+def _terrain_evidence(world: dict, feet: dict) -> dict:
+    access = world.get("surface_access") or {}
+    evidence: dict = {"foot_cell": {axis: math.floor(feet[axis]) for axis in "xyz"}}
+    if access.get("dry_footing") is True and type(access.get("sky_light")) is int and access["sky_light"] >= 12:
+        evidence["connected_land"] = access.get("connected_land") is True
+    if access.get("in_water") is True and type(access.get("open_water")) is bool:
+        evidence["open_water"] = access["open_water"]
+    exit_point = access.get("exit")
+    if (_position(exit_point) and 0 < exit_point["y"] - feet["y"] <= 24
+            and math.hypot(exit_point["x"] - feet["x"], exit_point["z"] - feet["z"]) <= 12):
+        evidence["exit"] = {axis: math.floor(exit_point[axis]) for axis in "xyz"}
+    elif "exit" in access and exit_point is None:
+        evidence["exit"] = None
+    return evidence
+
+
+def _legacy_site_near(key: str, feet: dict) -> bool:
+    # 旧版游泳回执可能只有方法里的区块，无原脚位。以整个旧区域为保守边界。
+    try:
+        x, z = (int(value) * _DANGER_RADIUS for value in key.split(":")[3:5])
+    except ValueError:
+        return False
+    return math.hypot(max(x - feet["x"], feet["x"] - x - _DANGER_RADIUS, 0),
+                      max(z - feet["z"], feet["z"] - z - _DANGER_RADIUS, 0)) < _DANGER_RADIUS
+
+
+def _can_try_recovery(history: list[dict], world: dict, feet: dict, kind: str, current: dict) -> bool:
+    attempts = []
     for row in history:
-        if not str(row.get("method_key") or "").startswith(f"s2:shoreline:{kind}:"):
+        key = str(row.get("method_key") or "")
+        if not key.startswith(f"s2:shoreline:{kind}:"):
             continue
-        baseline = row.get("baseline_position")
+        before_world = row.get("baseline_world_id")
+        if before_world and world.get("world_id") and before_world != world["world_id"]:
+            continue
         data = row.get("result_data") or {}
-        admission = data.get("admission") or {}
-        before = {"session_id": row.get("session_id"), "world_id": row.get("baseline_world_id")}
-        if (admission.get("started") is not False and _same_world(world, before)
-                and _position(baseline) and _near(feet, baseline)):
-            return True
-    return False
+        if (data.get("admission") or {}).get("started") is False:
+            continue
+        previous = (row.get("expected_condition") or {}).get(_TERRAIN_EVIDENCE) or {}
+        baseline = row.get("baseline_position") or previous.get("foot_cell")
+        if not (_near(feet, baseline) if _position(baseline) else _legacy_site_near(key, feet)):
+            continue
+        terminal = _fresh_terminal_observation(row, data) if row.get("receipt_confirmed") is True else None
+        revision = terminal["revision"] if terminal else row.get("revision")
+        if (row.get("session_id") == world.get("session_id") and type(revision) is int
+                and world["revision"] <= revision):
+            return False
+        if not previous and terminal and _position(terminal.get("position")) and _same_world(world, terminal):
+            previous = _terrain_evidence(terminal, terminal["position"])
+        attempts.append(previous)
+    if not attempts:
+        return True
+    if len(attempts) >= _MAX_NEARBY_ATTEMPTS:
+        return False
+    previous = attempts[0]
+    if previous.get("foot_cell") != current["foot_cell"]:
+        return False
+    # 只认可同一个脚格观察到的更好连接、开放水面或不同的已观察出口。
+    connection = "connected_land" if kind == "relocate" else "open_water"
+    return (previous.get(connection) is False and current.get(connection) is True
+            or ("exit" in previous and current.get("exit") is not None and previous["exit"] != current["exit"]))
 
 
 def plan_s2_dirt_shoreline(
@@ -102,29 +154,31 @@ def plan_s2_dirt_shoreline(
         return replace(step, arguments={**step.arguments, "avoid_positions": avoid}), method_key
 
     region = _site(near[0] if near else feet)
+    terrain = _terrain_evidence(world, feet)
     if access.get("in_water") is True:
-        if _recovery_was_started(history, world, feet, "bank"):
+        if not _can_try_recovery(history, world, feet, "bank", terrain):
             return None, "本岸靠岸动作已执行，等待位置或干地证据变化"
         open_water = access.get("open_water") is True
         args = {"shallow_exit": True, "radius": 16, "timeout": 35} if open_water else {"shallow_exit": False}
         event = "connected_bank_reached" if open_water else "dry_bank_reached"
         return (
             StepSpec("先确认安全靠岸，再继续原庇护所目标", "swim_out", args,
-                     {"type": "result_event", "event": event, "site": S2_DRY_BANK_RELOCATION},
+                     {"type": "result_event", "event": event, "site": S2_DRY_BANK_RELOCATION, _TERRAIN_EVIDENCE: terrain},
                      retries=0, timeout_s=55, effect_class="replan"),
             f"s2:shoreline:bank:{region}",
         )
     if (access.get("dry_footing") is not True or world.get("on_fire") is True
             or world.get("overworld_mining_hostiles") != []):
         return None, "等到确认干地站位及近处警戒区清空，再安全换取土点"
-    if _recovery_was_started(history, world, feet, "relocate"):
+    if not _can_try_recovery(history, world, feet, "relocate", terrain):
         return None, "本岸干地换位已尝试，等待不同实际站位或新的安全证据"
 
     return (
         StepSpec("离开低氧取土点，沿连通干路找新的取土位置", "explore_mining_site",
                  {"min_distance": _RELOCATION_DISTANCE, "avoid_positions": avoid, "connected_route": True,
                   "surface_route": True, "search_surface_bank": False},
-                 {"type": "s2_threat_relocation", "min_distance": _RELOCATION_DISTANCE, "site": S2_DRY_BANK_RELOCATION},
+                 {"type": "s2_threat_relocation", "min_distance": _RELOCATION_DISTANCE, "site": S2_DRY_BANK_RELOCATION,
+                  _TERRAIN_EVIDENCE: terrain},
                  retries=0, timeout_s=110, effect_class="replan"),
         f"s2:shoreline:relocate:{region}",
     )
