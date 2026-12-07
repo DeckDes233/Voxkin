@@ -9,6 +9,8 @@ const interactionScope = new AsyncLocalStorage();
 const MAX_YAW_RATE = 150 * Math.PI / 180;
 const MAX_PITCH_RATE = 120 * Math.PI / 180;
 const ARRIVAL_ANGLE = 0.035;
+const STAIR_CENTER_RADIUS = 0.185;
+const STAIR_CENTER_FRAMES = 20;
 const MOVEMENT = new Set(['forward', 'back', 'left', 'right', 'jump', 'sprint']);
 const TERRAIN_CHANGE = new Set(['body_collision', 'hazardous_block', 'water', 'unsupported_edge', 'unsupported_landing', 'unsafe_drop']);
 const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
@@ -185,7 +187,7 @@ class NavigationSession {
     const intent = this.intent?.goal === goal ? this.intent : null;
     this.path = goal ? {session: this, goal, token: intent?.token, policy: intent?.policy ?? 'cruise',
       owner: this.currentOwner(), source: 'pathfinder', dimension: navigationDimension(this.bot),
-      world: this.bot.world, nodes: [], aligned: false, failed: new Set(), lastProgress: this.now(),
+      world: this.bot.world, nodes: [], aligned: false, failed: new Set(), centeredEdges: new Set(), lastProgress: this.now(),
       progressAt: this.bot.entity?.position?.clone(), pending: new Set()} : null;
     if (this.path && this.bot.pathfinder.movements?.exclusionAreasStep) {
       const path = this.path;
@@ -223,8 +225,62 @@ class NavigationSession {
     const to = from.offset(next.x - from.x, next.y - from.y, next.z - from.z);
     path.next = to.floored();
     const jump = Math.hypot(to.x - from.x, to.z - from.z) > 1.55 || to.y - from.y > 0.6;
-    return inspectNavigationEdge(this.bot, from, to, {policy: path.policy, jump,
-      maxDrop: Math.min(3, this.bot.pathfinder.movements?.maxDropDown ?? 2), airborne: this.bot.entity.onGround === false});
+    const options = {policy: path.policy, jump, maxDrop: Math.min(3, this.bot.pathfinder.movements?.maxDropDown ?? 2),
+      airborne: this.bot.entity.onGround === false};
+    const edge = inspectNavigationEdge(this.bot, from, to, options);
+    if (edge.reason === 'body_collision' && next === path.nodes[0]) this.stageStairCentering(path, from, to, options);
+    return edge;
+  }
+
+  stairCenteringSafe(path, stage, position) {
+    const {entity} = this.bot;
+    const {foot, center, to, options} = stage;
+    return !entity.isInWater && !entity.isInLava && position.floored().equals(foot) && Math.abs(position.y - foot.y) <= 0.025 &&
+      Boolean(navigationStandAt(this.bot, position, {rise: 0.025, drop: 0.025, policy: path.policy})) &&
+      inspectNavigationEdge(this.bot, position, center, {policy: path.policy, maxDrop: 0}).allowed &&
+      inspectNavigationEdge(this.bot, center, to, options).allowed;
+  }
+
+  stageStairCentering(path, position, to, options) {
+    if (path.policy === 'swimming' || this.bot.entity.onGround !== true) return;
+    const foot = position.floored(), destination = to.floored();
+    if (Math.abs(destination.x - foot.x) + Math.abs(destination.z - foot.z) !== 1 ||
+        Math.abs(to.y - position.y - 1) > 0.025) return;
+    const center = foot.offset(0.5, 0, 0.5);
+    const behind = (center.x - position.x) * (destination.x - foot.x) + (center.z - position.z) * (destination.z - foot.z);
+    const key = `${foot}:${destination}`;
+    if (behind <= STAIR_CENTER_RADIUS || path.centeredEdges.has(key)) return;
+    const stage = {foot, center, to, options, frames: 0};
+    if (!this.stairCenteringSafe(path, stage, position)) return;
+    path.centeredEdges.add(key);
+    path.stairCentering = stage;
+    this.event('stair_centering', {cell: foot.toString(), next: destination.toString()});
+  }
+
+  advanceStairCentering(path) {
+    const stage = path.stairCentering;
+    const {position, onGround} = this.bot.entity;
+    const stop = () => { for (const control of MOVEMENT) this.bot.setControlState(control, false); };
+    stop();
+    if (++stage.frames > STAIR_CENTER_FRAMES || !this.stairCenteringSafe(path, stage, position)) {
+      path.stairCentering = null;
+      path.blocked = 'body_collision';
+      return true;
+    }
+    const dx = stage.center.x - position.x, dz = stage.center.z - position.z;
+    if (Math.hypot(dx, dz) <= STAIR_CENTER_RADIUS) {
+      if (onGround && inspectNavigationEdge(this.bot, position, stage.to, stage.options).allowed) {
+        path.stairCentering = null;
+        this.event('stair_centered', {cell: stage.foot.toString()});
+        return false;
+      }
+      return true;
+    }
+    // 只在已落脚的这一格低速居中。留在同一视角和动作所有者，继续等待真实脚位。
+    path.aligned = this.applyView(path, Math.atan2(-dx, -dz), 0);
+    path.edge = {allowed: true};
+    if (path.aligned) this.bot.setControlState('forward', true);
+    return true;
   }
 
   preparePillar(path) {
@@ -367,6 +423,7 @@ export function navigationPathfinderPlugin(plugin, options = {}) {
     bot.on('path_update', result => {
       if (!session.path) return;
       session.path.nodes = result.path ?? [];
+      if (session.intent?.goal === session.path.goal) session.intent.emptyNoPath = result.status === 'noPath' && !result.path?.length;
       session.path.pillarTarget = null;
       if (session.path.nodes[0]?.toPlace?.[0]?.jump) session.preparePillar(session.path);
       if (session.reset) session.reset.elapsed_ms = session.now() - session.reset.at_ms;
@@ -374,6 +431,7 @@ export function navigationPathfinderPlugin(plugin, options = {}) {
     bot.on('path_reset', reason => {
       if (!session.path) return;
       session.path.nodes = [];
+      session.path.stairCentering = null;
       session.path.pillarTarget = null;
       session.reset = {reason, at_ms: session.now(), elapsed_ms: null};
       session.event('goal_reset', {reason});
@@ -416,7 +474,7 @@ export function navigationPathfinderPlugin(plugin, options = {}) {
         }
         const edge = path.edge ?? (path.edge = session.edge(path));
         if (!edge.allowed) {
-          path.blocked = edge.reason;
+          if (!path.stairCentering) path.blocked = edge.reason;
           return originalControl(control, false);
         }
         if (!path.aligned && !bot.pathfinder.isBuilding?.()) return originalControl(control, false);
@@ -437,7 +495,7 @@ export function navigationPathfinderPlugin(plugin, options = {}) {
           path.lastProgress = session.now();
         }
         path.edge = null;
-        if (!path.interaction) {
+        if (!path.interaction && (!path.stairCentering || !session.advanceStairCentering(path))) {
           session.preparePillar(path);
           tick(...args);
         }
@@ -479,8 +537,11 @@ export async function runNavigationGoal(bot, goal, timeoutMs, {token, verify, po
     if (navigationDimension(bot) !== start.dimension || bot.world !== world) {
       throw navigationError('NoPath', 'navigation_world_changed', '移动过程中世界已变化');
     }
-    if (verifyArrival && !verifyArrival() &&
-        !await verifySettledLanding(bot, verifyArrival, token, policy, world, start.dimension, actionDeadline)) {
+    const arrived = verifyArrival && (verifyArrival() ||
+      await verifySettledLanding(bot, verifyArrival, token, policy, world, start.dimension, actionDeadline));
+    // 原生 goto 将任何空路径视为结束，连 noPath 也会 resolve。
+    if (!arrived && intent.emptyNoPath) throw navigationError('NoPath', 'navigation_no_path', '当前没有可执行的寻路路线');
+    if (verifyArrival && !arrived) {
       throw navigationError('NoPath', 'arrival_unverified', '寻路结束后仍未进入目标范围');
     }
   } catch (error) {

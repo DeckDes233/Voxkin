@@ -6,14 +6,12 @@ import blockFactory from 'prismarine-block';
 import pathfinder from 'mineflayer-pathfinder';
 import physicsModule from 'prismarine-physics';
 import {Vec3} from 'vec3';
-import {pathfinderGoalPosition} from '../pathfinder_control.js';
+import {pathfinderGoalPosition, travelCompletionGoals} from '../pathfinder_control.js';
 import {navigationPathfinderPlugin, navigationViewSnapshot, runNavigationGoal} from '../navigation_session.js';
 
 const registry = minecraftData('1.21.1');
 const Block = blockFactory('1.21.1');
-const {GoalBlock} = pathfinder.goals;
-
-function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5, 64, 0.5)} = {}) {
+function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5, 64, 0.5), yaw = -Math.PI / 2} = {}) {
   const controls = {forward: false, back: false, left: false, right: false, jump: false, sprint: false, sneak: false};
   const world = {getBlock(position) {
     const cell = position.floored();
@@ -26,7 +24,7 @@ function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5,
     version: '1.21.1', game: {dimension, minY: dimension === 'the_nether' ? 0 : -64}, registry, world,
     entities: {}, inventory: {items: () => [], slots: []},
     health: 20, food: 20, controlState: controls, jumpTicks: 0, jumpQueued: false, fireworkRocketDuration: 0,
-    entity: {position: start, velocity: new Vec3(0, 0, 0), yaw: -Math.PI / 2, pitch: 0, onGround: true,
+    entity: {position: start, velocity: new Vec3(0, 0, 0), yaw, pitch: 0, onGround: true,
       effects: {}, attributes: {}, eyeHeight: 1.62, height: 1.8},
     physics: physicsModule.Physics(registry, world),
     blockAt: p => world.getBlock(p),
@@ -43,21 +41,22 @@ function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5,
   const reported = [];
   bot.on('path_update', result => pathUpdates.push({status: result.status, path: result.path.map(p => [p.x, p.y, p.z])}));
   bot.on('goal_reached', () => reported.push({position: bot.entity.position.clone(), onGround: bot.entity.onGround}));
-  const frame = () => {
+  const frame = (afterPhysics = () => {}) => {
     elapsed += 50;
     bot.physics.simulatePlayer(new physicsModule.PlayerState(bot, controls), world).apply(bot);
+    afterPhysics();
     bot.emit('physicsTick');
     observed.push({position: bot.entity.position.clone(), onGround: bot.entity.onGround});
   };
-  async function reach(target, {beforeFrame = () => {}, afterRoute, token} = {}) {
-    const goal = new GoalBlock(...target);
+  async function reach(target, {beforeFrame = () => {}, afterPhysics, afterRoute, token} = {}) {
+    const goal = travelCompletionGoals(...target, 0, false, bot)[0];
     const verify = () => goal.isEnd(pathfinderGoalPosition(bot, goal));
     let finished = false;
     const outcome = runNavigationGoal(bot, goal, 800, {verify, token}).then(() => 'reached', error => error)
       .finally(() => {finished = true;});
     for (let i = 0; i < 240 && bot.pathfinder.goal; i++) {
       beforeFrame();
-      frame();
+      frame(afterPhysics);
     }
     afterRoute?.();
     for (let i = 0; i < 8 && !finished; i++) {
@@ -83,6 +82,92 @@ function stairBlocks({x, y, z}) {
   const height = x === 1 ? 64 : x === 2 ? 65 : x >= 3 ? 64 : 63;
   return x >= 0 && x <= 4 && z === 0 && y <= height ? 'stone' : 'air';
 }
+
+function lowRoofStairs({x, y, z}) {
+  const tread = 66 - z;
+  return x === 0 && z >= 0 && z <= 2 && y >= tread && y <= tread + 2 ? 'air' : 'stone';
+}
+
+function n07StairFixture(blockAt = lowRoofStairs) {
+  return terrainFixture(blockAt, {start: new Vec3(0.499819, 64, 2.7), yaw: Math.PI});
+}
+
+function retimeFirstLanding(bot) {
+  bot.entity.position.set(0.50064, 65, 1.77594);
+  bot.entity.velocity.set(0, 0, 0);
+}
+
+function stairEvents(bot) {
+  return navigationViewSnapshot(bot).view_events.filter(({event}) => event.startsWith('stair_center'));
+}
+
+test('普通精确寻路从低顶板下的实际脚位居中，再通过第二级台阶', async () => {
+  const fixture = n07StairFixture();
+  let retimed = false;
+  const result = await fixture.reach([0, 66, 0], {afterPhysics() {
+    const {position, onGround} = fixture.bot.entity;
+    if (!retimed && onGround && position.y === 65 && Math.floor(position.z) === 1) {
+      retimeFirstLanding(fixture.bot);
+      retimed = true;
+    }
+  }});
+  assert.equal(retimed, true);
+  assert.equal(result, 'reached', JSON.stringify({result, path: fixture.pathUpdates}));
+  assert.deepEqual(stairEvents(fixture.bot).map(({event}) => event), ['stair_centering', 'stair_centered']);
+  assert.deepEqual(fixture.pathUpdates.map(({status}) => status), ['success']);
+  assert.deepEqual(fixture.bot.entity.position.floored(), new Vec3(0, 66, 0));
+  assert.equal(fixture.bot.entity.onGround, true);
+});
+
+test('在第一阶居中期间失去第二阶支撑时保留真实脚位', async () => {
+  let removed = false;
+  const fixture = n07StairFixture(p => removed && p.x === 0 && p.y === 65 && p.z === 0 ? 'air' : lowRoofStairs(p));
+  const result = await fixture.reach([0, 66, 0], {afterPhysics() {
+    if (!removed && stairEvents(fixture.bot).some(({event}) => event === 'stair_centering')) removed = true;
+  }});
+  assert.equal(removed, true);
+  assert.equal(result.code, 'navigation_no_path');
+  assert.equal(fixture.bot.entity.position.y, 65);
+  assert.equal(fixture.bot.entity.position.floored().z, 1);
+  assert.equal(fixture.controls.forward || fixture.controls.jump, false);
+  assert.deepEqual(stairEvents(fixture.bot).map(({event}) => event), ['stair_centering']);
+});
+
+test('服务端反复留在同脚位时居中耗尽帧数并停止', async () => {
+  const fixture = n07StairFixture();
+  let stalledFrames = 0;
+  let retimed = false;
+  const result = await fixture.reach([0, 66, 0], {afterPhysics() {
+    const {position, onGround} = fixture.bot.entity;
+    if (!retimed && onGround && position.y === 65 && Math.floor(position.z) === 1) retimed = true;
+    if (retimed && !fixture.pathUpdates.some(({status}) => status === 'noPath')) {
+      retimeFirstLanding(fixture.bot);
+      stalledFrames++;
+    }
+  }});
+  assert.equal(result.code, 'navigation_no_path');
+  assert.ok(stalledFrames > 0 && stalledFrames < 30, String(stalledFrames));
+  assert.equal(fixture.bot.entity.position.y, 65);
+  assert.equal(fixture.controls.forward || fixture.controls.jump, false);
+  assert.deepEqual(stairEvents(fixture.bot).map(({event}) => event), ['stair_centering']);
+});
+
+test('取消居中后旧寻路停止，下一动作可以继续', async () => {
+  const fixture = n07StairFixture();
+  const controller = new AbortController();
+  const token = {signal: controller.signal, isCurrent: () => !token.cancelled};
+  const result = await fixture.reach([0, 66, 0], {token, afterPhysics() {
+    if (!token.cancelled && stairEvents(fixture.bot).some(({event}) => event === 'stair_centering')) {
+      token.cancelled = true;
+      controller.abort();
+    }
+  }});
+  assert.equal(result.code, 'navigation_cancelled');
+  assert.equal(fixture.controls.forward || fixture.controls.jump, false);
+  assert.equal(fixture.bot.entity.position.y, 65);
+  assert.equal(await fixture.reach([0, 66, 0]), 'reached');
+  assert.equal(fixture.bot.entity.onGround, true);
+});
 
 test('实际寻路跳上两级台阶，插件先回报结束，再确认真正落稳', async () => {
   const fixture = terrainFixture(stairBlocks);
