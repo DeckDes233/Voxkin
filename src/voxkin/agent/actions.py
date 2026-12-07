@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import OrderedDict
 from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
@@ -127,6 +128,7 @@ class ActionDispatcher:
         self._status_sessions: dict[str, str] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._progress: dict[str, dict[str, Any]] = {}
+        self._recent_progress: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = asyncio.Lock()
         self.bridge_name = ""
         self.latest_state: dict[str, Any] = {}
@@ -249,12 +251,24 @@ class ActionDispatcher:
                 )
         self._pending_status.clear()
         self._status_sessions.clear()
+        self._progress.clear()
+        self._recent_progress.clear()
 
     def resolve(self, result: ActionResult) -> None:
+        expected = self._request_sessions.get(result.action_id)
+        if expected and result.data.get("session_id") and expected != result.data["session_id"]:
+            return
+        requested_revision = self._request_revisions.get(result.action_id)
+        receipt_revision = self._revision(result.data.get("state_revision"))
+        if requested_revision is not None and receipt_revision is not None and receipt_revision < requested_revision:
+            return
+        if result.status in ("accepted", "running"):
+            return
         future = self._pending.pop(result.action_id, None)
         expected_session = self._request_sessions.pop(result.action_id, "")
         if future is None:
             return
+        self._archive_progress(result.action_id)
         observation = result.data.get("observation")
         if isinstance(observation, dict):
             observed_session = str(observation.get("session_id") or "")
@@ -280,6 +294,8 @@ class ActionDispatcher:
 
     def fail_pending(self, status: str, detail: str) -> list[str]:
         action_ids = list(self._pending)
+        for action_id in action_ids:
+            self._archive_progress(action_id)
         for future in self._pending.values():
             if not future.done():
                 future.set_exception(ActionError(detail, status=status))
@@ -324,7 +340,15 @@ class ActionDispatcher:
         return True
 
     def progress_snapshot(self, action_id: str) -> dict[str, Any]:
-        return dict(self._progress.get(action_id) or {})
+        return dict(self._progress.get(action_id) or self._recent_progress.get(action_id) or {})
+
+    def _archive_progress(self, action_id: str) -> None:
+        sample = self._progress.pop(action_id, None)
+        if sample is not None:
+            self._recent_progress[action_id] = sample
+            self._recent_progress.move_to_end(action_id)
+            if len(self._recent_progress) > 64:
+                self._recent_progress.popitem(last=False)
 
     async def cancel(
         self,
@@ -461,6 +485,9 @@ class ActionDispatcher:
         )
         if action_id:
             request.action_id = action_id
+        if request.action_id in self._cancel_events:
+            raise ActionError("相同动作正在等待回执", status="blocked", action_id=request.action_id)
+        self._recent_progress.pop(request.action_id, None)
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ActionResult] = loop.create_future()
         cancel_event = asyncio.Event()
@@ -496,6 +523,7 @@ class ActionDispatcher:
         finally:
             if not future.done():
                 future.cancel()
+            self._archive_progress(request.action_id)
             self._pending.pop(request.action_id, None)
             self._cancel_events.pop(request.action_id, None)
             self._request_sessions.pop(request.action_id, None)
@@ -527,6 +555,12 @@ class ActionDispatcher:
         sender = self._sender
         if sender is None or not action_id:
             return ActionStatusResult(action_id=action_id, status="unknown", detail="桥接不可用")
+        existing = self._pending_status.get(action_id)
+        if existing is not None:
+            try:
+                return await asyncio.wait_for(asyncio.shield(existing), timeout=max(0.05, timeout_s))
+            except asyncio.TimeoutError:
+                return ActionStatusResult(action_id=action_id, status="unknown", detail="对账无回执")
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ActionStatusResult] = loop.create_future()
         self._pending_status[action_id] = future
@@ -582,16 +616,6 @@ class ActionDispatcher:
     @staticmethod
     def _refine_status(result: ActionResult) -> ActionResult:
         """桥接没给明确状态时，用结果文本补出状态，结论与桥接一致。"""
-        if result.ok:
-            return result if result.status else replace(result, status="succeeded")
-        if result.status in (
-            "partial",
-            "cancelled",
-            "disconnected",
-            "blocked",
-            "dead",
-            "preempted",
-            "unknown",
-        ):
+        if result.status:
             return result
-        return replace(result, status=status_for_detail(result.detail))
+        return replace(result, status="succeeded" if result.ok else status_for_detail(result.detail))

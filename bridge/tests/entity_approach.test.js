@@ -3,6 +3,8 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 
 import { approachEntity } from '../entity_approach.js';
+import { guardActionWrites, runWithOwner } from '../action_ownership.js';
+import { ExecutionController } from '../execution_controller.js';
 import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
 
 class GoalFollow {
@@ -89,6 +91,35 @@ test('approachEntity preserves a newer action goal when interrupted', async () =
 
   await assert.rejects(approaching, /interrupted by another action/);
   assert.equal(bot.pathfinder.goal, newGoal);
+});
+
+test('executor cancellation releases a dynamic follow before the next action installs its goal', async () => {
+  const bot = makeBot();
+  bot._client = new EventEmitter();
+  bot._client.write = () => {};
+  guardActionWrites(bot);
+  const target = { position: { x: 12, y: 0, z: 0 }, isValid: true };
+  const executor = new ExecutionController();
+  const nextGoal = {};
+  const results = [];
+  const firstGoal = new Promise(resolve => bot.once('goal_updated', resolve));
+  let followToken;
+  executor.enqueue({ id: 'follow', run: token => {
+    followToken = token;
+    return approachEntity(bot, target, GoalFollow, { token });
+  },
+    onResult: outcome => results.push(outcome.status) });
+  assert.ok(await firstGoal instanceof GoalFollow);
+  const next = new Promise(resolve => executor.enqueue({ id: 'next', run() {
+    bot.pathfinder.setGoal(nextGoal);
+    return { status: 'succeeded' };
+  }, onResult: resolve }));
+  assert.equal(runWithOwner(followToken, () => executor.cancel('follow')), true);
+  assert.equal((await next).status, 'succeeded');
+  assert.deepEqual(results, ['cancelled']);
+  assert.equal(bot.pathfinder.goal, nextGoal);
+  assert.equal(bot.listenerCount('entityGone'), 0);
+  assert.equal(bot.listenerCount('goal_updated'), 0);
 });
 
 test('action startup clears the real stop flag before approachEntity installs its first goal', async () => {

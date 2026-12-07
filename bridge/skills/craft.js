@@ -670,7 +670,7 @@ async function placeTorch(ctx, spot) {
   if (!bot || typeof bot.blockAt !== 'function') {
     throw new Error('没有 bot 实例，不能放火把');
   }
-  const support = blockAt(bot, spot.x, spot.y - 1, spot.z);
+  let support = blockAt(bot, spot.x, spot.y - 1, spot.z);
   if (!isSolid(support)) throw new Error('火把下面没有支撑方块');
 
   // 太远够不着，先走过去。
@@ -681,14 +681,23 @@ async function placeTorch(ctx, spot) {
     await ctx.travelTo(spot.x, spot.y, spot.z, 2);
   }
 
+  ctx.actionToken?.assertCurrent?.();
+  support = blockAt(bot, spot.x, spot.y - 1, spot.z);
+  const target = blockAt(bot, spot.x, spot.y, spot.z);
+  if (!isSolid(support) || !target || !isAir(target)) {
+    throw new Error('火把位置或支撑方块已经变化');
+  }
+
   if (typeof bot.placeBlock !== 'function') {
     if (typeof ctx.placeBlock !== 'function') throw new Error('桥接没有提供放置方块的接口');
     await ctx.placeBlock({ block: 'torch', x: spot.x, y: spot.y, z: spot.z });
-    return;
+  } else {
+    const item = bot.inventory.items().find((entry) => entry.name === 'torch');
+    if (!item) throw new Error('背包没有火把可以放置');
+    if (typeof bot.equip === 'function') await bot.equip(item, 'hand');
+    ctx.actionToken?.assertCurrent?.();
+    await bot.placeBlock(support, faceVector(support, 0, 1, 0));
   }
-  const item = bot.inventory.items().find((entry) => entry.name === 'torch');
-  if (item && typeof bot.equip === 'function') await bot.equip(item, 'hand');
-  await bot.placeBlock(support, faceVector(support, 0, 1, 0));
   const placed = blockAt(bot, spot.x, spot.y, spot.z);
   if (!placed || placed.name !== 'torch') throw new Error('放下去的位置看不到火把');
 }
@@ -975,7 +984,7 @@ export const skills = {
       }
 
       // 中间件先做出来
-      const made = await buildWood(ctx, {
+      await buildWood(ctx, {
         log: stickPlan.log,
         logs: stickPlan.logs,
         planks: stickPlan.planks,
@@ -983,41 +992,53 @@ export const skills = {
       });
 
       const before = countOf(ctx, 'torch');
-      const detail = await ctx.craftItem({ item: 'torch', count });
+      let detail, craftError;
+      try {
+        detail = await ctx.craftItem({ item: 'torch', count });
+      } catch (error) {
+        if (ctx.interrupted || error.code === 'UNKNOWN_WINDOW_STATE' || error.code === 'STALE_ACTION_OWNER') throw error;
+        craftError = error;
+      }
       const crafted = countOf(ctx, 'torch') - before;
-      if (crafted <= 0) throw new Error('火把没有做出来');
+      if (crafted <= 0) throw craftError || new Error('火把没有做出来');
+
+      const receipt = (reason, placed, positions) => ({
+        reason,
+        observed: { inventory: countOf(ctx, 'torch'), positions },
+        effects: { crafted, placed },
+        continuation: { craft_remaining: Math.max(0, count - crafted), place_remaining: shouldPlace ? count - placed : 0 },
+      });
+
+      if (craftError) {
+        return { status: 'partial', detail: `背包新增 ${crafted} 个火把，制作提前结束。${craftError.message}`,
+          data: receipt('torch_craft_interrupted', 0, []) };
+      }
 
       if (!shouldPlace) {
         return {
           detail: `做好了 ${crafted} 个火把，背包里还有 ${countOf(ctx, 'torch')} 个`,
-          status: 'succeeded',
+          status: crafted >= count ? 'succeeded' : 'partial',
+          data: receipt(crafted >= count ? 'torch_crafted' : 'torch_craft_shortfall', 0, []),
         };
       }
 
       // 按间距找位置，逐个放
       const spots = torchSpots(ctx, count, spacing);
-      if (!spots.length) {
-        throw new Error(
-          `火把已经做好 ${crafted} 个，但附近没有脚下带支撑方块的位置，还差一个能摆火把的地方`
-        );
-      }
-      let placed = 0;
+      const positions = [];
       const failed = [];
       for (const spot of spots) {
-        if (placed >= count) break;
+        if (positions.length >= Math.min(crafted, count)) break;
+        if (ctx.interrupted) break;
         try {
           await placeTorch(ctx, spot);
-          placed += 1;
+          positions.push({ x: spot.x, y: spot.y, z: spot.z });
         } catch (error) {
           failed.push(error.message);
           logOf(ctx, '火把没放上', `${spot.x},${spot.y},${spot.z} ${error.message}`);
         }
       }
-      if (placed <= 0) {
-        throw new Error(
-          `火把已经做好 ${crafted} 个，但一个都没放出去，还差能放火把的支撑位置`
-        );
-      }
+      const placed = positions.length;
+      const complete = crafted >= count && placed >= count;
 
       // M3.5 的验收条件：8 格内要有火把
       const nearby = typeof ctx.nearbyBlock === 'function' ? ctx.nearbyBlock('torch', 8) : null;
@@ -1028,7 +1049,8 @@ export const skills = {
       return {
         detail:
           `做好了 ${crafted} 个火把，放出去 ${placed} 个，${lit}${tail}；${detail}`,
-        status: 'succeeded',
+        status: complete ? 'succeeded' : 'partial',
+        data: receipt(complete ? 'torch_lighting_confirmed' : 'torch_placement_shortfall', placed, positions),
       };
     },
   },

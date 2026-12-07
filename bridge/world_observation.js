@@ -301,6 +301,7 @@ export function createObservation(bot, options) {
   const shelterDetails = inspectShelterDetails(bot, shelter, makeVec);
   return {
     session_id: sessionId,
+    world_id: options.worldId || sessionId,
     revision,
     ready: Boolean(ready),
     executor: { ...executor },

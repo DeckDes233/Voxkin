@@ -3,14 +3,13 @@
 //
 // 反机械感约束（PLAYER_LIKENESS.md 第 8 节）：
 // - 转向有速率上限：移动中 ≤150°/s、pitch ≤120°/s，不用 force=true 硬转。
-// - 不每 tick 重建 goal：分段寻路之间至少隔 600ms，跳跃冷却 700ms。
+// - 失败后从当前脚位找下一条路，跳跃冷却 700ms。
 // - 关掉 pathfinder 的 allowParkour 与 canDig，跳跃由本模块自己控制。
 //
-// 待接入（集成阶段可补 ctx；可选能力都用 typeof 判断，缺了也不会崩）：
-// - ctx.withTimeout(promise, ms, message)：可选的超时包装；本模块用 ctx.walkOnce 自带的超时，缺了不影响。
-// - ctx.classifyPathFailure(error)：路径失败分类；缺省时按 error.name 本地兜底。
 
 import {stopPathfinderAndClearGoal} from '../pathfinder_control.js';
+import {coordinateArrival, navigationPosition, shortestViewTurn, turnView} from '../navigation_session.js';
+import {inspectNavigationEdge, navigationStandAt} from '../navigation_risk.js';
 
 // ------------------------------------------------------------------ 常量
 
@@ -67,14 +66,10 @@ const DESCEND_AHEAD_SCAN = 3;   // 前方扫描几格
 const DESCEND_HEAD_SCAN = 2;    // 头顶扫描几格
 const DESCEND_SHAFT_SCAN = 3;   // 竖井往下扫描几格
 const MAX_YAW_RATE = 150;       // 度/秒，移动中的转向上限
-const MAX_PITCH_RATE = 120;     // 度/秒
 const JUMP_COOLDOWN_MS = 700;   // 跳跃冷却，避免连续跳造成抖动
 const REPATH_INTERVAL_MS = 600; // 重寻路最小间隔
 const MAX_DROP_DOWN = 2;        // 可以直接走下去的最大落差
-const PIT_DEPTH = 3;            // 超过这个深度算深坑
 const TRAVEL_SEGMENT = 12;      // 分段移动的长度
-const DETOUR_OFFSETS = [2, -2, 3, -3, 4, -4, 6, -6];
-const MAX_TRAVEL_RETRIES = 2;
 
 // 模块级状态：技能模块在桥接里是长驻单例，跳跃冷却与重寻路间隔要跨调用保持。
 let lastJumpAt = 0;
@@ -343,23 +338,6 @@ function stopPathfinder(ctx) {
   }
 }
 
-// 带速率上限的转向：一次最多转 150°/s 的量，不用 force=true 硬转。
-async function turnToward(ctx, targetYaw, pitch = 0) {
-  const bot = botOf(ctx);
-  const current = bot.entity.yaw;
-  const delta = clampYawStep(current, targetYaw, MAX_YAW_RATE, 50);
-  const next = current + delta;
-  const pitchLimit = ((MAX_PITCH_RATE * 50) / 1000) * (Math.PI / 180);
-  const pitchDelta = clampNumber(Math.abs(pitch - bot.entity.pitch), 0, 0, pitchLimit);
-  const nextPitch = bot.entity.pitch + Math.sign(pitch - bot.entity.pitch) * pitchDelta;
-  try {
-    await bot.look(next, nextPitch);
-  } catch {
-    // 转向失败不阻断流程
-  }
-  return next;
-}
-
 // ------------------------------------------------------------------ 环境扫描
 
 // 脚下竖井的扫描：返回岩浆、水、危险方块列表。
@@ -502,68 +480,6 @@ async function waitForDescent(ctx, targetY, timeoutMs = 1500) {
     await sleepMs(ctx, 50);
   }
   return false;
-}
-
-// 走廊扫描：找危险方块和深坑。
-function scanCorridor(ctx, from, to) {
-  const hazards = [];
-  const pits = [];
-  const dx = to.x - from.x;
-  const dz = to.z - from.z;
-  const length = Math.hypot(dx, dz);
-  const steps = Math.max(1, Math.ceil(length));
-  for (let index = 1; index <= steps; index += 1) {
-    const ratio = index / steps;
-    const x = Math.floor(from.x + dx * ratio);
-    const y = Math.floor(from.y + (to.y - from.y) * ratio);
-    const z = Math.floor(from.z + dz * ratio);
-    for (const [ox, oz] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      for (const [offset, zone] of [[0, '脚高'], [-1, '脚下']]) {
-        const block = blockAt(ctx, x + ox, y + offset, z + oz);
-        if (!block) continue;
-        if (!isHazardBlock(block.name)) continue;
-        hazards.push({ x: x + ox, y: y + offset, z: z + oz, name: block.name, zone });
-      }
-    }
-    if (pitDepth(ctx, x, y, z) >= PIT_DEPTH) {
-      pits.push({ x, y, z });
-    }
-  }
-  return { hazards, pits };
-}
-
-// 脚下连续多深是空的。
-function pitDepth(ctx, x, y, z, maxDepth = 4) {
-  let depth = 0;
-  for (let offset = 1; offset <= maxDepth; offset += 1) {
-    const block = blockAt(ctx, x, y - offset, z);
-    if (!block || block.boundingBox !== 'block') {
-      depth += 1;
-      continue;
-    }
-    break;
-  }
-  return depth;
-}
-
-// 绕行点：在垂直于行进方向的偏移里找一条没有危险的路。
-function pickDetour(ctx, from, to) {
-  const dx = to.x - from.x;
-  const dz = to.z - from.z;
-  const length = Math.hypot(dx, dz);
-  if (length < 0.001) return null;
-  const perpX = -dz / length;
-  const perpZ = dx / length;
-  for (const offset of DETOUR_OFFSETS) {
-    const candidate = {
-      x: Math.round(to.x + perpX * offset),
-      y: to.y,
-      z: Math.round(to.z + perpZ * offset),
-    };
-    const scan = scanCorridor(ctx, from, candidate);
-    if (scan.hazards.length === 0 && scan.pits.length === 0) return candidate;
-  }
-  return null;
 }
 
 // ------------------------------------------------------------------ 技能
@@ -853,75 +769,74 @@ export const skills = {
       const radius = clampNumber(args.radius, 2, 1, 8);
       const deadline = Date.now() + clampNumber(args.timeout_s, 60, 5, 300) * 1000;
 
-      const start = bot.entity.position;
-      const distance = Math.hypot(target.x - start.x, target.z - start.z);
+      const start = navigationPosition(bot);
+      const distance = Math.hypot(target.x - start.x, target.y - start.y, target.z - start.z);
       if (distance > maxDistance) {
         throw new Error(`目标距离 ${distance.toFixed(0)} 格，超过了限距 ${maxDistance} 格，没有走`);
       }
 
       const settings = applyMovementSettings(ctx, {
-        allowSprinting: false,
         allowParkour: false,
+        allow1by1towers: false,
         canDig: false,
         maxDropDown: MAX_DROP_DOWN,
       });
-      const failures = [];
-      let detours = 0;
-      let retries = 0;
+      let reason = 'arrival_unverified';
+      let lastEdge = null;
+      const arrived = () => Math.abs(bot.entity.position.y - target.y) <= 0.95 &&
+        coordinateArrival(bot.entity.position, target, radius);
       try {
-        const segments = planTravelSegments(start, target, TRAVEL_SEGMENT);
-        let cursor = { x: start.x, y: start.y, z: start.z };
-        for (const segment of segments) {
-          if (Date.now() > deadline) {
-            throw new Error('没有在时限内走到目标，中途被叫停');
-          }
-          let waypoint = { x: segment.x, y: segment.y, z: segment.z };
-          const scan = scanCorridor(ctx, cursor, waypoint);
-          if (scan.hazards.length > 0 || scan.pits.length > 0) {
-            const detour = pickDetour(ctx, cursor, waypoint);
-            if (detour) {
-              waypoint = detour;
-              detours += 1;
-              log(ctx, '绕开危险方块', `${waypoint.x}, ${waypoint.y}, ${waypoint.z}`);
-            } else {
-              const first = scan.hazards[0] || scan.pits[0];
-              log(ctx, '附近绕不开，只能硬走', `${first.x}, ${first.y}, ${first.z}`);
-            }
-          }
-
-          const outcome = await travelSegment(ctx, waypoint, radius, deadline);
-          if (outcome.ok) {
-            cursor = waypoint;
+        // 仅按最新脚位确定接下来要走的段。中间路点指定水平进度，终点必须通过三维验收。
+        let failedFrom = null;
+        let advanced = 0;
+        while (!arrived() && Date.now() < deadline && advanced <= Math.ceil(maxDistance / 3) + 2) {
+          if (ctx.interrupted) { reason = 'navigation_cancelled'; break; }
+          const from = navigationPosition(bot);
+          if (from.dimension !== start.dimension) { reason = 'navigation_world_changed'; break; }
+          const horizontal = Math.hypot(target.x - from.x, target.z - from.z);
+          const final = horizontal <= TRAVEL_SEGMENT;
+          const bearing = Math.atan2(target.z - from.z, target.x - from.x);
+          const retry = failedFrom && Math.hypot(from.x - failedFrom.x, from.z - failedFrom.z) <= 0.5;
+          const step = retry ? Math.min(6, horizontal * 0.6) : TRAVEL_SEGMENT;
+          const detour = retry && horizontal > Math.max(3, radius);
+          if (retry && !detour) break;
+          const heading = bearing + (detour ? Math.PI / 3 : 0);
+          const waypoint = final && !detour ? target : {
+            x: Math.floor(from.x + Math.cos(heading) * step),
+            y: from.y,
+            z: Math.floor(from.z + Math.sin(heading) * step),
+          };
+          const horizontalOnly = waypoint !== target;
+          lastEdge = {from, to: waypoint};
+          const outcome = await travelSegment(ctx, waypoint, horizontalOnly ? 1 : radius, deadline, horizontalOnly);
+          const actual = navigationPosition(bot);
+          if (outcome.kind === 'cancelled' || ctx.interrupted) { reason = 'navigation_cancelled'; break; }
+          if (actual.dimension !== start.dimension) { reason = 'navigation_world_changed'; break; }
+          if (arrived()) break;
+          const verified = outcome.ok && horizontalOnly && coordinateArrival(actual,
+            {...waypoint, x: waypoint.x + 0.5, z: waypoint.z + 0.5}, 1.55, true);
+          if (verified) {
+            failedFrom = null;
+            advanced++;
             continue;
           }
-          failures.push({ kind: outcome.kind, at: waypoint });
-          if (outcome.kind === 'cancelled') {
-            throw new Error('移动被取消：收到新的指令或连接断开');
-          }
-          retries += 1;
-          if (retries > MAX_TRAVEL_RETRIES) {
-            throw new Error(
-              `没有走到 (${waypoint.x}, ${waypoint.y}, ${waypoint.z})，失败原因：${outcome.kind}`
-            );
-          }
-          log(ctx, '这一段没走通，重试一次', outcome.kind);
-          await sleepMs(ctx, REPATH_INTERVAL_MS);
+          reason = outcome.ok ? 'arrival_unverified' : outcome.kind;
+          if (retry) break;
+          failedFrom = actual;
         }
       } finally {
         restoreMovementSettings(ctx, settings);
       }
-
-      const position = bot.entity.position;
-      const remaining = Math.hypot(target.x - position.x, target.z - position.z);
-      const parts = [
-        `走到 (${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)})，离目标还差 ${remaining.toFixed(1)} 格`,
-      ];
-      if (detours) parts.push(`绕行 ${detours} 次`);
-      if (retries) {
-        const kinds = failures.map((item) => item.kind).join('、');
-        parts.push(`中途有 ${retries} 次路径失败（${kinds}），重试后继续`);
-      }
-      return { detail: parts.join('，'), status: 'succeeded' };
+      const position = navigationPosition(bot);
+      const remaining = Math.hypot(target.x - position.x, target.y - position.y, target.z - position.z);
+      const moved = position.dimension === start.dimension && Math.hypot(start.x - position.x, start.y - position.y, start.z - position.z) > 0.5;
+      const status = ctx.interrupted || reason === 'navigation_cancelled' ? 'cancelled'
+        : position.dimension === start.dimension && arrived() ? 'succeeded' : moved ? 'partial' : 'blocked';
+      if (['partial', 'blocked'].includes(status) && Date.now() >= deadline) reason = 'navigation_timeout';
+      return {status, reason: status === 'succeeded' ? 'arrival_verified' : reason,
+        detail: `实际位于 (${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)})，离目标 ${remaining.toFixed(1)} 格`,
+        observed: {position, target, remaining_distance: remaining},
+        continuation: status === 'succeeded' ? undefined : {position, edge: lastEdge}};
     },
   },
 
@@ -947,7 +862,7 @@ export const skills = {
     handler: async (args, ctx) => {
       const bot = botOf(ctx);
       const count = clampNumber(args.count, 1, 1, 8);
-      const yaw = Number.isFinite(Number(args.yaw)) ? Number(args.yaw) : bot.entity.yaw;
+      const yaw = args.yaw != null && Number.isFinite(Number(args.yaw)) ? Number(args.yaw) : bot.entity.yaw;
 
       const settings = applyMovementSettings(ctx, {
         allowSprinting: false,
@@ -960,31 +875,17 @@ export const skills = {
       let walks = 0;
       try {
         for (let index = 0; index < count; index += 1) {
-          const front = describeFront(ctx, yaw);
-          const plan = planParkour(front);
-          if (plan.action === 'stop') {
-            const position = bot.entity.position;
-            throw new Error(
-              `危险：${plan.reason}，停在 (${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)})`
-            );
-          }
-          if (plan.action === 'jump') {
+          const requested = parkourRoute(ctx, yaw);
+          if (!requested) throw new Error('无法确认前方身体净空和落脚点');
+          if (requested.jump) {
             const wait = jumpCooldownRemaining(lastJumpAt, Date.now());
             if (wait > 0) await sleepMs(ctx, wait);
-            const moved = await performJump(ctx, yaw);
-            if (!moved) {
-              throw new Error('跳起来以后没有前进，安全起跳失败');
-            }
-            jumps += 1;
-            events.push(`第${index + 1}步跳过去（${plan.reason}）`);
-          } else {
-            const moved = await stepForward(ctx, yaw);
-            if (!moved) {
-              throw new Error('前方走不动，没有继续');
-            }
-            walks += 1;
-            events.push(`第${index + 1}步走过去（${plan.reason}）`);
           }
+          const result = await performJump(ctx, yaw, requested);
+          if (!result) throw new Error('未确认完成安全步伐，停止移动');
+          if (result.jump) jumps++;
+          else walks++;
+          events.push(`第${index + 1}步${result.jump ? '跳过去' : '走过去'}`);
         }
       } finally {
         restoreMovementSettings(ctx, settings);
@@ -1001,152 +902,73 @@ export const skills = {
   },
 };
 
-// ------------------------------------------------------------------ 内部动作
-
-// 脚下和身体是不是水。
-function detectWater(ctx) {
-  const bot = botOf(ctx);
-  const position = bot.entity.position;
-  const feet = blockAt(ctx, position.x, position.y, position.z);
-  const head = blockAt(ctx, position.x, position.y + 1, position.z);
-  return waterLike(ctx, feet) || waterLike(ctx, head);
-}
-
-// 往岸边游一步。
-async function swimStep(ctx, shorePosition) {
-  if (typeof ctx.swimToShore === 'function') {
-    await ctx.swimToShore('落水脱困');
-    return;
-  }
-  const bot = botOf(ctx);
-  const position = bot.entity.position;
-  const dx = shorePosition.x - position.x;
-  const dz = shorePosition.z - position.z;
-  const yaw = Math.atan2(-dx, -dz);
-  await turnToward(ctx, yaw, 0);
-  bot.setControlState('jump', true);
-  bot.setControlState('forward', true);
-  await sleepMs(ctx, 700);
-}
-
-// 走完一段：返回 { ok, kind }。
-async function travelSegment(ctx, waypoint, radius, deadline) {
+// 终点由调用方独立核对。路径库报告的 reached 只说明自身目标结束。
+async function travelSegment(ctx, waypoint, radius, deadline, horizontalOnly) {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) return { ok: false, kind: 'unreachable' };
-  await respectRepathInterval(ctx);
+  if (remaining <= 0) return {ok: false, kind: 'navigation_timeout'};
   try {
     if (typeof ctx.walkOnce === 'function') {
-      const outcome = await ctx.walkOnce(
-        waypoint.x,
-        waypoint.y,
-        waypoint.z,
-        Math.max(1, radius),
-        remaining
-      );
-      if (outcome === 'reached') return { ok: true, kind: 'reached' };
-      if (outcome === 'cancelled') return { ok: false, kind: 'cancelled' };
-      return { ok: false, kind: outcome === 'unreachable' ? 'unreachable' : 'stopped' };
+      const outcome = await ctx.walkOnce(waypoint.x, waypoint.y, waypoint.z, radius, remaining, horizontalOnly);
+      return {ok: outcome === 'reached', kind: outcome};
     }
-    await ctx.travelTo(waypoint.x, waypoint.y, waypoint.z, Math.max(1, radius));
-    return { ok: true, kind: 'reached' };
+    await ctx.travelTo(waypoint.x, waypoint.y, waypoint.z, radius, {allowHorizontalArrival: horizontalOnly});
+    return {ok: true, kind: 'reached'};
   } catch (error) {
-    const message = String((error && error.message) || error);
-    if (message.includes('打断') || message.includes('取消') || message.includes('断开')) {
-      return { ok: false, kind: 'cancelled' };
-    }
-    return { ok: false, kind: classifyFailure(ctx, error), message };
+    if (ctx.interrupted || error.code === 'STALE_ACTION_OWNER' || error.name === 'AbortError') return {ok: false, kind: 'cancelled'};
+    return {ok: false, kind: error.code ?? classifyFailure(ctx, error)};
   }
 }
 
-// 前方 1 格与 2 格的情况。
-function describeFront(ctx, yaw) {
+function parkourRoute(ctx, yaw) {
+  const bot = botOf(ctx), from = bot.entity.position;
+  if (bot.entity.onGround === false) return null;
+  const {dx, dz} = forwardVector(yaw);
+  const near = navigationStandAt(bot, from.offset(dx, 0, dz));
+  if (near && inspectNavigationEdge(bot, from, near, {jump: near.y - from.y > 0.6}).allowed) {
+    return {landing: near, jump: near.y - from.y > 0.6};
+  }
+  const far = navigationStandAt(bot, from.offset(dx * 1.8, 0, dz * 1.8), {rise: 0.05, drop: 0.05});
+  if (!far || !inspectNavigationEdge(bot, from, far, {jump: true}).allowed) return null;
+  return {landing: far, jump: true};
+}
+
+export async function performJump(ctx, yaw, requested = parkourRoute(ctx, yaw)) {
   const bot = botOf(ctx);
-  const position = bot.entity.position;
-  const feetY = Math.floor(position.y);
-  const baseX = Math.floor(position.x);
-  const baseZ = Math.floor(position.z);
-  const near = forwardCell(yaw, 1);
-  const far = forwardCell(yaw, 2);
-  const nearX = baseX + near.dx;
-  const nearZ = baseZ + near.dz;
-  const farX = baseX + far.dx;
-  const farZ = baseZ + far.dz;
-
-  const ahead = blockAt(ctx, nearX, feetY, nearZ);
-  const below = blockAt(ctx, nearX, feetY - 1, nearZ);
-  const hazard = isHazardBlock(ahead && ahead.name) || isHazardBlock(below && below.name);
-
-  // 前方挡住的高度：从脚高起算有几层实心方块。1 层是台阶，跳得上去；2 层跳不上去。
-  let stack = 0;
-  for (let offset = 0; offset <= 1; offset += 1) {
-    const block = blockAt(ctx, nearX, feetY + offset, nearZ);
-    if (block && block.boundingBox === 'block') stack += 1;
-    else break;
-  }
-  const blocked = stack >= 1;
-  const tooTall = stack >= 2;
-
-  // 被挡住时脚下就是台阶本身，不用再看下面的地面。
-  const nearGroundY = blocked ? null : groundHeight(ctx, nearX, feetY, nearZ);
-  const farGroundY = groundHeight(ctx, farX, feetY, farZ);
-  const drop = blocked ? 0 : nearGroundY === null ? 0 : feetY - 1 - nearGroundY;
-  const pit = !blocked && (nearGroundY === null || drop > MAX_DROP_DOWN);
-  const gap =
-    !blocked && nearGroundY !== null && farGroundY !== null && farGroundY === feetY - 1 && drop >= 1;
-
-  return { blocked, gap, drop, hazard, pit, tooTall, nearX, nearZ, feetY };
-}
-
-// 某个格子上脚下第一块实心地面的高度。
-function groundHeight(ctx, x, feetY, z) {
-  for (let offset = 1; offset <= 3; offset += 1) {
-    const block = blockAt(ctx, x, feetY - offset, z);
-    if (block && block.boundingBox === 'block') return feetY - offset;
-  }
-  return null;
-}
-
-// 起跳一次：转向 → 前进 + 跳 → 落地。
-async function performJump(ctx, yaw) {
-  const bot = botOf(ctx);
-  const before = { x: bot.entity.position.x, z: bot.entity.position.z };
-  await turnToward(ctx, yaw, 0);
-  bot.setControlState('forward', true);
-  bot.setControlState('jump', true);
-  await sleepMs(ctx, 280);
-  bot.setControlState('jump', false);
-  await sleepMs(ctx, 260);
-  bot.setControlState('forward', false);
-  lastJumpAt = Date.now();
-  const after = bot.entity.position;
-  return Math.hypot(after.x - before.x, after.z - before.z) > 0.35;
-}
-
-// 往前走一格。
-async function stepForward(ctx, yaw) {
-  const bot = botOf(ctx);
-  const position = bot.entity.position;
-  const cell = forwardCell(yaw, 1);
-  const targetX = Math.floor(position.x) + cell.dx;
-  const targetZ = Math.floor(position.z) + cell.dz;
-  const feetY = Math.floor(position.y);
-  const before = { x: position.x, z: position.z };
-  await turnToward(ctx, yaw, 0);
-  if (typeof ctx.walkOnce === 'function') {
-    await respectRepathInterval(ctx);
-    const outcome = await ctx.walkOnce(targetX, feetY, targetZ, 0, 8000);
-    if (outcome === 'cancelled') {
-      throw new Error('移动被取消：收到新的指令或连接断开');
+  if (!requested || ctx.interrupted) return null;
+  if (bot.pathfinder?.goal) stopPathfinder(ctx);
+  const aligned = await turnView(bot, yaw, 0, {source: 'parkour', check: () => !ctx.interrupted});
+  const actualYaw = bot.entity.yaw;
+  if (!aligned || ctx.interrupted || Math.abs(shortestViewTurn(actualYaw, yaw)) > 0.035) return null;
+  // 准备转身时检查过的落点可能已变，真正践踏或起跳前按当前朝向再检查一遍。
+  const route = parkourRoute(ctx, actualYaw);
+  if (!route || route.jump !== requested.jump || route.landing.distanceTo(requested.landing) > 0.25) return null;
+  const before = bot.entity.position.clone();
+  const deadline = Date.now() + 1450;
+  const {dx, dz} = forwardVector(actualYaw);
+  const horizontal = Math.hypot(route.landing.x - before.x, route.landing.z - before.z);
+  let leftGround = false;
+  try {
+    bot.setControlState('forward', true);
+    if (route.jump) {
+      bot.setControlState('jump', true);
+      lastJumpAt = Date.now();
     }
-    if (outcome === 'reached') {
-      const after = bot.entity.position;
-      return Math.hypot(after.x - before.x, after.z - before.z) > 0.2;
+    for (let tick = 0; tick < 29 && Date.now() < deadline; tick++) {
+      await sleepMs(ctx, 50);
+      if (ctx.interrupted) return null;
+      const position = bot.entity.position;
+      const along = (position.x - before.x) * dx + (position.z - before.z) * dz;
+      if (bot.entity.onGround === false) leftGround = true;
+      if (route.jump && (leftGround || tick >= 1)) bot.setControlState('jump', false);
+      if (along >= horizontal - 0.24) bot.setControlState('forward', false);
+      if (bot.entity.onGround && (!route.jump || leftGround) && along >= horizontal - 0.4 &&
+          position.distanceTo(route.landing) <= 0.65) return route;
+      if (along > horizontal + 0.65 || Math.abs(shortestViewTurn(bot.entity.yaw, actualYaw)) > 0.06) break;
+      if (!navigationStandAt(bot, route.landing, {rise: 0.03, drop: 0.03})) break;
     }
+    return null;
+  } finally {
+    bot.setControlState('jump', false);
+    bot.setControlState('forward', false);
   }
-  // 寻路走不通就自己推一小段，行为更像玩家。
-  bot.setControlState('forward', true);
-  await sleepMs(ctx, 450);
-  bot.setControlState('forward', false);
-  const after = bot.entity.position;
-  return Math.hypot(after.x - before.x, after.z - before.z) > 0.2;
 }

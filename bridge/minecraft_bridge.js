@@ -2,7 +2,7 @@ import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, 
 import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followDryGroundCells, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
 import { IdleWanderHistory } from './idle_wander.js';
 import {returnToObsidianFooting} from './obsidian_return.js';
-import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, inHuntingReach, releaseBlazeGuard, retreatFromBlaze, shieldFromCreeper } from './skills/combat.js';
+import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, releaseBlazeGuard, retreatFromBlaze, shieldFromCreeper } from './skills/combat.js';
 import {
   furnaceHasContents, nearbyOwnedFurnace, ownedFurnaceWork, ownsFurnace, recordOwnedFurnaceWork,
   rememberOwnedFurnace, safeFurnaceRecoveryFooting,
@@ -26,14 +26,20 @@ import {leaveCoveredMiningSite} from './skills/gather.js';
 import { dragonCloudThreatens, dragonProjectileThreatens, dragonThreat, isDragonPerched, isEndDimension } from './skills/end.js';
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
+import {currentOwner, runWithOwner, guardActionWrites, withWindowCleanup} from './action_ownership.js';
+import {runDirectionalSegment} from './directional_exploration.js';
+import {navigationPathfinderPlugin, runNavigationGoal, turnView, aimView} from './navigation_session.js';
+import {CombatSession, runCombatSession} from './combat_session.js';
 import { ExecutionController } from './execution_controller.js';
 import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
-import { buildActionResult, mergeActionErrorData, validateActionState } from './action_response.js';
+import { buildActionResult, mergeActionErrorData, validateActionState, TERMINAL_ACTION_STATUSES as FINAL_ACTION_STATUSES } from './action_response.js';
 import { createObservation, shelterScreensExternalThreat } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
-import { HUNTABLE, nearbyFoodAnimal, retreatFromZombifiedPiglin } from './skills/combat.js';
+import { nearbyFoodAnimal, retreatFromZombifiedPiglin } from './skills/combat.js';
 import { collectedEntityLabel, droppedItemName, inspectResourceSites } from './resource_sites.js';
+import {executeHarvest} from './harvest_task.js';
+import {WindowTransaction} from './window_transaction.js';
 import { syncWindowWithLease, writeWindowClickWithLease } from './window_sync.js';
 import { placeBedAt } from './bed_placement.js';
 import { hasCarriedArmor, installArmorManagerApi } from './armor_manager.js';
@@ -59,7 +65,6 @@ import {
   creeperBehindRock,
   currentZombifiedPiglinAttacker,
   witherSkeletonBehindRock,
-  evaluateEncounterStep,
   HOSTILE_MOBS,
   MINE_HOSTILE_RADIUS,
   isAutomaticCombatTarget,
@@ -85,6 +90,8 @@ if (checkModules) {
 }
 
 const config = {
+  worldId: process.env.VOXKIN_WORLD_ID?.trim(),
+  worldUidFile: process.env.VOXKIN_PAPER_UID_FILE,
   host: process.env.MC_HOST || '127.0.0.1',
   port: Number(process.env.MC_PORT || 25565),
   version: process.env.MC_VERSION || false,
@@ -197,18 +204,6 @@ const SAFETY_REFLEX_SKILLS = new Set([
   'sleep_safe',
 ]);
 
-const FINAL_ACTION_STATUSES = new Set([
-  'succeeded',
-  'partial',
-  'failed',
-  'cancelled',
-  'preempted',
-  'dead',
-  'disconnected',
-  'blocked',
-  'unknown',
-]);
-
 // 动作的中文名，用于进度回报。
 const ACTION_LABELS = {
   observe: '观察周围',
@@ -297,6 +292,7 @@ let lastActivity = Date.now();
 let lastPlayerChatAt = 0;
 let lastDistanceAsk = 0;
 let wanderActive = false;
+let residentStoppedByPlayer = false;
 let combatBusy = false;
 let lastCombatAt = 0;
 let retreatActive = false;
@@ -495,6 +491,7 @@ function handleActionCancel(message) {
     ? message.interrupt_status
     : 'cancelled';
   if (message.scope === 'all') {
+    if (requestedStatus === 'cancelled') residentStoppedByPlayer = true;
     stopResidentMovement();
     const dropped = executor.stop(reason, requestedStatus);
     log('清空动作队列', dropped, reason);
@@ -514,6 +511,7 @@ function enqueueAction(message) {
     return;
   }
   if (message.tool === 'stop') {
+    residentStoppedByPlayer = true;
     stopResidentMovement();
     executor.stop('收到停止指令');
     enqueueActionTask(message);
@@ -556,9 +554,12 @@ function enqueueAction(message) {
   }
   if (read) {
     message.action_id ||= `action-${randomUUID()}`;
-    const result = executor.read(message.action_id, message.tool, () => read(message.arguments || {}), statusForError);
+    const result = executor.read(message.action_id, message.tool, () => read(message.arguments || {}), statusForError, sessionId);
     reply(message, result.status === 'succeeded', result.detail, result.status);
     return;
+  }
+  if (message.origin === 'player' || message.origin === 'fast_path' || message.origin === 'voice') {
+    residentStoppedByPlayer = false;
   }
   stopResidentMovement();
   enqueueActionTask(message);
@@ -588,6 +589,9 @@ function enqueueActionTask(message) {
   message.action_id = actionId;
   const result = executor.enqueue({
     id: actionId,
+    sessionId: message.session_id || sessionId,
+    goalId: message.goal_id,
+    intentId: message.intent_id,
     tool: message.tool,
     priority: actionPriority(message),
     kind: SAFETY_REFLEX_SKILLS.has(message.tool) ? 'safety' : 'action',
@@ -600,7 +604,7 @@ function enqueueActionTask(message) {
       outcome.status === 'succeeded',
       outcome.detail || '',
       outcome.status,
-      outcome.data || {},
+      {...outcome.data, ...outcomeEvidence(outcome), started:outcome.started},
     ),
   });
   if (result.duplicate) {
@@ -622,6 +626,7 @@ function sendActionStatus(actionId) {
     type: 'action_status_result',
     action_id: String(actionId || ''),
     status,
+    ...(record ? {started:record.started, session_id:record.session_id} : {}),
     detail: record?.detail || '',
     data: record?.data ? { ...record.data } : {},
   }));
@@ -630,10 +635,15 @@ function sendActionStatus(actionId) {
 // 技能模块上下文：把桥接内部已有的能力按稳定接口暴露出去。
 // 每次动作都重新构造，保证 bot 重连后拿到的是最新实例。
 function buildSkillContext(runSkill, token = null, actionMessage = null) {
+  const actor = bot;
+  const session = sessionId;
   return {
+    sameWorldSession: () => bot === actor && sessionId === session,
     bot,
+    worldId: config.worldId || sessionId,
+    sessionId,
     log,
-    sleep,
+    sleep: token ? token.wait : sleep,
     blockLabel,
     itemLabel,
     travelTo,
@@ -664,7 +674,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     recoverLocalStation,
     placeCraftingTable,
     recoverPlacedTable,
-    clickWindowSlot: (window, slot, mouseButton, mode) => clickWindowSlot(window, slot, mouseButton, mode, token),
+    clickWindowSlot: (window, slot, mouseButton, mode, cleanup = false) => clickWindowSlot(window, slot, mouseButton, mode, token, cleanup),
     craftWithWindow: (recipe, window, width, height, times) => craftWithWindow(recipe, window, width, height, times, token),
     pickRecipe,
     materialsShortage,
@@ -685,6 +695,8 @@ function buildSkillContext(runSkill, token = null, actionMessage = null) {
     approach,
     retreatFrom,
     attackEntity,
+    combatLookAt: (point, check) => aimView(bot, point, {source:'combat_aim', check}),
+    hostileBehindCover,
     defendAgainst,
     findRangedWeapon,
     aimPoint,
@@ -743,8 +755,9 @@ async function runAction(message, token) {
   if (!bot || !bot.entity) {
     return { status: actionBlockStatus || 'blocked', detail: 'bot 尚未进入世界' };
   }
-  if (message.tool !== 'follow_player' && bot.pathfinder) {
-    stopPathfinding();
+  token.assertCurrent();
+  if (token.sessionId && token.sessionId !== sessionId) {
+    return {status:'blocked', detail:'入队时的世界会话已结束', data:{reason:'session_mismatch'}};
   }
   const args = message.arguments || {};
   if (message.tool === 'goto' && args.nether_safe === true && args.nether_retreat === true) token.retreatStartHealth = bot.health;
@@ -868,7 +881,7 @@ async function runAction(message, token) {
         detail = await gotoBlock(args);
         break;
       case 'pickup_items':
-        detail = await pickupItems(args);
+        detail = await pickupItems(args, buildSkillContext(null, token, message));
         break;
       case 'craft':
         detail = await craftItem(args);
@@ -898,18 +911,23 @@ async function runAction(message, token) {
           [skillId],
         );
         const outcome = await skill.handler(args, skillInvoker.context);
-        detail = outcome && outcome.detail ? outcome.detail : '已完成';
-        const reportedStatus = outcome && outcome.status ? outcome.status : 'succeeded';
+        detail = outcome?.detail || '';
+        const reportedStatus = outcome?.status || (detail ? 'succeeded' : 'unknown');
         outcomeData = outcome && outcome.data && typeof outcome.data === 'object'
           ? outcome.data
           : {};
-        outcomeData = { ...(token.progressData || {}), ...outcomeData };
+        outcomeData = { ...(token.progressData || {}), ...outcomeData, ...outcomeEvidence(outcome) };
         if (outcomeData.shelter) rememberRequestedShelter(outcomeData.shelter);
         outcomeStatus = FINAL_ACTION_STATUSES.has(reportedStatus)
           ? reportedStatus
-          : 'failed';
+          : 'unknown';
         break;
       }
+    }
+    if (detail && typeof detail === 'object' && detail.status) {
+      outcomeStatus = FINAL_ACTION_STATUSES.has(detail.status) ? detail.status : 'unknown';
+      outcomeData = {...outcomeData, ...detail.data, ...outcomeEvidence(detail)};
+      detail = detail.detail || '';
     }
     outcomeDetail = detail;
     result = { status: outcomeStatus, detail: outcomeDetail, data: outcomeData };
@@ -940,7 +958,14 @@ function finishRespawnIfIdle() {
 }
 
 // 把异常映射成结构化状态：取消、部分完成、被环境阻塞、失败。
+function outcomeEvidence(outcome) {
+  return Object.fromEntries(['reason', 'observed', 'effects', 'continuation']
+    .filter(key => outcome?.[key] !== undefined).map(key => [key, outcome[key]]));
+}
+
 function statusForError(error) {
+  if (FINAL_ACTION_STATUSES.has(error?.status)) return error.status;
+  if (error?.code === 'STALE_ACTION_OWNER') return 'cancelled';
   const text = String((error && error.message) || error || '');
   if (['UNKNOWN_WINDOW_STATE', 'UNKNOWN_TERRAIN'].includes(error?.code)) return 'unknown';
   if (text.includes('还差') || text.includes('只拿到')) return 'partial';
@@ -953,11 +978,12 @@ function statusForError(error) {
 function reply(message, ok, detail, status, data = {}) {
   const finalStatus = status || (ok ? 'succeeded' : 'failed');
   const observation = buildStateObservation();
-  const payload = buildActionResult(message, { ok, detail, status: finalStatus, data }, observation);
+  const started = data.started ?? data.admission?.started ?? executor.status(message.action_id)?.started ?? false;
+  const payload = buildActionResult(message, { ok, detail, status: finalStatus, data, started }, observation);
   executor.updateRecord(message.action_id, {
     status: finalStatus,
     detail: payload.detail,
-    data: payload.data,
+    data: {...payload.data, reason:payload.reason, started:payload.started},
   });
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
   if (observation) socket.send(JSON.stringify({ type: 'state', data: observation }));
@@ -965,13 +991,13 @@ function reply(message, ok, detail, status, data = {}) {
   log(ok ? '动作完成' : '动作失败', message.tool, `${finalStatus} ${detail}`);
 }
 
-async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = true} = {}) {
+async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = false, policy = 'cruise'} = {}) {
   if (![x, y, z].every(Number.isFinite)) throw new Error('坐标无效');
   if (typeof bot.waitForChunksToLoad === 'function') {
     await Promise.race([bot.waitForChunksToLoad().catch(() => {}), sleep(5000)]);
   }
   const target = vec(x, y, z);
-  const attempts = travelCompletionGoals(x, y, z, radius, allowHorizontalArrival);
+  const attempts = travelCompletionGoals(x, y, z, radius, allowHorizontalArrival, bot);
   const [exact] = attempts;
   const arrival = goal => ({
     distance: bot.entity.position.distanceTo(target),
@@ -985,7 +1011,8 @@ async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = true} = {
   if (horizontalDistance > 32 && horizontalDistance <= 64 && bot.blockAt(target, false)) {
     triedDirectFrom = bot.entity.position.clone();
     try {
-      await gotoWithDeadline(exact);
+      await gotoWithDeadline(exact, 30000, '寻路超时', policy);
+      if (bot.entity.position.distanceTo(target) > radius + 0.001 && radius > 0) throw new Error('目标仍在到达范围以外');
       return arrival(exact);
     } catch (error) {
       if (interrupted) throw error;
@@ -1003,7 +1030,7 @@ async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = true} = {
     const waypointX = Math.floor(position.x + ((x - position.x) / horizontal) * step);
     const waypointZ = Math.floor(position.z + ((z - position.z) / horizontal) * step);
     try {
-      await gotoWithDeadline(new goals.GoalXZ(waypointX, waypointZ));
+      await gotoWithDeadline(new goals.GoalXZ(waypointX, waypointZ), 30000, '路段寻路超时', policy);
     } catch (error) {
       log('分段寻路失败，改为直接尝试目标', error.message);
       break;
@@ -1014,7 +1041,10 @@ async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = true} = {
   for (const goal of attempts) {
     if (interrupted) throw new Error('被新的指令打断');
     try {
-      await gotoWithDeadline(goal);
+      await gotoWithDeadline(goal, 30000, '寻路超时', policy);
+      if (goal === exact && radius > 0 && bot.entity.position.distanceTo(target) > radius + 0.001) {
+        throw new Error('目标仍在到达范围以外');
+      }
       return arrival(goal);
     } catch (error) {
       lastError = error;
@@ -1070,15 +1100,17 @@ function classifyPathFailure(error) {
   return 'unknown';
 }
 
-async function gotoWithDeadline(goal, timeoutMs = 30000, message = '寻路超时') {
+async function gotoWithDeadline(goal, timeoutMs = 30000, message = '寻路超时', policy = 'cruise') {
   if (!bot?.pathfinder) throw new Error('当前没有寻路能力');
-  const result = await gotoWithTimeout(bot.pathfinder, goal, timeoutMs, message, () => pathfinderGoalPosition(bot, goal));
+  const result = await runNavigationGoal(bot, goal, timeoutMs, {token:currentOwner(), message, policy,
+    verify:() => goal.isEnd(pathfinderGoalPosition(bot, goal))});
   if (interrupted) throw new Error('被新的指令打断');
   return result;
 }
 
 // 外部取消的三个来源：新的动作或停止指令、动作超时、与服务器断开。
 function externalCancelReason() {
+  if (currentOwner() && !currentOwner().isCurrent()) return '动作执行权已取消';
   if (interrupted) return '收到新的指令或动作超时';
   if (!bot || !bot.entity) return '与 Minecraft 的连接已断开';
   return '';
@@ -1248,7 +1280,6 @@ async function walkGoal(goal, timeoutMs) {
     log('采集被外部取消', cancel);
     return 'cancelled';
   }
-  resetPathfinderGoal();
   try {
     await gotoWithDeadline(goal, timeoutMs, '走到目标超时');
     return 'reached';
@@ -1260,7 +1291,6 @@ async function walkGoal(goal, timeoutMs) {
     }
     const kind = classifyPathFailure(error);
     log(kind === 'unreachable' ? '走不到目标' : '寻路被外部停止', error.message);
-    resetPathfinderGoal();
     return kind === 'unreachable' ? 'unreachable' : 'stopped';
   }
 }
@@ -1430,8 +1460,9 @@ async function placeBlockWithFacing(name, target, yaw) {
   }
   await bot.equip(item, 'hand');
   if (typeof yaw === 'number' && Number.isFinite(yaw)) {
-    await bot.look(yaw, 0, true);
-    await sleep(120);
+    if (!await turnView(bot, yaw, 0, {source:'placement_facing', requirePhysicsFrame:true, check:() => currentOwner()?.assertCurrent()})) {
+      throw new Error('放置前未达到所需朝向');
+    }
   }
   if (typeof bot._placeBlockWithOptions === 'function') {
     await bot._placeBlockWithOptions(support, vec(0, 1, 0), { swingArm: 'right', forceLook: 'ignore' });
@@ -1458,7 +1489,11 @@ async function gotoBlock(args) {
   return `到了 ${blockLabel(args.block)} 附近，距离 ${result.distance.toFixed(1)} 格`;
 }
 
-async function pickupItems(args) {
+function pickupItems(args, ctx = buildSkillContext(null, currentOwner())) {
+  return executeHarvest(ctx, 'pickup_items', taskContext => collectNearbyItem(args, taskContext));
+}
+
+async function collectNearbyItem(args, ctx) {
   const range = Math.min(Math.max(Number(args.range) || 16, 3), 32);
   const expected = typeof args.item === 'string' ? args.item.trim().toLowerCase() : '';
   const origin = bot.entity.position;
@@ -1475,7 +1510,9 @@ async function pickupItems(args) {
   if (!item) throw new Error(`附近 ${range} 格内没有掉落物`);
   const dropped = item.getDroppedItem ? item.getDroppedItem() : null;
   const name = dropped?.name || '';
-  const before = name ? countItem(name) : 0;
+  if (!name) return {status:'unknown', reason:'drop_identity_unknown', detail:'无法确认掉落物种类'};
+  ctx.harvestTask.require([name], 1, 'additional');
+  const before = countItem(name);
   if (expected) {
     await withDryGroundMovement(bot, () => gotoWithDeadline(
       new goals.GoalNear(item.position.x, item.position.y, item.position.z, 0), 4500, '捡取指定掉落物超时',
@@ -1484,11 +1521,10 @@ async function pickupItems(args) {
     await gotoWithDeadline(new goals.GoalNear(item.position.x, item.position.y, item.position.z, 1));
   }
   await sleep(500);
-  if (name) {
-    const gained = countItem(name) - before;
-    if (gained > 0) return `捡起了 ${gained} 个 ${blockLabel(name)}`;
-  }
-  return '走到了掉落物旁边，但还没有捡起';
+  const gained = countItem(name) - before;
+  return gained > 0
+    ? {status:'succeeded', reason:'pickup_confirmed', detail:`捡起了 ${gained} 个 ${blockLabel(name)}`, effects:{item:name, gained}}
+    : {status:'blocked', reason:'pickup_not_confirmed', detail:'已走到掉落物旁，背包中未确认新增'};
 }
 
 function countItem(name) {
@@ -1632,11 +1668,12 @@ function assertActionToken(token, cleanup = false) {
     }
     return;
   }
+  token?.assertCurrent?.();
   if (token?.cancelled) throw new Error(token.cancelReason || '合成动作被取消');
 }
 
 async function clickWindowSlot(window, slot, mouseButton, mode, token = executor.active?.token, cleanup = false) {
-  await writeWindowClickWithLease(bot, window, {
+  const write = () => writeWindowClickWithLease(bot, window, {
     slot,
     mouseButton,
     mode,
@@ -1646,6 +1683,8 @@ async function clickWindowSlot(window, slot, mouseButton, mode, token = executor
     cleanup,
     wait: () => sleep(CRAFT_CLICK_GAP),
   });
+  if (cleanup && token) return withWindowCleanup(token, window, write);
+  return write();
 }
 
 // 让服务端把整个窗口重发一遍：既刷新本地模型，也拿到最新的状态编号。
@@ -1740,6 +1779,8 @@ async function restoreCraftWindow(window, width, height, token, { cursorOnly = f
 }
 
 async function craftWithWindow(recipe, window, width, height, times, token = executor.active?.token, check = null) {
+  token?.claimWindow(window);
+  if (bot.inventory !== window) token?.claimWindow(bot.inventory);
   // 自己点合成格：mineflayer 的 bot.craft 在 1.21.1 上偶尔只点第一排材料就取产物。
   for (let round = 0; round < times; round += 1) {
     assertActionToken(token);
@@ -1789,10 +1830,11 @@ async function craftWithWindow(recipe, window, width, height, times, token = exe
           window,
           inventoryWindow: bot.inventory,
           restoreCursor: () => restoreCraftWindow(window, width, height, token, { cursorOnly: true }),
-          closeContainer: () => bot.closeWindow(window),
+          closeContainer: () => withWindowCleanup(token, window, () => bot.closeWindow(window)),
           synchronize: async (targetWindow, timeoutMs) => {
             const cleanupToken = { cancelled: false, cancelHooks: new Set() };
-            return syncWindowWithLease(bot, targetWindow, cleanupToken, toNotchSlot, timeoutMs);
+            return withWindowCleanup(token, targetWindow,
+              () => syncWindowWithLease(bot, targetWindow, cleanupToken, toNotchSlot, timeoutMs));
           },
         });
         if (cleanup.handled) {
@@ -1811,7 +1853,8 @@ async function craftWithWindow(recipe, window, width, height, times, token = exe
         if (token) token.cleanupDeadlineAt = Date.now() + 5000;
         await restoreCraftWindow(window, width, height, token);
         const cleanupToken = { cancelled: false, cancelHooks: new Set() };
-        const synchronized = await syncWindowWithLease(bot, window, cleanupToken, toNotchSlot, 2000);
+        const synchronized = await withWindowCleanup(token, window,
+          () => syncWindowWithLease(bot, window, cleanupToken, toNotchSlot, 2000));
         if (!synchronized) throw new Error('合成窗口清理后的状态同步超时');
       } catch (cleanupError) {
         const unknown = new Error(`合成已停止，但窗口清理状态未知：${cleanupError.message}`);
@@ -2103,16 +2146,14 @@ async function craftItem(args, token = executor.active?.token) {
   let recovered = false;
   try {
     if (table) {
-      const window = await bot.openBlock(table);
+      const transaction = await WindowTransaction.openBlock(buildSkillContext(null, token), table,
+        window => window.type === 'minecraft:crafting' || window.type === 'minecraft:crafting_table');
+      const window = transaction.window;
       try {
         await craftWithWindow(recipe, window, 3, 3, operations, token, check);
       } finally {
         if (!token?.craftWindowClosed) {
-          try {
-            await bot.closeWindow(window);
-          } catch {
-            // 关窗失败不影响已取走的产物
-          }
+          await transaction.close();
         }
         if (token) delete token.craftWindowClosed;
         if (!token?.safetyWindowCleanup) await sleep(200);
@@ -2162,7 +2203,8 @@ async function craftItem(args, token = executor.active?.token) {
 async function syncInventoryAfterWindowClose(token, timeoutMs = 2000) {
   if (['dead', 'disconnected'].includes(token?.cancelStatus)) return false;
   const cleanupToken = { cancelled: false, cancelHooks: new Set() };
-  const synchronized = await syncWindowWithLease(bot, bot.inventory, cleanupToken, toNotchSlot, timeoutMs);
+  const synchronize = () => syncWindowWithLease(bot, bot.inventory, cleanupToken, toNotchSlot, timeoutMs);
+  const synchronized = token?.cancelled ? await withWindowCleanup(token, bot.inventory, synchronize) : await synchronize();
   if (synchronized) return true;
   const message = '工作台关闭后背包状态同步超时';
   if (token?.cancelled) {
@@ -2232,7 +2274,7 @@ async function packOwnedFurnace(token) {
     const empty = await withFurnaceWindow(actor, block, async window => {
       check();
       return !furnaceHasContents(window);
-    });
+    }, buildSkillContext(null, token));
     if (!empty) {
       log('保留仍有物品的自用熔炉', block.position.toString());
       return;
@@ -2290,7 +2332,7 @@ async function smeltItem(args, token, station, check = null) {
       owned: ownedStation,
       ...result,
     };
-  });
+  }, buildSkillContext(null, token));
   assertFurnaceLease(actor, token);
   if (countItem(outputName) - before < count) await syncInventory(actor.inventory, token);
   const gained = countItem(outputName) - before;
@@ -2766,10 +2808,10 @@ async function sleepInBed(range = 16) {
   };
 }
 
-async function approach(target) {
+async function approach(target, options = {}) {
   if (!target || !target.position) return;
   try {
-    return await approachEntity(bot, target, goals.GoalFollow);
+    return await approachEntity(bot, target, goals.GoalFollow, {...options, token:currentOwner()});
   } catch (error) {
     log('接近目标失败', error.message, {target: describeEntity(target),
       distance: target.position && bot.entity?.position?.distanceTo(target.position)});
@@ -2882,8 +2924,7 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
       trail: retreatTrail.snapshot(bot.game?.dimension),
       currentPosition: () => bot?.entity?.position,
       makeGoal: (point) => new goals.GoalNear(point.x, point.y, point.z, 1),
-      gotoWaypoint: (goal, timeout) => gotoWithTimeout(bot.pathfinder, goal, timeout, '沿来路撤退超时',
-        () => pathfinderGoalPosition(bot, goal)),
+      gotoWaypoint: (goal, timeout) => gotoWithDeadline(goal, timeout, '沿来路撤退超时', 'retreat'),
       failures: retreatFailures,
       scope: failureScope,
       safetyScore: (point) => retreatSafetyScore(point, threats),
@@ -2936,7 +2977,7 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
     const waypoint = vec(goal.x, goal.y ?? from.y, goal.z);
     if (retreatFailures.has(from, waypoint, failureScope)) return await tryCoveredExit();
     try {
-      await gotoWithTimeout(bot.pathfinder, goal, 4000, '后撤超时', () => pathfinderGoalPosition(bot, goal));
+      await gotoWithDeadline(goal, 4000, '后撤超时', 'retreat');
     } catch (error) {
       if (isRetreatPathFailure(error) && bot.entity.position.floored().equals(from.floored())) {
         retreatFailures.remember(from, waypoint, failureScope);
@@ -2985,7 +3026,7 @@ function aimPoint(target) {
 
 async function aimBeforeBowRelease(point, token) {
   const shooter = bot;
-  await shooter.lookAt(point, true);
+  if (!await aimView(shooter, point, {source:'combat_bow', check:() => !token || token.isCurrent()})) return false;
   // Mineflayer 的强制转向要等下一次物理 tick 才会把朝向发给服务端。
   return new Promise(resolve => {
     const finish = sent => {
@@ -3000,25 +3041,30 @@ async function aimBeforeBowRelease(point, token) {
 }
 
 function cancelBowDraw(shooter) {
-  if (shooter !== bot || !shooter.usingHeldItem) return;
+  if ((currentOwner() && !currentOwner().isCurrent()) || shooter !== bot || !shooter.usingHeldItem) return;
   // 先换槽取消拉弓，直接松手会白白射掉一支箭。
   shooter.setQuickBarSlot((shooter.quickBarSlot + 1) % 9);
   shooter.deactivateItem();
 }
 
 async function shootAt(target, guardedAim = null) {
+  const token = currentOwner();
+  const shooter = bot;
+  const dimension = shooter.game.dimension;
+  const targetPresent = () => token?.isCurrent() && bot === shooter && shooter.game.dimension === dimension &&
+    target?.position && target.isValid !== false && shooter.entities[target.id] === target;
+  if (!targetPresent()) return false;
   const ranged = findRangedWeapon();
   if (!ranged || (guardedAim && ranged.bow.name !== 'bow')) return false;
   try {
     await bot.equip(ranged.bow, 'hand');
+    if (!targetPresent()) return false;
     if (target.name === 'ender_dragon' && ranged.bow.name === 'bow') {
-      const token = executor.active?.token;
-      const shooter = bot;
       if (isDragonPerched(target, bot)) return false;
       let released = false;
       const samples = [];
       const track = entity => {
-        if (entity.id !== target.id || !entity.position ||
+        if (entity !== target || !targetPresent() || !entity.position ||
             samples.at(-1)?.position.distanceTo(entity.position) < 0.02) return;
         samples.push({position: entity.position.clone(), time: performance.now()});
         if (samples.length > 8) samples.shift();
@@ -3026,8 +3072,8 @@ async function shootAt(target, guardedAim = null) {
       shooter.on('entityMoved', track);
       try {
         shooter.activateItem();
-        await sleep(1100);
-        if (token?.cancelled || target.isValid === false || isDragonPerched(target, bot)) return false;
+        await token.wait(1100);
+        if (!targetPresent() || isDragonPerched(target, bot)) return false;
         const newest = samples.at(-1), middle = samples.at(-2), older = samples.at(-4);
         const now = performance.now();
         if (!older || now - newest.time > 260 || newest.time - older.time < 160 || newest.time - middle.time < 50) return false;
@@ -3045,7 +3091,7 @@ async function shootAt(target, guardedAim = null) {
         const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
         const ray = body.minus(eye), distance = ray.norm();
         if (!aim || distance < 1 || distance > 43 || bot.world?.raycast(eye, ray.scaled(1 / distance), distance)) return false;
-        if (!await aimBeforeBowRelease(aim, token) || target.isValid === false || isDragonPerched(target, bot)) return false;
+        if (!await aimBeforeBowRelease(aim, token) || !targetPresent() || isDragonPerched(target, bot)) return false;
         bot.deactivateItem();
         released = true;
         return true;
@@ -3055,17 +3101,15 @@ async function shootAt(target, guardedAim = null) {
       }
     }
     if ((guardedAim || target.name === 'blaze') && ranged.bow.name === 'bow') {
-      const token = executor.active?.token;
-      const shooter = bot;
       const aimFor = guardedAim || blazeRangedAim;
       if (!aimFor(shooter, target, ranged)) return false;
       const drawSlot = shooter.quickBarSlot;
-      const stillDrawing = () => shooter === bot && !token?.cancelled && executor.active?.token === token
+      const stillDrawing = () => targetPresent()
         && shooter.quickBarSlot === drawSlot && shooter.usingHeldItem && shooter.heldItem?.name === 'bow';
       let released = false;
       shooter.activateItem();
       try {
-        await sleep(1050);
+        await token.wait(1050);
         for (let attempt = 0; attempt < 2; attempt++) {
           if (!stillDrawing()) return false;
           const aim = aimFor(shooter, target, findRangedWeapon());
@@ -3086,137 +3130,33 @@ async function shootAt(target, guardedAim = null) {
         if (!released && shooter.quickBarSlot === drawSlot && shooter.heldItem?.name === 'bow') cancelBowDraw(shooter);
       }
     }
-    await bot.lookAt(aimPoint(target), true);
-    await bot.activateItem();
-    await sleep(ranged.bow.name === 'crossbow' ? 1250 : 900);
-    await bot.deactivateItem();
-    return true;
+    const visible = () => {
+      if (!targetPresent()) return false;
+      const eye = shooter.entity.position.offset(0, shooter.entity.eyeHeight ?? 1.62, 0);
+      const ray = target.position.offset(0, target.height * 0.5, 0).minus(eye);
+      const distance = ray.norm();
+      return distance > 0 && shooter.world?.raycast && !shooter.world.raycast(eye, ray.scaled(1 / distance), distance);
+    };
+    if (!visible() || !await aimBeforeBowRelease(aimPoint(target), token) || !visible()) return false;
+    shooter.activateItem();
+    try {
+      await token.wait(ranged.bow.name === 'crossbow' ? 1250 : 900);
+      if (!visible() || !await aimBeforeBowRelease(aimPoint(target), token) || !visible()) return false;
+      shooter.deactivateItem();
+      return true;
+    } finally {
+      if (shooter.usingHeldItem) cancelBowDraw(shooter);
+    }
   } catch (error) {
     log('射击失败', error.message);
     return false;
   }
 }
 
-async function attackEntity(target, { allowTargetSwitch = false, encounterRadius = 16, emergencyHunt = false, dryDefense = false, contactOnly = false } = {}) {
-  await equipWeapon();
-  const requestedTarget = target;
-  let activeTarget = target;
-  let switchedTargets = false;
-  let hits = 0;
-  let meleeReady = true;
-
-  const updateEncounter = async () => {
-    const decision = await evaluateEncounterStep({
-      entities: bot.entities,
-      behindFloor: entity => hostileBehindCover(entity, emergencyHunt),
-      origin: bot.entity.position,
-      registry: bot.registry,
-      health: bot.health,
-      radius: encounterRadius,
-      requestedTarget,
-      currentTarget: activeTarget,
-      allowTargetSwitch,
-      equipment: combatEquipment(bot),
-      retreat: retreatFrom,
-    });
-    if (decision.status === 'retreated') {
-      if (interrupted) throw new Error('被新的指令打断');
-      const requestedName = blockLabel(requestedTarget.name);
-      const movement = decision.moved_away ? '已拉开距离' : '后撤未确认';
-      throw new Error(
-        `还差指定目标 ${requestedName}；${decision.encounter.retreat_reason}，${movement}，未完成目标`,
-      );
-    }
-    if (!decision.switched || !decision.target) return false;
-    const previousName = blockLabel(activeTarget.name);
-    activeTarget = decision.target;
-    switchedTargets = true;
-    log('群怪威胁变化，切换目标', `${previousName} → ${blockLabel(activeTarget.name)}`);
-    return true;
-  };
-
-  const healthFloor = emergencyHunt && !allowTargetSwitch && HUNTABLE.includes(target.name) ? 2 : 4;
-  for (let index = 0; index < 20 && activeTarget.isValid !== false && bot.health > healthFloor; index += 1) {
-    if (interrupted) throw new Error('被新的指令打断');
-    await updateEncounter();
-    let distance = activeTarget.position
-      ? bot.entity.position.distanceTo(activeTarget.position)
-      : 0;
-    if (contactOnly && !inHuntingReach(bot, activeTarget)) {
-      return {lostContact: true, swings: hits};
-    }
-    const isEnderman = String(activeTarget.name || '').toLowerCase() === 'enderman';
-    const flying =
-      activeTarget.name === 'phantom' ||
-      (!isEnderman && activeTarget.position && activeTarget.position.y - bot.entity.position.y > 2.5);
-    if (flying) {
-      await bot.lookAt(activeTarget.position.offset(0, activeTarget.height * 0.7, 0), true);
-      if (await updateEncounter()) continue;
-      if (!isEnderman && findRangedWeapon() && distance > 3.5) {
-        if (await shootAt(activeTarget)) {
-          hits += 1;
-          meleeReady = false;
-          await updateEncounter();
-          await sleep(700);
-          continue;
-        }
-      }
-      if (distance <= 3.5) {
-        if (!meleeReady) {
-          await equipWeapon();
-          meleeReady = true;
-        }
-        bot.attack(activeTarget);
-        hits += 1;
-      }
-      await sleep(500);
-      continue;
-    }
-    if (!isEnderman && findRangedWeapon() && distance > 6 && await shootAt(activeTarget)) {
-      hits += 1;
-      meleeReady = false;
-      await updateEncounter();
-      await sleep(700);
-      continue;
-    }
-    if (!meleeReady) {
-      await equipWeapon();
-      meleeReady = true;
-    }
-    if (distance > 3) {
-      const start = bot.entity.position.clone();
-      const reached = await approach(activeTarget);
-      if (interrupted) throw new Error('被新的指令打断');
-      if (!reached && dryDefense) {
-        const moved = await retreatFrom(activeTarget);
-        return moved ? '干地上无法接敌，已撤离' : '干地路线受阻，停止追击';
-      }
-      if (!reached && bot.entity.position.distanceTo(start) < 0.75) break;
-      if (await updateEncounter()) continue;
-    }
-    distance = activeTarget.position
-      ? bot.entity.position.distanceTo(activeTarget.position)
-      : 0;
-    if (distance > 3.5 || activeTarget.isValid === false) break;
-    await bot.lookAt(activeTarget.position.offset(0, activeTarget.height * 0.8, 0), true);
-    if (await updateEncounter()) continue;
-    if (contactOnly && !inHuntingReach(bot, activeTarget)) return {lostContact: true, swings: hits};
-    bot.attack(activeTarget);
-    hits += 1;
-    await sleep(600);
-  }
-  if (activeTarget.isValid === false) {
-    const name = blockLabel(activeTarget.name);
-    const switched = switchedTargets && activeTarget !== requestedTarget
-      ? `，已按威胁优先级切换目标`
-      : '';
-    return hits === 0 ? `目标消失了，没有打中${switched}` : `击败了 ${name}，${hits} 次攻击${switched}`;
-  }
-  const name = blockLabel(activeTarget.name);
-  const requested = activeTarget !== requestedTarget
-    ? `；原指定的${blockLabel(requestedTarget.name)}仍在`
-    : '';
-  return `攻击了 ${name} ${hits} 次，它还在${requested}`;
+async function attackEntity(target, options = {}) {
+  const token = currentOwner();
+  token?.assertCurrent();
+  return runCombatSession(buildSkillContext(null, token), target, options);
 }
 
 async function defendAgainst(target) {
@@ -3243,7 +3183,7 @@ async function defendAgainst(target) {
       && bot.pathfinder?.movements && dryMiningFooting(bot, bot.entity.position);
     const fight = () => attackEntity(target, {allowTargetSwitch: true, encounterRadius: 16, dryDefense: Boolean(dryDefense)});
     const detail = dryDefense ? await withDryGroundMovement(bot, fight) : await fight();
-    log('反击结束', detail);
+    log('反击结束', detail?.detail || detail);
   } catch (error) {
     log('反击失败', error.message);
   } finally {
@@ -3633,18 +3573,23 @@ async function holdDryGroundAgainstMagmaCube(target, token) {
   const ray = target.position.offset(0, (target.height || 0.52) * 0.5, 0).minus(eye);
   const length = ray.norm();
   if (length === 0 || bot.world.raycast(eye, ray.scaled(1 / length), length)) return false;
-  if (distance > 3) {
-    if (!findRangedWeapon() || !await shootAt(target)) return false;
-    log('原地向岩浆怪射击', describeEntity(target));
-  } else {
-    await equipWeapon();
-    if (token.cancelled || bot.health < 16 || target.isValid === false || feet.distanceTo(target.position) > 3) return false;
-    await bot.lookAt(target.position.offset(0, (target.height || 0.52) * 0.5, 0), true);
-    if (token.cancelled || bot.health < 16 || target.isValid === false) return false;
-    bot.attack(target);
-    log('在干地反击岩浆怪', describeEntity(target));
+  const combat = new CombatSession(buildSkillContext(null, token), target);
+  const valid = () => token.isCurrent() && bot.health >= 16 && bot.entity.onGround &&
+    dryMiningFooting(bot, bot.entity.position) && !besideDrop(bot, bot.entity.position.floored()) &&
+    !netherRouteExclusion(bot, {position:bot.entity.position.floored()});
+  try {
+    if (distance > 3) {
+      if (!valid() || !findRangedWeapon() || !await combat.ranged()) return false;
+      log('原地向岩浆怪射击', describeEntity(target));
+    } else {
+      await combat.equipWeapon();
+      if (!await combat.waitForMelee(valid) || !await combat.melee({valid})) return false;
+      log('在干地反击岩浆怪', describeEntity(target));
+    }
+    return true;
+  } finally {
+    combat.close();
   }
-  return true;
 }
 
 function insideEmergencyPit() {
@@ -4148,6 +4093,20 @@ async function exploreResource(step, heading, search = { visited: new Set() }) {
   checkResourceExplorationSafety('附近有敌对生物，停止资源探索');
   const target = pickWanderTarget(heading, search.visited);
   if (!target) return 'no_target';
+  const start = bot.entity.position.clone();
+  const direction = {x: target.x + 0.5 - start.x, z: target.z + 0.5 - start.z};
+  const result = await runDirectionalSegment({direction, distance: Math.min(16, Math.max(4, Math.hypot(direction.x, direction.z) - 0.4))},
+    buildSkillContext(null, currentOwner()), {
+      timeoutMs: 12000,
+      authorize: () => checkResourceExplorationSafety('附近有敌对生物，停止资源探索'),
+      accept: foot => !search.visited.has(`${Math.floor(foot.x)},${Math.floor(foot.z)}`) && !isNearDanger(foot),
+      onCandidate: foot => search.visited.add(`${foot.x},${foot.z}`),
+    });
+  if (externalCancelReason() || result.status === 'cancelled') return 'cancelled';
+  checkResourceExplorationSafety('移动后发现敌对生物，停止资源探索');
+  if (result.status === 'succeeded' || result.reason === 'exploration_frontier_reached') return 'reached';
+  if (result.status === 'unknown' || result.reason === 'resources_required' || !bot.entity ||
+      start.distanceTo(bot.entity.position) >= 0.5) return 'unreachable';
   search.visited.add(`${target.x},${target.z}`);
   log('资源未找到，移动后继续搜索', `${step + 1}/5`, `(${target.x}, ${target.y}, ${target.z})`);
   const movements = bot.pathfinder?.movements;
@@ -4230,6 +4189,7 @@ function startWander() {
 }
 
 function idleTick() {
+  if (residentStoppedByPlayer) return;
   if (INDEPENDENT || insideEmergencyPit() || !ordinaryActionReady() || bot.isSleeping || followSession || executor.active || combatBusy) return;
   const now = Date.now();
   if (!greetedPlayerWorld) {
@@ -4317,7 +4277,7 @@ async function runFollow(session, token) {
   const {name, distance} = session;
   const startedAt = Date.now();
   const actor = bot;
-  const motion = session.motion = new FollowMotion(actor, distance);
+  const motion = session.motion = new FollowMotion(actor, distance, {token});
   log('开始跟随', name, `距离 ${distance}`);
   try {
     while (followSession === session && bot === actor && !token.cancelled && Date.now() - startedAt < 5 * 60 * 1000) {
@@ -4406,7 +4366,7 @@ function createBot() {
     log('已确认末地片尾，等待服务器切换维度');
   });
   bot.once('login', () => correctMiningMaterials(bot.registry));
-  bot.loadPlugin(pathfinder);
+  bot.loadPlugin(navigationPathfinderPlugin(pathfinder, {currentOwner, runWithOwner, assertCurrent:owner => owner?.assertCurrent()}));
   bot.on('blockUpdate', (oldBlock, newBlock) => {
     if (oldBlock && newBlock && oldBlock.stateId !== newBlock.stateId) {
       retreatFailures.invalidate(newBlock.position, String(bot.game?.dimension || ''));
@@ -4479,6 +4439,16 @@ function createBot() {
   });
 
   bot.once('spawn', () => {
+    // 新开局时 Bridge 可以先于 Paper 启动；连接世界后 UID 文件才存在。
+    if (config.worldUidFile && !config.worldId) {
+      try {
+        const uid = fs.readFileSync(config.worldUidFile);
+        if (uid.length === 16) config.worldId = 'paper:' + uid.toString('hex');
+      } catch (error) {
+        log('未读取到 Paper 世界身份，按本次连接核对坐标', error.code);
+      }
+    }
+    guardActionWrites(bot);
     log('已进入世界');
     botReady = true;
     terrainReady = false;
@@ -4549,7 +4519,7 @@ function createBot() {
     notePlayerAttention();
     lastPlayerChatAt = Date.now();
     lastDistanceAsk = 0;
-    if (followSession && isStopIntent(message)) {
+    if (followSession && isStopIntent(message) && socket?.readyState !== WebSocket.OPEN && !/播报|说话|朗读|语音/.test(message)) {
       log('收到停止跟随指令', username, message);
       executor.cancel(followSession.actionId, '玩家要求停止跟随', 'cancelled');
     }
@@ -4693,6 +4663,7 @@ function buildStateObservation() {
   const furnace = furnaceWorkSafe(bot) ? nearbyOwnedFurnace(bot) : null;
   return createObservation(bot, {
     sessionId,
+    worldId: config.worldId || sessionId,
     endDragonHazard: bot?.entity?.position && terrainReady && isEndDimension(bot.game?.dimension)
       ? Boolean(dragonThreat({bot})) : undefined,
     revision: stateRevision,

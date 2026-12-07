@@ -115,6 +115,7 @@ class ActionArbiter:
         self._history: deque[dict[str, Any]] = deque(maxlen=50)
         self._receipt_events: dict[str, asyncio.Event] = {}
         self._confirmed_receipts: set[str] = set()
+        self._cancel_requested: set[str] = set()
         self._receipt_order: deque[str] = deque()
         self._epoch = 0
 
@@ -171,6 +172,8 @@ class ActionArbiter:
 
     async def submit(self, ticket: ActionTicket) -> ActionResult:
         self._prepare(ticket)
+        if ticket.action_id in self._tickets:
+            raise ActionError("相同动作正在等待回执", status="blocked", action_id=ticket.action_id)
         self._validate_admission(ticket)
         self._tickets[ticket.action_id] = ticket
         done = asyncio.Event()
@@ -178,6 +181,7 @@ class ActionArbiter:
         receipt = asyncio.Event()
         self._receipt_events[ticket.action_id] = receipt
         self._confirmed_receipts.discard(ticket.action_id)
+        self._cancel_requested.discard(ticket.action_id)
         self._receipt_order.append(ticket.action_id)
         self._trim_receipts()
         self._history.append({"event": "submitted", **ticket.describe()})
@@ -238,21 +242,25 @@ class ActionArbiter:
         ticket = self._tickets.get(action_id)
         if ticket is None:
             return False
-        return await self.dispatcher.cancel(
+        sent = await self.dispatcher.cancel(
             action_id,
             reason,
             ticket.turn_id,
             interrupt_status=interrupt_status,
         )
+        if sent:
+            self._cancel_requested.add(action_id)
+        return sent
 
     async def cancel_all(self, reason: str = "cancelled") -> list[str]:
         ids = list(self._tickets)
         await self.dispatcher.cancel_all(reason)
+        self._cancel_requested.update(ids)
         await self._emit({"type": "actions_cancel_requested", "action_ids": ids, "reason": reason})
         return ids
 
     def is_cancelled(self, action_id: str) -> bool:
-        return False
+        return action_id in self._cancel_requested
 
     async def wait_cancelled(self, action_ids: list[str], timeout_s: float = 5.0) -> bool:
         if not action_ids:
@@ -301,6 +309,7 @@ class ActionArbiter:
             self._receipt_events.pop(expired, None)
             self._done.pop(expired, None)
             self._confirmed_receipts.discard(expired)
+            self._cancel_requested.discard(expired)
 
     def status(self) -> dict[str, Any]:
         state = self.dispatcher.state_snapshot()

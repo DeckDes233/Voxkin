@@ -1,16 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { runWithOwner, stopOwnedWrites, releaseOwnedHand, withWindowCleanup } from './action_ownership.js';
+import { TERMINAL_ACTION_STATUSES as TERMINAL_STATUSES } from './action_response.js';
 
-const TERMINAL_STATUSES = new Set([
-  'succeeded',
-  'partial',
-  'failed',
-  'cancelled',
-  'preempted',
-  'dead',
-  'disconnected',
-  'blocked',
-  'unknown',
-]);
 
 export class ExecutionController {
   constructor({ onChange = () => {}, ledgerLimit = 256 } = {}) {
@@ -128,7 +119,7 @@ export class ExecutionController {
   }
 
   // 同步读取当前世界，只记回执；移动和交互仍由活动动作持有。
-  read(id, tool, reader, statusForError) {
+  read(id, tool, reader, statusForError, sessionId = '') {
     const existing = this.records.get(id);
     if (existing) return existing;
     let result;
@@ -137,7 +128,7 @@ export class ExecutionController {
     } catch (error) {
       result = { status: statusForError(error), detail: String(error?.message || error) };
     }
-    return this._remember(id, result.status, { tool }, result);
+    return this._remember(id, result.status, { tool, sessionId }, {...result, started:true});
   }
 
   updateRecord(id, result) {
@@ -156,16 +147,23 @@ export class ExecutionController {
     const token = task.token;
     if (!token.cancelled || status === 'cancelled' || status === 'dead' || status === 'disconnected') {
       token.cancelled = true;
+      token.cancelledAt ??= Date.now();
       token.cancelReason = String(reason || status);
       token.cancelStatus = status;
       token.cancelCause = status === 'preempted'
         ? (cause || (task.kind === 'safety' ? 'safety_priority' : 'player_priority'))
         : '';
       task.abortController.abort();
-      if (!token.cancelHookCalled && typeof task.onCancel === 'function') {
+      if (!token.cancelHookCalled) {
         token.cancelHookCalled = true;
         try {
-          task.onCancel(token.cancelReason, status, token);
+          stopOwnedWrites(token, () => {
+            try {
+              task.onCancel?.(token.cancelReason, status, token);
+            } finally {
+              if (!['dead','disconnected'].includes(status)) releaseOwnedHand(token);
+            }
+          });
         } catch (error) {
           token.cancelHookError = String(error?.message || error);
         }
@@ -198,8 +196,34 @@ export class ExecutionController {
         }
         const abortController = new AbortController();
         task.abortController = abortController;
+        const windows = new WeakSet();
         const token = {
-          wait: ms => delay(ms, undefined, { signal: abortController.signal }),
+          sessionId: task.sessionId || '',
+          goalId: task.goalId || '',
+          intentId: task.intentId || '',
+          signal: abortController.signal,
+          ownsExecutor: () => this.active?.token === token,
+          isCurrent: () => token.ownsExecutor() && !token.cancelled,
+          assertCurrent: () => {
+            if (!token.isCurrent()) throw Object.assign(new Error(token.cancelReason || '动作执行权已失效'), {code:'STALE_ACTION_OWNER'});
+          },
+          claimWindow: window => { token.assertCurrent(); windows.add(window); },
+          claimLateWindow: window => {
+            if (!token.ownsExecutor() || !token.cancelled || Date.now() >= token.cancelledAt + 500 ||
+                ['dead','disconnected'].includes(token.cancelStatus)) return false;
+            windows.add(window);
+            return true;
+          },
+          canCleanup: window => token.ownsExecutor() && windows.has(window) &&
+            !['dead','disconnected'].includes(token.cancelStatus) && Date.now() < Math.min(
+              token.cleanupDeadlineAt ?? (token.cancelledAt || 0) + 500,
+              token.cancelledAt ? token.cancelledAt + 5000 : Infinity),
+          withWindowCleanup: (window, fn) => withWindowCleanup(token, window, fn),
+          wait: async ms => {
+            token.assertCurrent();
+            await delay(ms, undefined, { signal: abortController.signal });
+            token.assertCurrent();
+          },
           actionId: task.id,
           deadlineAt: Number.isFinite(task.deadlineAt) ? task.deadlineAt : null,
           progress: 0,
@@ -209,6 +233,7 @@ export class ExecutionController {
           cancelStatus: '',
           cancelCause: '',
           cancelHookCalled: false,
+          cancelHooks: new Set(),
         };
         task.token = token;
         this.active = task;
@@ -217,8 +242,8 @@ export class ExecutionController {
 
         let result;
         try {
-          result = await task.run(token);
-          if (!result || typeof result !== 'object') result = { status: 'succeeded', detail: String(result || '') };
+          result = await runWithOwner(token, () => task.run(token));
+          if (!result || typeof result !== 'object') result = { status: 'unknown', detail: '动作没有返回可核对的结果' };
         } catch (error) {
           result = { status: 'failed', detail: String(error?.message || error) };
         }
@@ -232,9 +257,13 @@ export class ExecutionController {
                 ...(token.safetyInterruption ? { safety_interruption: token.safetyInterruption } : {}) }
               : result.data,
           };
+          if (result.data?.window_state_unknown || token.cancelStatus === 'unknown') {
+            result.reason = 'outcome_unconfirmed';
+          }
         }
         this.active = null;
-        const status = TERMINAL_STATUSES.has(result.status) ? result.status : 'failed';
+        const status = TERMINAL_STATUSES.has(result.status) ? result.status : 'unknown';
+        result = {...result, status, started:true};
         this._remember(task.id, status, task, result);
         this._emit('finished');
         try {
@@ -253,7 +282,7 @@ export class ExecutionController {
     this._remember(task.id, status, task, { status, detail });
     try {
       if (typeof task.onResult === 'function') {
-        void Promise.resolve(task.onResult({ status, ok: false, detail }, task)).catch(() => {});
+        void Promise.resolve(task.onResult({ status, ok: false, detail, started:false }, task)).catch(() => {});
       }
     } catch {
       // 已取消的排队任务不持有执行权。
@@ -265,6 +294,8 @@ export class ExecutionController {
       action_id: id,
       status,
       tool: task?.tool || '',
+      started: Boolean(task?.token || result.started),
+      session_id: task?.sessionId || '',
       detail: String(result.detail || ''),
       data: result.data && typeof result.data === 'object' ? structuredCloneSafe(result.data) : undefined,
       updated_at: Date.now(),

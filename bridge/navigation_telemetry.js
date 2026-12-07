@@ -1,3 +1,5 @@
+import {navigationViewSnapshot} from './navigation_session.js';
+
 const MAX_PATH_POINTS = 48;
 const MAX_TRACE_POINTS = 64;
 const MAX_VISITED_CELLS = 128;
@@ -51,6 +53,7 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
   let revisits = 0;
   let firstLivelockAt = null;
   let lastTraceAt = -Infinity;
+  let lastTraceViewEvent = 0;
   let lastSampleAt = -Infinity;
   let lastPointAt = -Infinity;
   let manualRoute = null;
@@ -145,9 +148,14 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
       goal_updates: goalUpdates,
       path_updates: revisions,
       position_discontinuities: discontinuities,
+      ...navigationViewSnapshot(bot, {includeEvents: false}),
     };
     if (trace && timestamp - lastTraceAt >= 100) {
-      trace({...latest, dimension, horizontal_movement: travel !== null});
+      const fresh = navigationViewSnapshot(bot, {afterEvent: lastTraceViewEvent})?.view_events ?? [];
+      const dropped = fresh.length ? fresh[0].sequence - lastTraceViewEvent - 1 : 0;
+      trace({...latest, dimension, horizontal_movement: travel !== null, view_events: fresh,
+        ...(dropped > 0 ? {view_events_dropped: dropped} : {})});
+      if (fresh.length) lastTraceViewEvent = fresh.at(-1).sequence;
       lastTraceAt = timestamp;
     }
   }
@@ -187,6 +195,7 @@ export function installNavigationTelemetry(bot, {now = Date.now, trace} = {}) {
   telemetry.set(bot, {
     snapshot: () => latest && {
       ...latest,
+      ...navigationViewSnapshot(bot),
       path: [...(manualRoute?.path ?? path)],
       recent_positions: [...recentPositions],
     },

@@ -1,20 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {EventEmitter} from 'node:events';
+import {Vec3} from 'vec3';
 import {installNavigationTelemetry, navigationActive, navigationSnapshot} from '../navigation_telemetry.js';
+import {navigationPathfinderPlugin} from '../navigation_session.js';
 
 function fixture() {
   const bot = Object.assign(new EventEmitter(), {
     game: {dimension: 'overworld'},
     world: {},
-    entity: {position: {x: 0.5, y: 64, z: 0.5}, yaw: 2 * Math.PI + 0.01, pitch: 0},
+    entity: {position: new Vec3(0.5, 64, 0.5), yaw: 2 * Math.PI + 0.01, pitch: 0},
     pathfinder: {goal: null},
   });
   const trace = [];
   let now = 1000;
   installNavigationTelemetry(bot, {now: () => now, trace: sample => trace.push(sample)});
   const tick = (x = bot.entity.position.x, y = 64, z = 0.5) => {
-    bot.entity.position = {x, y, z};
+    bot.entity.position = new Vec3(x, y, z);
     bot.emit('physicsTick');
     now += 50;
   };
@@ -96,4 +98,28 @@ test('路径和轨迹保留固定数量，换维度后不连成一条线', () =>
   state = navigationSnapshot(bot);
   assert.equal(state.recent_positions.length, 1);
   assert.equal(state.travel_yaw_rad, null);
+});
+
+test('磁盘每帧只写新增视角事件，Studio 保留最近 32 个事件', () => {
+  const {bot, tick, trace} = fixture();
+  bot.setControlState = () => {};
+  navigationPathfinderPlugin(actor => {
+    actor.pathfinder.setGoal = goal => { actor.pathfinder.goal = goal; };
+  })(bot);
+  bot.pathfinder.setGoal({});
+  tick();
+  tick();
+  assert.equal(trace.at(-1).view_owner, 'pathfinder');
+  assert.deepEqual(trace.at(-1).view_events.map(event => event.sequence), [1]);
+  tick();
+  tick();
+  assert.deepEqual(trace.at(-1).view_events, []);
+  assert.deepEqual(navigationSnapshot(bot).view_events.map(event => event.sequence), [1]);
+  for (let i = 0; i < 40; i++) bot.pathfinder.setGoal({});
+  tick();
+  tick();
+  assert.equal(trace.at(-1).view_events_dropped, 8);
+  assert.equal(trace.at(-1).view_events.length, 32);
+  assert.equal(trace.at(-1).view_events[0].sequence, 10);
+  assert.equal(navigationSnapshot(bot).view_events.length, 32);
 });

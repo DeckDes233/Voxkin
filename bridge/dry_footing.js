@@ -1,9 +1,9 @@
-import { surfaceSkyLight, waterLike } from './water_escape.js';
+import { surfaceSkyLight } from './water_escape.js';
 import { magmaCubeBehindCover } from './combat_encounter.js';
 import { stopPathfinderAndClearGoal } from './pathfinder_control.js';
 import { trackManualNavigation } from './navigation_telemetry.js';
-
-const HAZARDS = new Set(['lava', 'fire', 'soul_fire', 'magma_block', 'campfire', 'soul_campfire', 'cactus', 'sweet_berry_bush', 'powder_snow', 'wither_rose']);
+import { navigationHazard } from './navigation_risk.js';
+import { aimView, managedNavigationBot, turnView } from './navigation_session.js';
 
 export function netherRouteExclusion(bot, block) {
   if (!['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension)) return 0;
@@ -11,7 +11,7 @@ export function netherRouteExclusion(bot, block) {
   for (const [dx, dz] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
     for (const dy of [-1, 0]) {
       const cell = bot.blockAt(block.position.offset(dx, dy, dz), false);
-      if (!cell || HAZARDS.has(cell.name)) return 1000;
+      if (navigationHazard(cell)) return 1000;
     }
   }
   return 0;
@@ -20,11 +20,11 @@ export function netherRouteExclusion(bot, block) {
 export function dryNetherRoof(bot, feet) {
   const roof = feet.offset(0, 2, 0);
   const cover = bot.blockAt(roof, false);
-  if (!cover || HAZARDS.has(cover.name) || waterLike(cover)) return false;
+  if (navigationHazard(cover)) return false;
   if (cover.boundingBox === 'block') return true;
   return [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]].every(([x, y, z]) => {
     const neighbor = bot.blockAt(roof.offset(x, y, z), false);
-    return neighbor && !HAZARDS.has(neighbor.name) && !waterLike(neighbor);
+    return !navigationHazard(neighbor);
   });
 }
 
@@ -34,7 +34,7 @@ export function miningRouteExclusion(bot, block) {
   // 斜向下坡时 pathfinder 检查的是落脚点上一格，水面上的空气也要排除。
   for (const dy of [-1, 0, 1]) {
     const cell = bot.blockAt(block.position.offset(0, dy, 0));
-    if (!cell || waterLike(cell) || HAZARDS.has(cell.name)) return 100;
+    if (navigationHazard(cell)) return 100;
   }
   return 0;
 }
@@ -72,7 +72,7 @@ export function supportedInwardDescent(bot, from, to) {
       || !dryMiningFooting(bot, to)) return false;
   return [[0, 0], [dx, dz], [dz, -dx], [-dz, dx]].every(([x, z]) => {
     const support = bot.blockAt(to.offset(x, -1, z), false);
-    return support && !waterLike(support) && !HAZARDS.has(support.name)
+    return support && !navigationHazard(support)
       && support.shapes?.some(([x0, y0, z0, x1, y1, z1]) =>
         x0 === 0 && z0 === 0 && x1 === 1 && z1 === 1 && y0 === 0 && y1 >= 0.875);
   });
@@ -90,10 +90,10 @@ export function dryFootCell(bot, position) {
 export function dryMiningFooting(bot, position) {
   const feet = dryFootCell(bot, position);
   const ground = bot.blockAt(feet.offset(0, -1, 0));
-  if (!ground || ground.boundingBox !== 'block' || waterLike(ground) || HAZARDS.has(ground.name)) return false;
+  if (ground?.boundingBox !== 'block' || navigationHazard(ground)) return false;
   for (const dy of [0, 1]) {
     const block = bot.blockAt(feet.offset(0, dy, 0));
-    if (!block || block.boundingBox !== 'empty' || waterLike(block) || HAZARDS.has(block.name)) return false;
+    if (block?.boundingBox !== 'empty' || navigationHazard(block)) return false;
   }
   return true;
 }
@@ -109,7 +109,7 @@ export function supportedDrySurfaceDrop(bot, from, to) {
   // 检查下降全过程中的身体净空。只看落脚点会漏掉上缘的液体或碰撞。
   return [0, 1, 2, 3].every(dy => {
     const block = bot.blockAt(to.offset(0, dy, 0), false);
-    return block?.boundingBox === 'empty' && !waterLike(block) && !HAZARDS.has(block.name);
+    return block?.boundingBox === 'empty' && !navigationHazard(block);
   });
 }
 
@@ -142,9 +142,12 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
     return 'unreachable';
   }
   if (bot.pathfinder?.goal) stopPathfinderAndClearGoal(bot.pathfinder);
+  const view = managedNavigationBot(bot.pathfinder) && {source: retreating ? 'retreat_step' : 'dry_ground_step',
+    check: () => !ctx.interrupted};
   const ledge = nether && (besideDrop(bot, start) || besideDrop(bot, p));
   if (ledge && !dryMiningFooting(bot, start)) return 'unreachable';
   const wasSneaking = ledge && bot.getControlState?.('sneak') === true;
+  const finishTrace = trackManualNavigation(bot, [p]);
   try {
     const steps = shieldAim ? 60 : ledge || bot.usingHeldItem ? 40 : 22;
     for (let tick = 0; tick < steps; tick++) {
@@ -188,12 +191,16 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
         }
         const aim = shieldAim(pos);
         if (!aim) return 'unreachable';
-        const yaw = Math.atan2(pos.x - aim.x, pos.z - aim.z);
+        if (view) {
+          for (const key of ['forward', 'back', 'left', 'right', 'jump']) bot.setControlState(key, false);
+          if (!await aimView(bot, aim, view)) return ctx.interrupted ? 'cancelled' : 'unreachable';
+          if (bot.entity.position.distanceTo(pos) > 0.12) continue;
+        } else await bot.lookAt(aim, true);
+        const yaw = view ? bot.entity.yaw : Math.atan2(pos.x - aim.x, pos.z - aim.z);
         // 将目标方向投影到角色朝向的前后轴和左右轴。
         const along = -dx * Math.sin(yaw) - dz * Math.cos(yaw);
         const across = dx * Math.cos(yaw) - dz * Math.sin(yaw);
         const threshold = distance * Math.sin(Math.PI / 8);
-        await bot.lookAt(aim, true);
         if (ctx.interrupted) return 'cancelled';
         forward = along > threshold;
         bot.setControlState('back', along < -threshold);
@@ -207,7 +214,11 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
           const yaw = bot.entity.yaw;
           const turn = Math.atan2(Math.sin(targetYaw - yaw), Math.cos(targetYaw - yaw));
           if (!Number.isFinite(turn) || Math.abs(turn) > 0.035 || Math.abs(bot.entity.pitch) > 0.035) {
-            await bot.look(Number.isFinite(turn) ? yaw + turn : targetYaw, 0, true);
+            if (view) {
+              bot.setControlState('forward', false);
+              if (!await turnView(bot, targetYaw, 0, view)) return ctx.interrupted ? 'cancelled' : 'unreachable';
+              if (bot.entity.position.distanceTo(pos) > 0.12) continue;
+            } else await bot.look(Number.isFinite(turn) ? yaw + turn : targetYaw, 0, true);
           }
         }
       }
@@ -221,12 +232,16 @@ export async function walkDryCell(ctx, p, dimension, retreating = false, shieldA
     ctx.log?.('干地一步未到位', {target: p, actual: bot.entity.position, on_ground: bot.entity.onGround});
     return 'unreachable';
   } finally {
-    bot.setControlState('forward', false);
-    bot.setControlState('jump', false);
-    if (shieldAim) {
-      for (const key of ['back', 'left', 'right']) bot.setControlState(key, false);
+    finishTrace();
+    // 取消处理已经撤下旧动作的控制键。旧循环结束时不能覆盖接手者的移动。
+    if (!view || !ctx.interrupted) {
+      bot.setControlState('forward', false);
+      bot.setControlState('jump', false);
+      if (shieldAim) {
+        for (const key of ['back', 'left', 'right']) bot.setControlState(key, false);
+      }
+      if (ledge) bot.setControlState('sneak', wasSneaking);
     }
-    if (ledge) bot.setControlState('sneak', wasSneaking);
   }
 }
 
@@ -269,6 +284,7 @@ export async function reachableDryGround(ctx, limit, radius, nether = false, sur
   for (let i = 0; i < queue.length && i < limit; i++) {
     if (i % 24 === 0) {
       if (ctx.interrupted) throw new Error('干地步行搜索被打断');
+      guide?.check?.();
       await new Promise(resolve => setImmediate(resolve));
     }
     if (guided) {
@@ -575,7 +591,7 @@ export async function ascendNetherColumn(ctx, requested) {
   let exit;
   for (let height = 2; height <= requested.y - feet.y + 1; height++) {
     const cell = feet.offset(0, height, 0), block = bot.blockAt(cell, false);
-    if (!block || block.boundingBox !== 'empty' || waterLike(block) || HAZARDS.has(block.name)) break;
+    if (block?.boundingBox !== 'empty' || navigationHazard(block)) break;
     if (height < 5) continue;
     const stand = cell.offset(0, -1, 0);
     const adjacent = [stand.offset(1, 0, 0), stand.offset(-1, 0, 0), stand.offset(0, 0, 1), stand.offset(0, 0, -1)];

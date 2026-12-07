@@ -1,5 +1,7 @@
 import {besideDrop, dryFootCell, dryMiningFooting, miningRouteExclusion, reachableDryGround, walkDryCell} from './dry_footing.js';
 import {HOSTILE_MOBS, confirmedBlazeDeath, creeperIsFusing, retreatSafetyScore} from './combat_encounter.js';
+import {aimView, managedNavigationBot} from './navigation_session.js';
+import {stopPathfinderAndClearGoal} from './pathfinder_control.js';
 
 const archers = new Set(['skeleton', 'stray', 'bogged']);
 export const SPIDER_PURSUIT_RANGE = 16;
@@ -156,7 +158,12 @@ export async function takeArcherCover(ctx, archer) {
     let shield = false;
     try {
       if (bot.inventory?.slots?.[45]?.name === 'shield') {
-        await bot.lookAt(archer.position.offset(0, 1.5, 0), true);
+        if (bot.pathfinder?.goal) stopPathfinderAndClearGoal(bot.pathfinder);
+        const point = archer.position.offset(0, 1.5, 0);
+        if (managedNavigationBot(bot.pathfinder)) {
+          if (!await aimView(bot, point, {source: 'archer_cover', mode: 'emergency', reason: 'exposed_archer',
+            check: () => !ctx.interrupted})) return false;
+        } else await bot.lookAt(point, true);
         if (ctx.interrupted) return false;
         bot.activateItem(true);
         shield = true;
@@ -531,7 +538,11 @@ export async function holdShieldAgainstSpider(ctx, spider, deadline, hasSingleTh
     }
   };
   try {
-    await bot.lookAt(aim(), true);
+    const view = managedNavigationBot(bot.pathfinder);
+    if (view) {
+      if (bot.pathfinder?.goal) stopPathfinderAndClearGoal(bot.pathfinder);
+      if (!await aimView(bot, aim(), {source: 'spider_shield', mode: 'emergency', reason: 'spider_in_melee_range', check: canHold})) return;
+    } else await bot.lookAt(aim(), true);
     if (!canHold() || bot.usingHeldItem || serverUsesOffhand()) return;
     bot._client?.on('entity_status', onBlock);
     raised = true;
@@ -539,7 +550,10 @@ export async function holdShieldAgainstSpider(ctx, spider, deadline, hasSingleTh
     ctx.log?.('干地退路受阻，面向普通蜘蛛举副手盾', {spider: spider.id, position: origin});
     while (canHold() && isHolding()) {
       await ctx.sleep(50);
-      if (canHold() && isHolding()) await bot.lookAt(aim(), true);
+      if (canHold() && isHolding()) {
+        if (view) await aimView(bot, aim(), {source: 'spider_shield', check: canHold});
+        else await bot.lookAt(aim(), true);
+      }
     }
   } catch (error) {
     if (!ctx.interrupted && bot.health > 0) ctx.log?.('未能继续持盾', error.message);

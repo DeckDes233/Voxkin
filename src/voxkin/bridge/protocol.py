@@ -20,6 +20,21 @@ ACTION_STATUSES = (
 
 SUCCESS_STATUSES = ("succeeded", "partial")
 
+def _receipt_data(message: dict[str, Any]) -> dict[str, Any]:
+    raw = message.get("data")
+    data = dict(raw) if isinstance(raw, dict) else {}
+    for name in ("reason", "session_id", "goal_id", "intent_id"):
+        if isinstance(message.get(name), str) and message[name]:
+            data[name] = message[name]
+    if type(message.get("started")) is bool:
+        data["started"] = message["started"]
+    if type(message.get("state_revision")) is int:
+        data["state_revision"] = message["state_revision"]
+    for name in ("observed", "effects", "continuation"):
+        if isinstance(message.get(name), dict):
+            data[name] = dict(message[name])
+    return data
+
 
 def safety_holds_executor(observation: dict[str, Any]) -> bool:
     executor = observation.get("executor")
@@ -81,12 +96,11 @@ class ActionStatusResult:
         status = str(message.get("status") or "unknown")
         if status not in allowed:
             status = "unknown"
-        data = message.get("data")
         return cls(
             action_id=action_id,
             status=status,
             detail=str(message.get("detail") or ""),
-            data=dict(data) if isinstance(data, dict) else {},
+            data=_receipt_data(message),
         )
 
 
@@ -200,7 +214,11 @@ class ActionResult:
             status = raw_status
             # ok 说的是动作本身有没有报错，status 说的是目标完成到什么程度。
             # 部分完成的动作会同时给出 ok=false 与 status=partial。
-            ok = bool(message.get("ok")) if "ok" in message else status in SUCCESS_STATUSES
+            ok = status == "succeeded" or (
+                status == "partial" and message.get("ok", True) is True
+            )
+        elif raw_status:
+            status, ok = "unknown", False
         else:
             status = "succeeded" if message.get("ok") else "failed"
             ok = bool(message.get("ok"))
@@ -210,7 +228,7 @@ class ActionResult:
             detail=str(message.get("detail", "")),
             status=status,
             skill_id=str(message.get("skill_id", "")),
-            data=dict(message.get("data") or {}),
+            data=_receipt_data(message),
         )
 
 

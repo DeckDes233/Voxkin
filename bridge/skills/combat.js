@@ -1,8 +1,10 @@
 // 战斗技能模块：狩猎被动生物、与烈焰人交战、猎取末影人、破坏末地水晶、举盾格挡。
 import {
   assessCombatEncounter, bestMeleeWeapon, blazeBehindCover, blazeRangedAim, combatEquipment, COMBAT_SEARCH_HOSTILE_RADIUS, confirmedBlazeDeath,
-  observeBlazeDeath, RANGED_THREATS as rangedEncounterThreats, retreatSafetyScore, witherSkeletonBehindRock,
+  rememberBlazeDeath, RANGED_THREATS as rangedEncounterThreats, retreatSafetyScore, witherSkeletonBehindRock,
 } from '../combat_encounter.js';
+import { CombatSession, meleeAim } from '../combat_session.js';
+import { inspectNavigationEdge } from '../navigation_risk.js';
 import { droppedItemName } from '../resource_sites.js';
 import {
   blazeMeleeAim, currentBlazeGallery, galleryGhastFireball, ghastBehindGalleryCover, skeletonBehindGalleryCover,
@@ -266,7 +268,7 @@ export function nearbyFoodAnimal(bot) {
   const origin = bot?.entity?.position;
   if (!origin) return false;
   const needsRecovery = bot.health <= 10 && bot.food < 18;
-  const canForage = bot.health > 10 && bot.food > 8 && bot.time?.isDay
+  const canForage = bot.health > 10 && bot.time?.isDay
     && ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension);
   if (!needsRecovery && !canForage) return false;
   // 快照只需要猎物是否存在，发现第一只站在干地上的动物就返回。
@@ -1371,33 +1373,33 @@ export async function defendWitherSkeleton(ctx, target) {
   if (!weapon || !/(iron|diamond|netherite)_sword$/.test(weapon.name) || bot.health < 16 ||
       !dryMiningFooting(bot, bot.entity.position) || !await equipShield(ctx) ||
       bot.inventory.slots[45]?.name !== 'shield') return false;
-  await bot.equip(weapon, 'hand');
   const startHealth = bot.health;
+  const combat = new CombatSession(ctx, target);
   ctx.log('原地举盾应对凋灵骷髅');
   try {
+    if (!await combat.equipWeapon(() => bot.equip(weapon, 'hand'))) return false;
     for (let tick = 0; tick < 16; tick++) {
       throwIfInterrupted(ctx, '防御凋灵骷髅');
-      if (target.isValid === false) return true;
+      if (combat.record.death_evidence || !combat.present()) return Boolean(combat.record.death_evidence);
       const position = bot.entity.position;
       if (!target.position || position.distanceTo(target.position) > 7 || startHealth - bot.health >= 6 ||
           !dryMiningFooting(bot, position) || isBurning(ctx)) return false;
       const nearby = assessCombatEncounter({entities: bot.entities, origin: position, registry: bot.registry,
         radius: 4, currentTarget: target, behindFloor: entity => witherSkeletonBehindRock(bot, entity)});
       if (nearby.threats.some(entry => entry.entity !== target)) return false;
-      await bot.lookAt(target.position.offset(0, 1.45, 0), true);
+      if (!await combat.lookAt(target.position.offset(0, 1.45, 0))) return false;
       if (tick === 0 && !await raiseShield(ctx)) return false;
       if (position.distanceTo(target.position) > 2.9 || Math.abs(position.y - target.position.y) > 1.25) {
         await ctx.sleep(200);
         continue;
       }
       // 先收盾才可挥剑。用同一回合重新举盾，等攻击冷却再出手。
-      bot.deactivateItem();
-      bot.attack(target);
-      bot.activateItem(true);
-      await ctx.sleep(675);
+      await combat.melee({ shield: true, valid: () => startHealth - bot.health < 6 && dryMiningFooting(bot, bot.entity.position) });
+      await ctx.sleep(100);
     }
-    return target.isValid === false;
+    return Boolean(combat.record.death_evidence);
   } finally {
+    combat.close();
     await lowerShield(ctx);
   }
 }
@@ -1430,35 +1432,25 @@ function findIncomingProjectile(ctx) {
 }
 
 // 横向躲开投射物：沿垂直于来袭方向的一侧平移。
-async function dodgeProjectile(ctx, projectile) {
+export async function dodgeProjectile(ctx, projectile) {
   const bot = ctx.bot;
-  const botPos = bot.entity.position;
-  const dx = botPos.x - projectile.position.x;
-  const dz = botPos.z - projectile.position.z;
-  const yaw = Number(bot.entity.yaw) || 0;
-  // 朝向的右手方向：yaw 增大就是向右转。
-  const rightX = -Math.cos(yaw);
-  const rightZ = -Math.sin(yaw);
-  const perpX = -dz;
-  const perpZ = dx;
-  const side = perpX * rightX + perpZ * rightZ >= 0 ? 'right' : 'left';
-  try {
-    bot.setControlState(side, true);
-    bot.setControlState('back', true);
-    // 火球贴脸时多躲一会儿。
-    const danger = blastDanger(projectile.position, botPos);
-    const dodgeMs = danger.level === 'danger' ? 420 : 300;
-    await ctx.sleep(dodgeMs);
-  } catch (error) {
-    ctx.log('躲火球失败', error.message);
-  } finally {
-    try {
-      bot.setControlState(side, false);
-      bot.setControlState('back', false);
-    } catch (error) {
-      ctx.log('恢复移动状态失败', error.message);
-    }
+  const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+  const from = dryFootCell(bot, bot.entity.position);
+  if (!dryMiningFooting(bot, from)) return false;
+  const { x, z } = projectile.velocity ?? bot.entity.position.minus(projectile.position);
+  const perpendicular = (dx, dz) => Math.abs(x * dz - z * dx) - Math.max(0, dx * x + dz * z) / 4;
+  const offsets = [[1, 0], [-1, 0], [0, 1], [0, -1]].sort((a, b) => perpendicular(...b) - perpendicular(...a));
+  for (const [dx, dz] of offsets) {
+    if (ctx.interrupted) return false;
+    const to = from.offset(dx, 0, dz);
+    const center = to.offset(0.5, 0, 0.5);
+    const safe = () => inspectNavigationEdge(bot, bot.entity.position, center, { policy: 'retreat', maxDrop: 0 }).allowed;
+    if (!dryMiningFooting(bot, to) || besideDrop(bot, to) || !safe()) continue;
+    const outcome = await walkDryCell(ctx, to, dimension, true, null, safe);
+    if (outcome === 'reached') return true;
+    if (outcome === 'cancelled' || !dryFootCell(bot, bot.entity.position).equals(from)) return false;
   }
+  return false;
 }
 
 // 走到某个坐标附近；走不到就留在原地。
@@ -1486,13 +1478,7 @@ async function moveAwayFrom(ctx, fromPos, distance) {
 
 // 在实际剑距内，从眼睛到猎物躯干有一条视线才挥剑。
 export function inHuntingReach(bot, target) {
-  if (!target?.position || target.isValid === false || bot.entity.position.distanceTo(target.position) > MELEE_RANGE ||
-      !bot.world?.raycast) return false;
-  const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
-  return [0.35, 0.8].some(part => {
-    const ray = target.position.offset(0, entityHeight(target) * part, 0).minus(eye), length = ray.norm();
-    return !length || !bot.world.raycast(eye, ray.scaled(1 / length), length);
-  });
+  return Boolean(meleeAim(bot, target));
 }
 
 // 追到近战距离；返回 'reached' | 'gone' | 'failed'。
@@ -1535,6 +1521,19 @@ async function collectItem(ctx, itemName, range = 6) {
     await ctx.sleep(800);
   }
   return picked;
+}
+
+function combatEvidence(targets, inventoryGained = {}) {
+  return { observed: { combat: { targets } }, effects: {
+    target_deaths: targets.filter(record => record.death_evidence)
+      .map(record => ({ entity_id: record.entity_id, evidence: record.death_evidence })),
+    inventory_gained: Object.fromEntries(Object.entries(inventoryGained).filter(([, count]) => count > 0)),
+  } };
+}
+
+function rememberCombatRecords(records, targets) {
+  records.push(...targets);
+  if (records.length > 32) records.splice(0, records.length - 32);
 }
 
 async function huntMaterial(args, ctx) {
@@ -1625,6 +1624,8 @@ async function huntForMaterial(args, ctx) {
   }
 
   const deadline = Date.now() + HUNT_TIMEOUT_MS;
+  const combatRecords = [];
+  const stockBefore = wool ? Object.fromEntries(SHEEP_COLORS.map(color => [`${color}_wool`, ctx.countItem(`${color}_wool`)])) : { [itemName]: initial };
   const maxKills = Math.max(6, Math.min(40, (wanted - initial) * 8));
   let kills = 0;
   let attempts = 0;
@@ -1691,9 +1692,10 @@ async function huntForMaterial(args, ctx) {
     }
 
     assertCombatSearchHealth(ctx, minHealth, `获取${mobLabel(ctx, species)}`);
-    await ctx.attackEntity(target);
+    const outcome = await ctx.attackEntity(target);
+    rememberCombatRecords(combatRecords, outcome?.observed?.combat?.targets ?? []);
     throwIfInterrupted(ctx, '收集战斗材料');
-    if (target.isValid === false) {
+    if (outcome?.killed) {
       kills += 1;
       await collectItem(ctx, itemName);
       if (typeof ctx.syncInventory === 'function') await ctx.syncInventory();
@@ -1711,16 +1713,18 @@ async function huntForMaterial(args, ctx) {
 
   throwIfInterrupted(ctx, '收集战斗材料');
   const total = ctx.countItem(itemName);
+  const evidence = combatEvidence(combatRecords, { [itemName]: total - (stockBefore[itemName] ?? 0) });
   if (total >= wanted) {
     return {
       detail: `猎到 ${kills} 只${mobLabel(ctx, species)}，${ctx.itemLabel(itemName)}共 ${total} 个，达到目标 ${wanted} 个`,
       status: 'succeeded',
+      ...evidence,
     };
   }
-  const error = new Error(`还差 ${wanted - total} 个${ctx.itemLabel(itemName)}，目前 ${total} 个；猎到 ${kills} 只${mobLabel(ctx, species)}`);
+  const error = Object.assign(new Error(`还差 ${wanted - total} 个${ctx.itemLabel(itemName)}，目前 ${total} 个；猎到 ${kills} 只${mobLabel(ctx, species)}`), { data: evidence });
   if (wool && !sawSheep && checked.size && woolStock() === startingWool) {
-    error.data = {resource_search: {resource: 'wool', no_eligible_sheep: true, inventory_count: startingWool,
-      surveyed_positions: [...checked.values()]}};
+    error.data.resource_search = {resource: 'wool', no_eligible_sheep: true, inventory_count: startingWool,
+      surveyed_positions: [...checked.values()]};
   }
   throw error;
 }
@@ -1811,6 +1815,8 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
 
   const lateContact = args.nearby_only === true && args.late_food_contact === true && radius <= 8;
   const deadline = Date.now() + (lateContact ? 16000 : HUNT_TIMEOUT_MS);
+  const combatRecords = [];
+  const meatBefore = speciesList.map(species => [meatFor(species), ctx.countItem(meatFor(species))]);
   let killed = 0;
   let attempts = 0;
   let found = 0;
@@ -1910,12 +1916,13 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     }
 
     const attack = await ctx.attackEntity(target, {emergencyHunt: args.nearby_only === true, contactOnly: true});
+    rememberCombatRecords(combatRecords, attack?.observed?.combat?.targets ?? []);
     if (attack?.lostContact && !attack.swings) {
       unreachable.add(target);
       ctx.log('猎物在挥剑前脱离剑距或被方块挡住', {id: target.id, distance: ctx.bot.entity.position.distanceTo(target.position)});
     }
     attempts += 1;
-    const dead = target.isValid === false;
+    const dead = Boolean(attack?.killed);
     if (dead) {
       killed += 1;
       ctx.log('猎到了', label);
@@ -1932,12 +1939,7 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     }
 
     const current = countMeat(ctx, speciesList);
-    if ((wantedKills > 0 && killed >= wantedKills) || (wantedKills === 0 && current.value >= wanted)) {
-      return {
-        detail: `猎到 ${killed} 只动物，生肉一共 ${current.value} 块${current.parts.length ? `（${current.parts.join('、')}）` : ''}；${cookedNames(ctx, speciesList).join('、')}还要另外用 smelt 加工`,
-        status: 'succeeded',
-      };
-    }
+    if ((wantedKills > 0 && killed >= wantedKills) || (wantedKills === 0 && current.value >= wanted)) break;
     if (attempts >= MAX_HUNT_ATTACKS) {
       note = '，打了几次都没能打死';
       break;
@@ -1945,10 +1947,12 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
   }
 
   const current = countMeat(ctx, speciesList);
+  const evidence = combatEvidence(combatRecords, Object.fromEntries(meatBefore.map(([name, before]) => [name, ctx.countItem(name) - before])));
   if ((wantedKills > 0 && killed >= wantedKills) || (wantedKills === 0 && current.value >= wanted)) {
     return {
       detail: `猎到 ${killed} 只动物，生肉一共 ${current.value} 块${current.parts.length ? `（${current.parts.join('、')}）` : ''}；${cookedNames(ctx, speciesList).join('、')}还要另外用 smelt 加工`,
       status: 'succeeded',
+      ...evidence,
     };
   }
   if (found === 0) {
@@ -1957,9 +1961,9 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     throw new Error(`${reason}有限安全搜索未能确认附近有可猎的${names}`);
   }
   if (wantedKills > 0) {
-    throw new Error(`还差 ${wantedKills - killed} 只动物，只猎到 ${killed} 只${note || ''}`);
+    throw Object.assign(new Error(`还差 ${wantedKills - killed} 只动物，只猎到 ${killed} 只${note || ''}`), { data: evidence });
   }
-  throw new Error(`还差 ${wanted - current.value} 块生肉，只拿到 ${current.value} 块${note || ''}`);
+  throw Object.assign(new Error(`还差 ${wanted - current.value} 块生肉，只拿到 ${current.value} 块${note || ''}`), { data: evidence });
 }
 
 function observeBlazeRodDrops(bot) {
@@ -2014,7 +2018,7 @@ async function fightBlaze(args, ctx) {
     const {x, y, z} = position;
     return {x: Math.floor(x), y: Math.floor(y), z: Math.floor(z)};
   };
-  const evidence = {start: feet(), visited: [], swings: 0, shots: 0, confirmed_hits: 0, confirmed_deaths: 0,
+  const evidence = {start: feet(), visited: [], swings: 0, shots: 0, confirmed_hits: 0, confirmed_deaths: 0, targets: [],
     hit_target_ids: [], death_target_ids: [],
     retreat: 'not_attempted', stop: null};
   const inventoryBefore = ctx.countItem('blaze_rod');
@@ -2026,9 +2030,11 @@ async function fightBlaze(args, ctx) {
     const rodDrops = {...drops.receipt(), inventory_before: inventoryBefore, inventory_after: rods,
       inventory_delta: Number.isFinite(rods) && Number.isFinite(inventoryBefore) ? rods - inventoryBefore : null};
     const blazeCombat = {...evidence, end, rod_drops: rodDrops};
-    if (!end) return {blaze_combat: blazeCombat, target: wanted};
-    return {blaze_combat: blazeCombat, inventory: {blaze_rod: rods},
-      target: wanted, missing: Math.max(0, wanted - rods)};
+    const combat = combatEvidence([...evidence.targets], {blaze_rod: rodDrops.inventory_delta});
+    combat.observed.combat.rod_drops = rodDrops;
+    return {blaze_combat: blazeCombat, target: wanted,
+      ...(end ? {inventory: {blaze_rod: rods}, missing: Math.max(0, wanted - rods)} : {}),
+      ...combat};
   };
   try {
     drops.scan('initial_entities');
@@ -2266,27 +2272,25 @@ function recordBlazeTarget(ids, id) {
 // 一次烈焰人交战。
 async function engageBlaze(ctx, blaze, minHealth, deadline, meleeRoute) {
   const evidence = meleeRoute.evidence;
-  const outcome = { target: blaze, killed: false, burned: false, retreated: false, hits: 0, confirmedHits: 0 };
-  const stop = observeBlazeDeath(ctx.bot, entity => {
-    if (entity === outcome.target && !outcome.killed) {
-      outcome.killed = true;
-      evidence.confirmed_deaths++;
-      recordBlazeTarget(evidence.death_target_ids, entity.id);
-    }
-  });
-  const onHit = (entity, source) => {
-    if (entity === outcome.target && source === ctx.bot.entity) {
-      outcome.confirmedHits++;
-      evidence.confirmed_hits++;
-      recordBlazeTarget(evidence.hit_target_ids, entity.id);
-    }
-  };
-  ctx.bot.on?.('entityHurt', onHit);
+  const combat = new CombatSession(ctx, blaze);
+  const outcome = { target: blaze, burned: false, retreated: false, hits: 0, combat,
+    get killed() { return Boolean(combat.record.death_evidence); } };
   try {
     return await fightObservedBlaze(ctx, blaze, minHealth, deadline, meleeRoute, outcome);
   } finally {
-    stop();
-    ctx.bot.removeListener?.('entityHurt', onHit);
+    for (const [target, record] of combat.records) {
+      rememberCombatRecords(evidence.targets, [{...record, lost_contact: record.lost_contact || target.isValid === false}]);
+      if (record.death_evidence) {
+        rememberBlazeDeath(target);
+        evidence.confirmed_deaths++;
+        recordBlazeTarget(evidence.death_target_ids, target.id);
+      }
+      if (record.damage_attributed) {
+        evidence.confirmed_hits += record.damage_attributed;
+        recordBlazeTarget(evidence.hit_target_ids, target.id);
+      }
+    }
+    combat.close();
   }
 }
 
@@ -2317,7 +2321,7 @@ async function fightObservedBlaze(ctx, blaze, minHealth, deadline, meleeRoute, o
   let shieldRaised = false;
   let stuck = 0;
 
-  while (Date.now() < deadline && blaze.isValid !== false && !outcome.killed) {
+  while (Date.now() < deadline && outcome.combat.current && outcome.combat.present() && !outcome.killed) {
     if (ctx.interrupted) {
       outcome.interrupted = true;
       break;
@@ -2333,7 +2337,7 @@ async function fightObservedBlaze(ctx, blaze, minHealth, deadline, meleeRoute, o
           continue;
         }
       }
-      await dodgeProjectile(ctx, incoming);
+      if (!await dodgeProjectile(ctx, incoming) && !await ctx.retreatFrom(blaze)) await ctx.sleep(100);
       continue;
     }
     if (isBurning(ctx)) {
@@ -2372,8 +2376,8 @@ async function fightObservedBlaze(ctx, blaze, minHealth, deadline, meleeRoute, o
         break;
       }
       await retreatIfGroupOverwhelms(ctx, blaze, '打烈焰人', meleeRoute.evidence);
-      if (await ctx.shootAt(blaze)) { outcome.hits += 1; meleeRoute.evidence.shots++; }
-      await ctx.sleep(700);
+      if (await outcome.combat.ranged()) { outcome.hits += 1; meleeRoute.evidence.shots++; }
+      await ctx.sleep(100);
       continue;
     }
 
@@ -2390,22 +2394,18 @@ async function fightObservedBlaze(ctx, blaze, minHealth, deadline, meleeRoute, o
     await retreatIfGroupOverwhelms(ctx, blaze, '打烈焰人', meleeRoute.evidence);
     const reach = bot.entity.position.distanceTo(blaze.position);
     if (reach <= MELEE_REACH) {
-      await bot.lookAt(blaze.position.offset(0, entityHeight(blaze) * 0.7, 0), true);
-      if (ctx.interrupted) {
-        outcome.interrupted = true;
-        break;
-      }
       await retreatIfGroupOverwhelms(ctx, blaze, '打烈焰人', meleeRoute.evidence);
-      bot.attack(blaze);
-      outcome.hits += 1;
-      meleeRoute.evidence.swings++;
-      stuck = 0;
+      if (await outcome.combat.melee({ valid: () => bot.health > minHealth && Date.now() < deadline })) {
+        outcome.hits += 1;
+        meleeRoute.evidence.swings++;
+        stuck = 0;
+      }
     } else {
       // 够不着（悬得太高或被挡住），试多次还是不行就收手。
       stuck += 1;
       if (stuck >= BLAZE_STUCK_STEPS) break;
     }
-    await ctx.sleep(500);
+    await ctx.sleep(100);
     if (outcome.hits >= MAX_BLAZE_ATTACKS) break;
   }
   if (shieldRaised) await lowerShield(ctx);
@@ -2551,7 +2551,7 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
     let retreatCheck = 0, retreatCell = '';
     let lastShot = 0, doorway = null, usedDoorway = false, waitUntil = 0, lurkUntil = 0;
     let triedDoorOpening = false;
-    while (Date.now() < deadline && blaze.isValid !== false && !outcome.killed) {
+    while (Date.now() < deadline && outcome.combat.current && outcome.combat.present() && !outcome.killed) {
       throwIfInterrupted(ctx, '持盾与烈焰人交战');
       const position = bot.entity.position;
       if (bot.health <= minHealth || isBurning(ctx)) {
@@ -2574,6 +2574,7 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
       if (reachable.length && !reachable.some(entry => entry.entity === blaze)) {
         blaze = reachable[0].entity;
         outcome.target = blaze;
+        outcome.combat.watch(blaze);
       }
       const closeMob = encounter.threats.some(({name, distance}) => name !== 'blaze' && distance <= 6);
       const flanked = encounter.threats.some(({entity, name}) => name === 'blaze' && !coveredByShield(position, entity));
@@ -2583,6 +2584,7 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
         if (!meleeRoute.hold && !station && !closeMob && !ranged && await screenAt(position)) {
           blaze = exposedBlaze(bot) || blaze;
           outcome.target = blaze;
+          if (blaze !== outcome.combat.target) outcome.combat.watch(blaze);
           meleeRoute.steps = [];
           continue;
         }
@@ -2645,24 +2647,19 @@ async function engageBlazeWithShield(ctx, blaze, minHealth, deadline, outcome, m
       if (reachable.some(entry => entry.entity === blaze)) {
         if (ranged && meleeDistance(eye, blaze) > 3) {
           bot.deactivateItem();
-          if (await ctx.shootAt(blaze)) { outcome.hits += 1; evidence.shots++; }
+          if (await outcome.combat.ranged()) { outcome.hits += 1; evidence.shots++; }
         } else {
-          if (weapon && bot.heldItem?.name !== weapon.name) await bot.equip(weapon, 'hand');
+          if (weapon && bot.heldItem?.name !== weapon.name) await outcome.combat.equipWeapon(() => bot.equip(weapon, 'hand'));
           throwIfInterrupted(ctx, '持盾与烈焰人交战');
-          const point = blazeMeleeAim(bot,blaze);
-          if (!point) continue;
-          await bot.lookAt(point,true);
-          if (meleeRoute.hold && (Date.now() >= deadline || !observeSpawnerHold(ctx, meleeRoute.hold) || !blazeMeleeAim(bot, blaze))) {
-            if (Date.now() < deadline) await ctx.sleep(Math.min(50, deadline - Date.now()));
-            continue;
+          const valid = () => Date.now() < deadline && !findIncomingProjectile(ctx) && bot.health > minHealth &&
+            (!meleeRoute.hold || observeSpawnerHold(ctx, meleeRoute.hold));
+          if (await outcome.combat.melee({ aim: () => blazeMeleeAim(bot, blaze), valid, shield: true })) {
+            outcome.hits += 1;
+            evidence.swings++;
           }
-          bot.deactivateItem();
-          bot.attack(blaze);
-          outcome.hits += 1;
-          evidence.swings++;
         }
-        bot.activateItem(true);
-        for (let tick = 0; tick < 7 && blaze.isValid !== false && !outcome.killed && Date.now() < deadline; tick++) {
+        if (!bot.usingHeldItem && outcome.combat.current) bot.activateItem(true);
+        for (let tick = 0; tick < 2 && outcome.combat.current && outcome.combat.present() && !outcome.killed && Date.now() < deadline; tick++) {
           throwIfInterrupted(ctx, '持盾与烈焰人交战');
           const projectile = findIncomingProjectile(ctx);
           if (projectile) {
@@ -2920,9 +2917,12 @@ async function huntEnderman(args, ctx) {
   throwIfInterrupted(ctx, '猎末影人');
   const searchState = createCombatSearchState(ctx);
   searchState.returnTrail = [];
+  searchState.combat = [];
+  const before = ctx.countItem('ender_pearl');
   const data = () => ({
     ...(ctx.bot.entity?.position ? {inventory: {ender_pearl: ctx.countItem('ender_pearl')}} : {}),
     pearl_search: {visited: searchState.returnTrail},
+    ...combatEvidence([...searchState.combat], {ender_pearl: ctx.countItem('ender_pearl') - before}),
   });
   try {
     const result = await huntForEnderPearls(args, ctx, searchState);
@@ -2990,6 +2990,7 @@ async function huntForEnderPearls(args, ctx, searchState) {
     found += 1;
 
     const outcome = await engageEnderman(ctx, enderman, deadline);
+    rememberCombatRecords(searchState.combat, [{...outcome.combat.record, lost_contact: !outcome.combat.present()}]);
     throwIfInterrupted(ctx, '猎末影人');
     engagements = outcome.killed ? 0 : engagements + 1;
     if (outcome.grabbed) grabbed += 1;
@@ -3068,14 +3069,12 @@ function endermanEyeContact(bot, feet, enderman) {
 
 // 一次末影人交战。投射物会被末影人瞬移躲开，因此只用近战。
 async function engageEnderman(ctx, enderman, deadline) {
-  const bot = ctx.bot;
-  const outcome = { killed: false, grabbed: false, hits: 0 };
-  const onDeath = entity => { if (entity === enderman) outcome.killed = true; };
-  bot.on?.('entityDead', onDeath);
+  const combat = new CombatSession(ctx, enderman);
+  const outcome = { combat, grabbed: false, hits: 0, get killed() { return Boolean(combat.record.death_evidence); } };
   try {
     await fightEnderman(ctx, enderman, Math.min(deadline, Date.now() + 12000), outcome);
   } finally {
-    bot.removeListener?.('entityDead', onDeath);
+    combat.close();
   }
   return outcome;
 }
@@ -3085,13 +3084,13 @@ async function fightEnderman(ctx, enderman, deadline, outcome) {
   const shelter = await findEndermanShelter(ctx, enderman);
   let stuck = 0;
 
-  while (Date.now() < deadline && enderman.isValid !== false && !outcome.killed) {
+  while (Date.now() < deadline && outcome.combat.current && outcome.combat.present() && !outcome.killed) {
     assertCombatSearchHealth(ctx, ENDERMAN_SEARCH_MIN_HEALTH, '猎末影人');
     await retreatIfGroupOverwhelms(ctx, enderman, '猎末影人');
     if (isGrabbedByEnderman(ctx, enderman)) {
       outcome.grabbed = true;
       ctx.log('服务器报告末影人乘载状态，先尝试脱离');
-      await releaseFromEnderman(ctx, enderman);
+      await releaseFromEnderman(ctx, enderman, outcome.combat);
       throwIfInterrupted(ctx, '猎末影人');
       continue;
     }
@@ -3100,7 +3099,7 @@ async function fightEnderman(ctx, enderman, deadline, outcome) {
     if (shelter && !endermanShelter(bot, dryFootCell(bot, bot.entity.position))) break;
     if (distance > MELEE_RANGE && shelter) {
       if (!endermanEyeContact(bot, bot.entity.position, enderman)) break;
-      await bot.lookAt(enderman.position.offset(0, 2.55, 0), true);
+      await outcome.combat.lookAt(enderman.position.offset(0, 2.55, 0));
       if (++stuck >= 20) break;
       await ctx.sleep(350);
       continue;
@@ -3113,18 +3112,15 @@ async function fightEnderman(ctx, enderman, deadline, outcome) {
     }
     const reach = bot.entity.position.distanceTo(enderman.position);
     if (reach <= MELEE_REACH) {
-      const aim = enderman.position.offset(0, shelter ? 1.25 : entityHeight(enderman) * 0.7, 0);
-      if (shelter && !endermanTargetVisible(bot, bot.entity.position, aim, 3)) break;
-      await bot.lookAt(aim, true);
-      throwIfInterrupted(ctx, '猎末影人');
-      if (enderman.isValid === false || outcome.killed) break;
+      const aim = () => meleeAim(bot, enderman, { point: shelter ? enderman.position.offset(0, 1.25, 0) : undefined });
+      if (!aim()) break;
       assertCombatSearchHealth(ctx, ENDERMAN_SEARCH_MIN_HEALTH, '猎末影人');
       await retreatIfGroupOverwhelms(ctx, enderman, '猎末影人');
-      bot.attack(enderman);
-      outcome.hits += 1;
+      if (await outcome.combat.melee({ aim, valid: () => Date.now() < deadline && bot.health > ENDERMAN_SEARCH_MIN_HEALTH &&
+          (!shelter || endermanShelter(bot, dryFootCell(bot, bot.entity.position))) })) outcome.hits += 1;
       if (outcome.hits >= MAX_ENDERMAN_ATTACKS) break;
       stuck = 0;
-      await ctx.sleep(400);
+      await ctx.sleep(100);
       throwIfInterrupted(ctx, '猎末影人');
       continue;
     }
@@ -3135,17 +3131,14 @@ async function fightEnderman(ctx, enderman, deadline, outcome) {
 }
 
 // 被抓住时打它，它会松手。
-async function releaseFromEnderman(ctx, enderman) {
-  const bot = ctx.bot;
+async function releaseFromEnderman(ctx, enderman, combat) {
   for (let attempt = 0; attempt < 6; attempt += 1) {
     throwIfInterrupted(ctx, '打末影人脱身');
     if (enderman.isValid === false) return true;
     if (!isGrabbedByEnderman(ctx, enderman)) return true;
     await retreatIfGroupOverwhelms(ctx, enderman, '打末影人脱身');
     try {
-      await bot.lookAt(enderman.position.offset(0, entityHeight(enderman) * 0.7, 0), true);
-      throwIfInterrupted(ctx, '打末影人脱身');
-      bot.attack(enderman);
+      await combat.melee({ valid: () => isGrabbedByEnderman(ctx, enderman) });
     } catch (error) {
       throwIfInterrupted(ctx, '打末影人脱身');
       ctx.log('打末影人脱身失败', error.message);
@@ -3153,18 +3146,7 @@ async function releaseFromEnderman(ctx, enderman) {
     await ctx.sleep(350);
     throwIfInterrupted(ctx, '打末影人脱身');
   }
-  let movementStarted = false;
-  try {
-    bot.setControlState('forward', true);
-    movementStarted = true;
-    await ctx.sleep(600);
-    throwIfInterrupted(ctx, '打末影人脱身');
-  } catch (error) {
-    throwIfInterrupted(ctx, '打末影人脱身');
-    ctx.log('走动脱身失败', error.message);
-  } finally {
-    if (movementStarted) bot.setControlState('forward', false);
-  }
+  if (combat.current && combat.present()) await ctx.retreatFrom?.(enderman);
   return !isGrabbedByEnderman(ctx, enderman);
 }
 

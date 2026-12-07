@@ -1,17 +1,7 @@
-// 沃心的物资暂存模块：把箱子当成长程任务的物资暂存点。
-// 契约见 docs/plans/SKILL_MODULE_CONTRACT.md：只从 ctx 取能力，不 import 任何运行时依赖。
-//
-// ctx 依赖：
-//   bot、log、sleep、itemLabel、blockLabel、nearbyBlock、travelToBlock、countItem、syncInventory
-// 可选能力（缺失时走退化路径，并在返回里说明走的哪条路径）：
-//   clickWindowSlot：容器格子点击，优先使用；
-//   bot.clickWindow / bot.openBlock / bot.closeWindow / bot.containerItems：mineflayer 标准 API 兜底。
-// 待接入：ctx 里没有 openWindow / readContainer / quickMove 这类封装，
-// 本模块直接用 ctx.bot 的窗口模型读格子，并自己实现「拿起—逐个放入—放回」的精确搬运，
-// 免得 shift 快速移动把整叠都搬走，导致存取数量对不上。
-
+// 箱子暂存、取用和库存检查点。
 import { dryFootCell, dryMiningFooting, followDryGround, followNetherPath, reachableDryGround, reachableNetherGround, withDryGroundMovement } from '../dry_footing.js';
 import { discardableJunkStacks } from '../inventory_cleanup.js';
+import { WindowTransaction, containerRange, inventoryRange, readWindowRange as readRange } from '../window_transaction.js';
 
 const MIXED_RUBBLE = ['granite', 'diorite', 'andesite', 'basalt', 'blackstone', 'netherrack', 'dirt'];
 const BUILDING_BLOCKS = ['cobblestone', 'cobbled_deepslate', ...MIXED_RUBBLE];
@@ -178,14 +168,6 @@ export const skills = {
 const CHEST_BLOCK_NAMES = ['chest', 'trapped_chest'];
 const DEFAULT_SEARCH_RANGE = 16;
 const DEFAULT_MAX_STACK = 64;
-// 单箱 27 格；双箱会由窗口模型给出更大的 inventoryStart，这里只作兜底。
-const CONTAINER_SLOT_COUNT = 27;
-// 玩家主背包 27 格 + 快捷栏 9 格。
-const INVENTORY_SLOT_COUNT = 36;
-// 两次容器点击之间的间隔：服务端处理上一个 window_click 需要时间。
-const CLICK_GAP_MS = 120;
-// 等服务端重发整个窗口的上限。
-const RESYNC_TIMEOUT_MS = 1500;
 
 // 常见物资的中文别名：上层说「圆石 16」也能落到 1.21.1 的物品 id 上。
 const ITEM_ALIASES = {
@@ -584,19 +566,7 @@ async function travelToChest(ctx, chest) {
 }
 
 async function openChest(ctx, chest) {
-  if (!ctx.bot || typeof ctx.bot.openBlock !== 'function') throw new Error('没有打开箱子的能力');
-  const window = await ctx.bot.openBlock(chest);
-  if (!window) throw new Error('没有打开箱子');
-  return window;
-}
-
-async function closeChest(ctx, window) {
-  if (!ctx.bot || typeof ctx.bot.closeWindow !== 'function' || !window) return;
-  try {
-    await ctx.bot.closeWindow(window);
-  } catch (error) {
-    if (typeof ctx.log === 'function') ctx.log('关箱子失败', error.message);
-  }
+  return WindowTransaction.openBlock(ctx, chest, window => /^minecraft:generic_9x[36]$/.test(window.type));
 }
 
 // 关闭窗口后让背包与服务端对齐一次。
@@ -608,29 +578,6 @@ async function syncInventory(ctx) {
     if (error?.code === 'UNKNOWN_WINDOW_STATE') throw error;
     if (typeof ctx.log === 'function') ctx.log('同步背包失败', error.message);
   }
-}
-
-function containerRange(window) {
-  const start = Number.isFinite(window && window.inventoryStart) ? window.inventoryStart : CONTAINER_SLOT_COUNT;
-  return { start: 0, end: start };
-}
-
-function inventoryRange(window) {
-  const start = Number.isFinite(window && window.inventoryStart) ? window.inventoryStart : CONTAINER_SLOT_COUNT;
-  const end = Number.isFinite(window && window.inventoryEnd) ? window.inventoryEnd : start + INVENTORY_SLOT_COUNT;
-  return { start, end: Math.max(start, end) };
-}
-
-// 读一段窗口格子，返回 { 物品id: 数量 }。
-function readRange(window, range) {
-  const counts = {};
-  const slots = (window && window.slots) || [];
-  for (let slot = range.start; slot < range.end; slot += 1) {
-    const item = slots[slot];
-    if (!item || !item.name || !item.count) continue;
-    counts[item.name] = (counts[item.name] || 0) + item.count;
-  }
-  return counts;
 }
 
 function freeSlots(window, range) {
@@ -651,143 +598,30 @@ function describeReadPath(ctx, window) {
   return '窗口槽位';
 }
 
-// 让服务端把整个窗口重发一遍：本地模型这时才是服务端认可的状态。
-async function resyncWindow(ctx, window) {
-  const bot = ctx.bot;
-  if (!bot || !window || typeof ctx.syncWindow !== 'function') {
-    const error = new Error('窗口同步接口不可用，容器状态未知');
-    error.code = 'UNKNOWN_WINDOW_STATE';
-    throw error;
-  }
-  await ctx.syncWindow(window, RESYNC_TIMEOUT_MS);
-  return true;
-}
-
-// 点容器格子。优先 ctx.clickWindowSlot，没有就退回 mineflayer 的 bot.clickWindow。
-// prefer 可以指定先试哪条路径；返回实际走通的路径名。
-async function clickSlot(ctx, window, slot, mouseButton, mode, prefer) {
-  const useCtx = typeof ctx.clickWindowSlot === 'function';
-  const useBot = Boolean(ctx.bot && typeof ctx.bot.clickWindow === 'function');
-  if (!useCtx && !useBot) throw new Error('没有点击箱子的能力');
-  const order = prefer === 'bot.clickWindow'
-    ? ['bot.clickWindow', 'ctx.clickWindowSlot']
-    : ['ctx.clickWindowSlot', 'bot.clickWindow'];
-  let lastError = null;
-  for (const path of order) {
-    if (path === 'ctx.clickWindowSlot' && !useCtx) continue;
-    if (path === 'bot.clickWindow' && !useBot) continue;
-    try {
-      if (path === 'ctx.clickWindowSlot') await ctx.clickWindowSlot(window, slot, mouseButton, mode);
-      else await ctx.bot.clickWindow(slot, mouseButton, mode);
-      return path;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError || new Error('没有点击箱子的能力');
-}
-
-// 选一个源格：优先挑数量不超过目标的整叠（一次快速移动就够），否则挑最大的那叠。
-function pickSourceStack(window, range, itemName, want) {
-  const slots = (window && window.slots) || [];
-  let best = null;
-  let largest = null;
-  for (let slot = range.start; slot < range.end; slot += 1) {
-    const item = slots[slot];
-    if (!item || item.name !== itemName || !item.count) continue;
-    const entry = { slot, count: item.count };
-    if (item.count <= want) {
-      if (!best || item.count > best.count) best = entry;
-    }
-    if (!largest || item.count > largest.count) largest = entry;
-  }
-  return best || largest;
-}
-
-// 选目标格：优先选同名且没满的格子（能并进去），否则选空格。
-function pickTargetSlot(window, range, itemName) {
-  const slots = (window && window.slots) || [];
-  let fallback = null;
-  for (let slot = range.start; slot < range.end; slot += 1) {
-    const item = slots[slot];
-    if (!item) {
-      if (fallback === null) fallback = slot;
-      continue;
-    }
-    if (item.name === itemName && item.count < (item.stackSize || DEFAULT_MAX_STACK)) return slot;
-  }
-  return fallback;
-}
-// 把 count 个 item 从源侧搬到目标侧。
-// direction：'deposit'（背包→箱子）| 'withdraw'（箱子→背包）。
-// 返回 { moved, path }：moved 是服务端确认搬走的数量。
-async function moveExact(ctx, window, itemName, count, direction) {
-  const paths = [];
-  if (typeof ctx.clickWindowSlot === 'function') paths.push('ctx.clickWindowSlot');
-  if (ctx.bot && typeof ctx.bot.clickWindow === 'function') paths.push('bot.clickWindow');
-  if (!paths.length) throw new Error('没有点击箱子的能力');
-  let moved = 0, usedPath = '';
-  for (const path of paths) {
-    while (moved < count && !ctx.interrupted) {
-      // 一次 shift-click 至多搬一叠。服务端确认窗口后，才选择下一叠及剩余数量。
-      const result = await attemptMove(ctx, window, itemName, count - moved, direction, path);
-      if (!result.moved) break;
-      moved += result.moved;
-      usedPath = path;
-    }
-    if (moved >= count || ctx.interrupted) break;
-  }
-  return { moved, path: usedPath };
-}
-
-async function attemptMove(ctx, window, itemName, count, direction, path) {
-  const source = direction === 'deposit' ? inventoryRange(window) : containerRange(window);
-  const target = direction === 'deposit' ? containerRange(window) : inventoryRange(window);
-  const before = toCount(readRange(window, source)[itemName]);
-  if (before <= 0 || count <= 0) return { moved: 0, path };
-  const want = Math.min(count, before);
-  const stack = pickSourceStack(window, source, itemName, want);
-  if (!stack) return { moved: 0, path };
-  const destSlot = pickTargetSlot(window, target, itemName);
-  if (destSlot === null) return { moved: 0, path };
-  try {
-    if (stack.count <= want) {
-      // 整叠刚好够：一次 shift 快速移动就搬完。
-      await clickSlot(ctx, window, stack.slot, 0, 1, path);
-    } else {
-      // 只要一部分：拿起整叠，逐个放进目标格，再把剩下的放回原格。
-      await clickSlot(ctx, window, stack.slot, 0, 0, path);
-      for (let i = 0; i < want; i += 1) {
-        await clickSlot(ctx, window, destSlot, 1, 0, path);
-        await sleepCtx(ctx, CLICK_GAP_MS);
-      }
-      await clickSlot(ctx, window, stack.slot, 0, 0, path);
-    }
-  } catch (error) {
-    if (typeof ctx.log === 'function') ctx.log('点箱子格子失败', path, error.message);
-  }
-  await resyncWindow(ctx, window);
-  const after = toCount(readRange(window, source)[itemName]);
-  return { moved: Math.max(0, before - after), path };
-}
-
-// 逐项执行搬运。moves：[{ item, count, requested, direction }]。
-// requested 是上层真正想要的量，count 是这一步打算搬的量（为 0 表示没搬成）。
-async function runMoves(ctx, window, moves) {
+async function runMoves(transaction, moves) {
   const results = [];
-  const paths = [];
   for (const move of moves) {
-    const result = await moveExact(ctx, window, move.item, move.count, move.direction);
-    if (result.path && !paths.includes(result.path)) paths.push(result.path);
+    const moved = await transaction.transferExact(move.item, move.count, move.direction);
     results.push({
       item: move.item,
       requested: Number.isFinite(move.requested) ? move.requested : move.count,
-      planned: move.count,
-      moved: result.moved,
+      moved,
       direction: move.direction,
     });
   }
-  return { results, paths };
+  return results;
+}
+
+function transferReceipt(detail, transfers, inventory, container, complete) {
+  return {
+    detail,
+    status: complete ? 'succeeded' : transfers.some(transfer => transfer.moved > 0) ? 'partial' : 'blocked',
+    data: {
+      reason: complete ? 'transfer_confirmed' : 'insufficient_source_or_capacity',
+      observed: { inventory, container },
+      effects: { transfers },
+    },
+  };
 }
 
 // 从参数里凑出要搬的物品清单。
@@ -844,8 +678,10 @@ async function storeItems(args, ctx) {
     throw new Error(`背包里没有${names}`);
   }
   await travelToChest(ctx, chest);
-  const window = await openChest(ctx, chest);
+  const transaction = await openChest(ctx, chest);
+  const { window } = transaction;
   try {
+    await transaction.sync();
     const chestCounts = readRange(window, containerRange(window));
     const invCounts = readRange(window, inventoryRange(window));
     // count 为 0 表示背包里有多少存多少。
@@ -858,25 +694,24 @@ async function storeItems(args, ctx) {
       maxStack: (item) => maxStackOf(ctx, window, item),
       existing: chestCounts,
     });
-    const { results, paths } = await runMoves(ctx, window, alignPlan(effective, plan, 'deposit'));
-    await resyncWindow(ctx, window);
+    const results = await runMoves(transaction, alignPlan(effective, plan, 'deposit'));
     const finalChest = readRange(window, containerRange(window));
     const finalInv = readRange(window, inventoryRange(window));
     const parts = results.map((result) => {
       const label = labelOf(ctx, result.item);
       return `${label} ${result.moved}/${result.requested} 个（箱子里 ${toCount(finalChest[result.item])} 个，背包里 ${toCount(finalInv[result.item])} 个）`;
     });
-    const detail = `存进箱子：${parts.join('；')}。走的 ${paths.join(' → ') || '无'} 路径，箱子内容用 ${describeReadPath(ctx, window)} 读。`;
+    const detail = `存进箱子：${parts.join('；')}。箱子内容用 ${describeReadPath(ctx, window)} 读。`;
     const short = results.filter((result) => result.moved < result.requested);
     if (short.length) {
       const reasons = short
         .map((result) => `${labelOf(ctx, result.item)}只放进 ${result.moved} 个，还差 ${result.requested - result.moved} 个`)
         .join('；');
-      throw new Error(`${detail} ${reasons}`);
+      return transferReceipt(`${detail} ${reasons}`, results, finalInv, finalChest, false);
     }
-    return { detail, status: 'succeeded' };
+    return transferReceipt(detail, results, finalInv, finalChest, true);
   } finally {
-    await closeChest(ctx, window);
+    await transaction.close();
     if (placedTable && ctx.bot.inventory.emptySlotCount() > 0 && !ctx.interrupted) await ctx.recoverPlacedTable(placedTable);
   }
 }
@@ -886,10 +721,20 @@ async function withdrawItems(args, ctx) {
   if (!wanted.length) throw new Error('没有指定要取的物品');
   const range = clampRange(args.range);
   const target = Math.max(0, Math.floor(Number(args.target) || 0));
+  const before = Object.fromEntries(wanted.map(({ item }) => [item, countItem(ctx, item)]));
+  if (target > 0 && wanted.every(({ item }) => before[item] >= target)) {
+    return {
+      status: 'succeeded',
+      detail: '背包库存已达到目标数量。',
+      data: { reason: 'inventory_target_met', observed: { inventory: before }, effects: { transfers: [] } },
+    };
+  }
   const chest = await ensureChest(ctx, range, false);
   await travelToChest(ctx, chest);
-  const window = await openChest(ctx, chest);
+  const transaction = await openChest(ctx, chest);
+  const { window } = transaction;
   try {
+    await transaction.sync();
     const chestCounts = readRange(window, containerRange(window));
     const invCounts = readRange(window, inventoryRange(window));
     // target 表示背包里最终要有的数量：只取还差的那部分。
@@ -900,6 +745,12 @@ async function withdrawItems(args, ctx) {
       return { item: entry.item, count: need };
     });
     if (!needs.some((entry) => entry.count > 0)) {
+      if (target > 0) {
+        return {
+          status: 'succeeded', detail: '背包库存已达到目标数量。',
+          data: { reason: 'inventory_target_met', observed: { inventory: invCounts }, effects: { transfers: [] } },
+        };
+      }
       const names = wanted.map((entry) => labelOf(ctx, entry.item)).join('、');
       throw new Error(`箱子里没有${names}`);
     }
@@ -908,25 +759,24 @@ async function withdrawItems(args, ctx) {
       maxStack: (item) => maxStackOf(ctx, window, item),
       existing: invCounts,
     });
-    const { results, paths } = await runMoves(ctx, window, alignPlan(needs, plan, 'withdraw'));
-    await resyncWindow(ctx, window);
+    const results = await runMoves(transaction, alignPlan(needs, plan, 'withdraw'));
     const finalChest = readRange(window, containerRange(window));
     const finalInv = readRange(window, inventoryRange(window));
     const parts = results.map((result) => {
       const label = labelOf(ctx, result.item);
       return `${label} 取回 ${result.moved}/${result.requested} 个（背包里 ${toCount(finalInv[result.item])} 个，箱子里 ${toCount(finalChest[result.item])} 个）`;
     });
-    const detail = `从箱子里取回：${parts.join('；')}。走的 ${paths.join(' → ') || '无'} 路径，箱子内容用 ${describeReadPath(ctx, window)} 读。`;
+    const detail = `从箱子里取回：${parts.join('；')}。箱子内容用 ${describeReadPath(ctx, window)} 读。`;
     const short = results.filter((result) => result.moved < result.requested);
     if (short.length) {
       const reasons = short
         .map((result) => `${labelOf(ctx, result.item)}只拿到 ${result.moved} 个，还差 ${result.requested - result.moved} 个`)
         .join('；');
-      throw new Error(`${detail} ${reasons}`);
+      return transferReceipt(`${detail} ${reasons}`, results, finalInv, finalChest, false);
     }
-    return { detail, status: 'succeeded' };
+    return transferReceipt(detail, results, finalInv, finalChest, true);
   } finally {
-    await closeChest(ctx, window);
+    await transaction.close();
   }
 }
 async function checkpointStock(args, ctx) {
@@ -936,8 +786,10 @@ async function checkpointStock(args, ctx) {
   const mode = String(args.mode || 'store');
   const chest = await ensureChest(ctx, range, false);
   await travelToChest(ctx, chest);
-  const window = await openChest(ctx, chest);
+  const transaction = await openChest(ctx, chest);
+  const { window } = transaction;
   try {
+    await transaction.sync();
     const chestCounts = readRange(window, containerRange(window));
     const invCounts = readRange(window, inventoryRange(window));
     const moves = [];
@@ -965,8 +817,7 @@ async function checkpointStock(args, ctx) {
         moves.push({ item: entry.item, count: extra, requested: extra, direction: 'withdraw' });
       }
     }
-    const { results, paths } = await runMoves(ctx, window, moves);
-    await resyncWindow(ctx, window);
+    const results = await runMoves(transaction, moves);
     const finalChest = readRange(window, containerRange(window));
     const finalInv = readRange(window, inventoryRange(window));
     const missing = [];
@@ -981,18 +832,18 @@ async function checkpointStock(args, ctx) {
       const tail = gap > 0 ? `，还差 ${gap} 个` : '';
       return `${label}：箱子里 ${inChest} 个、背包里 ${inBag} 个${tail}`;
     });
-    const detail = `检查点（${mode}）：${report.join('；')}。走的 ${paths.join(' → ') || '无'} 路径，箱子内容用 ${describeReadPath(ctx, window)} 读。`;
+    const detail = `检查点（${mode}）：${report.join('；')}。箱子内容用 ${describeReadPath(ctx, window)} 读。`;
     if (missing.length) {
       const short = results.filter((result) => result.moved < result.requested);
       const reasons = short
         .map((result) => `${labelOf(ctx, result.item)}只${result.direction === 'deposit' ? '放进' : '拿到'} ${result.moved} 个`)
         .join('；');
       const gaps = missing.map((entry) => `${labelOf(ctx, entry.item)}还差 ${entry.gap} 个`).join('；');
-      throw new Error(`${detail} ${reasons || gaps}；${gaps}`);
+      return transferReceipt(`${detail} ${reasons || gaps}；${gaps}`, results, finalInv, finalChest, false);
     }
-    return { detail, status: 'succeeded' };
+    return transferReceipt(detail, results, finalInv, finalChest, true);
   } finally {
-    await closeChest(ctx, window);
+    await transaction.close();
   }
 }
 
@@ -1000,8 +851,10 @@ async function listChest(args, ctx) {
   const range = clampRange(args.range);
   const chest = await ensureChest(ctx, range, false);
   await travelToChest(ctx, chest);
-  const window = await openChest(ctx, chest);
+  const transaction = await openChest(ctx, chest);
+  const { window } = transaction;
   try {
+    await transaction.sync();
     const chestCounts = readRange(window, containerRange(window));
     const item = args.item ? normalizeItemName(args.item) : '';
     if (item) {
@@ -1017,7 +870,7 @@ async function listChest(args, ctx) {
     const detail = `${summarize(items, (name) => labelOf(ctx, name))}。位置 (${chest.position.x}, ${chest.position.y}, ${chest.position.z})，读取走 ${describeReadPath(ctx, window)}。`;
     return { detail, status: 'succeeded' };
   } finally {
-    await closeChest(ctx, window);
-    await syncInventory(ctx);
+    await transaction.close();
+    if (!ctx.interrupted) await syncInventory(ctx);
   }
 }

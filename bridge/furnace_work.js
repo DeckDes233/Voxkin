@@ -1,6 +1,7 @@
 import {FUEL_BURN, selectFuel} from './fuel.js';
 import {inventoryItemType} from './action_lifecycle.js';
 import {waterLike} from './water_escape.js';
+import {inventoryRange, WindowTransaction} from './window_transaction.js';
 
 const owned = new WeakMap();
 const leavingTools = new Set([
@@ -100,7 +101,7 @@ export async function smeltInWindow(bot, furnace, {
       || (output && output.name !== outputName)) {
     throw new Error('熔炉内仍有别的材料，保持原样');
   }
-  const items = bot.inventory.items();
+  const items = furnace.items?.() ?? bot.inventory.items();
   const cooking = Math.max(0, count - (output?.count || 0));
   const addInput = Math.max(0, cooking - (input?.count || 0));
   if (recoverOwned && (!ownedStation || addInput > 0)) throw new Error('原熔炉已没有可回收的这批材料');
@@ -129,11 +130,12 @@ export async function smeltInWindow(bot, furnace, {
   };
 }
 
-export async function withFurnaceWindow(bot, block, work) {
+export async function withFurnaceWindow(bot, block, work, ctx) {
   if (bot.currentWindow) throw new Error('已有容器打开，无法确认熔炉窗口归属');
   const client = bot._client;
   let observed = null;
   let furnace;
+  let transaction;
   const onBurn = packet => {
     const window = bot.currentWindow;
     // Paper 1.21.1 的 property 0 是本炉实报的剩余热量 tick。
@@ -144,17 +146,37 @@ export async function withFurnaceWindow(bot, block, work) {
   };
   client.on('craft_progress_bar', onBurn);
   try {
-    furnace = await bot.openFurnace(block);
+    transaction = await WindowTransaction.openBlock(ctx, block, window => window.type === 'minecraft:furnace');
+    furnace = transaction.window;
+    await transaction.sync();
+    furnace.inputItem = () => furnace.slots[0];
+    furnace.fuelItem = () => furnace.slots[1];
+    furnace.outputItem = () => furnace.slots[2];
+    const inventory = inventoryRange(furnace);
+    const put = async (slot, type, count, observeConsumption) => {
+      const name = bot.registry.items[type]?.name;
+      if (!name) throw new Error(`找不到物品 ${type}`);
+      const moved = await transaction.transfer(name, count, inventory, {start: slot, end: slot + 1}, {observeConsumption});
+      if (moved !== count) throw new Error(`熔炉只收到 ${moved}/${count} 个 ${name}`);
+    };
+    furnace.putInput = (type, _metadata, count) => put(0, type, count, () => {
+      const before = furnace.outputItem()?.count || 0;
+      return () => Math.max(0, (furnace.outputItem()?.count || 0) - before);
+    });
+    furnace.putFuel = (type, _metadata, count) => put(1, type, count, () => {
+      const before = observed;
+      return () => observed?.window === furnace && observed !== before && observed.ticks > (before?.ticks || 0) ? 1 : 0;
+    });
+    furnace.takeOutput = () => {
+      const output = furnace.outputItem();
+      return output && transaction.transfer(output.name, output.count, {start: 2, end: 3}, inventory, {shift: true});
+    };
     const burningTicks = () => observed?.window === furnace && bot.currentWindow === furnace
       // 扣除收到包至今的时间，再预留提交原料的短窗口。
       ? Math.max(0, observed.ticks - Math.ceil((performance.now() - observed.at) / 50) - 10) : 0;
     return await work(furnace, burningTicks);
   } finally {
     client.removeListener('craft_progress_bar', onBurn);
-    const window = furnace || bot.currentWindow;
-    if (window && bot.currentWindow === window) {
-      if (typeof window.close === 'function') await window.close();
-      else await bot.closeWindow(window);
-    }
+    await transaction?.close();
   }
 }

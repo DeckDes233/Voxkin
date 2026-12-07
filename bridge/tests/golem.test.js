@@ -1,19 +1,9 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
+import { Vec3 } from 'vec3';
 
 import { skills } from '../skills/golem.js';
-
-class Vec3 {
-  constructor(x, y, z) {
-    this.x = x;
-    this.y = y;
-    this.z = z;
-  }
-
-  offset(dx, dy, dz) {
-    return new Vec3(this.x + dx, this.y + dy, this.z + dz);
-  }
-}
 
 function block(name, boundingBox = 'block') {
   return { name, boundingBox };
@@ -31,6 +21,7 @@ function makeContext({
   loseTopBlockOnAttack = false,
   cancelAfterFirstPlacement = false,
   failFinalLanding = false,
+  deathEvent = true,
 } = {}) {
   const blocks = new Map();
   const controls = new Map();
@@ -72,7 +63,8 @@ function makeContext({
   let attackCount = 0;
   let maxCombatJumpY = -Infinity;
   let firstAttackY = null;
-  const bot = {
+  let combatTime = 0;
+  const bot = Object.assign(new EventEmitter(), {
     entity,
     health: 20,
     time: { isDay: true },
@@ -85,6 +77,7 @@ function makeContext({
     },
     inventory: { items: inventoryItems },
     heldItem: null,
+    world: { raycast: () => null },
     blockAt(point) {
       const stored = blocks.get(keyOf(point));
       if (stored) return stored;
@@ -122,18 +115,21 @@ function makeContext({
       attackCount += 1;
       ironGolem.health = attackCount >= killAfterAttacks ? 0 : 100 - attackCount * 20;
       if (attackCount >= killAfterAttacks) {
+        if (deathEvent) bot.emit('entityDead', ironGolem);
         ironGolem.isValid = false;
         delete bot.entities[String(ironGolem.id)];
+        bot.emit('entityGone', ironGolem);
       }
       if (loseTopBlockOnAttack) blocks.delete('0,66,0');
     },
-  };
+  });
   for (let x = -32; x <= 32; x += 1) {
     for (let z = -32; z <= 32; z += 1) blocks.set(`${x},63,${z}`, block('stone'));
   }
 
   const ctx = {
     bot,
+    combatNow: () => combatTime,
     interrupted: false,
     countItem: (name) => Number(items[name]) || 0,
     nearbyHostiles: () => hostiles,
@@ -177,6 +173,7 @@ function makeContext({
     },
     async sleep(duration) {
       sleepCalls.push(duration);
+      combatTime += duration;
       if (entity.onGround) return;
       if (entity.velocity.y > 0) {
         entity.position.y += 0.45;
@@ -237,12 +234,14 @@ test('harvest_iron_golem approaches an observed safe site from ten blocks away a
 });
 
 test('entity disappearance without an iron ingot inventory increase is partial, not success', async () => {
-  const world = makeContext({ killAfterAttacks: 1, dropIron: 0 });
+  const world = makeContext({ killAfterAttacks: 1, deathEvent: false });
 
   const result = await skills.harvest_iron_golem.handler({ entity_id: 71 }, world.ctx);
 
   assert.equal(result.status, 'partial');
   assert.equal(result.data.target_gone, true);
+  assert.equal(result.data.death_evidence, null);
+  assert.deepEqual(result.effects.target_deaths, []);
   assert.equal(result.data.iron_ingot_gained, 0);
   assert.match(result.detail, /没有增加/);
 });

@@ -1,5 +1,7 @@
 // 单只铁傀儡取铁：先靠近已验证的平坦站位，搭好三格柱，再受控下落攻击。
 import { bestMeleeWeapon } from '../combat_encounter.js';
+import { CombatSession, eyeToTargetAabbDistance, meleeAim } from '../combat_session.js';
+import { stopOwnedWrites } from '../action_ownership.js';
 
 const PILLAR_HEIGHT = 3;
 const PILLAR_CHECK_RADIUS = 1;
@@ -348,19 +350,6 @@ function safeFightReason(ctx, golem, pillar, requireGrounded = true) {
   return '';
 }
 
-function eyeToTargetAabbDistance(bot, target) {
-  if (!bot || !bot.entity || !bot.entity.position || !target || !target.position) return Infinity;
-  const player = bot.entity.position;
-  const position = target.position;
-  const width = Number(target.width) > 0 ? Number(target.width) : 1.4;
-  const height = Number(target.height) > 0 ? Number(target.height) : 2.7;
-  const eyeY = Number(player.y) + SNEAK_EYE_HEIGHT;
-  const dx = Math.max(0, Math.abs(Number(player.x) - Number(position.x)) - width / 2);
-  const dz = Math.max(0, Math.abs(Number(player.z) - Number(position.z)) - width / 2);
-  const dy = eyeY < position.y ? position.y - eyeY : eyeY > position.y + height ? eyeY - position.y - height : 0;
-  return Math.hypot(dx, dy, dz);
-}
-
 async function sleepChecked(ctx, duration, golem, pillar, requireGrounded = false) {
   interrupted(ctx);
   await ctx.sleep(duration);
@@ -389,7 +378,7 @@ async function waitForDescentAttackWindow(ctx, golem, pillar) {
     const entity = ctx.bot.entity;
     const falling = entity.onGround === false && Number(entity.velocity && entity.velocity.y) < -0.01;
     if (falling) {
-      const distance = eyeToTargetAabbDistance(ctx.bot, currentGolem(ctx, golem.id));
+      const distance = eyeToTargetAabbDistance(ctx.bot, currentGolem(ctx, golem.id), SNEAK_EYE_HEIGHT);
       if (distance <= MELEE_EYE_RANGE) return { ok: true, distance, landed: false };
     }
     if (entity.onGround === true) {
@@ -487,23 +476,6 @@ async function buildPillar(ctx, pillar) {
   return { ok: true };
 }
 
-function cooldownForWeapon(name) {
-  return String(name || '').endsWith('_axe') ? 1300 : 750;
-}
-
-async function waitForCooldown(ctx, golem, pillar, lastAttackAt, cooldownMs) {
-  let waited = 0;
-  while (lastAttackAt !== null && waited < cooldownMs) {
-    const unsafe = safeFightReason(ctx, golem, pillar, true);
-    if (unsafe) return unsafe;
-    const duration = Math.min(100, cooldownMs - waited);
-    const reason = await sleepChecked(ctx, duration, golem, pillar, true);
-    if (reason) return reason;
-    waited += duration;
-  }
-  return '';
-}
-
 async function retreat(ctx, golem) {
   if (targetIsAlive(ctx, golem) && typeof ctx.retreatFrom === 'function') {
     return Boolean(await ctx.retreatFrom(golem));
@@ -562,8 +534,7 @@ async function harvestIronGolem(args, ctx) {
   };
   let stopReason = '';
   let attacks = 0;
-  let lastAttackAt = null;
-  let targetGone = false;
+  const combat = new CombatSession(ctx, liveGolem);
   let retreatConfirmed = false;
   let equippedWeapon = '';
   let pendingError = null;
@@ -579,25 +550,33 @@ async function harvestIronGolem(args, ctx) {
       if (verified) {
         stopReason = verified;
       } else {
-        await ctx.equipWeapon();
+        await combat.equipWeapon();
         interrupted(ctx);
         equippedWeapon = String(ctx.bot.heldItem && ctx.bot.heldItem.name || '');
         if (!/_sword$|_axe$/.test(equippedWeapon)) stopReason = '装备后没有确认手持近战武器';
       }
     }
 
-    while (!stopReason && attacks < MAX_ATTACKS && targetIsAlive(ctx, liveGolem)) {
+    while (!stopReason && attacks < MAX_ATTACKS && combat.current && combat.present() && !combat.record.death_evidence) {
       interrupted(ctx);
       stopReason = safeFightReason(ctx, liveGolem, pillar, true);
       if (stopReason) break;
-      const cooldown = await waitForCooldown(ctx, liveGolem, pillar, lastAttackAt, cooldownForWeapon(equippedWeapon));
-      if (cooldown) {
-        stopReason = cooldown;
+      if (!await combat.waitForMelee(() => !safeFightReason(ctx, liveGolem, pillar, true))) {
+        interrupted(ctx);
+        if (!combat.record.death_evidence) stopReason = safeFightReason(ctx, liveGolem, pillar, true) || '未确认可出手的冷却窗口';
         break;
       }
       stopReason = safeFightReason(ctx, liveGolem, pillar, true);
       if (stopReason) break;
 
+      const aim = liveGolem.position.offset(0, (liveGolem.height || 2.7) * 0.7, 0);
+      if (!await combat.lookAt(aim)) {
+        interrupted(ctx);
+        if (!combat.record.death_evidence) stopReason = '没有确认已朝向指定铁傀儡';
+        break;
+      }
+      stopReason = safeFightReason(ctx, liveGolem, pillar, true);
+      if (stopReason) break;
       const startY = ctx.bot.entity.position.y;
       ctx.bot.setControlState('jump', true);
       const ascent = await waitForJumpAscent(ctx, liveGolem, pillar, startY);
@@ -621,33 +600,15 @@ async function harvestIronGolem(args, ctx) {
         stopReason = '指定的铁傀儡在攻击窗口前已消失';
         break;
       }
-      if (typeof ctx.bot.lookAt === 'function') {
-        const aim = typeof current.position.offset === 'function'
-          ? current.position.offset(0, Number(current.height || 2.7) * 0.5, 0)
-          : current.position;
-        await ctx.bot.lookAt(aim, true);
-        interrupted(ctx);
-      }
-      stopReason = safeFightReason(ctx, current, pillar, false);
-      if (!stopReason) {
+      const isAttackWindow = () => {
         const player = ctx.bot.entity;
-        const distance = eyeToTargetAabbDistance(ctx.bot, currentGolem(ctx, entityId));
-        if (player.onGround !== false || Number(player.velocity && player.velocity.y) >= -0.01) {
-          stopReason = '没有确认处于安全的下降攻击阶段';
-        } else if (distance > MELEE_EYE_RANGE) {
-          stopReason = '转向后铁傀儡超出实际近战距离';
-        }
-      }
-      if (stopReason) {
-        const landing = await waitForLanding(ctx, pillar);
-        if (!landing.ok) stopReason = landing.reason;
-        break;
-      }
+        return player.onGround === false && player.velocity?.y < -0.01 && !safeFightReason(ctx, current, pillar, false);
+      };
 
       // 只发送一次下降阶段近战攻击，不声称游戏已确认暴击。
-      ctx.bot.attack(current);
-      attacks += 1;
-      lastAttackAt = Date.now();
+      if (await combat.melee({ valid: isAttackWindow,
+        aim: () => meleeAim(ctx.bot, current, { eyeHeight: SNEAK_EYE_HEIGHT, reach: MELEE_EYE_RANGE }) })) attacks += 1;
+      else if (!combat.record.death_evidence) stopReason = '没有确认可安全挥剑的下降窗口';
 
       const landing = await waitForLanding(ctx, pillar);
       if (!landing.ok) {
@@ -655,19 +616,24 @@ async function harvestIronGolem(args, ctx) {
         break;
       }
     }
-    targetGone = attacks > 0 && !targetIsAlive(ctx, liveGolem);
-    if (!stopReason && !targetGone && attacks >= MAX_ATTACKS) stopReason = '达到单只铁傀儡攻击次数上限';
+    if (!stopReason && !combat.record.death_evidence && attacks >= MAX_ATTACKS) stopReason = '达到单只铁傀儡攻击次数上限';
   } catch (error) {
     pendingError = error;
   } finally {
+    combat.close();
     let cleanupError = null;
-    for (const control of [...MOVEMENT_CONTROLS, 'jump', 'sneak']) {
-      try {
-        ctx.bot.setControlState(control, false);
-      } catch (error) {
-        cleanupError ||= error;
+    const releaseControls = () => {
+      for (const control of [...MOVEMENT_CONTROLS, 'jump', 'sneak']) {
+        try {
+          ctx.bot.setControlState(control, false);
+        } catch (error) {
+          cleanupError ||= error;
+        }
       }
-    }
+    };
+    const token = ctx.actionToken;
+    if (token?.cancelled && token.ownsExecutor?.()) stopOwnedWrites(token, releaseControls);
+    else if (token?.isCurrent?.() !== false) releaseControls();
     if (cleanupError) throw cleanupError;
   }
 
@@ -680,7 +646,9 @@ async function harvestIronGolem(args, ctx) {
 
   if (stopReason && targetIsAlive(ctx, liveGolem)) retreatConfirmed = await retreat(ctx, liveGolem);
 
-  if (targetGone) {
+  const targetDeath = combat.record.death_evidence;
+  const targetGone = !combat.present();
+  if (targetDeath) {
     for (let attempt = 0; attempt < MAX_DROP_CHECKS; attempt += 1) {
       interrupted(ctx);
       const current = Math.max(0, Math.floor(Number(ctx.countItem('iron_ingot')) || 0));
@@ -699,6 +667,7 @@ async function harvestIronGolem(args, ctx) {
     entity_id: liveGolem.id,
     approach_attempts: approach.attempts,
     target_gone: targetGone,
+    death_evidence: targetDeath,
     pillar: {
       block: pillar.block,
       base: checks.base,
@@ -713,13 +682,15 @@ async function harvestIronGolem(args, ctx) {
     stop_reason: stopReason || null,
   };
 
-  if (targetGone && gained > 0) {
-    return receipt('succeeded', `确认指定铁傀儡消失后，背包铁锭增加 ${gained} 个，共 ${after} 个`, data);
+  const observed = { combat: { targets: [{ ...combat.record, lost_contact: targetGone }] } };
+  const effects = { inventory_gained: gained ? { iron_ingot: gained } : {},
+    target_deaths: targetDeath ? [{ entity_id: liveGolem.id, evidence: targetDeath }] : [] };
+  if (targetDeath && gained > 0) {
+    return { ...receipt('succeeded', `确认指定铁傀儡死亡，背包铁锭增加 ${gained} 个，共 ${after} 个`, data),
+      reason: 'golem_iron_acquired', observed, effects };
   }
-  if (targetGone) {
-    return receipt('partial', '铁傀儡已消失，但背包铁锭数量没有增加，不报告取铁成功', data);
-  }
-  return receipt('partial', `已停止对铁傀儡的攻击${stopReason ? `：${stopReason}` : ''}，铁锭没有增加`, data);
+  return { ...receipt('partial', `已停止对铁傀儡的攻击${stopReason ? `：${stopReason}` : ''}，${gained ? `背包铁锭增加 ${gained} 个` : '背包铁锭没有增加'}`, data),
+    reason: targetDeath ? 'golem_drop_unconfirmed' : targetGone ? 'target_lost' : 'golem_combat_stopped', observed, effects };
 }
 
 export const skills = {

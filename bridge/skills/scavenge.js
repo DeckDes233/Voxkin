@@ -1,4 +1,6 @@
 import { findBlocksWithExploration } from '../resource_search.js';
+import { WindowTransaction, containerRange, inventoryRange, readWindowRange } from '../window_transaction.js';
+import { executeHarvest } from '../harvest_task.js';
 
 const FOOD_ITEMS = [
   'bread', 'cooked_beef', 'cooked_porkchop', 'cooked_chicken', 'cooked_mutton', 'cooked_rabbit',
@@ -26,8 +28,6 @@ const TOOL_MATERIALS = new Set(['wooden', 'stone', 'iron', 'golden', 'diamond', 
 const ARMOR_MATERIALS = new Set(['iron', 'golden', 'diamond', 'netherite', 'leather', 'chainmail']);
 const DEFAULT_RANGE = 32;
 const MAX_SEARCH_STEPS = 5;
-const CLICK_GAP_MS = 120;
-const SYNC_TIMEOUT_MS = 1500;
 
 export const skills = {
   loot_village: {
@@ -40,7 +40,7 @@ export const skills = {
       { name: 'max_search_steps', type: 'number', required: false, default: 5, description: '无附近候选时的有限探索步数，范围 0-5；自动机会可传 0。' },
       { name: 'avoid_positions', type: 'array', required: false, default: [], description: '本轮跳过的坐标字符串，例如 "12,64,-3"。' },
     ],
-    handler: async (args, ctx) => lootVillage(args, ctx),
+    handler: (args, ctx) => executeHarvest(ctx, 'village_resources', scoped => lootVillage(args, scoped)),
   },
 };
 
@@ -279,124 +279,6 @@ async function nextSite(ctx, targets, bedCount, foodTarget, range, avoid, state,
   );
 }
 
-function getInventoryRange(window) {
-  const start = Number.isFinite(window?.inventoryStart) ? window.inventoryStart : 27;
-  const end = Number.isFinite(window?.inventoryEnd) ? window.inventoryEnd : start + 36;
-  return { start, end: Math.max(start, end) };
-}
-
-function readRange(window, start, end) {
-  const counts = {};
-  for (let index = start; index < end; index += 1) {
-    const item = window?.slots?.[index];
-    if (!item?.name || !item.count) continue;
-    counts[item.name] = (counts[item.name] || 0) + toCount(item.count);
-  }
-  return counts;
-}
-
-function stackLimit(ctx, window, name) {
-  const registered = ctx.registry?.itemsByName?.[name]?.maxStack;
-  if (Number.isFinite(registered) && registered > 0) return registered;
-  for (const item of window?.slots || []) {
-    if (item?.name === name && Number.isFinite(item.stackSize) && item.stackSize > 0) return item.stackSize;
-  }
-  return BED_SET.has(name) || /_(pickaxe|axe|shovel|sword|hoe|helmet|chestplate|leggings|boots)$/.test(name) ||
-    ['bow', 'crossbow', 'trident', 'shield'].includes(name) ? 1 : 64;
-}
-
-function inventoryRoom(ctx, window, name) {
-  const { start, end } = getInventoryRange(window);
-  const maxStack = stackLimit(ctx, window, name);
-  let room = 0;
-  for (let index = start; index < end; index += 1) {
-    const item = window?.slots?.[index];
-    if (!item) room += maxStack;
-    else if (item.name === name) room += Math.max(0, maxStack - toCount(item.count));
-  }
-  return room;
-}
-
-function inventorySlotFor(window, name) {
-  const { start, end } = getInventoryRange(window);
-  let empty = null;
-  for (let index = start; index < end; index += 1) {
-    const item = window?.slots?.[index];
-    if (!item) {
-      if (empty === null) empty = index;
-    } else if (item.name === name && toCount(item.count) < toCount(item.stackSize || 64)) {
-      return index;
-    }
-  }
-  return empty;
-}
-
-function containerSlots(window) {
-  return Number.isFinite(window?.inventoryStart) ? window.inventoryStart : 27;
-}
-
-function checkContainerSync(ctx) {
-  if (typeof ctx.syncWindow !== 'function' || typeof ctx.clickWindowSlot !== 'function') {
-    throw new Error('桥接没有提供箱子窗口点击与同步能力');
-  }
-}
-
-async function syncWindow(ctx, window) {
-  checkContainerSync(ctx);
-  const synchronized = await ctx.syncWindow(window, SYNC_TIMEOUT_MS);
-  if (synchronized === false) throw new Error('箱子窗口同步失败，物品位置状态未知');
-}
-
-async function transferExact(ctx, window, name, requested) {
-  checkContainerSync(ctx);
-  let moved = 0;
-  const containerEnd = containerSlots(window);
-  const inventory = getInventoryRange(window);
-  while (moved < requested) {
-    interrupted(ctx, '箱子取物');
-    const sourceSlot = (window.slots || []).findIndex((item, index) => index < containerEnd && item?.name === name && toCount(item.count) > 0);
-    if (sourceSlot < 0) break;
-    const sourceCount = toCount(window.slots[sourceSlot].count);
-    const bagBefore = readRange(window, inventory.start, inventory.end);
-    const capacity = inventoryRoom(ctx, window, name);
-    const amount = Math.min(requested - moved, sourceCount, capacity);
-    if (amount <= 0) break;
-    if (sourceCount <= amount) {
-      await ctx.clickWindowSlot(window, sourceSlot, 0, 1);
-      await sleepCtx(ctx, CLICK_GAP_MS);
-    } else {
-      let cursorRaised = false;
-      try {
-        await ctx.clickWindowSlot(window, sourceSlot, 0, 0);
-        cursorRaised = true;
-        await sleepCtx(ctx, CLICK_GAP_MS);
-        for (let index = 0; index < amount; index += 1) {
-          interrupted(ctx, '箱子取物');
-          const targetSlot = inventorySlotFor(window, name);
-          if (targetSlot === null) break;
-          await ctx.clickWindowSlot(window, targetSlot, 1, 0);
-          await sleepCtx(ctx, CLICK_GAP_MS);
-        }
-      } finally {
-        if (cursorRaised && window.selectedItem) {
-          try {
-            await ctx.clickWindowSlot(window, sourceSlot, 0, 0);
-            await sleepCtx(ctx, CLICK_GAP_MS);
-          } catch (error) {
-            if (typeof ctx.log === 'function') ctx.log('箱子取物时返还光标物品失败', error.message);
-          }
-        }
-      }
-    }
-    await syncWindow(ctx, window);
-    const bagAfter = readRange(window, inventory.start, inventory.end);
-    const gained = toCount(bagAfter[name]) - toCount(bagBefore[name]);
-    if (gained <= 0) break;
-    moved += gained;
-  }
-  return moved;
-}
-
 function chestRequests(chestCounts, bagCounts, targets, bedCount, foodTarget) {
   const requested = new Map();
   for (const [name, target] of Object.entries(targets)) {
@@ -434,15 +316,6 @@ async function travelToSite(ctx, site) {
   if (outcome !== 'reached') throw new Error(`没有安全到达资源点（${outcome || '未知状态'}）`);
 }
 
-async function closeChest(ctx, window) {
-  if (!window) return;
-  try {
-    await ctx.bot.closeWindow(window);
-  } catch (error) {
-    if (typeof ctx.log === 'function') ctx.log('关闭村庄箱子失败', error.message);
-  }
-}
-
 async function syncInventoryAfterChest(ctx) {
   if (ctx.interrupted || typeof ctx.syncInventory !== 'function') return;
   try {
@@ -462,20 +335,18 @@ async function lootChest(ctx, site, targets, bedCount, foodTarget, range) {
   if (typeof ctx.bot?.openBlock !== 'function' || typeof ctx.bot?.closeWindow !== 'function') {
     throw new Error('桥接没有打开或关闭村庄箱子的能力');
   }
-  let window = null;
+  const transaction = await WindowTransaction.openBlock(ctx, currentBlock, window => /^minecraft:generic_9x[36]$/.test(window.type));
+  const { window } = transaction;
   const moved = {};
+  let confirmed = false;
   try {
-    window = await ctx.bot.openBlock(currentBlock);
-    if (!window) throw new Error('没有打开村庄箱子');
-    interrupted(ctx, '村庄箱子检查');
-    const containerEnd = containerSlots(window);
-    const inventory = getInventoryRange(window);
-    const chestCounts = readRange(window, 0, containerEnd);
-    let bagCounts = readRange(window, inventory.start, inventory.end);
-    const requests = chestRequests(chestCounts, bagCounts, targets, bedCount, foodTarget);
+    await transaction.sync();
+    const inventory = inventoryRange(window);
+    const chestCounts = readWindowRange(window, containerRange(window));
+    const requests = chestRequests(chestCounts, readWindowRange(window, inventory), targets, bedCount, foodTarget);
     for (const entry of requests) {
       interrupted(ctx, '村庄箱子取物');
-      const currentBag = readRange(window, inventory.start, inventory.end);
+      const currentBag = readWindowRange(window, inventory);
       const targetCount = targets[entry.item] || 0;
       const groupNeed = FOOD_SET.has(entry.item)
         ? Math.max(0, foodTarget - sumFood(currentBag))
@@ -485,15 +356,14 @@ async function lootChest(ctx, site, targets, bedCount, foodTarget, range) {
       const stillWanted = Math.max(explicitNeed, groupNeed, bedNeed);
       const amount = Math.min(entry.count, stillWanted, toCount(chestCounts[entry.item]));
       if (amount <= 0) continue;
-      const gained = await transferExact(ctx, window, entry.item, amount);
+      const gained = await transaction.transferExact(entry.item, amount, 'withdraw');
       if (gained > 0) moved[entry.item] = (moved[entry.item] || 0) + gained;
     }
-    await syncWindow(ctx, window);
-    bagCounts = readRange(window, inventory.start, inventory.end);
+    confirmed = true;
     return { outcome: requests.length ? 'checked' : 'empty_or_unhelpful', moved };
   } finally {
-    await closeChest(ctx, window || ctx.bot.currentWindow);
-    await syncInventoryAfterChest(ctx);
+    await transaction.close();
+    if (confirmed) await syncInventoryAfterChest(ctx);
   }
 }
 
@@ -514,6 +384,7 @@ async function collectBed(ctx, site, range) {
     throw new Error('桥接没有破坏床或拾取掉落物的能力');
   }
   const before = inventoryCounts(ctx);
+  ctx.harvestTask?.beginBlock(block, [block.name]);
   await ctx.breakBlock({ x: site.x, y: site.y, z: site.z });
   interrupted(ctx, '村庄床采集');
   await ctx.collectDrops(4, block.name);
@@ -556,6 +427,7 @@ async function collectHay(ctx, site, range, targets, foodTarget) {
     throw new Error('桥接没有破坏干草块或拾取掉落物的能力');
   }
   const before = inventoryCounts(ctx);
+  ctx.harvestTask?.beginBlock(block, ['hay_block', 'wheat', 'bread']);
   await ctx.breakBlock({ x: site.x, y: site.y, z: site.z });
   interrupted(ctx, '干草采集');
   await ctx.collectDrops(4, 'hay_block');
@@ -723,9 +595,4 @@ async function lootVillage(args, ctx) {
     }
   }
   return finish();
-}
-
-async function sleepCtx(ctx, milliseconds) {
-  if (typeof ctx.sleep === 'function') await ctx.sleep(milliseconds);
-  else await new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

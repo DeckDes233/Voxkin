@@ -39,7 +39,8 @@ export function validateActionState(message, current) {
     };
   }
   if (!current.ready) {
-    return { status: 'blocked', detail: current.reason || 'Bridge 尚未准备好接收普通动作', data: {} };
+    return { status: 'blocked', detail: current.reason || 'Bridge 尚未准备好接收普通动作',
+      data: {admission: {started: false, retryable: true, reason: 'bridge_not_ready'}} };
   }
   if (message.tool === 'strip_mine') {
     const hostiles = current.miningHostiles?.();
@@ -53,14 +54,28 @@ export function validateActionState(message, current) {
   return null;
 }
 
-export function buildActionResult(message, { ok, detail, status, data = {} }, observation = null) {
+export const TERMINAL_ACTION_STATUSES = new Set([
+  'succeeded', 'partial', 'failed', 'cancelled', 'disconnected', 'blocked', 'dead', 'preempted', 'unknown',
+]);
+
+export function buildActionResult(message, outcome, observation = null) {
+  const {ok, detail, status, data = {}} = outcome;
+  const finalStatus = !status ? (ok ? 'succeeded' : 'failed')
+    : TERMINAL_ACTION_STATUSES.has(status) ? status : 'unknown';
   const resultData = { ...data, ...(observation ? { observation } : {}) };
+  const started = outcome.started ?? data.started ?? data.admission?.started;
   return {
     type: 'action_result',
     action_id: message.action_id,
     skill_id: message.skill_id || message.tool,
-    ok: Boolean(ok),
-    status: status || (ok ? 'succeeded' : 'failed'),
+    ok: finalStatus === 'succeeded' || (finalStatus === 'partial' && ok === true),
+    status: finalStatus,
+    reason: String(outcome.reason || data.reason || data.admission?.reason || finalStatus),
+    ...(typeof started === 'boolean' ? {started} : {}),
+    ...Object.fromEntries(['session_id','goal_id','intent_id','state_revision']
+      .filter(key => message[key] !== undefined).map(key => [key, message[key]])),
+    ...Object.fromEntries(['observed','effects','continuation']
+      .filter(key => outcome[key] || data[key]).map(key => [key, outcome[key] ?? data[key]])),
     detail: String(detail || '').slice(0, 500),
     data: resultData,
   };

@@ -2,7 +2,7 @@ import {dryMiningFooting} from './dry_footing.js';
 import {surfaceSkyLight} from './water_escape.js';
 import {findObservedBlocks} from './loaded_block_scan.js';
 import {HOSTILE_MOBS} from './combat_encounter.js';
-import {findGravelWorksite} from './skills/gather.js';
+import {findGravelWorksite} from './mining_site.js';
 import {discardableJunkStacks} from './inventory_cleanup.js';
 
 const observedSites = new WeakMap();

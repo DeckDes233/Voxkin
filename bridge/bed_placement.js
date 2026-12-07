@@ -1,3 +1,5 @@
+import {managedNavigationBot, turnView} from './navigation_session.js';
+
 const DIRECTIONS = [
   { x: 0, z: -1 },
   { x: 1, z: 0 },
@@ -40,22 +42,17 @@ export async function placeBedAt(bot, target, name, {
   assertActive(token);
   await bot.equip(item, 'hand');
   assertActive(token);
-  if (typeof bot.look === 'function') await bot.look(yaw, 0, true);
-  else {
-    bot.entity.yaw = yaw;
-    bot.entity.pitch = 0;
+  const aligned = await turnView(bot, yaw, 0, {source: 'bed_placement', token,
+    requirePhysicsFrame: Boolean(managedNavigationBot(bot.pathfinder))});
+  assertActive(token);
+  if (!aligned) throw new Error('未确认放床朝向');
+  assertBedCellsReady(bot, foot, head, createVector);
+  if (playerOverlapsBlock(bot.entity, foot) || playerOverlapsBlock(bot.entity, head)) {
+    throw new Error('放床前脚位发生变化，挡住了床位');
   }
-  assertActive(token);
-  await wait(120);
-  assertActive(token);
   const support = bot.blockAt(createVector(foot.x, foot.y - 1, foot.z));
-  if (typeof bot._placeBlockWithOptions === 'function') {
-    await bot._placeBlockWithOptions(support, createVector(0, 1, 0), { swingArm: 'right', forceLook: 'ignore' });
-  } else if (typeof bot.placeBlock === 'function') {
-    await bot.placeBlock(support, createVector(0, 1, 0));
-  } else {
-    throw new Error('bot 没有放置方块的接口');
-  }
+  if (typeof bot._placeBlockWithOptions !== 'function') throw new Error('当前放置接口不能保留已确认的朝向');
+  await bot._placeBlockWithOptions(support, createVector(0, 1, 0), { swingArm: 'right', forceLook: 'ignore' });
 
   let placedFoot = null;
   let placedHead = null;
@@ -158,6 +155,7 @@ function playerOverlapsBlock(entity, block) {
 }
 
 function assertActive(token) {
+  token?.assertCurrent?.();
   if (token?.cancelled) throw new Error(token.cancelReason || '放床动作被取消');
 }
 

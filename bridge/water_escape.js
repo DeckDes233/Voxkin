@@ -1,3 +1,5 @@
+import {managedNavigationBot, turnView} from './navigation_session.js';
+
 // 水中呼吸避险只使用已加载区块和有界局部路线。
 export function waterLike(block) {
   if (!block) return false;
@@ -59,6 +61,19 @@ function hotCurrent(bot, pos) {
   const feet = bot.blockAt(pos);
   return onMagma(bot, pos) || (feet?.name === 'bubble_column' && feet.getProperties?.()?.drag === true);
 }
+
+async function faceSwimRoute(bot, point, token, emergency = false) {
+  if (!managedNavigationBot(bot.pathfinder)) {
+    await bot.lookAt(point, true);
+    return !token?.cancelled;
+  }
+  const before = bot.entity.position.clone();
+  const yaw = Math.atan2(before.x - point.x, before.z - point.z);
+  const aligned = await turnView(bot, yaw, 0, {source: 'water_escape', token,
+    ...(emergency ? {mode: 'emergency', reason: 'hot_current'} : {})});
+  const actual = bot.entity.position;
+  return aligned && Math.hypot(before.x - actual.x, before.z - actual.z) <= 0.2;
+}
 // 水下岩浆柱能供氧，但会把角色拉到灼热的底面。横移出柱后再上浮。
 async function leaveHotCurrent(bot, pos, token, sleep) {
   const hot = onMagma(bot, pos);
@@ -73,9 +88,9 @@ async function leaveHotCurrent(bot, pos, token, sleep) {
   bot.setControlState('jump', !hot);
   bot.setControlState('forward', false);
   if (next) {
-    await bot.lookAt(next.offset(0.5,bot.entity.eyeHeight ?? 1.62,0.5), true);
+    const aligned = await faceSwimRoute(bot, next.offset(0.5,bot.entity.eyeHeight ?? 1.62,0.5), token, true);
     if (token?.cancelled) throw new Error(token.cancelReason || '水中自救已取消');
-    bot.setControlState('forward', true);
+    if (aligned) bot.setControlState('forward', true);
   }
   await sleep(200);
   return true;
@@ -170,14 +185,14 @@ export async function escapeWater(bot, { token = null, timeoutMs = 25000, radius
       bot.setControlState('forward', false);
       if (path?.length) {
         const target = path[0];
-        await bot.lookAt(pos.offset(target.x-pos.x,0,target.z-pos.z), true);
+        const aligned = await faceSwimRoute(bot, pos.offset(target.x-pos.x,0,target.z-pos.z), token);
         if (token?.cancelled) throw new Error(token.cancelReason || '水中自救已取消');
-        bot.setControlState('forward', true);
+        if (aligned) bot.setControlState('forward', true);
       }
       await sleep(400);
     }
     return false;
-  } finally { release(bot); }
+  } finally { if (!token?.cancelled || !managedNavigationBot(bot.pathfinder)) release(bot); }
 }
 
 function dryStandingSpot(bot, x, y, z, origin) {
@@ -593,14 +608,14 @@ export async function reachShore(bot, { token = null, timeoutMs = 25000, radius 
           await sleep(100);
           continue;
         }
-        await bot.lookAt(pos.offset(waypoint.x - pos.x, 0, waypoint.z - pos.z), true);
+        const aligned = await faceSwimRoute(bot, pos.offset(waypoint.x - pos.x, 0, waypoint.z - pos.z), token);
         if (token?.cancelled) throw new Error(token.cancelReason || '靠岸已取消');
-        bot.setControlState('forward', true);
+        if (aligned) bot.setControlState('forward', true);
       }
       await sleep(400);
     }
     return false;
-  } finally { release(bot); }
+  } finally { if (!token?.cancelled || !managedNavigationBot(bot.pathfinder)) release(bot); }
 }
 
 

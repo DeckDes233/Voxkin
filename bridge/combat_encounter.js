@@ -539,12 +539,6 @@ export function confirmedBlazeDeath(entity) {
   return deadBlazes.has(entity);
 }
 
-export function observeBlazeDeath(bot, onDeath) {
-  const dead = entity => {
-    if (entity?.name !== 'blaze') return;
-    deadBlazes.add(entity);
-    onDeath(entity);
-  };
-  bot.on?.('entityDead', dead);
-  return () => bot.removeListener?.('entityDead', dead);
+export function rememberBlazeDeath(entity) {
+  deadBlazes.add(entity);
 }

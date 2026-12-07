@@ -3,6 +3,79 @@
   "source": "bridge/minecraft_bridge.js",
   "skills": [
     {
+      "skill_id": "explore_segment",
+      "group": "专精类",
+      "type": "path",
+      "description": "执行定向探索目标的一段，返回起终点、已访问区域和受阻边。",
+      "intent_examples": [
+        "向北探索一段",
+        "沿原方向绕开山坡",
+        "在安全地面探索下一段"
+      ],
+      "parameters": [
+        {
+          "name": "direction",
+          "type": "object",
+          "required": true,
+          "default": null,
+          "description": "非零有限水平向量 {x,z}，东为 +x、南为 +z。"
+        },
+        {
+          "name": "distance",
+          "type": "number",
+          "required": false,
+          "range": {
+            "min": 1,
+            "max": 48
+          },
+          "default": 24,
+          "description": "本段的水平距离（格）。"
+        },
+        {
+          "name": "allow_detours",
+          "type": "boolean",
+          "required": false,
+          "default": true,
+          "description": "允许为安全地形绕行。"
+        },
+        {
+          "name": "risk_policy",
+          "type": "string",
+          "required": false,
+          "default": "survival",
+          "description": "生存模式的风险策略。"
+        },
+        {
+          "name": "continuation",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "同一世界与意图版本的有界续作。"
+        },
+        {
+          "name": "intent_revision",
+          "type": "integer",
+          "required": false,
+          "default": 0,
+          "description": "玩家改向时递增的版本。"
+        }
+      ],
+      "preconditions": "角色已进入可观察的世界并取得执行权。",
+      "observations": "读取实际脚位、周围可通行边和当前维度。",
+      "execution_steps": [
+        "根据当前脚位选择有支撑的路段。",
+        "移动后重新读取位置并回报。"
+      ],
+      "postconditions": "Core 根据当前世界和实际位置核对本段净进展。",
+      "failure_conditions": [
+        "方向无效、路线受阻或执行权失效。"
+      ],
+      "recovery_strategy": "保留探索目标，从最近验证的脚位改道或补给。",
+      "timeout_s": 60,
+      "cancellable": true,
+      "verifies": "使用实际新位置和维度记录位移。"
+    },
+    {
       "skill_id": "observe",
       "group": "基础类",
       "type": "sense",
@@ -705,6 +778,13 @@
         "附近有木头吗，帮我弄点"
       ],
       "parameters": [
+        {
+          "name": "additional",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "默认按背包总数验收。开启后按本次开始时的库存计算额外采集量。"
+        },
         {
           "name": "block",
           "type": "string",
@@ -2719,6 +2799,13 @@
         "用按工具挖方块并收料推进当前任务"
       ],
       "parameters": [
+        {
+          "name": "additional",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "默认按背包总数验收。开启后按本次开始时的库存计算额外采集量。"
+        },
         {
           "name": "block",
           "type": "string",

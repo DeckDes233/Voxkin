@@ -7,6 +7,7 @@ import { surfaceSkyLight, waterLike } from '../water_escape.js';
 import { besideOpenWater, crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
 import { gatherRouteOres, leaveCoveredMiningSite } from './gather.js';
 import { setImmediate as yieldToGame } from 'node:timers/promises';
+import { exploreSegment, runDirectionalSegment } from '../directional_exploration.js';
 export { dryMiningFooting, miningRouteExclusion } from '../dry_footing.js';
 const horizontal = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = (p) => ({ x: p.x, y: p.y, z: p.z });
@@ -247,6 +248,30 @@ async function exploreMiningSite(args, ctx) {
           data: { relocation: verified, ...oreReceipt() } };
       }
     }
+    if (!connectedRoute && !coveredEscape && !surfaceRoute && dimension === 'overworld' && movements &&
+        dryMiningFooting(bot, bot.entity.position)) {
+      // 环形取样没找到可达站位时，用与玩家探索相同的连通干地搜索寻找一段实际路线。
+      const start = bot.entity.position;
+      const failedSite = [...avoid].sort((a, b) => horizontal(a, start) - horizontal(b, start))[0];
+      const heading = toward ?? (failedSite && horizontal(failedSite, start) > 0.1
+        ? {x: 2 * start.x - failedSite.x, z: 2 * start.z - failedSite.z} : null);
+      const direction = heading && horizontal(heading, start) > 0.1
+        ? {x: heading.x - start.x, z: heading.z - start.z}
+        : {x: -Math.sin(bot.entity.yaw ?? 0), z: -Math.cos(bot.entity.yaw ?? 0)};
+      const move = await runDirectionalSegment({direction, distance: minimum}, ctx, {
+        authorize: check,
+        accept: foot => horizontal(origin, foot) >= minimum + 0.5 && avoid.every(p => horizontal(p, foot) >= 9),
+        onCandidate: target => attempted.push(point(target)),
+        onWaypoint: checkOres,
+        timeoutMs: 16000,
+      });
+      check();
+      const actual = bot.entity.position;
+      if ((move.status === 'succeeded' || move.reason === 'exploration_frontier_reached') &&
+          horizontal(origin, actual) >= minimum && dryMiningFooting(bot, actual) && avoid.every(p => horizontal(p, actual) >= 8)) {
+        return {status: 'succeeded', detail: '已沿连通干地走到新的矿区', data: {relocation: arrival(actual), ...oreReceipt()}};
+      }
+    }
     fail('当前候选没有完成安全换位，保留采矿目标和已尝试位置');
   } catch (error) {
     error.data = { ...error.data, relocation: relocation(), ...oreReceipt() };
@@ -257,6 +282,18 @@ async function exploreMiningSite(args, ctx) {
 }
 
 export const skills = {
+  explore_segment: {
+    description: '沿长期意图走一段安全路线，回报实际位移、经过的脚位和受阻边。',
+    parameters: [
+      {name: 'direction', type: 'object', required: true, default: null, description: '方向 {x,z}，东为 +x，南为 +z。'},
+      {name: 'distance', type: 'number', required: false, default: 24, description: '本段方向推进距离，1–48 格。'},
+      {name: 'allow_detours', type: 'boolean', required: false, default: true, description: '允许为地形和威胁绕行。'},
+      {name: 'risk_policy', type: 'string', required: false, default: 'survival', description: '生存风险策略。'},
+      {name: 'continuation', type: 'object', required: false, default: null, description: '同一世界和方向版本的有界续作。'},
+      {name: 'intent_revision', type: 'integer', required: false, default: 0, description: '方向意图的版本。'},
+    ],
+    handler: exploreSegment,
+  },
   explore_mining_site: {
     description: '避开失败矿点，走到新的干燥落脚点。步行撤离敌怪受阻时可开挖有支撑的侧向通道。',
     parameters: [

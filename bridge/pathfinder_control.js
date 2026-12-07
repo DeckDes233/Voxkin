@@ -1,4 +1,7 @@
 import goals from 'mineflayer-pathfinder/lib/goals.js';
+import Move from 'mineflayer-pathfinder/lib/move.js';
+import {assignNavigationIntent, coordinateArrival, managedNavigationBot, runNavigationGoal} from './navigation_session.js';
+import {navigationStandAt} from './navigation_risk.js';
 
 const SURVIVAL_BLOCK_REACH = 4.5;
 
@@ -97,10 +100,12 @@ const limitTurn = (turn, maximum) => Math.max(-maximum, Math.min(maximum, turn))
 
 // 由独占的跟随任务持有。走路让 Pathfinder 控制；停下来才追踪玩家视角。
 export class FollowMotion {
-  constructor(bot, distance) {
+  constructor(bot, distance, {token} = {}) {
     this.bot = bot;
     this.distance = distance;
+    this.token = token;
     this.goal = null;
+    this.release = null;
     this.sprintSetting = null;
     this.lastAimAt = null;
     this.onBlockUpdate = (previous, current) => {
@@ -122,11 +127,15 @@ export class FollowMotion {
       movements.allowSprinting = allowSprinting;
     }
     this.goal = null;
+    this.release?.();
+    this.release = null;
     this.sprintSetting = null;
     this.lastAimAt = null;
   }
 
   async update(target, now = performance.now()) {
+    if (this.token?.cancelled) return;
+    this.token?.assertCurrent?.();
     const {bot} = this;
     const pathfinder = bot.pathfinder;
     if (this.goal && (this.goal.entity !== target || pathfinder.goal !== this.goal)) this.stop();
@@ -149,6 +158,7 @@ export class FollowMotion {
         movements.allowSprinting = gap > this.distance + 8;
       }
       this.goal = new FollowGoal(bot, target, this.distance);
+      this.release = assignNavigationIntent(bot, this.goal, this.token, 'cruise');
       this.lastAimAt = null;
       bot.on('blockUpdate', this.onBlockUpdate);
       pathfinder.setGoal(this.goal, true);
@@ -184,13 +194,44 @@ export function pathfinderGoalPosition(bot, goal) {
   return onPartialBlock ? feet.offset(0, 1, 0) : feet;
 }
 
-export function travelCompletionGoals(x, y, z, radius, allowHorizontalArrival) {
-  const exact = new goals.GoalNear(x, y, z, radius);
+class CoordinateTravelGoal extends goals.GoalNear {
+  constructor(bot, x, y, z, radius) {
+    super(x, y, z, radius);
+    this.bot = bot;
+    this.target = {x, y, z};
+    this.radius = radius;
+  }
+
+  heuristic(node) {
+    return Math.max(0, Math.hypot(node.x + 0.5 - this.target.x, node.y - this.target.y,
+      node.z + 0.5 - this.target.z) - this.radius);
+  }
+
+  isEnd(node) {
+    const {bot, target, radius} = this;
+    if (!(node instanceof Move)) {
+      // A* 读 Move，插件跑完路线时传实际脚位的 Vec3。此时才验收实际位置。
+      return bot.entity.onGround !== false && coordinateArrival(bot.entity.position, target, radius);
+    }
+    const center = node.offset(0.5, 0, 0.5);
+    const innerRadius = radius >= 1.5 ? radius - 0.5 : radius;
+    if (!coordinateArrival(center, target, radius + 0.55)) return false;
+    const foot = node.toBreak.length || node.toPlace.length ? center
+      : navigationStandAt(bot, center, {rise: 0.03, drop: 0.55});
+    return Boolean(foot && coordinateArrival(foot, target, innerRadius));
+  }
+}
+
+export function travelCompletionGoals(x, y, z, radius, allowHorizontalArrival, bot) {
+  const exact = bot && radius > 0 ? new CoordinateTravelGoal(bot, x, y, z, radius) : new goals.GoalNear(x, y, z, radius);
   return allowHorizontalArrival ? [exact, new goals.GoalXZ(x, z)] : [exact];
 }
 
 // stop() 是软停止；清空 goal 才会让当前 goto 的 Promise 结束并释放监听器。
 export async function gotoWithTimeout(pathfinder, goal, timeoutMs, message = '寻路超时', currentPosition) {
+  const bot = managedNavigationBot(pathfinder);
+  if (bot) return runNavigationGoal(bot, goal, timeoutMs, {message,
+    verify: currentPosition && (() => goal.isEnd(currentPosition().floored()))});
   let timedOut = false;
   const movement = pathfinder.goto(goal);
   const timer = setTimeout(() => {

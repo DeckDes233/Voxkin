@@ -16,6 +16,8 @@ import { waterLike } from '../water_escape.js';
 import { dragonHealth, dragonPhase } from '../world_observation.js';
 import { CORRIDOR_SEGMENT_STEPS, exploreStrongholdCorridor, seeStrongholdMasonry, validCorridor } from '../stronghold_corridor.js';
 import { findObservedBlocks } from '../loaded_block_scan.js';
+import { CombatSession } from '../combat_session.js';
+import { stopOwnedWrites } from '../action_ownership.js';
 
 const END_DIMENSION = 'minecraft:the_end';
 const OVERWORLD_DIMENSION = 'minecraft:overworld';
@@ -1628,7 +1630,7 @@ function perchedHead(bot, dragon) {
   return {id, position: dragon.position.offset(Math.sin(dragon.yaw) * 6.5, -0.5, Math.cos(dragon.yaw) * 6.5)};
 }
 
-async function strikePerchedDragon(ctx, dragon, mayApproach = true) {
+async function strikePerchedDragon(ctx, dragon, combat, mayApproach = true) {
   const bot = botOf(ctx);
   if (!bot.attack || !ctx.equipWeapon || !ctx.walkOnce) {
     if (ctx.approach) await ctx.approach(dragon);
@@ -1667,23 +1669,30 @@ async function strikePerchedDragon(ctx, dragon, mayApproach = true) {
   const mayJump = head && bot.entity.onGround && hasHeadroom(feet.floored()) && canStrike(eye.offset(0, 1, 0));
   if (canStrike(eye) || mayJump) {
     const before = dragonHealth(bot, dragon);
-    const held = bot.heldItem?.name;
-    await ctx.equipWeapon();
-    // 换武器后先等挥砍冷却。靠近期间已经持剑时可以直接攻击。
-    if (held !== bot.heldItem?.name) await sleepMs(ctx, 650);
+    if (!await combat.equipWeapon()) return;
+    if (!await combat.waitForMelee(() => isDragonPerched(dragon, bot) && !dragonThreat(ctx))) return;
     throwIfInterrupted(ctx, '末地战斗');
     let struck = false;
+    let jumping = false;
     try {
-      if (mayJump && !canStrike(eye)) bot.setControlState('jump', true);
+      if (mayJump && !canStrike(eye)) {
+        if (!await combat.lookAt(point) || !isDragonPerched(dragon, bot) || dragonThreat(ctx) ||
+            !bot.entity.onGround || !hasHeadroom(bot.entity.position.floored()) ||
+            !canStrike(bot.entity.position.offset(0, eyeHeight + 1, 0), perchedHead(bot, dragon)?.position ?? point)) return;
+        bot.setControlState('jump', true);
+        jumping = true;
+      }
       for (let sample = 0; sample < (mayJump ? 7 : 1); sample++) {
         throwIfInterrupted(ctx, '末地战斗');
         if (!isDragonPerched(dragon, bot) || dragonThreat(ctx)) return;
-        const aim = head ? perchedHead(bot, dragon)?.position : point;
-        const actualEye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
-        if (aim && canStrike(actualEye, aim)) {
-          await bot.lookAt(aim, true);
-          throwIfInterrupted(ctx, '末地战斗');
-          bot.attack(target);
+        const actualAim = () => {
+          const aim = head ? perchedHead(bot, dragon)?.position : point;
+          const actualEye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+          return aim && canStrike(actualEye, aim) ? aim : null;
+        };
+        if (await combat.melee({ aim: actualAim, part: target,
+          valid: () => isDragonPerched(dragon, bot) && !dragonThreat(ctx) })) {
+          const aim = actualAim();
           log(ctx, '尝试攻击末影龙', {part: head ? target.id : null, weapon: bot.heldItem?.name, aim: copyPosition(aim),
             bot: copyPosition(bot.entity.position)});
           struck = true;
@@ -1692,7 +1701,12 @@ async function strikePerchedDragon(ctx, dragon, mayApproach = true) {
         await sleepMs(ctx, 50);
       }
     } finally {
-      if (mayJump) bot.setControlState('jump', false);
+      if (jumping) {
+        const token = ctx.actionToken;
+        const stopJump = () => bot.setControlState('jump', false);
+        if (token?.cancelled && token.ownsExecutor?.()) stopOwnedWrites(token, stopJump);
+        else if (token?.isCurrent?.() !== false) stopJump();
+      }
     }
     if (!struck) return;
     // 龙息可能在挥剑后出现。早点结束等待，让当前战斗立刻绕开。
@@ -1708,7 +1722,7 @@ async function strikePerchedDragon(ctx, dragon, mayApproach = true) {
     }
   } else if (mayApproach) {
     // 从龙头外侧靠近。有支撑、无遮挡，且远离龙身和中央基岩柱。
-    await ctx.equipWeapon();
+    await combat.equipWeapon();
     throwIfInterrupted(ctx, '末地战斗');
     const stances = [];
     const clouds = findEntities(ctx, 'area_effect_cloud', 18);
@@ -1756,7 +1770,7 @@ async function strikePerchedDragon(ctx, dragon, mayApproach = true) {
       });
       if (arrived === 'reached' && waypoint === stand && isDragonPerched(dragon, bot)) {
         log(ctx, '已走到龙头外侧', {aim: copyPosition(point), bot: copyPosition(bot.entity.position)});
-        return strikePerchedDragon(ctx, dragon, false);
+        return strikePerchedDragon(ctx, dragon, combat, false);
       }
     }
   }
@@ -1823,7 +1837,17 @@ async function fightDragon(args, ctx) {
     );
   }
   ctx.manageDragonCombatHazards?.();
+  const combat = new CombatSession(ctx, dragon);
+  try {
+    return await runDragonFight(ctx, combat, { radius, deadline, timeoutMs, returnPortalPresentAtStart, crystalResult, notes });
+  } finally {
+    combat.close();
+  }
+}
 
+async function runDragonFight(ctx, combat, { radius, deadline, timeoutMs, returnPortalPresentAtStart, crystalResult, notes }) {
+  const bot = ctx.bot;
+  let dragon = combat.target;
   let lastDetail = '';
   let lastHealth = dragonHealth(bot, dragon);
   const startingHealth = lastHealth;
@@ -1835,18 +1859,21 @@ async function fightDragon(args, ctx) {
   let unproductivePerches = 0;
   let nextTurn = Math.PI / 3;
   const attemptedArrows = new Set();
-  while (Date.now() < deadline) {
+  while (combat.current && Date.now() < deadline) {
     throwIfInterrupted(ctx, '末地战斗');
     if (!isEndDimension(currentDimension(ctx))) throw new Error('战斗期间离开末地，需要重新观察战场');
     dragon = findEntity(ctx, DRAGON_ENTITY, radius);
     if (dragon) {
-      sameDragon &&= dragon.id === dragonId;
+      sameDragon &&= dragon === combat.target && dragon.id === dragonId;
+      if (dragon !== combat.target) combat.watch(dragon);
       lastHealth = dragonHealth(bot, dragon);
-      if (Number.isFinite(lastHealth) && lastHealth <= 0) {
+      if ((Number.isFinite(lastHealth) && lastHealth <= 0) || combat.record.death_evidence) {
+        combat.record.death_evidence ??= 'dragon_health_zero';
+        const outcome = combat.outcome('target_death_observed', `确认末影龙死亡，打碎 ${crystalResult.broken} 个末地水晶`);
         return {
-          detail: `末影龙血量归零，打碎 ${crystalResult.broken} 个末地水晶`,
+          ...outcome,
           status: 'succeeded',
-          data: { events: ['ender_dragon_killed'], evidence: 'dragon_health_zero' },
+          data: { events: ['ender_dragon_killed'], evidence: combat.record.death_evidence },
         };
       }
     }
@@ -1864,15 +1891,19 @@ async function fightDragon(args, ctx) {
     }
     if (!dragon) {
       const returnPortalPresentNow = centralPortalState(bot);
-      if (returnPortalPresentNow && returnPortalPresentAtStart === false) {
+      if (combat.record.death_evidence || (returnPortalPresentNow && returnPortalPresentAtStart === false)) {
+        combat.record.death_evidence ??= 'return_portal_appeared_dragon_absent';
+        const detail = combat.record.death_evidence === 'entity_dead' ? '收到末影龙的死亡事件' :
+          '确认中央返回传送门在本次战斗期间出现，末影龙已不在附近';
         return {
+          ...combat.outcome('target_death_observed', ''),
           detail:
-            `确认中央返回传送门在本次战斗期间出现，末影龙已不在附近；打碎 ${crystalResult.broken} 个末地水晶` +
+            `${detail}；打碎 ${crystalResult.broken} 个末地水晶` +
             (notes.length ? `；过程记录：${notes.slice(-3).join('，')}` : ''),
           status: 'succeeded',
           data: {
             events: ['ender_dragon_killed'],
-            evidence: 'return_portal_appeared_dragon_absent',
+            evidence: combat.record.death_evidence,
           },
         };
       }
@@ -1945,7 +1976,7 @@ async function fightDragon(args, ctx) {
         } else {
           // 给走近和挥剑留几秒。过了这一轮的机会就撤回外圈，等下一次降落。
           perchAttackUntil ??= Date.now() + 12000;
-          const detail = await strikePerchedDragon(ctx, dragon);
+          const detail = await strikePerchedDragon(ctx, dragon, combat);
           if (detail) {
             lastDetail = detail;
             perchHits++;
@@ -1954,7 +1985,7 @@ async function fightDragon(args, ctx) {
         }
       } else {
         if (ranged && typeof ctx.shootAt === 'function' && distance > 5 && distance <= 34) {
-          const shot = await ctx.shootAt(dragon);
+          const shot = await combat.ranged();
           if (!shot) notes.push('本次未确认可用的射击窗口');
         } else {
           if (!ranged) await ctx.equipWeapon?.();
@@ -1997,6 +2028,7 @@ async function fightDragon(args, ctx) {
       },
     };
   }
+  error.observed = combat.outcome('combat_budget_exhausted', '').observed;
   throw error;
 }
 

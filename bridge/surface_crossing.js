@@ -1,5 +1,6 @@
 import { dryMiningFooting, followDryGround, reachableDryGround } from './dry_footing.js';
 import { surfaceSkyLight, waterLike } from './water_escape.js';
+import { managedNavigationBot, turnView } from './navigation_session.js';
 
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const cardinal = [[1, 0], [-1, 0], [0, 1], [0, -1]];
@@ -99,6 +100,7 @@ export async function crossSurfaceWater(ctx, ground, route, check) {
   const bot = ctx.bot, {shore, water, bank} = route;
   if (await followDryGround(ctx, ground.parents, shore, check) !== 'reached') return false;
   const target = bank.offset(0.5, 0, 0.5), entry = water.offset(0.5, 0, 0.5);
+  const managedView = managedNavigationBot(bot.pathfinder);
   let entered = false, bestDistance = Infinity, lastProgress = Date.now();
   try {
     for (let tick = 0; tick < 520; tick++) {
@@ -112,7 +114,12 @@ export async function crossSurfaceWater(ctx, ground, route, check) {
       if (remaining < bestDistance - 0.4) { bestDistance = remaining; lastProgress = Date.now(); }
       if (distance(pos, entry) < 0.7) entered = true;
       const next = entered ? target : entry;
-      await bot.look(Math.atan2(pos.x - next.x, pos.z - next.z), 0, true);
+      const yaw = Math.atan2(pos.x - next.x, pos.z - next.z);
+      if (managedView) {
+        bot.setControlState('forward', false);
+        if (!await turnView(bot, yaw, 0, {source: 'surface_crossing', check: () => !ctx.interrupted})) break;
+        if (distance(bot.entity.position, pos) > 0.2) continue;
+      } else await bot.look(yaw, 0, true);
       if (ctx.interrupted) break;
       bot.setControlState('sprint', false);
       bot.setControlState('sneak', false);
@@ -121,8 +128,10 @@ export async function crossSurfaceWater(ctx, ground, route, check) {
       await ctx.sleep(100);
     }
   } finally {
-    bot.setControlState('forward', false);
-    bot.setControlState('jump', false);
+    if (!managedView || !ctx.interrupted) {
+      bot.setControlState('forward', false);
+      bot.setControlState('jump', false);
+    }
   }
   return false;
 }

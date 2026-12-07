@@ -6,7 +6,32 @@ import createItem from 'prismarine-item';
 import createRegistry from 'prismarine-registry';
 
 import { canEatOutsideBlazeFire, clearShelteredBlazeGuard, crystalAimPoint, defendWitherSkeleton, exposedBlaze, inHuntingReach, nearbyFoodAnimal, retreatFromBlaze, shieldFromCreeper, skills, visibleCrystalAim } from '../skills/combat.js';
+import { runCombatSession } from '../combat_session.js';
 import { Vec3 } from 'vec3';
+
+function combatWorld(ctx, onAttack) {
+  if (!ctx.bot.emit) ctx.bot = Object.assign(new EventEmitter(), ctx.bot);
+  const bot = ctx.bot;
+  const vector = point => point instanceof Vec3 ? point : new Vec3(point.x, point.y, point.z);
+  let now = 0;
+  const sleep = ctx.sleep;
+  ctx.sleep = async ms => { now += ms; await sleep?.(ms); };
+  ctx.combatNow = () => now;
+  bot.world ??= { raycast: () => null };
+  bot.lookAt ??= async () => {};
+  bot.attack = target => {
+    onAttack?.(target);
+    bot.emit('entityHurt', target, bot.entity);
+    bot.emit('entityDead', target);
+    target.isValid = false;
+    bot.emit('entityGone', target);
+  };
+  ctx.attackEntity = (target, options) => {
+    bot.entity.position = vector(bot.entity.position);
+    target.position = vector(target.position);
+    return runCombatSession(ctx, target, options);
+  };
+}
 
 test('瞄准猎物前复查实际剑距和遮挡', () => {
   const pig = {name: 'pig', height: 0.9, position: new Vec3(2.5, 64, 0.5)};
@@ -20,18 +45,19 @@ test('瞄准猎物前复查实际剑距和遮挡', () => {
 
 test('已经装备副手盾时，原地反击会先举盾再出剑，并在结束时收盾', async () => {
   const position = new Vec3(0.5, 64, 0.5);
-  const target = {name: 'wither_skeleton', position: new Vec3(2.5, 64, 0.5), isValid: true};
+  const target = {id: 1, name: 'wither_skeleton', position: new Vec3(2.5, 64, 0.5), isValid: true};
   const sword = {name: 'iron_sword'};
   const steps = [];
-  const bot = {entity: {position}, health: 20, entities: {1: target},
+  const bot = Object.assign(new EventEmitter(), {entity: {position}, health: 20, entities: {1: target},
+    world: {raycast: () => null},
     inventory: {slots: {45: {name: 'shield'}}, items: () => [sword]},
     blockAt: p => p.y === 63 ? {name: 'nether_bricks', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'},
     async equip(item, slot) { assert.equal(item, sword); assert.equal(slot, 'hand'); },
     async lookAt() {},
-    activateItem(offhand) { assert.equal(offhand, true); steps.push('raise'); },
-    deactivateItem() { steps.push('lower'); },
-    attack(enemy) { assert.equal(enemy, target); steps.push('attack'); enemy.isValid = false; },
-  };
+    activateItem(offhand) { assert.equal(offhand, true); this.usingHeldItem = true; steps.push('raise'); },
+    deactivateItem() { this.usingHeldItem = false; steps.push('lower'); },
+    attack(enemy) { assert.equal(enemy, target); steps.push('attack'); this.emit('entityDead', enemy); enemy.isValid = false; },
+  });
   assert.equal(await defendWitherSkeleton({bot, sleep: async () => {}, log() {}}, target), true);
   assert.deepEqual(steps, ['raise', 'lower', 'attack', 'raise', 'lower']);
 });
@@ -64,6 +90,21 @@ test('a healthy respawn can observe a nearby dry food source in daylight', () =>
   assert.equal(nearbyFoodAnimal(bot), false);
   Object.assign(bot, {health: 6, food: 14});
   assert.equal(nearbyFoodAnimal(bot), true);
+});
+
+test('low hunger still observes nearby food animals on safe daylight footing', () => {
+  const pig = {name: 'pig', position: new Vec3(6, 64, 0), isValid: true};
+  const bot = {
+    entity: {position: new Vec3(0, 64, 0)}, health: 18, food: 6,
+    time: {isDay: true}, game: {dimension: 'overworld'}, entities: {1: pig},
+    blockAt: p => p.y === 63 ? {name: 'dirt', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'},
+  };
+  assert.equal(nearbyFoodAnimal(bot), true);
+  pig.position.x = 25;
+  assert.equal(nearbyFoodAnimal(bot), false);
+  pig.position.x = 6;
+  bot.time.isDay = false;
+  assert.equal(nearbyFoodAnimal(bot), false);
 });
 
 test('a fully charged Java arrow reaches an elevated crystal at the computed angle', () => {
@@ -191,7 +232,7 @@ test('hunt_material wool completes one color without shears and ignores babies a
     makeSheep(4, 15, true), makeSheep(5, 15, false, true)],
     { color: 'black', wool: 1, woolPerSheep: 1, shears: false });
   const attacked = [];
-  ctx.attackEntity = async target => { attacked.push(target.id); target.isValid = false; };
+  combatWorld(ctx, target => attacked.push(target.id));
   const result = await skills.hunt_material.handler({ item: 'wool', count: 3 }, ctx);
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(attacked, [1, 3]);
@@ -209,7 +250,7 @@ test('hunt_material wool wanders when no sheep are loaded and verifies drops aft
     ctx.bot.entities[sheep.id] = sheep;
     return 'reached';
   };
-  ctx.attackEntity = async target => { target.isValid = false; };
+  combatWorld(ctx);
   assert.equal((await skills.hunt_material.handler({ item: 'wool', count: 3 }, ctx)).status, 'succeeded');
   assert.equal(walked, 3);
   assert.equal(ctx.countItem('white_wool'), 3);
@@ -224,7 +265,7 @@ test('找羊毛时跳过走不到的羊，尚无该色羊毛就选择可达的�
   const attempted = [];
   const attacked = [];
   ctx.approach = async target => {attempted.push(target.id); return false;};
-  ctx.attackEntity = async target => {attacked.push(target.id); target.isValid = false;};
+  combatWorld(ctx, target => attacked.push(target.id));
   const result = await skills.hunt_material.handler({item: 'wool', count: 1}, ctx);
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(attempted, [1, 2]);
@@ -232,13 +273,7 @@ test('找羊毛时跳过走不到的羊，尚无该色羊毛就选择可达的�
 });
 
 function makePosition(x, y, z) {
-  return {
-    x,
-    y,
-    z,
-    distanceTo(other) { return Math.hypot(this.x - other.x, this.y - other.y, this.z - other.z); },
-    offset(dx, dy, dz) { return makePosition(this.x + dx, this.y + dy, this.z + dz); },
-  };
+  return new Vec3(x, y, z);
 }
 
 function makeCombatSearchContext({ species = 'spider', item = 'string', targetAtStep = 0, dropsPerKill = 1, initialCount = 0 } = {}) {
@@ -289,7 +324,6 @@ function makeCombatSearchContext({ species = 'spider', item = 'string', targetAt
     blockIsWater: () => false,
     findRangedWeapon: () => null,
     async approach() {},
-    async attackEntity(target) { target.isValid = false; },
     async collectDrops(_range, name) {
       inventory[name] = (inventory[name] || 0) + dropsPerKill;
       return { picked: { [name]: dropsPerKill }, missed: [] };
@@ -318,6 +352,7 @@ function makeCombatSearchContext({ species = 'spider', item = 'string', targetAt
       return 'reached';
     },
   };
+  combatWorld(ctx);
   return { ctx, inventory, walked, bot };
 }
 
@@ -904,6 +939,7 @@ test('hunt_material verifies the requested drop count', async () => {
     async sleep() {},
     log() {},
   };
+  combatWorld(ctx);
 
   const result = await skills.hunt_material.handler({ item: 'string', count: 1 }, ctx);
 
@@ -923,9 +959,11 @@ test('追羊超时但挪近一格也会换另一个可达猎物，不再为同�
       bot.entity.position.x=12;
       return true;
     },
-    async attackEntity(target, opts) { assert.equal(target,pig); assert.equal(opts.contactOnly,true); target.isValid=false; },
     async collectDrops() { pork=1; return {picked:{porkchop:1}}; },
   };
+  combatWorld(ctx, target => assert.equal(target, pig));
+  const attack = ctx.attackEntity;
+  ctx.attackEntity = (target, options) => { assert.equal(options.contactOnly, true); return attack(target, options); };
   assert.equal((await skills.hunt_animal.handler({count:1},ctx)).status,'succeeded');
   assert.deepEqual(chased,[1,2]);
 });
@@ -954,6 +992,7 @@ test('hunt_animal can exclude sheep while hunting other meat sources', async () 
     async sleep() {},
     log() {},
   };
+  combatWorld(ctx);
 
   const result = await skills.hunt_animal.handler(
     { count: 1, exclude_species: ['sheep'] },
@@ -996,6 +1035,7 @@ test('hunt_material does not claim success when a kill yields no requested drop'
     async sleep(ms) { currentTime += ms; },
     log() {},
   };
+  combatWorld(ctx);
 
   try {
     await assert.rejects(skills.hunt_material.handler({ item: 'feather', count: 1 }, ctx), /还差 1 个feather/);
@@ -1653,34 +1693,18 @@ test('shear_sheep stops before interaction after cancellation', async () => {
 
 for (const death of [true, false]) test(`fight_blaze ${death ? 'collects after confirmed death' : 'does not count entity removal as a death'}`, async () => {
   const inventory = { blaze_rod: 0 };
-  const position = {
-    x: 0,
-    y: 64,
-    z: 0,
-    distanceTo(other) {
-      return Math.hypot(this.x - other.x, this.y - other.y, this.z - other.z);
-    },
-  };
+  const position = new Vec3(0, 64, 0);
   const blaze = {
     id: 9,
     name: 'blaze',
     isValid: true,
-    position: {
-      x: 1,
-      y: 64,
-      z: 0,
-      distanceTo(other) {
-        return Math.hypot(this.x - other.x, this.y - other.y, this.z - other.z);
-      },
-      offset(dx, dy, dz) {
-        return { x: this.x + dx, y: this.y + dy, z: this.z + dz };
-      },
-    },
+    position: new Vec3(1, 64, 0),
   };
   const bot = Object.assign(new EventEmitter(), {
     entity: { position, metadata: {} },
     entities: { [blaze.id]: blaze },
     health: 20,
+    world: { raycast: () => null },
     blockAt: () => null,
     async lookAt() {},
     attack(target) {
@@ -1998,34 +2022,18 @@ test('外层剩余战斗预算耗尽，只回报已经观察到的证据', async
 });
 
 test('fight_blaze stops before collecting drops after cancellation', async () => {
-  const position = {
-    x: 0,
-    y: 64,
-    z: 0,
-    distanceTo(other) {
-      return Math.hypot(this.x - other.x, this.y - other.y, this.z - other.z);
-    },
-  };
+  const position = new Vec3(0, 64, 0);
   const blaze = {
     id: 10,
     name: 'blaze',
     isValid: true,
-    position: {
-      x: 1,
-      y: 64,
-      z: 0,
-      distanceTo(other) {
-        return Math.hypot(this.x - other.x, this.y - other.y, this.z - other.z);
-      },
-      offset(dx, dy, dz) {
-        return { x: this.x + dx, y: this.y + dy, z: this.z + dz };
-      },
-    },
+    position: new Vec3(1, 64, 0),
   };
   const bot = {
     entity: { position, metadata: {} },
     entities: { [blaze.id]: blaze },
     health: 20,
+    world: {raycast: () => null},
     blockAt: () => null,
     async lookAt() {},
     attack(target) {

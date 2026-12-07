@@ -150,6 +150,8 @@ for (const {name, stepSize, hits, blocked, crossfire} of openingScenarios) test(
   for (const [x, y, z, name] of frame) blocks.set(new Vec3(x, y + 64, z).toString(), {...brick, name});
   bot.entity.position = new Vec3(315.6058543659141, 56, 250.52824031399606);
   Object.assign(target, {id: 141, width: 0.6, height: 1.8, position: new Vec3(315.5, 56, 254.8)});
+  delete bot.entities[1];
+  bot.entities[target.id] = target;
   const recordedTarget = new Vec3(319.64592216195746, 56, 252.42635784192962);
   const recorded = {...target, position: recordedTarget};
   assert.equal(blazeBehindCover(bot, target), false);

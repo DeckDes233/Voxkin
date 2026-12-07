@@ -18,47 +18,70 @@ function fixture() {
   let burning = 0, cooking = 0, windowId = 0;
   bot.inventory = {items: () => Object.entries(stock).filter(([, count]) => count > 0)
     .map(([name, count]) => ({name, count, type: ids[name]}))};
-  bot.registry = {itemsByName: Object.fromEntries(Object.entries(ids).map(([name, id]) => [name, {id}]))};
+  bot.registry = {
+    itemsByName: Object.fromEntries(Object.entries(ids).map(([name, id]) => [name, {id}])),
+    items: Object.fromEntries(Object.entries(ids).map(([name, id]) => [id, {name}])),
+  };
   bot.world = {};
   bot.game = {dimension: 'overworld'};
   bot.entity = {position: new Vec3(0.5, 64, 0.5), eyeHeight: 1.62};
   bot.blockAt = () => block;
   bot.canSeeBlock = () => true;
   bot._client = new EventEmitter();
-  bot.openFurnace = async location => {
+  const loadWindow = window => {
+    window.slots = [input, fuel, output, ...bot.inventory.items(), ...Array(36).fill(null)].slice(0, 39);
+  };
+  bot.currentWindow = null;
+  bot.activateBlock = async location => {
     assert.equal(location, block);
-    const window = {
-      id: ++windowId,
-      inputItem: () => input,
-      fuelItem: () => fuel,
-      outputItem: () => output,
-      async putInput(type, metadata, count) {
-        const name = Object.keys(ids).find(name => ids[name] === type);
-        input = {name, count: (input?.count || 0) + count};
-        stock[name] -= count;
-        events.push(['input', name, count]);
-      },
-      async putFuel(type, metadata, count) {
-        assert.equal(type, ids.coal);
-        fuel = {name: 'coal', count};
-        stock.coal -= count;
-        events.push(['fuel', 'coal', count]);
-      },
-      async takeOutput() {
-        stock[output.name] = (stock[output.name] || 0) + output.count;
-        events.push(['output', output.name, output.count]);
-        output = null;
-      },
-      async close() {
-        bot.currentWindow = null;
-      },
-    };
+    const window = {id: ++windowId, type: 'minecraft:furnace', inventoryStart: 3, inventoryEnd: 39,
+      selectedItem: null, items: () => window.slots.slice(3).filter(Boolean)};
+    loadWindow(window);
     bot.currentWindow = window;
     bot._client.emit('craft_progress_bar', {windowId, property: 0, value: burning});
     // 即使其他窗口上的旧数据迟到，计时只收当前这台窗口的回执。
     bot._client.emit('craft_progress_bar', {windowId: windowId + 100, property: 0, value: 1600});
-    return window;
+    bot.emit('windowOpen', window);
   };
+  bot.closeWindow = window => {
+    assert.equal(bot.currentWindow, window);
+    bot.currentWindow = null;
+  };
+  const ctx = {
+    bot,
+    syncWindow: async window => assert.equal(bot.currentWindow, window),
+    clickWindowSlot: async (window, slot, button, mode) => {
+      assert.equal(bot.currentWindow, window);
+      const item = window.slots[slot];
+      if (mode === 1) {
+        assert.equal(slot, 2);
+        window.slots[window.slots.findIndex((item, index) => index >= 3 && !item)] = item;
+        window.slots[slot] = null;
+      } else if (!window.selectedItem) {
+        window.selectedItem = item;
+        window.slots[slot] = null;
+      } else {
+        const held = window.selectedItem;
+        const count = button === 1 ? 1 : held.count;
+        window.slots[slot] = {...held, count: (item?.count || 0) + count};
+        window.selectedItem = held.count > count ? {...held, count: held.count - count} : null;
+      }
+      if (window.selectedItem) return;
+      const newStock = Object.fromEntries(Object.keys(stock).map(name => [name, 0]));
+      for (const {name, count} of window.items()) newStock[name] = (newStock[name] || 0) + count;
+      const [newInput, newFuel, newOutput] = window.slots;
+      if (newInput && (newInput.count - (input?.count || 0)) > 0) {
+        events.push(['input', newInput.name, newInput.count - (input?.count || 0)]);
+      }
+      if (newFuel && (newFuel.count - (fuel?.count || 0)) > 0) {
+        events.push(['fuel', newFuel.name, newFuel.count - (fuel?.count || 0)]);
+      }
+      if (output && !newOutput) events.push(['output', output.name, output.count]);
+      Object.assign(stock, newStock);
+      [input, fuel, output] = [newInput, newFuel, newOutput];
+    },
+  };
+  const open = work => withFurnaceWindow(bot, block, work, ctx);
   const wait = async ms => {
     for (let step = 0; step < ms / 50; step++) {
       if (burning) burning--;
@@ -72,14 +95,15 @@ function fixture() {
       if (!--input.count) input = null;
       cooking = 0;
     }
+    if (bot.currentWindow) loadWindow(bot.currentWindow);
     bot._client.emit('craft_progress_bar', {windowId, property: 0, value: burning});
   };
-  const run = (inputName, count, options = {}) => withFurnaceWindow(bot, block, (furnace, readHeat) =>
+  const run = (inputName, count, options = {}) => open((furnace, readHeat) =>
     smeltInWindow(bot, furnace, {
       inputName, outputName: outputs[inputName], count, preferred: 'coal',
       ownedStation: ownsFurnace(bot, block), readHeat, verify: () => {}, wait, ...options,
     }));
-  return {bot, block, stock, events, run, wait};
+  return {bot, block, stock, events, run, wait, open};
 }
 
 test('raw furnace packets allow four mutton and one iron on one coal across separate windows', async () => {
@@ -103,10 +127,10 @@ test('raw furnace packets allow four mutton and one iron on one coal across sepa
 });
 
 test('an interrupted batch leaves its physical input and resumes without adding it twice', async () => {
-  const {bot, block, stock, events, run} = fixture();
+  const {bot, block, stock, events, run, open} = fixture();
   rememberOwnedFurnace(bot, block);
   await assert.rejects(run('mutton', 4, {wait: async () => { throw new Error('中断'); }}), /中断/);
-  const hasInput = await withFurnaceWindow(bot, block, window => furnaceHasContents(window));
+  const hasInput = await open(window => furnaceHasContents(window));
   assert.equal(hasInput, true);
   assert.equal(stock.mutton, 0);
   await assert.rejects(run('raw_iron', 1), /熔炉内仍有别的材料/);
@@ -119,7 +143,7 @@ test('an interrupted batch leaves its physical input and resumes without adding 
 });
 
 test('recovering an interrupted iron batch consumes only the existing furnace contents', async () => {
-  const {bot, block, stock, events, run, wait} = fixture();
+  const {bot, block, stock, events, run, wait, open} = fixture();
   rememberOwnedFurnace(bot, block);
   const observe = () => recordOwnedFurnaceWork(bot, block, bot.currentWindow, 'raw_iron', 'iron_ingot');
   await assert.rejects(run('raw_iron', 1, {verify: observe, wait: async () => { throw new Error('中断'); }}), /中断/);
@@ -127,7 +151,7 @@ test('recovering an interrupted iron batch consumes only the existing furnace co
   assert.deepEqual(ownedFurnaceWork(bot, block), {item: 'raw_iron', count: 1, position: {x: 1, y: 64, z: 0}});
   await wait(10000);
   await run('raw_iron', 1, {recoverOwned: true, verify: observe});
-  await withFurnaceWindow(bot, block, observe);
+  await open(observe);
   assert.equal(ownedFurnaceWork(bot, block), null);
   assert.equal(stock.iron_ingot, 1);
   assert.deepEqual(events, [['input', 'raw_iron', 1], ['fuel', 'coal', 1], ['output', 'iron_ingot', 1]]);

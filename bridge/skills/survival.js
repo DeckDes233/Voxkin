@@ -7,6 +7,8 @@ import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
 import { isDryPlacementTarget } from '../placement.js';
 import { besideDrop, dryMiningFooting, followDryGroundCells, reachableDryGround } from '../dry_footing.js';
 import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
+import {hasNavigationCover, navigationStandAt} from '../navigation_risk.js';
+import {navigationPosition} from '../navigation_session.js';
 
 /* ============================ 纯逻辑：可以单独测试 ============================ */
 
@@ -1711,21 +1713,25 @@ export const skills = {
       }
       const threat = pickThreat(ctx, tracker);
       const notes = [];
+      let retreated = false;
+      let threatDistance = null;
       if (threat) {
-        const before = distanceBetween(bot.entity.position, threat.position);
-        await ctx.retreatFrom(threat);
-        const after = distanceBetween(bot.entity.position, threat.position);
+        const anchor = threat.position.clone();
+        const before = distanceBetween(bot.entity.position, anchor);
+        retreated = Boolean(await ctx.retreatFrom(threat));
+        const after = distanceBetween(bot.entity.position, anchor);
+        threatDistance = {before, after};
         notes.push(
-          `已远离${entityLabelOf(ctx, threat)}（${before.toFixed(1)} 格 → ${after.toFixed(1)} 格）`
+          `与${entityLabelOf(ctx, threat)}原位置的距离 ${before.toFixed(1)} 格 → ${after.toFixed(1)} 格`
         );
       } else if (typeof ctx.escapeEnvironment === 'function') {
-        await ctx.escapeEnvironment();
-        notes.push('附近没有敌人，改为离开危险环境');
+        retreated = Boolean(await ctx.escapeEnvironment());
+        notes.push(retreated ? '已脱离危险环境' : '尚未确认已脱险');
       } else {
         notes.push('附近没有敌人，也没有可用的避险动作');
       }
       const cover = await seekCover(ctx, threat);
-      if (cover) notes.push(cover);
+      notes.push(cover.detail);
       if (typeof ctx.equipWeapon === 'function') {
         try {
           await ctx.equipWeapon();
@@ -1737,7 +1743,10 @@ export const skills = {
       const endHealth = Number(bot.health ?? 20);
       return {
         detail: `血量 ${endHealth}/20（阈值 ${threshold}），位置 ${positionText(ctx)}，${notes.join('，')}`,
-        status: 'succeeded',
+        status: ctx.interrupted ? 'cancelled' : retreated || cover.reached ? 'succeeded' : 'blocked',
+        reason: ctx.interrupted ? 'navigation_cancelled' : cover.reached ? 'cover_reached' : retreated ? 'retreat_verified' : cover.reason,
+        observed: {position: navigationPosition(bot), threat_distance: threatDistance, cover: cover.reason},
+        effects: {retreated, cover_reached: cover.reached},
       };
     },
   },
@@ -1848,36 +1857,48 @@ function pickThreat(ctx, tracker) {
 }
 
 // 找掩体：挑一块附近的实心方块，站到它背对威胁的一侧。
-async function seekCover(ctx, threat) {
+export async function seekCover(ctx, threat) {
   const bot = ctx.bot;
-  if (!bot || typeof bot.findBlocks !== 'function') return '';
-  let blocks = [];
-  try {
-    blocks = bot.findBlocks({
-      matching: (block) =>
-        block && block.boundingBox === 'block' && !DANGER_BLOCKS.has(block.name),
-      maxDistance: 8,
-      count: 16,
-    });
-  } catch (error) {
-    return '';
+  const missing = {reached: false, reason: 'cover_unavailable', detail: '附近没有已确认可站立的掩体'};
+  if (!threat?.position || typeof bot?.findBlocks !== 'function') return missing;
+  const base = bot.entity.position.clone();
+  const isCovered = foot => navigationStandAt(bot, foot, {rise: 0.04, drop: 0.04, policy: 'retreat'}) &&
+    threat.position.distanceTo(foot) >= 2.5 && !besideDrop(bot, foot.floored()) && hasNavigationCover(bot, threat, foot);
+  if (bot.entity.onGround === true && isCovered(base)) {
+    return {reached: true, reason: 'cover_reached', detail: '当前位置有遮挡，落脚处安全'};
   }
-  if (!blocks.length) return '附近没有可以躲的掩体';
-  const block = blocks[0];
-  const base = bot.entity.position;
-  const from = threat && threat.position ? threat.position : base;
-  const dx = block.position.x - from.x;
-  const dz = block.position.z - from.z;
-  const length = Math.hypot(dx, dz) || 1;
-  const x = Math.floor(block.position.x + (dx / length) * 1.5);
-  const z = Math.floor(block.position.z + (dz / length) * 1.5);
-  const y = block.position.y + 1;
-  try {
-    await ctx.travelTo(x, y, z, 1);
-    return `已躲到${blockLabelOf(ctx, block.name)}后面 (${x}, ${y}, ${z})`;
-  } catch (error) {
-    return `躲到掩体失败：${error.message}`;
+  // findBlocks 返回 Vec3。重新读取方块、背向敌人的站位和两条视线。
+  const positions = bot.findBlocks({matching: block => block?.boundingBox === 'block' && !DANGER_BLOCKS.has(block.name),
+    maxDistance: 8, count: 48});
+  const candidates = new Map();
+  for (const position of positions) {
+    const block = bot.blockAt(position, false);
+    if (!block || block.boundingBox !== 'block') continue;
+    const dx = position.x + 0.5 - threat.position.x, dz = position.z + 0.5 - threat.position.z;
+    const length = Math.hypot(dx, dz);
+    if (length < 0.1) continue;
+    for (const side of [0, -0.75, 0.75]) {
+      const x = Math.floor(position.x + 0.5 + (dx * 1.6 - dz * side) / length) + 0.5;
+      const z = Math.floor(position.z + 0.5 + (dz * 1.6 + dx * side) / length) + 0.5;
+      const foot = navigationStandAt(bot, base.offset(x - base.x, 0, z - base.z), {rise: 2, drop: 2, policy: 'retreat'});
+      if (foot && base.distanceTo(foot) <= 8 && isCovered(foot)) candidates.set(foot.toString(), {foot, block});
+    }
   }
+  const ordered = [...candidates.values()].sort((a, b) => base.distanceTo(a.foot) - base.distanceTo(b.foot));
+  for (const {foot, block} of ordered.slice(0, 4)) {
+    if (ctx.interrupted) break;
+    try {
+      await ctx.travelTo(foot.x, foot.y, foot.z, 0, {allowHorizontalArrival: false, policy: 'retreat'});
+      const actual = bot.entity.position;
+      if (!ctx.interrupted && bot.entity.onGround === true && actual.distanceTo(foot) <= 0.7 && isCovered(actual)) {
+        return {reached: true, reason: 'cover_reached', detail: `已躲到${blockLabelOf(ctx, block.name)}后面的安全位置`};
+      }
+    } catch (error) {
+      if (ctx.interrupted) break;
+      logOf(ctx, '掩体站位未到达', error.message);
+    }
+  }
+  return ordered.length ? {reached: false, reason: 'cover_unreachable', detail: '已看到掩体，尚未到达安全站位'} : missing;
 }
 
 // 找最近的岸。
