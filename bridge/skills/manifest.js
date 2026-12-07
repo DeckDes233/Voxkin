@@ -1649,6 +1649,15 @@ module.exports = {
           description: "相对动作起点的最小水平位移，8–48 格。",
         },
         {
+          name: 'avoid_mining_landings',
+          type: 'array',
+          required: false,
+          default: [],
+          description: "主世界连通干路中最多 12 个已确认采矿受阻的整数脚位，只避开同层附近的落点。",
+          items: {type: 'object', properties: {x: {type: 'integer'}, y: {type: 'integer'}, z: {type: 'integer'}},
+            required: ['x', 'y', 'z'], additionalProperties: false},
+        },
+        {
           name: 'avoid_positions',
           type: 'array',
           required: false,

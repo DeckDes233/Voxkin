@@ -1,5 +1,5 @@
 import {
-  dryMiningFooting, followDryGround, followDryGroundCells, miningRouteExclusion, reachableDryGround,
+  dryFootCell, dryMiningFooting, followDryGround, followDryGroundCells, miningRouteExclusion, reachableDryGround,
   supportedDrySurfaceDrop, walkDryCell,
 } from '../dry_footing.js';
 import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
@@ -61,11 +61,26 @@ async function exploreMiningSite(args, ctx) {
   if (!Number.isFinite(minimum) || minimum < 8 || minimum > 48) throw new Error('min_distance 必须在 8–48 之间');
   const avoid = Array.isArray(args.avoid_positions) ? args.avoid_positions : [];
   if (avoid.some(p => !p || !['x', 'y', 'z'].every(axis => Number.isFinite(p[axis])))) throw new Error('avoid_positions 必须是有效坐标列表');
+  const avoidLandings = args.avoid_mining_landings ?? [];
+  if (!Array.isArray(avoidLandings) || avoidLandings.length > 12 ||
+      avoidLandings.some(p => !p || !['x', 'y', 'z'].every(axis => Number.isSafeInteger(p[axis])))) {
+    throw new Error('avoid_mining_landings 必须是最多 12 个有效脚位方块坐标');
+  }
   const toward = args.toward;
   if (toward != null && !['x', 'y', 'z'].every(axis => Number.isFinite(toward[axis]))) throw new Error('toward 必须是有效坐标');
   const preferRiverbank = args.prefer_riverbank === true;
   const woolRecovery = args.wool_search_recovery === true;
   const dimension = String(bot.game?.dimension).replace(/^minecraft:/, '');
+  const oldLandings = args.connected_route === true && dimension === 'overworld' ? avoidLandings : [];
+  const awayFromLanding = (point, radius) => {
+    if (!oldLandings.length) return true;
+    const feet = dryFootCell(bot, point);
+    // 已确认的矿道停步约束原层附近。换到有独立干燥脚位的另一层仍须走通并实测验收。
+    return oldLandings.every(landing => Math.abs(landing.y - feet.y) > 1 || horizontal(landing, point) >= radius);
+  };
+  const awayFromSites = (point, radius) =>
+    avoid.every(previous => horizontal(previous, point) >= radius) && awayFromLanding(point, radius);
+  const verifiedDryFooting = actual => dryMiningFooting(bot, actual) && (!oldLandings.length || bot.entity.onGround === true);
   const furnaceRecovery = args.furnace_threat_recovery === true && dimension === 'overworld';
   const connectedRoute = woolRecovery || preferRiverbank || args.connected_route === true;
   const surfaceRoute = woolRecovery || preferRiverbank || args.surface_route === true;
@@ -92,7 +107,7 @@ async function exploreMiningSite(args, ctx) {
   const checkOres = !surfaceRoute && !coveredEscape ? async () => {
     check();
     const at = bot.entity.position;
-    if (!avoid.some(a => horizontal(a, at) < 8)) await gatherRouteOres(ctx, oreWork);
+    if (awayFromSites(at, 8)) await gatherRouteOres(ctx, oreWork);
   } : null;
   // 近处敌人曾连续耗尽换区次数。先沿已验证的安全退路脱离，再检查能否开始探路。
   const threat = ctx.findHostile?.(threatRadius);
@@ -104,7 +119,7 @@ async function exploreMiningSite(args, ctx) {
       } catch (error) { fail(error.message, error.data); }
       check();
       const actual = bot.entity.position;
-      if (horizontal(actual, origin) >= minimum && dryMiningFooting(bot, actual) && avoid.every(p => horizontal(p, actual) >= 8)) {
+      if (horizontal(actual, origin) >= minimum && verifiedDryFooting(actual) && awayFromSites(actual, 8)) {
         return {status: 'succeeded', detail: '已沿干燥通道撤离敌怪', data: {relocation: arrival(actual)}};
       }
     } else {
@@ -139,7 +154,7 @@ async function exploreMiningSite(args, ctx) {
       extent = ground.points.reduce((d, p) => Math.max(d, horizontal(origin, p.offset(0.5, 0, 0.5))), 0);
       const isNewSite = p => {
         const center = p.offset(0.5, 0, 0.5);
-        return horizontal(origin, center) >= minimum + 1 && avoid.every(previous => horizontal(previous, center) >= 9);
+        return horizontal(origin, center) >= minimum + 1 && awayFromSites(center, 9);
       };
       candidates = ground.points.filter(isNewSite);
       if (!candidates.length && allowSupportedDrop && bot.entity.onGround === true && dryMiningFooting(bot, bot.entity.position)
@@ -161,8 +176,8 @@ async function exploreMiningSite(args, ctx) {
           dryDrop = {departure, landing: point(bot.entity.position)};
           const walked = await followDryGroundCells(ctx, route.parents, route.target, check, null, mayProceed);
           const actual = bot.entity.position;
-          if (walked === 'reached' && horizontal(origin, actual) >= minimum && dryMiningFooting(bot, actual)
-              && avoid.every(previous => horizontal(actual, previous) >= 8)) {
+          if (walked === 'reached' && horizontal(origin, actual) >= minimum && verifiedDryFooting(actual)
+              && awayFromSites(actual, 8)) {
             return {status: 'succeeded', detail: '已从有支撑的台沿落到干地，并实走到新矿区', data: {relocation: arrival(actual)}};
           }
           fail('下台后尚未到达新矿区，按实际干地落点重新观察');
@@ -195,13 +210,14 @@ async function exploreMiningSite(args, ctx) {
       const needsCrossing = toward && (!candidates.length || horizontal(origin, toward) - horizontal(candidates[0], toward) < minimum);
       if (!preferRiverbank && args.search_surface_bank !== false && (needsCrossing || args.search_surface_bank === true)) {
         const route = await findSurfaceCrossing(ctx, ground, toward, minimum, avoid);
-        if (route) {
+        if (route && awayFromLanding(route.bank, 9)) {
           attempted.push(point(route.bank));
           ctx.reportProgress?.('relocating', '已确认开阔水面和对岸落脚点，前往可搜索的干岸', 0,
             {relocation: relocation(), crossing: {departure: point(route.shore), bank: point(route.bank)}});
           const landed = await crossSurfaceWater(ctx, ground, route, check);
           const actual = bot.entity.position;
-          if (landed && horizontal(origin, actual) >= minimum && avoid.every(p => horizontal(p, actual) >= 8)) {
+          if (landed && horizontal(origin, actual) >= minimum && awayFromSites(actual, 8)
+              && (!oldLandings.length || verifiedDryFooting(actual))) {
             return {status: 'succeeded', detail: '已从水面渡到可搜索的干岸',
               data: {relocation: arrival(actual), crossing: {departure: point(route.shore), bank: point(route.bank)}, ...oreReceipt()}};
           }
@@ -227,7 +243,7 @@ async function exploreMiningSite(args, ctx) {
           {walkElevationChanges: ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)});
         if (outcome !== 'cancelled' && outcome !== 'reached' && !bot.entity.position.floored().equals(start)) {
           const actual = bot.entity.position;
-          if (horizontal(actual, origin) >= minimum && dryMiningFooting(bot, actual) && avoid.every(p => horizontal(p, actual) >= 8)) {
+          if (horizontal(actual, origin) >= minimum && verifiedDryFooting(actual) && awayFromSites(actual, 8)) {
             check();
             return {status: 'succeeded', detail: '已实走到原矿区以外的干地', data: {relocation: arrival(actual), ...oreReceipt()}};
           }
@@ -240,8 +256,8 @@ async function exploreMiningSite(args, ctx) {
       check();
       if (outcome === 'cancelled') fail('换矿区已取消');
       const actual = bot.entity.position;
-      if (outcome === 'reached' && horizontal(actual, origin) >= minimum && dryMiningFooting(bot, actual)
-        && !avoid.some(p => horizontal(p, actual) < 8)) {
+      if (outcome === 'reached' && horizontal(actual, origin) >= minimum && verifiedDryFooting(actual)
+        && awayFromSites(actual, 8)) {
         const verified = arrival(actual);
         const destination = verified.riverbank ? '可见水边的干岸' : '新的干燥矿区';
         return { status: 'succeeded', detail: `已到${destination}，水平移动 ${horizontal(actual, origin).toFixed(1)} 格`,
@@ -304,6 +320,8 @@ export const skills = {
       {name: 'allow_supported_drop', type: 'boolean', required: false, default: false, description: '主世界连通地表换区时，没有普通干路才可向已验实的相邻干地下降两格。'},
       {name: 'surface_route', type: 'boolean', required: false, default: false, description: '沿连通的露天干地换区，优先寻找远离旧点的草地。'},
       {name: 'search_surface_bank', type: 'boolean', required: false, default: false, description: '多处材料搜索失败后，可沿完整可见的水面前往未搜索的干岸。'},
+      { name: 'avoid_mining_landings', type: 'array', required: false, default: [], description: '主世界连通换矿区时避开最多 12 个已确认矿道停步脚位及相邻高度；其他高度仍须实走到干燥落点。',
+        items: {type: 'object', properties: {x: {type: 'integer'}, y: {type: 'integer'}, z: {type: 'integer'}}, required: ['x', 'y', 'z'], additionalProperties: false} },
       {name: 'prefer_riverbank', type: 'boolean', required: false, default: false, description: '只走连通露天干地，优先到附近静水河岸；没有观察到水边时继续探索干地。'},
       {name: 'prefer_higher_ground', type: 'boolean', required: false, default: false, description: '未指定资源方向时，优先选择地势较高的干燥落脚点。'},
       {name: 'toward', type: 'object', required: false, default: null, description: '已观测资源的 x/y/z 坐标，连通干地优先选靠近目标的落脚点。'},
