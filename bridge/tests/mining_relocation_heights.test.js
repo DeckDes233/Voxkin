@@ -90,3 +90,15 @@ test('旧井底分类不会让路线跨过流体、未知支撑或低顶', async
     assert.deepEqual(walked, []);
   }
 });
+
+test('另层候选的脚位尚未站稳时不会确认换区', async () => {
+  const {bot, ctx} = dryMiningRoute();
+  const walkOnce = ctx.walkOnce;
+  ctx.walkOnce = async (x, y, z) => {
+    const result = await walkOnce(x, y, z);
+    if (x === 13) bot.entity.onGround = false;
+    return result;
+  };
+  await assert.rejects(() => relocate(ctx, {avoid_mining_landings: [well]}),
+    error => error.data?.relocation?.attempted_positions[0]?.x === 13);
+});
