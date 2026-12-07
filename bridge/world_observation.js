@@ -74,6 +74,9 @@ function observeSurfaceAccess(bot, makeVec) {
   const sky = surfaceSkyLight(bot, makeVec(x, y + 1, z));
   if (!Number.isFinite(sky)) return null;
   const access = { sky_light: sky, exit: null };
+  const settled = bot.entity.onGround === true && typeof position.floored === 'function';
+  const dryFooting = (settled || sky >= 12) && dryMiningFooting(bot, position);
+  if (settled && dryFooting) access.settled_dry_footing = true;
   if (sky < 12 && coveredWorkFooting(bot)) access.covered_footing = true;
   if (sky < 12 && bot.time?.isDay === false) {
     const sites = stationarySites(bot);
@@ -89,7 +92,7 @@ function observeSurfaceAccess(bot, makeVec) {
     });
   }
   if (sky >= 12) {
-    if (dryMiningFooting(bot, position)) access.dry_footing = true;
+    if (dryFooting) access.dry_footing = true;
     if (onConnectedBank(bot)) access.connected_land = true;
     const walls = [[1, 0], [-1, 0], [0, 1], [0, -1]]
       .filter(([dx, dz]) => bot.blockAt(makeVec(x + dx, y + 2, z + dz), false)?.boundingBox === 'block');

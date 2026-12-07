@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import blockFactory from 'prismarine-block';
 import { Vec3 } from 'vec3';
 
 import { createObservation, inspectShelter, shelterScreensExternalThreat } from '../world_observation.js';
@@ -298,6 +299,43 @@ test('低亮度观察只在实际站稳且头顶有实心掩护时报告干地',
   assert.equal(covered(), undefined);
   roof = 'air';
   assert.equal(covered(), undefined);
+});
+
+test('天光和有顶工作位之外独立报告真实干燥站稳', () => {
+  const {bot} = makeWorld();
+  const Block = blockFactory('1.21.1');
+  bot.time.isDay = true;
+  bot.world = {raycast() { return null; }};
+  bot.entity.position = new Vec3(51.5072, 72, 212.6459);
+  bot.entity.onGround = true;
+  let skyLight = 0;
+  const column = new Map();
+  bot.blockAt = ({x, y, z}) => {
+    const name = column.has(y) ? column.get(y) : y < 72 ? 'dirt' : 'air';
+    return name ? Object.assign(Block.fromProperties(name, {}, 0), {position: new Vec3(x, y, z), skyLight}) : null;
+  };
+  const observe = () => createObservation(bot, {ready: true, executor: {}}).surface_access;
+  const dark = observe();
+  assert.equal(dark.sky_light, 0);
+  assert.equal(dark.settled_dry_footing, true);
+  assert.equal(dark.covered_footing, undefined);
+  assert.equal(dark.dry_footing, undefined);
+  bot.entity.onGround = false;
+  bot.entity.position.y = 72.17;
+  assert.equal(observe().settled_dry_footing, undefined);
+  skyLight = 15;
+  assert.equal(observe().dry_footing, true);
+  assert.equal(observe().settled_dry_footing, undefined);
+  bot.entity.position.y = 72;
+  bot.entity.onGround = true;
+  assert.equal(observe().settled_dry_footing, true);
+  skyLight = 0;
+  for (const [height, block] of [[71, null], [71, 'air'], [71, 'water'], [72, 'water'], [73, 'stone']]) {
+    column.set(height, block);
+    assert.equal(observe()?.settled_dry_footing, undefined, `Y=${height}: ${block}`);
+    column.clear();
+  }
+  assert.equal(observe().settled_dry_footing, true);
 });
 
 test('地下出口先检查支撑面，同一位置的地形变化立即可见', () => {
