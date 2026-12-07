@@ -68,6 +68,7 @@ from voxkin.agent.recovery_evidence import (
 )
 from voxkin.agent.resource_policy import batch_resource_step
 from voxkin.agent.runner import StepSpec
+from voxkin.agent.s2_shoreline_recovery import plan_s2_dirt_shoreline
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -301,6 +302,13 @@ class StageGoalPolicy:
             else:
                 step, method_key = self._surface_ascent(state, "s2:animal_surface", exit_point)
         if method_key == "s2:mine_collect:dirt":
+            shoreline = plan_s2_dirt_shoreline(self.state, state, step, method_key)
+            if shoreline is not None:
+                step, method_key = shoreline
+                if step is None:
+                    return PolicyDecision(wait_reason=method_key)
+                if step.tool != "mine_collect":
+                    return PolicyDecision(step, method_key)
             step, method_key = self._plan_s2_dirt_collection(step, method_key, state)
             if step is None:
                 return PolicyDecision(wait_reason="夜间取土点有敌怪，退路受阻，等待敌情、位置或天光变化")

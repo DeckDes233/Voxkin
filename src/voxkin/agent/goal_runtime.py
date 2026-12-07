@@ -144,6 +144,7 @@ from voxkin.agent.recovery_evidence import (
 )
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.runner import StepSpec, Verifier
+from voxkin.agent.s2_shoreline_recovery import S2_DRY_BANK_RELOCATION, confirmed_s2_shoreline_preemption
 from voxkin.agent.strategy_choices import (
     OPTIONAL_STRATEGIES,
     WoodPrefetch,
@@ -1432,7 +1433,7 @@ class GoalRuntime:
                 if monitor is not None and not admission_retry:
                     method_key = site_method(monitor, step, method_key, state)
                 planned_scope = (_s4_stable_world_id(state), dimension_id(state.get("dimension")))
-                if not local_repair and not shelter_before_review and step.verify.get("site") != _S5_FLINT_SURFACE and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
+                if not local_repair and not shelter_before_review and step.verify.get("site") not in {_S5_FLINT_SURFACE, S2_DRY_BANK_RELOCATION} and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
                         or (self.interrupts_enabled and self.state.get("cognitive_failures"))
                         or self._method_failure_count(method_key) >= self.goal.budget.max_attempts_per_method):
@@ -1458,8 +1459,6 @@ class GoalRuntime:
                     preemptions += 1
                     if step.tool == "fight_dragon" and self._record_dragon_damage(state):
                         preemptions = 0
-                    if preemptions > MAX_PREEMPTIONS:
-                        return self._block("preemption_budget", "安全抢占次数超出目标重评预算")
                     safe_state = await self._wait_after_safety()
                     if safe_state is None:
                         return self._result(False, "preempted", "等待 Bridge 安全动作完成与新观察")
@@ -1478,6 +1477,9 @@ class GoalRuntime:
                     )
                     if verified_goal and not (self.goal.stage == "S3" and self.state.get("s3_low_oxygen_relocation_required")):
                         return await self._complete("抢占后的新观察满足目标")
+                    if preemptions > MAX_PREEMPTIONS:
+                        self._record_observation(safe_state, save=False)
+                        return self._block("preemption_budget", "安全抢占次数超出目标重评预算")
                     # 抢占不计方法失败和重试预算，重新读取依赖后再选择方法。
                     continue
                 if self._stop_requested:
@@ -2224,7 +2226,7 @@ class GoalRuntime:
             observation = _fresh_terminal_observation(pending, data)
             if status != "succeeded" or pending.get("receipt_confirmed") is not True or observation is None or not _fresh_terminal_state(pending, status, state):
                 return False, "换矿区缺少成功回执及同 session 新鲜观察"
-            if (condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT, S5_WOOD_NEW_GROUND, S5_FOOD_REARM}
+            if (condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT, S5_WOOD_NEW_GROUND, S5_FOOD_REARM, S2_DRY_BANK_RELOCATION}
                     and not dry_overworld_surface(observation)):
                 return False, "未在主世界确认新的露天干地落点"
             if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
@@ -3341,7 +3343,7 @@ class GoalRuntime:
 
     async def _wait_after_safety(self) -> dict[str, Any] | None:
         pending = self.state.get("pending_action") or {}
-        terminal = confirmed_blaze_safety_preemption(pending)
+        terminal = confirmed_blaze_safety_preemption(pending) or confirmed_s2_shoreline_preemption(pending)
         last = terminal or self.state.get("last_observation") or {}
         baseline = (
             str(last.get("session_id") or ""),
