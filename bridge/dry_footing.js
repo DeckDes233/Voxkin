@@ -44,11 +44,14 @@ export async function withDryGroundMovement(bot, action, walkOnly = false, {allo
   const original = {allowSprinting: movements.allowSprinting, allowParkour: movements.allowParkour,
     allow1by1towers: movements.allow1by1towers, canDig: movements.canDig,
     maxDropDown: movements.maxDropDown, infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
-    exclusionAreasStep: movements.exclusionAreasStep, scafoldingBlocks: movements.scafoldingBlocks};
+    exclusionAreasStep: movements.exclusionAreasStep};
   Object.assign(movements, {allowParkour: false, allow1by1towers: false, canDig: false, maxDropDown: 1, infiniteLiquidDropdownDistance: false,
     exclusionAreasStep: [...(movements.exclusionAreasStep || []), block => miningRouteExclusion(bot, block)]});
   // 关闭单柱仍允许寻路器横向搭方块。干地移动只能沿现有支撑走。
-  if (!allowScaffolding) movements.scafoldingBlocks = [];
+  if (!allowScaffolding && Array.isArray(movements.scafoldingBlocks)) {
+    original.scafoldingBlocks = movements.scafoldingBlocks;
+    movements.scafoldingBlocks = [];
+  }
   if (walkOnly) movements.allowSprinting = false;
   try { return await action(); }
   finally { Object.assign(movements, original); }
