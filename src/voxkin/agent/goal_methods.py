@@ -1638,6 +1638,27 @@ def choose_s4_preflight_action(
     return True, None
 
 
+S4_MINING_SITE_MEMORY_LIMIT = 12
+
+
+def _s4_stop_cell(position: object) -> tuple[int, int, int] | None:
+    if not isinstance(position, dict) or not all(
+        type(position.get(axis)) in (int, float) and math.isfinite(position[axis]) for axis in "xyz"
+    ):
+        return None
+    return math.floor(position["x"]), math.floor(position["y"]), math.floor(position["z"])
+
+
+def s4_distinct_surface_stops(positions: list[dict]) -> list[dict]:
+    distinct = {}
+    for position in positions:
+        cell = _s4_stop_cell(position)
+        if cell is not None:
+            distinct.pop(cell, None)
+            distinct[cell] = position
+    return list(distinct.values())[-S4_MINING_SITE_MEMORY_LIMIT:]
+
+
 def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
     inventory = state.get("inventory") or {}
     if inventory_count(inventory, "diamond_pickaxe") >= 1:
@@ -1681,8 +1702,8 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
             goal_state.pop("s4_horizontal_stop", None)
     if goal_state.get("s4_safe_route_fallback_pending") is True:
         if relocation_reason:
-            avoid = [*(goal_state.get("s4_surface_stops") or []), failure["position"]]
-            arguments = {"min_distance": 12, "avoid_positions": avoid[-12:]}
+            avoid = s4_distinct_surface_stops([*(goal_state.get("s4_surface_stops") or []), failure["position"]])
+            arguments = {"min_distance": 12, "avoid_positions": avoid}
             if ((state.get("surface_access") or {}).get("connected_land") is True
                     and any(c.get("reason") in {"up_stair_support", "return_headroom", "unstable_opening"}
                             for c in failure.get("candidates", []))):
@@ -1728,10 +1749,10 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
         site = last_search.get("position")
         if (last_search.get("local_routes_exhausted") is True and isinstance(site, dict)
                 and all(type(site.get(axis)) in (int, float) and math.isfinite(site[axis]) for axis in "xyz")):
-            avoid = [*(goal_state.get("s4_surface_stops") or []), dict(site)]
+            avoid = s4_distinct_surface_stops([*(goal_state.get("s4_surface_stops") or []), dict(site)])
             return _s3_action(
                 "离开已查完的钻石矿区，到新的干地继续找矿", "explore_mining_site",
-                {"min_distance": 12, "avoid_positions": avoid[-12:], "connected_route": True},
+                {"min_distance": 12, "avoid_positions": avoid, "connected_route": True},
                 {"type": "s4_surface_relocation", "min_distance": 12, "site": "s4_diamond_relocation"},
                 150,
             )
@@ -1741,16 +1762,14 @@ def choose_s4_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
         return None
     target_y = max(S4_TARGET_Y, math.floor(y) - S4_DESCENT_STEP)
     shaft_depth = max(1, min(S4_DESCENT_STEP, math.floor(y) - target_y))
+    arguments = {"shaft": shaft_depth, "length": 0, "branches": 0, "branchLength": 1, "torchInterval": 0}
+    landings = _s4_known_unsupported_landings(state, goal_state)
+    if landings:
+        arguments["known_unsupported_landings"] = landings
     return StepSpec(
         "以有界安全阶梯下探一段后重新观察钻石矿",
         "strip_mine",
-        {
-            "shaft": shaft_depth,
-            "length": 0,
-            "branches": 0,
-            "branchLength": 1,
-            "torchInterval": 0,
-        },
+        arguments,
         {"type": "s4_depth_reached", "target_y": target_y},
         retries=1,
         timeout_s=180.0,
@@ -1840,6 +1859,8 @@ def _s4_stair_relocation_reason(data: dict) -> str | None:
             or not all(type(position.get(axis)) in (int, float) and math.isfinite(position[axis]) for axis in "xyz")
             or len(candidates) != 4 or not all(c.get("loaded") for c in candidates)):
         return None
+    if any(c.get("reason") == "known_unsupported_landing" for c in candidates):
+        return "离开通向已复查无支撑井底的路线，再另择矿点"
     if all(c.get("reason") == "hazard" and c.get("name") == "water" for c in candidates):
         return "离开四面有水的下探点，再从干地开矿"
     if (any(c.get("reason") == "unsupported" for c in candidates)
@@ -1882,9 +1903,66 @@ def _s4_partial_stair_stop(data: dict, observation: dict) -> bool:
     return True
 
 
-def mark_s4_known_no_safe_stair(
-    goal_state: dict[str, Any], pending: dict[str, Any], status: str, data: dict[str, Any]
-) -> bool:
+def _s4_stable_world_id(observation: dict) -> str | None:
+    world_id = observation.get("world_id")
+    if isinstance(world_id, str) and world_id.strip() and world_id != observation.get("session_id"):
+        return world_id
+    return None
+
+
+def _s4_confirmed_unsupported_landing(
+    action: dict, data: dict, observation: dict,
+) -> dict | None:
+    world_id = _s4_stable_world_id(observation)
+    if (not world_id or action.get("baseline_world_id") != world_id
+            or (action.get("expected_condition") or {}).get("type") != "s4_depth_reached"
+            or not _s4_partial_stair_stop(data, observation)
+            or not all(candidate["reason"] == "unsupported" for candidate in data["candidates"])):
+        return None
+    return {
+        "world_id": world_id,
+        "dimension": dimension_id(observation.get("dimension")),
+        "position": {axis: data["position"][axis] for axis in "xyz"},
+        "action_id": action.get("action_id"),
+    }
+
+
+def _s4_remember_unsupported_landing(landings: list[dict], landing: dict) -> None:
+    scope = ("world_id", "dimension", "position")
+    landings[:] = [previous for previous in landings if any(previous[key] != landing[key] for key in scope)]
+    landings.append(landing)
+    del landings[:-S4_MINING_SITE_MEMORY_LIMIT]
+
+
+def _s4_unsupported_landing_memory(goal_state: dict) -> list[dict]:
+    landings = goal_state.get("s4_unsupported_landings")
+    if isinstance(landings, list):
+        return landings
+    landings = []
+    # 旧检查点中的地表换区坐标没有地形证据，从已确认的原始回执恢复井底。
+    for action in goal_state.get("action_history") or []:
+        data = action.get("result_data") or {}
+        observation = _s4_confirmed_stair_stop_observation(action, action.get("status"), data)
+        if observation is not None:
+            landing = _s4_confirmed_unsupported_landing(action, data, observation)
+            if landing is not None:
+                _s4_remember_unsupported_landing(landings, landing)
+    goal_state["s4_unsupported_landings"] = landings
+    return landings
+
+
+def _s4_known_unsupported_landings(state: dict, goal_state: dict) -> list[dict]:
+    world_id = _s4_stable_world_id(state)
+    if world_id is None:
+        return []
+    dimension = dimension_id(state.get("dimension"))
+    return [dict(landing["position"]) for landing in _s4_unsupported_landing_memory(goal_state)
+            if landing["world_id"] == world_id and landing["dimension"] == dimension]
+
+
+def _s4_confirmed_stair_stop_observation(
+    pending: dict[str, Any], status: str | None, data: dict[str, Any],
+) -> dict | None:
     if (
         pending.get("tool") != "strip_mine"
         or not str(pending.get("method_key") or "").startswith("s4:descend:")
@@ -1894,12 +1972,18 @@ def mark_s4_known_no_safe_stair(
         or data.get("phase") != "safe_stop"
         or data.get("reason") != "no_safe_stair"
     ):
-        return False
-    observation = _fresh_terminal_observation(pending, data)
-    if observation is None or (status == "partial" and not _s4_partial_stair_stop(data, observation)):
-        return False
+        return None
     admission = data.get("admission") or pending.get("admission")
     if isinstance(admission, dict) and admission.get("started") is False:
+        return None
+    return _fresh_terminal_observation(pending, data)
+
+
+def mark_s4_known_no_safe_stair(
+    goal_state: dict[str, Any], pending: dict[str, Any], status: str, data: dict[str, Any]
+) -> bool:
+    observation = _s4_confirmed_stair_stop_observation(pending, status, data)
+    if observation is None or (status == "partial" and not _s4_partial_stair_stop(data, observation)):
         return False
     if not _s4_stair_relocation_reason(data):
         if int(goal_state.get("s4_safe_stair_stops", 0)) >= S4_MAX_SAFE_ROUTE_FALLBACKS:
@@ -1913,6 +1997,9 @@ def mark_s4_known_no_safe_stair(
         "detail": pending.get("result_detail", ""),
         "data": data,
     }
+    landing = _s4_confirmed_unsupported_landing(pending, data, observation)
+    if landing is not None:
+        _s4_remember_unsupported_landing(_s4_unsupported_landing_memory(goal_state), landing)
     return True
 
 

@@ -53,6 +53,7 @@ from voxkin.agent.goal_methods import (
     record_s4_diamond_outcome,
     record_s4_horizontal_fallback_success,
     record_s4_wood_search_outcome,
+    s4_distinct_surface_stops,
     s5_portal_hint,
     start_s3_ore_region,
     verify_s4_depth_reached,
@@ -3825,7 +3826,7 @@ class GoalRuntime:
         if self._method_stage == "S4" and (pending.get("expected_condition") or {}).get("type") in {"s4_surface_relocation", "s4_ledge_bypass"}:
             sites = (pending.get("arguments") or {}).get("avoid_positions") or [
                 *(self.state.get("s4_surface_stops") or []), pending["expected_condition"]["hazard"]]
-            self.state["s4_surface_stops"] = sites[-12:]
+            self.state["s4_surface_stops"] = s4_distinct_surface_stops(sites)
             self.state["s4_safe_route_fallback_pending"] = False
             self.state.pop("s4_horizontal_stop", None)
             self.state["s4_diamond_no_progress"] = 0
