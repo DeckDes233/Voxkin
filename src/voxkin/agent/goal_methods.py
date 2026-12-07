@@ -15,6 +15,7 @@ from voxkin.agent.recovery_evidence import (
     surface_iron_relocation_tried,
 )
 from voxkin.agent.runner import StepSpec
+from voxkin.bridge.protocol import safety_holds_executor
 
 
 FOOD_ITEMS = {
@@ -339,6 +340,88 @@ def choose_early_action(stage: str, state: dict[str, Any]) -> StepSpec | None:
     return None
 
 
+def _s2_meal_position(value: Any) -> tuple[float, float, float] | None:
+    if not isinstance(value, dict) or not all(type(value.get(axis)) in (int, float)
+                                             and math.isfinite(value[axis]) for axis in "xyz"):
+        return None
+    return float(value["x"]), float(value["y"]), float(value["z"])
+
+
+def _s2_meal_safety(state: dict[str, Any], goal_state: dict[str, Any]) -> tuple[bool, StepSpec | None]:
+    if safety_holds_executor(state) or state.get("on_fire") is True:
+        goal_state["s2_wait_reason"] = "等待紧急避险交还执行权，再安全进食"
+        return False, None
+    surface = state.get("surface_access") or {}
+    if surface.get("in_water") is True:
+        open_water = surface.get("open_water") is True
+        args = {"shallow_exit": True, "radius": 16, "timeout": 35} if open_water else {"shallow_exit": False}
+        return False, StepSpec("先在干地站稳，再进食回血", "swim_out", args,
+                               {"type": "result_event", "event": "connected_bank_reached" if open_water else "dry_bank_reached"},
+                               retries=1, timeout_s=55, effect_class="replan")
+    shelter = state.get("shelter") or {}
+    bounds = _shelter_bounds(shelter) if shelter.get("sealed") is True else None
+    archer_exposed = state.get("overworld_archer_exposed")
+    other_danger = (state.get("danger") is True or state.get("hostile_nearby") is True
+                    or bool(state.get("hostiles") or state.get("nearby_hostiles") or state.get("threats")))
+    if bounds is not None and shelter.get("inside") is True and archer_exposed is not True and not other_danger:
+        return True, None
+
+    session = state.get("session_id")
+    feet = _s2_meal_position(state.get("position"))
+    recent = [
+        row for row in (goal_state.get("action_history") or [])[-32:]
+        if session and row.get("session_id") == session and row.get("receipt_confirmed") is True
+        and row.get("status") != "rejected_before_start" and (row.get("result_data") or {}).get("started") is not False
+        and (row.get("expected_condition") or {}).get("s2_meal_route")
+    ]
+    suspects = (state.get("overworld_search_hostiles") or []) or (state.get("overworld_mining_hostiles") or [])
+    if not other_danger and not suspects and archer_exposed is not True:
+        if not recent or (state.get("overworld_search_hostiles") == [] and type(state.get("revision")) is int
+                          and surface.get("dry_footing") is True
+                          and state["revision"] > (recent[-1].get("revision") or 0)):
+            return True, None
+        goal_state["s2_wait_reason"] = "等待新一帧确认火线已清除，再进食回血"
+        return False, None
+    if not other_danger and archer_exposed is False and feet is not None and recent and surface.get("dry_footing") is True:
+        last = recent[-1]
+        data = last.get("result_data") or {}
+        cover = _fresh_terminal_observation(last, data) or {}
+        cover_feet = _s2_meal_position(cover.get("position"))
+        no_close_threat = all(isinstance(entry, dict) and type(entry.get("distance")) in (int, float)
+                              and entry["distance"] >= 8 for entry in suspects)
+        if (last.get("status") == "succeeded" and (data.get("effects") or {}).get("cover_reached") is True
+                and cover_feet is not None and math.dist(feet, cover_feet) <= 0.75 and no_close_threat
+                and dimension_id(cover.get("dimension")) == dimension_id(state.get("dimension"))
+                and (not state.get("world_id") or cover.get("world_id") == state["world_id"])
+                and type(state.get("revision")) is int and state["revision"] >= int(cover["revision"])):
+            return True, None
+
+    goal_state["s2_wait_reason"] = "等待不同退路或已确认的安全掩护，再进食回血"
+    if feet is None:
+        return False, None
+    cell = [math.floor(value) for value in feet]
+    attempts = [route for row in recent if isinstance((route := row["expected_condition"]).get("origin"), list)
+                and math.dist(cell, route["origin"]) <= 1.5]
+    if bounds is not None and shelter.get("inside") is not True:
+        base, top = _s2_meal_position(bounds["min"]), _s2_meal_position(bounds["max"])
+        if base is not None and top is not None and all(right >= left for left, right in zip(base, top)):
+            center = {"x": math.floor((base[0] + top[0]) / 2), "y": math.floor(base[1]) + 1,
+                      "z": math.floor((base[2] + top[2]) / 2)}
+            if (math.dist(feet, tuple(center.values())) <= 12
+                    and not any(attempt.get("s2_meal_route") == "shelter" and attempt.get("target") == center
+                                for attempt in attempts)):
+                return False, StepSpec("沿干地进入已确认的封闭庇护所", "goto", {**center, "dry_only": True},
+                                       {"type": "inside_shelter", "s2_meal_route": "shelter", "origin": cell,
+                                        "target": center}, retries=0, timeout_s=30, effect_class="replan")
+    if any(attempt.get("s2_meal_route") == "cover" for attempt in attempts):
+        return False, None
+    health = state.get("health")
+    threshold = min(20, math.floor(health) + 1) if type(health) in (int, float) and math.isfinite(health) else 10
+    return False, StepSpec("先沿安全脚位撤离敌怪并核对掩体", "flee_low_health", {"threshold": threshold},
+                           {"type": "always", "s2_meal_route": "cover", "origin": cell},
+                           retries=0, timeout_s=35, effect_class="replan")
+
+
 def choose_s2_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
     """依观察补齐过夜依赖；白天先在室外准备，夜间先获得封闭安全点。"""
     inventory = state.get("inventory") or {}
@@ -372,11 +455,17 @@ def choose_s2_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepS
 
     goal_state.pop("s2_wait_reason", None)
     health = state.get("health")
-    if isinstance(health, (int, float)) and 0 < health <= 10 and not (state.get("surface_access") or {}).get("in_water"):
+    has_food = any(inventory_count(inventory, item) > 0 for item in FOOD_ITEMS)
+    wounded = isinstance(health, (int, float)) and 0 < health <= 10
+    if wounded or (not food_ready and has_food):
+        ready_to_eat, escape = _s2_meal_safety(state, goal_state)
+        if not ready_to_eat:
+            return escape
+    if wounded:
         if food >= 18:
             goal_state["s2_wait_reason"] = "等待生命恢复到可采集范围"
             return None
-        if any(inventory_count(inventory, item) > 0 for item in FOOD_ITEMS):
+        if has_food:
             return action("进食以恢复生命", "eat_if_hungry", {"threshold": 18, "count": 0},
                           {"type": "food", "min": min(18, math.floor(food) + 1)}, 60)
 

@@ -273,6 +273,11 @@ class StageGoalPolicy:
         if step is None:
             return PolicyDecision(wait_reason=self.state.get("s2_wait_reason") or "等待下一次夜晚或新鲜状态变化")
         method_key = f"s2:{step.tool}:{step.arguments.get('block') or step.arguments.get('item') or 'default'}"
+        if step.verify.get("s2_meal_route"):
+            site = ",".join(str(coord) for coord in step.verify["origin"])
+            target = step.verify.get("target")
+            destination = ":" + ",".join(str(target[axis]) for axis in "xyz") if target else ""
+            method_key += f":meal:{site}{destination}"
         surface = state.get("surface_access") or {}
         feet = state.get("position")
         exit_point = surface.get("exit")
