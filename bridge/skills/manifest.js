@@ -1836,6 +1836,13 @@ module.exports = {
           default: 10,
           description: "血量低于该值就撤退，范围 1-20。",
         },
+        {
+          name: 'for_meal',
+          type: 'boolean',
+          required: false,
+          default: false,
+          description: "进食前复查现场威胁，有危险时先撤到掩体。",
+        },
       ],
       preconditions: "桥接已连接且 bot 已进入世界。",
       observations: "读取背包、位置、朝向、附近方块与实体状态。",

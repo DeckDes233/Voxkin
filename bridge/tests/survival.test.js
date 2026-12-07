@@ -1,7 +1,73 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Vec3 } from 'vec3';
 
 import { insideShelterRoom, shelterPlan, skills } from '../skills/survival.js';
+
+function mealRetreatScene({ archer = true, move = true, clear = true } = {}) {
+  const calls = [];
+  let screened = false;
+  const enemy = { id: 14, name: 'skeleton', position: new Vec3(14.5, 1, 0.5) };
+  const bot = {
+    health: 20,
+    food: 7,
+    game: { dimension: 'overworld' },
+    entity: { position: new Vec3(0.5, 1, 0.5), onGround: true },
+    entities: archer ? { 14: enemy } : {},
+    world: { raycast: () => screened ? {} : null },
+    blockAt: p => makeBlock(Math.floor(p.y) === 0 ? 'stone' : 'air'),
+    clearControlStates: () => { calls.push('clear'); },
+  };
+  const ctx = {
+    bot,
+    findHostile: radius => {
+      assert.equal(radius, 8);
+      return null;
+    },
+    retreatFrom: async target => {
+      calls.push(target.id);
+      if (move) bot.entity.position = new Vec3(-0.5, 1, 0.5);
+      screened = clear;
+      return true;
+    },
+  };
+  return { ctx, calls };
+}
+
+test('满血低饥饿仍撤离 14 格外的骷髅火线并复查干地', async () => {
+  const { ctx, calls } = mealRetreatScene();
+  const result = await skills.flee_low_health.handler({ threshold: 20, for_meal: true }, ctx);
+  assert.deepEqual(calls, ['clear', 14]);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.reason, 'meal_retreat_verified');
+  assert.deepEqual(result.effects, { retreated: true, cover_reached: false });
+  assert.equal(result.observed.position.x, -0.5);
+});
+
+test('满血且现场无威胁时只回报观察，旧撤退入口仍遵守血量阈值', async () => {
+  const quiet = mealRetreatScene({ archer: false });
+  const result = await skills.flee_low_health.handler({ threshold: 20, for_meal: true }, quiet.ctx);
+  assert.deepEqual(quiet.calls, []);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.reason, 'meal_site_clear');
+  assert.deepEqual(result.effects, { retreated: false, cover_reached: false });
+
+  const legacy = mealRetreatScene();
+  const legacyResult = await skills.flee_low_health.handler({ threshold: 20 }, legacy.ctx);
+  assert.deepEqual(legacy.calls, []);
+  assert.equal(legacyResult.status, 'succeeded');
+});
+
+test('没有位移或撤离后仍在火线时不报告已经脱险', async () => {
+  for (const [move, clear, reason] of [[false, true, 'retreat_unverified'], [true, false, 'meal_site_unsafe']]) {
+    const { ctx, calls } = mealRetreatScene({ move, clear });
+    const result = await skills.flee_low_health.handler({ for_meal: true }, ctx);
+    assert.deepEqual(calls, ['clear', 14]);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.reason, reason);
+    assert.deepEqual(result.effects, { retreated: false, cover_reached: false });
+  }
+});
 
 function makeBlock(name) {
   return { name, boundingBox: name === 'air' ? 'empty' : 'block' };

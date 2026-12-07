@@ -121,3 +121,24 @@ def test_s2_prioritizes_safety_owner_and_swimming_then_eats_in_safe_daylight():
     world["surface_access"]["in_water"] = False
     world.update(is_day=True, overworld_search_hostiles=[], overworld_archer_exposed=False)
     assert agent.choose(world, set()).step.tool == "eat_if_hungry"
+
+
+def test_full_health_hungry_s2_checks_cover_without_faking_a_retreat():
+    world = wounded_scene()
+    world.update(health=20, food=7, overworld_archer_exposed=True, overworld_search_hostiles=[])
+    checkpoint = {}
+    agent = policy(checkpoint)
+    escape = agent.choose(world, set()).step
+    assert escape.tool == "flee_low_health"
+    assert escape.arguments == {"threshold": 20, "for_meal": True}
+
+    world.update(revision=10, overworld_archer_exposed=False,
+                 overworld_search_hostiles=[{"name": "zombie", "distance": 10.0}])
+    receipt = retreat_receipt(escape)
+    receipt.update(status="succeeded")
+    receipt["result_data"].update(reason="retreat_verified", effects={"retreated": False, "cover_reached": False})
+    checkpoint["action_history"] = [receipt]
+    assert agent.choose(world, set()).step is None
+
+    receipt["result_data"].update(reason="meal_site_clear", observed={"meal_site_safe": True})
+    assert agent.choose(world, set()).step.tool == "eat_if_hungry"

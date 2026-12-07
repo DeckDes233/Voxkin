@@ -9,6 +9,7 @@ import { besideDrop, dryMiningFooting, followDryGroundCells, reachableDryGround 
 import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
 import {hasNavigationCover, navigationStandAt} from '../navigation_risk.js';
 import {navigationPosition} from '../navigation_session.js';
+import { exposedOverworldArcher } from '../local_reflex.js';
 
 /* ============================ 纯逻辑：可以单独测试 ============================ */
 
@@ -1690,10 +1691,18 @@ export const skills = {
         default: 10,
         description: '血量低于该值就撤退，范围 1-20。',
       },
+      {
+        name: 'for_meal',
+        type: 'boolean',
+        required: false,
+        default: false,
+        description: '进食前复查火线和近身敌怪。仍有威胁时先撤离，满血也适用。',
+      },
     ],
     handler: async (args, ctx) => {
       const bot = ctx.bot;
       if (!bot || !bot.entity) throw new Error('bot 还没进入世界，没有办法撤退');
+      if (args.for_meal === true) return findMealSafety(ctx);
       const threshold = clampNumber(args.threshold, 10, 1, 20);
       const tracker = trackDamage(bot);
       const health = Number(bot.health ?? 20);
@@ -1704,13 +1713,7 @@ export const skills = {
           status: 'succeeded',
         };
       }
-      // 先停追击：把寻路和移动控制都松掉。
-      try {
-        stopPathfinderAndClearGoal(bot.pathfinder);
-        if (typeof bot.clearControlStates === 'function') bot.clearControlStates();
-      } catch (error) {
-        logOf(ctx, '停下追击失败', error.message);
-      }
+      stopPursuit(ctx);
       const threat = pickThreat(ctx, tracker);
       const notes = [];
       let retreated = false;
@@ -1840,6 +1843,71 @@ export const skills = {
 };
 
 /* ============================ 内部辅助 ============================ */
+
+function stopPursuit(ctx) {
+  try {
+    stopPathfinderAndClearGoal(ctx.bot.pathfinder);
+    if (typeof ctx.bot.clearControlStates === 'function') ctx.bot.clearControlStates();
+  } catch (error) {
+    logOf(ctx, '停下追击失败', error.message);
+  }
+}
+
+function mealThreat(ctx) {
+  return exposedOverworldArcher(ctx.bot) || ctx.findHostile?.(8);
+}
+
+function mealSafetyResult(ctx, { checkedOnly = false, moved = false, covered = false } = {}) {
+  const { bot } = ctx;
+  const body = bot.entity;
+  const settled = body?.onGround === true && !body.isInWater && !body.isInLava && bot.health > 0
+    && dryMiningFooting(bot, body.position);
+  const safe = !ctx.interrupted && settled && !mealThreat(ctx);
+  const retreated = safe && moved;
+  const coverReached = safe && covered;
+  let status = 'blocked';
+  let reason = safe ? 'retreat_unverified' : 'meal_site_unsafe';
+  let detail = '尚未确认撤离到可进食的安全位置';
+  if (ctx.interrupted) {
+    status = 'cancelled';
+    reason = 'navigation_cancelled';
+    detail = '撤离已中断';
+  } else if (retreated || coverReached) {
+    status = 'succeeded';
+    reason = coverReached ? 'cover_reached' : 'meal_retreat_verified';
+    detail = '已确认脱离威胁并站稳在干地';
+  } else if (checkedOnly && safe) {
+    status = 'succeeded';
+    reason = 'meal_site_clear';
+    detail = '当前位置未发现火线或近身敌怪';
+  }
+  return {
+    status,
+    reason,
+    detail,
+    observed: { position: navigationPosition(bot), meal_site_safe: safe, moved },
+    effects: { retreated, cover_reached: coverReached },
+  };
+}
+
+async function findMealSafety(ctx) {
+  if (ctx.interrupted) return mealSafetyResult(ctx);
+  const { bot } = ctx;
+  const body = bot.entity;
+  const dimension = bot.game?.dimension;
+  if (body.isInWater || body.isInLava) return mealSafetyResult(ctx);
+  const threat = mealThreat(ctx);
+  if (!threat) return mealSafetyResult(ctx, { checkedOnly: true });
+  const start = body.position.clone();
+  const live = () => !ctx.interrupted && bot.entity === body && bot.game?.dimension === dimension && bot.health > 0;
+  stopPursuit(ctx);
+  await ctx.retreatFrom(threat);
+  if (!live()) return mealSafetyResult(ctx);
+  const remainingThreat = mealThreat(ctx);
+  const cover = remainingThreat ? await seekCover(ctx, remainingThreat) : null;
+  if (!live()) return mealSafetyResult(ctx);
+  return mealSafetyResult(ctx, { moved: distanceBetween(start, body.position) > 0.5, covered: cover?.reached });
+}
 
 // 找最近的威胁：优先用刚才的伤害来源，其次找最近的敌对生物。
 function pickThreat(ctx, tracker) {

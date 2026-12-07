@@ -389,7 +389,12 @@ def _s2_meal_safety(state: dict[str, Any], goal_state: dict[str, Any]) -> tuple[
         cover_feet = _s2_meal_position(cover.get("position"))
         no_close_threat = all(isinstance(entry, dict) and type(entry.get("distance")) in (int, float)
                               and entry["distance"] >= 8 for entry in suspects)
-        if (last.get("status") == "succeeded" and (data.get("effects") or {}).get("cover_reached") is True
+        effects = data.get("effects") or {}
+        safe_reached = effects.get("cover_reached") is True or (
+            data.get("reason") == "meal_retreat_verified" and effects.get("retreated") is True
+        )
+        safe_in_place = data.get("reason") == "meal_site_clear" and (data.get("observed") or {}).get("meal_site_safe") is True
+        if (last.get("status") == "succeeded" and (safe_reached or safe_in_place)
                 and cover_feet is not None and math.dist(feet, cover_feet) <= 0.75 and no_close_threat
                 and dimension_id(cover.get("dimension")) == dimension_id(state.get("dimension"))
                 and (not state.get("world_id") or cover.get("world_id") == state["world_id"])
@@ -417,7 +422,8 @@ def _s2_meal_safety(state: dict[str, Any], goal_state: dict[str, Any]) -> tuple[
         return False, None
     health = state.get("health")
     threshold = min(20, math.floor(health) + 1) if type(health) in (int, float) and math.isfinite(health) else 10
-    return False, StepSpec("先沿安全脚位撤离敌怪并核对掩体", "flee_low_health", {"threshold": threshold},
+    return False, StepSpec("先沿安全脚位撤离敌怪并核对掩体", "flee_low_health",
+                           {"threshold": threshold, "for_meal": True},
                            {"type": "always", "s2_meal_route": "cover", "origin": cell},
                            retries=0, timeout_s=35, effect_class="replan")
 
@@ -468,6 +474,9 @@ def choose_s2_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepS
         if has_food:
             return action("进食以恢复生命", "eat_if_hungry", {"threshold": 18, "count": 0},
                           {"type": "food", "min": min(18, math.floor(food) + 1)}, 60)
+    elif not food_ready and has_food and state.get("overworld_archer_exposed") is False:
+        return action("在已确认安全的位置补足饥饿值", "eat_if_hungry", {"threshold": 8, "count": 0},
+                      {"type": "food", "min": 8}, 60.0)
 
     if inside and shelter.get("size") == 3 and shelter.get("sealed") is True:
         if day is True and not _danger_now(state):
