@@ -1,6 +1,6 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {setImmediate as afterCallbacks, setTimeout as delay} from 'node:timers/promises';
-import {inspectNavigationEdge, navigationHazard} from './navigation_risk.js';
+import {inspectNavigationEdge, navigationHazard, navigationStandAt} from './navigation_risk.js';
 
 const sessions = new WeakMap();
 const managedPathfinders = new WeakMap();
@@ -28,20 +28,47 @@ function checkToken(token) {
   if (token?.cancelled) throw navigationError('PathStopped', 'navigation_cancelled', '导航已取消');
 }
 
-function physicsFrame(bot) {
+function physicsFrame(bot, timeoutMs = 500, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise(resolve => {
-    const finish = () => {
+    const finish = observed => {
       clearTimeout(timer);
       bot.removeListener('physicsTick', onTick);
-      resolve(true);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(observed);
     };
-    const onTick = () => queueMicrotask(finish);
-    const timer = setTimeout(() => {
-      bot.removeListener('physicsTick', onTick);
-      resolve(false);
-    }, 500);
+    const onTick = () => queueMicrotask(() => finish(true));
+    const onAbort = () => finish(false);
+    const timer = setTimeout(onAbort, timeoutMs);
     bot.on('physicsTick', onTick);
+    signal?.addEventListener('abort', onAbort, {once: true});
   });
+}
+
+async function verifySettledLanding(bot, verify, token, policy, world, dimension, actionDeadline) {
+  const entity = bot.entity;
+  if (entity?.onGround !== false || entity.isInWater || entity.isInLava || policy === 'swimming') return false;
+  const origin = entity.position.clone();
+  const deadline = Math.min(actionDeadline, performance.now() + 375);
+  for (let frame = 0; frame <= 6; frame++) {
+    checkToken(token);
+    if (bot.entity !== entity || bot.world !== world || navigationDimension(bot) !== dimension) {
+      throw navigationError('NoPath', 'navigation_world_changed', '移动过程中世界已变化');
+    }
+    const position = entity.position;
+    if (bot.pathfinder.goal || origin.y - position.y > 1.05 || Math.hypot(position.x - origin.x, position.z - origin.z) > 0.6 ||
+        entity.isInLava || entity.isInWater) return false;
+    // 只有落脚列当前存在可站立的已加载面，才等待原地落稳。
+    const support = navigationStandAt(bot, position, {rise: 0.02, drop: 1.05, policy});
+    if (!support || origin.y - support.y > 1.05) return false;
+    if (entity.onGround) return Math.abs(support.y - position.y) <= 0.025 && verify();
+    const remaining = deadline - performance.now();
+    if (frame === 6 || remaining <= 0 || !await physicsFrame(bot, Math.min(150, remaining), token?.signal)) {
+      checkToken(token);
+      return false;
+    }
+  }
+  return false;
 }
 
 class NavigationSession {
@@ -428,6 +455,15 @@ export async function runNavigationGoal(bot, goal, timeoutMs, {token, verify, po
   checkToken(token);
   const start = navigationPosition(bot);
   const world = bot.world;
+  const actionDeadline = performance.now() + timeoutMs;
+  const verifyArrival = verify && (() => {
+    if (!verify()) return false;
+    if (policy === 'swimming') return true;
+    const entity = bot.entity;
+    if (!entity || entity.onGround === false) return false;
+    // 方块先变化时，上一物理帧的 onGround 标记仍可能为真。
+    return !managedPathfinders.has(pathfinder) || Boolean(navigationStandAt(bot, entity.position, {rise: 0.025, drop: 0.025, policy}));
+  });
   const intent = {goal, token, policy, start, reason: null};
   if (session) session.intent = intent;
   const stopOwnedGoal = () => { if (pathfinder.goal === goal) pathfinder.setGoal(null); };
@@ -437,13 +473,16 @@ export async function runNavigationGoal(bot, goal, timeoutMs, {token, verify, po
   }, timeoutMs);
   if (token) (token.cancelHooks ??= new Set()).add(stopOwnedGoal);
   try {
-    if (verify?.()) return;
+    if (verifyArrival?.()) return;
     await pathfinder.goto(goal);
     checkToken(token);
     if (navigationDimension(bot) !== start.dimension || bot.world !== world) {
       throw navigationError('NoPath', 'navigation_world_changed', '移动过程中世界已变化');
     }
-    if (verify && !verify()) throw navigationError('NoPath', 'arrival_unverified', '寻路结束后仍未进入目标范围');
+    if (verifyArrival && !verifyArrival() &&
+        !await verifySettledLanding(bot, verifyArrival, token, policy, world, start.dimension, actionDeadline)) {
+      throw navigationError('NoPath', 'arrival_unverified', '寻路结束后仍未进入目标范围');
+    }
   } catch (error) {
     checkToken(token);
     if (intent.reason) throw navigationError(intent.reason === 'navigation_timeout' ? 'CollectTimeout' : 'NoPath', intent.reason,
