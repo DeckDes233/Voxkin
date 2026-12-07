@@ -17,6 +17,7 @@ S4_RENEWAL_ASCENT = "s4_renewal_ascent"
 S4_RENEWAL_EXIT = "s4_renewal_exit"
 S4_RENEWAL_GROUND = "s4_renewal_ground"
 S4_RENEWAL_STEPS = frozenset({S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT, S4_RENEWAL_GROUND})
+S4_RENEWAL_PROGRESS_SITES = S4_RENEWAL_STEPS | {S4_HORIZONTAL_RELOCATION}
 _RENEWAL_MAX_HEIGHT = 24
 _ASCENT_LIMIT = 8
 _EXIT_STEP_HEIGHT = 2
@@ -39,19 +40,54 @@ def s4_surface_connected(world: dict) -> bool:
     return dry_overworld_surface(world) and (world.get("surface_access") or {}).get("connected_land") is True
 
 
-def verify_s4_renewal_achievement(action: dict, status: str, data: dict, current: dict) -> bool:
+def s4_renewal_dispatch_eligible(rule: dict, world: dict) -> bool:
+    if not s4_renewal_footing(rule, world):
+        return False
+    site = rule.get("site")
+    if site == S4_RENEWAL_GROUND:
+        return s4_surface_connected(world)
+    observed_exit = (world.get("surface_access") or {}).get("exit")
+    if _cell(observed_exit) is None:
+        return False
+    if site == S4_RENEWAL_EXIT:
+        return world.get("is_day") is True and observed_exit == rule.get("target")
+    return not s4_surface_connected(world) and observed_exit == rule.get("observed_exit")
+
+
+def s4_current_renewal_receipt(action: dict, status: str, data: dict, current: dict) -> dict | None:
     rule = action.get("expected_condition") or {}
     terminal = _fresh_terminal_observation(action, data)
+    world_id, session = rule.get("world_id"), current.get("session_id")
+    admission = data.get("admission") or action.get("admission")
     if (status != "succeeded" or action.get("receipt_confirmed") is not True or terminal is None
-            or action.get("baseline_world_id") != rule.get("world_id") or current.get("world_id") != rule.get("world_id")
-            or _cell(action.get("baseline_position")) != rule.get("origin")):
-        return False
+            or data.get("started") is False or (isinstance(admission, dict) and admission.get("started") is False)
+            or not isinstance(world_id, str) or not world_id.strip() or world_id == session
+            or not isinstance(session, str) or not session.strip() or terminal.get("session_id") != session
+            or action.get("baseline_world_id") != world_id or _cell(action.get("baseline_position")) != rule.get("origin")
+            or type(current.get("revision")) is not int or type(terminal.get("revision")) is not int
+            or type(action.get("revision")) is not int
+            or not action["revision"] < terminal["revision"] <= current["revision"]):
+        return None
     feet = _cell(terminal.get("position"))
-    if not feet or not s4_renewal_footing({**rule, "origin": feet}, terminal):
+    actual = {**rule, "origin": feet}
+    if not feet or not s4_renewal_footing(actual, terminal) or not s4_renewal_footing(actual, current):
+        return None
+    if rule.get("site") in {S4_RENEWAL_EXIT, S4_RENEWAL_GROUND} and not (
+        s4_surface_connected(terminal) and s4_surface_connected(current)
+    ):
+        return None
+    return terminal
+
+
+def verify_s4_renewal_achievement(action: dict, status: str, data: dict, current: dict) -> bool:
+    rule = action.get("expected_condition") or {}
+    terminal = s4_current_renewal_receipt(action, status, data, current)
+    if terminal is None:
         return False
+    feet = _cell(terminal["position"])
     if rule.get("site") == S4_RENEWAL_ASCENT:
         return action.get("tool") == "strip_mine" and feet["y"] >= rule["y"] > rule["origin"]["y"]
-    return action.get("tool") == "goto" and feet == rule.get("target") and s4_surface_connected(terminal)
+    return action.get("tool") == "goto" and feet == rule.get("target")
 
 
 def record_s4_surface_renewal(state: dict, action: dict, world: dict) -> str | None:
@@ -75,6 +111,20 @@ def record_s4_surface_renewal(state: dict, action: dict, world: dict) -> str | N
         }
         return S4_SURFACE_RENEWAL
     renewal = state.get(S4_SURFACE_RENEWAL) or {}
+    continuation = rule.get("continuation_of")
+    if (site == S4_RENEWAL_ASCENT and not renewal and continuation
+            and continuation == rule.get("renewal_action_id")
+            and continuation in ((state.get("autonomy") or {}).get("s4_interrupted_relocation_proofs") or [])):
+        heading = (action.get("arguments") or {}).get("direction")
+        origin = _cell(rule.get("origin"))
+        if not origin or feet["y"] <= origin["y"] or heading not in {"north", "south", "east", "west"}:
+            return None
+        state[S4_SURFACE_RENEWAL] = {
+            "world_id": world["world_id"], "action_id": continuation, "start_y": origin["y"],
+            "highest_y": feet["y"], "heading": heading, "avoid_positions": rule.get("renewal_avoid_positions") or [],
+            "avoid_mining_landings": rule.get("renewal_avoid_mining_landings") or [],
+        }
+        return site
     if not renewal or rule.get("renewal_action_id") != renewal["action_id"]:
         return None
     if site == S4_RENEWAL_ASCENT and feet["y"] > renewal["highest_y"]:
@@ -144,6 +194,7 @@ def choose_s4_surface_renewal(
     return StepSpec(
         "沿已测干地向地表出口开一段经实时检查的上行台阶", "strip_mine",
         {"rise": rise, "direction": renewal["heading"]},
-        {**rule, "type": "min_height", "y": feet["y"] + rise, "site": S4_RENEWAL_ASCENT},
+        {**rule, "type": "min_height", "y": feet["y"] + rise, "site": S4_RENEWAL_ASCENT,
+         "observed_exit": exit_cell},
         retries=0, timeout_s=160, effect_class="replan",
     ), key

@@ -149,11 +149,13 @@ from voxkin.agent.s4_horizontal_recovery import (
     S4_HORIZONTAL_HAZARD,
     S4_HORIZONTAL_RELOCATION,
     S4_HORIZONTAL_RETREAT,
+    choose_s4_interrupted_relocation,
     confirmed_s4_horizontal_hazard,
     continue_s4_verified_retreat,
     remember_s4_horizontal_hazard,
     s4_hazard_step_matches_footing,
     verified_s4_hazard_retreat,
+    verified_s4_relocation_swim_handoff,
 )
 from voxkin.agent.s4_surface_renewal import (
     S4_RENEWAL_ASCENT,
@@ -161,8 +163,8 @@ from voxkin.agent.s4_surface_renewal import (
     S4_RENEWAL_GROUND,
     S4_RENEWAL_STEPS,
     record_s4_surface_renewal,
-    s4_renewal_footing,
-    s4_surface_connected,
+    s4_current_renewal_receipt,
+    s4_renewal_dispatch_eligible,
     verify_s4_renewal_achievement,
 )
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
@@ -959,10 +961,19 @@ class GoalRuntime:
                 or self._outcomes.consumed(self.task_id, action_id)):
             return False
         pending.update(status=status, receipt_confirmed=True)
-        self._record_goal_fact(pending, data)
-        self._consume_policy_receipt(pending, data, dict(self.state_provider() or {}), verified=False)
-        if self.policy is None:
-            self._progress.record(self.state, pending, data, time.time())
+        if status == "blocked" and self._release_unstarted_s4_relocation(pending, data):
+            pending["status"] = "rejected_before_start"
+            safety, _ = _safety_rejection(pending, data)
+            if safety:
+                pending["admission_deferral"] = "safety_handoff"
+            self._record_admission_rejection(str(pending["method_key"]), safety=safety)
+            counters = self.state["counters"]
+            counters["actions"] = max(0, int(counters["actions"]) - 1)
+        else:
+            self._record_goal_fact(pending, data)
+            self._consume_policy_receipt(pending, data, dict(self.state_provider() or {}), verified=False)
+            if self.policy is None:
+                self._progress.record(self.state, pending, data, time.time())
         self._archive_terminal(pending, data, detail)
         self.state["pending_action"] = None
         self.state.setdefault("recovery", {}).update(needs_reconcile=False, reason=self._stop_reason)
@@ -1383,6 +1394,8 @@ class GoalRuntime:
                 if (local_repair is None and self.goal.stage == "S2" and self.policy is None and monitor is not None
                         and self._progress.can_dispatch(self.state, time.time())):
                     local_repair = stage_policy.stalled_wool_before_review(state, monitor)
+                if local_repair is None and monitor is not None:
+                    local_repair = self._s4_interrupted_relocation_before_review(state, monitor)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
@@ -1679,6 +1692,34 @@ class GoalRuntime:
             self.store.log_event(self.task_id, "goal_blocked", {"goal_id": self.goal.goal_id, "reason": reason, "detail": detail})
         return self._saved_terminal_result() or self._result(False, "blocked", detail)
 
+    def _release_unstarted_s4_relocation(self, pending: dict, data: dict) -> bool:
+        proof = pending.get("s4_interrupted_relocation_reservation")
+        admission = data.get("admission") or {}
+        source = admission.get("source")
+        confirmed = pending.get("receipt_confirmed")
+        if (not proof or data.get("started") is True or admission.get("started") is not False
+                or admission.get("retryable") is not True
+                or admission.get("reason") not in {"stale_observation", "safety_active", "mining_hostiles"}
+                or not (confirmed is True and source in (None, "bridge") or confirmed is False and source == "core")):
+            return False
+        proofs = (self.state.get("autonomy") or {}).get("s4_interrupted_relocation_proofs") or []
+        if proof not in proofs:
+            return False
+        proofs.remove(proof)
+        pending["s4_interrupted_relocation_reservation_released"] = True
+        return True
+
+    def _record_admission_rejection(self, method_key: str, *, safety: bool) -> int:
+        counters = self.state.setdefault("counters", {"actions": 0, "attempts": {}})
+        retries = counters.setdefault("admission_retries", {})
+        lifetime = counters.setdefault("admission_rejections_total", {})
+        retry_count = int(retries.get(method_key, 0))
+        if not safety:
+            retry_count += 1
+            retries[method_key] = retry_count
+        lifetime[method_key] = int(lifetime.get(method_key, 0)) + 1
+        return retry_count
+
     async def _handle_admission_rejection(
         self,
         pending: dict[str, Any],
@@ -1693,7 +1734,7 @@ class GoalRuntime:
             admission.get("started") is False
             and admission.get("retryable") is True
             and admission.get("reason") in {"stale_observation", "safety_active", "mining_hostiles"}
-        ):
+        ) or (pending.get("s4_interrupted_relocation_reservation") and data.get("started") is True):
             return None
 
         baseline_session = str(pending.get("session_id") or "")
@@ -1712,14 +1753,10 @@ class GoalRuntime:
                 safety, baseline_revision, deferral = True, observed["revision"], "fortress_safety_wait"
         if baseline_revision is None:
             baseline_revision = self._maybe_int(pending.get("revision"))
-        counters = self.state.setdefault("counters", {"actions": 0, "attempts": {}})
-        retries = counters.setdefault("admission_retries", {})
-        lifetime_rejections = counters.setdefault("admission_rejections_total", {})
-        retry_count = int(retries.get(method_key, 0))
-        if not safety:
-            retry_count += 1
-            retries[method_key] = retry_count
-        lifetime_rejections[method_key] = int(lifetime_rejections.get(method_key, 0)) + 1
+        retry_count = self._record_admission_rejection(method_key, safety=safety)
+        counters = self.state["counters"]
+        retries = counters["admission_retries"]
+        s4_reservation_released = self._release_unstarted_s4_relocation(pending, data)
         pending["status"] = "rejected_before_start"
         for hold_key in ("mining_threat_hold", "s2_wool_threat_hold"):
             hold = self.state.get(hold_key) or {}
@@ -1765,6 +1802,7 @@ class GoalRuntime:
                 "session_id": baseline_session,
                 "revision": baseline_revision,
                 **({"survey_retry_available": True} if pending.get("survey_reservation_released") else {}),
+                **({"s4_relocation_reservation_released": True} if s4_reservation_released else {}),
                 **(pending.get("strategy_selection") or {}),
             },
         )
@@ -1780,6 +1818,9 @@ class GoalRuntime:
                 and pending.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")):
             return self._hold_original_blaze_admission(pending, data)
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
+            if s4_reservation_released:
+                self._block("budget_admission_retries", "采矿撤离续接多次未获准启动，保留原有恢复额度")
+                return "blocked"
             if (pending.get("expected_condition") or {}).get("wool_search_threat") and (
                 hold := self.state.get("s2_wool_threat_hold")
             ):
@@ -2215,7 +2256,7 @@ class GoalRuntime:
                        and fortress_move_verified(pending, data))
             return reached, "已实际抵达选中的要塞干地" if reached else "缺少更新后的要塞落脚点或未到达所选走廊"
         if self._method_stage == "S4" and condition.get("site") in {S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}:
-            verified = verify_s4_renewal_achievement(pending, status, data, state)
+            verified = self._state_usable(state)[0] and verify_s4_renewal_achievement(pending, status, data, state)
             return verified, "已确认上行的新脚位" if verified else "缺少新鲜回执确认上行高度或露天出口"
         if self._method_stage == "S4" and condition.get("site") == S4_HORIZONTAL_RETREAT:
             settled = verified_s4_hazard_retreat(pending, status, data, state)
@@ -2274,16 +2315,9 @@ class GoalRuntime:
                 return False, "未在主世界确认新的露天干地落点"
             if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
                 return False, "未在主世界确认新的露天找木落脚点"
-            if condition.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_GROUND}:
-                if condition.get("site") == S4_RENEWAL_GROUND and not s4_surface_connected(observation):
-                    return False, "换矿必须实际到达新的连通露天干地"
-                end = observation.get("position")
-                if (not self._finite_position(end) or condition.get("world_id") != pending.get("baseline_world_id")
-                        or state.get("world_id") != observation.get("world_id")):
-                    return False, "换矿区缺少原世界可立足的干地回执"
-                end_rule = {**condition, "origin": {a: math.floor(end[a]) for a in "xyz"}}
-                if not s4_hazard_step_matches_footing(end_rule, observation):
-                    return False, "换矿区缺少原世界可立足的干地回执"
+            if (condition.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_GROUND}
+                    and (not self._state_usable(state)[0] or s4_current_renewal_receipt(pending, status, data, state) is None)):
+                return False, "缺少当前同会话、同脚位的安全换矿落脚证据"
             if condition.get("mining_threat") and observation.get("overworld_mining_hostiles") != []:
                 return False, "撤离后还未确认采矿警戒区清空"
             if condition.get("wool_search_threat") and observation.get("overworld_search_hostiles") != []:
@@ -4128,6 +4162,31 @@ class GoalRuntime:
             self._mark_attempt(row["method_key"], pending=row)
         return handled
 
+    def _s4_interrupted_relocation_before_review(self, current: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        if (self.policy is not None or self._method_stage != "S4" or self.task_id is None
+                or not self._state_usable(current)[0]):
+            return None
+        incident = (self.state.get(S4_HORIZONTAL_HAZARD) or {}).get("incident_action_id")
+        watchdog = self.state.get("progress_watchdog") or {}
+        now = time.time()
+        if (not incident or incident != monitor.get("s4_horizontal_recovery_incident")
+                or not 0 < monitor["local_recoveries"] <= self.state["budget"]["max_local_recoveries"]
+                or self.state["counters"]["actions"] >= watchdog.get("action_limit", 0)
+                or not self._progress.can_dispatch(self.state, now)):
+            return None
+        proposal = choose_s4_interrupted_relocation(current, self.state, self._method_failure_count)
+        if proposal is None:
+            return None
+        step, key = proposal
+        proof = step.verify.get("continuation_of")
+        retries = self.state["counters"].get("admission_retries") or {}
+        if (not proof or proof in (monitor.get("s4_interrupted_relocation_proofs") or [])
+                or retries.get(key, 0) >= MAX_ADMISSION_RETRIES
+                or (now >= self.state["deadline_at"] and step.verify.get("site") != S4_RENEWAL_ASCENT)
+                or not verified_s4_relocation_swim_handoff(step.verify, self.store.events(self.task_id, limit=128), current)):
+            return None
+        return step, key
+
     def _s4_horizontal_terrain_detour(
         self, current: dict, *, followup: bool = False, soft_elapsed: bool = False,
     ) -> tuple[StepSpec, str] | None:
@@ -5038,12 +5097,20 @@ class GoalRuntime:
                     "method_key": method_key, "tool": step.tool, "reason": "landing_world_scope_changed",
                 })
                 return "retry"
-        site = step.verify.get("site")
-        if (site in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
+        verification_site = step.verify.get("site")
+        if (verification_site in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
                 and not s4_hazard_step_matches_footing(step.verify, state_before)):
             return "retry"
-        if site in S4_RENEWAL_STEPS and not s4_renewal_footing(step.verify, state_before):
+        if verification_site in S4_RENEWAL_STEPS and (
+            not self._state_usable(state_before)[0] or not s4_renewal_dispatch_eligible(step.verify, state_before)
+        ):
             return "retry"
+        continuation_proof = None
+        if verification_site in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_ASCENT} and step.verify.get("continuation_of"):
+            monitor = self.state.get("autonomy")
+            if not monitor or self._s4_interrupted_relocation_before_review(state_before, monitor) != (step, method_key):
+                return "retry"
+            continuation_proof = step.verify["continuation_of"]
         counters = self.state.get("counters") or {}
         if int(counters.get("recovery_budget_version", 0) or 0) < RECOVERY_BUDGET_VERSION:
             self._initialize_recovery_budgets()
@@ -5144,7 +5211,7 @@ class GoalRuntime:
         if (step.verify.get("type") in {"cognitive_relocation", "cognitive_fortress_move"} or (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and step.tool == "explore_mining_site")
                 or step.verify.get("type") in {"s4_water_bypass", "s4_ledge_bypass", "s5_shaft_displacement", "s4_depth_reached"}
                 or method_key == S4_HORIZONTAL_FALLBACK
-                or site in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT, S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}
+                or verification_site in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT, S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}
                 or (self.goal.stage == "S5" and step.tool == "strip_mine" and step.verify.get("dimension") == "the_nether")):
             pending["baseline_position"] = dict(state_before.get("position") or {})
         if step.tool == "explore_segment":
@@ -5202,6 +5269,11 @@ class GoalRuntime:
             pending["s3_probe_wood_stock"] = {name: inventory_count(stock, name) for name in S3_OVERWORLD_WOOD_LOGS}
         if method_key.startswith("s3:craft_recovered_wood:"):
             self.state.pop("s3_recovered_wood", None)
+        if continuation_proof:
+            pending["s4_interrupted_relocation_reservation"] = continuation_proof
+            proofs = self.state["autonomy"].setdefault("s4_interrupted_relocation_proofs", [])
+            proofs.append(continuation_proof)
+            del proofs[:-32]
         self._progress.reserve(self.state, pending, time.time())
         if step.verify.get("mining_threat") and self.state.get("mining_threat_hold"):
             self.state["mining_threat_hold"]["retreat_action_id"] = action_id

@@ -70,8 +70,10 @@ from voxkin.agent.resource_policy import batch_resource_step
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.s2_shoreline_recovery import plan_s2_dirt_shoreline
 from voxkin.agent.s2_wool_recovery import choose_stalled_wool_recovery, relevant_stalled_wool_review
-from voxkin.agent.s4_horizontal_recovery import choose_s4_horizontal_hazard_route
-from voxkin.agent.s4_surface_renewal import choose_s4_surface_renewal
+from voxkin.agent.s4_horizontal_recovery import (
+    S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RELOCATION, choose_s4_horizontal_hazard_route, verified_s4_relocation_swim_handoff,
+)
+from voxkin.agent.s4_surface_renewal import S4_RENEWAL_ASCENT, choose_s4_surface_renewal
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -454,7 +456,17 @@ class StageGoalPolicy:
         method_key = s4_method_key(step, state, self.state)
         horizontal = choose_s4_horizontal_hazard_route(step, method_key, state, self.state, self._method_failure_count)
         if horizontal is not None:
-            return PolicyDecision(*horizontal)
+            proposed, route = horizontal
+            if (proposed and proposed.verify.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_ASCENT}
+                    and proposed.verify.get("continuation_of")):
+                monitor = self.state.get("autonomy") or {}
+                incident = (self.state.get(S4_HORIZONTAL_HAZARD) or {}).get("incident_action_id")
+                watchdog = self.state.get("progress_watchdog") or {}
+                if (not incident or monitor.get("s4_horizontal_recovery_incident") != incident
+                        or (self.state.get("counters") or {}).get("actions", 0) >= watchdog.get("action_limit", 0)
+                        or self._events is None or not verified_s4_relocation_swim_handoff(proposed.verify, self._events(128), state)):
+                    return PolicyDecision(wait_reason="等待核对脱险后的新干地脚位", wait_timeout=10)
+            return PolicyDecision(proposed, route) if proposed else PolicyDecision(wait_reason=route, wait_timeout=10)
         if step.arguments.get("prefer_higher_ground") and self._method_failure_count(method_key):
             step = replace(step, arguments={**step.arguments, "connected_route": False})
             method_key += ":sampled"

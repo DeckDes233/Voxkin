@@ -16,6 +16,7 @@ from voxkin.agent.progress_monitor import _open_recovery_window, absolute_deadli
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_WOOD_RELOCATION, s2_wool_search_receipt, s2_wool_survey_positions,
 )
+from voxkin.agent.s4_surface_renewal import S4_RENEWAL_PROGRESS_SITES
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
 from voxkin.agent.strategy_choices import safe_to_deliberate
 from voxkin.bridge.protocol import safety_holds_executor
@@ -288,6 +289,10 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
     monitor = state.get("autonomy")
     action_id = pending.get("action_id")
     condition = pending.get("expected_condition") or {}
+    if state.get("stage") == "S4" and condition.get("site") in S4_RENEWAL_PROGRESS_SITES and not verified:
+        # 仍记成功条件未达，但不能把旧终态里的位置和物资当当前进展。
+        record_terminal(state, pending, {}, {}, verified=False, now=now)
+        return
     if monitor and action_id in monitor.get("method_receipts", {}):
         return
     kelp_recovery = bool(monitor and monitor.get("reason") == "budget_recovery_exhausted"

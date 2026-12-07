@@ -440,7 +440,7 @@ def test_higher_dry_floor_can_pass_old_landing_but_respects_ordinary_avoidance(t
     state = world(revision=20)
     state["position"] = end
     rule = {"type": "s4_surface_relocation", "site": S4_HORIZONTAL_RELOCATION,
-            "world_id": WORLD_ID, "min_distance": 12}
+            "world_id": WORLD_ID, "origin": {"x": 50, "y": 53, "z": 234}, "min_distance": 12}
     action = {"tool": "explore_mining_site", "expected_condition": rule, "receipt_confirmed": True,
               "session_id": "old-bridge", "revision": 18, "baseline_world_id": WORLD_ID, "baseline_position": origin,
               "arguments": {"avoid_positions": [nearby] if ordinary else [],

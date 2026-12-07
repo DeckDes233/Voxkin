@@ -266,9 +266,183 @@ def _s4_landing_avoidance(
             "avoid_mining_landings": local_stops}
 
 
+def _dry_link(world: dict, feet: dict) -> bool:
+    access = world.get("surface_access") or {}
+    if access.get("dry_footing") is True and access.get("connected_land") is True:
+        return True
+    exits = world.get("overworld_mining_exits") or {}
+    if exits.get("origin") != feet:
+        return False
+    for candidate in exits.get("candidates") or []:
+        direction = candidate.get("direction")
+        if (direction in _CARDINAL and candidate.get("loaded") is True and candidate.get("feasible") is True
+                and candidate.get("requires_dig") is False):
+            dx, dz = _CARDINAL[direction]
+            if candidate.get("position") == {"x": feet["x"] + dx, "y": feet["y"], "z": feet["z"] + dz}:
+                return True
+    return False
+
+
+def _confirmed_dry_relocation_attempt(action: dict, world_id: str, checkpoint: dict) -> tuple[dict, dict] | None:
+    rule, args, data = (action.get(k) or {} for k in ("expected_condition", "arguments", "result_data"))
+    if (action.get("tool") != "explore_mining_site" or action.get("receipt_confirmed") is not True
+            or action.get("baseline_world_id") != world_id or dimension_id(action.get("dimension")) != _OVERWORLD
+            or rule.get("type") != "s4_surface_relocation" or rule.get("site") != S4_HORIZONTAL_RELOCATION
+            or rule.get("world_id") != world_id or rule.get("origin") != checkpoint or rule.get("continuation_of")
+            or _cell(action.get("baseline_position")) != checkpoint or data.get("started") is not True
+            or (data.get("admission") or {}).get("started") is False or args.get("connected_route") is not True
+            or args.get("covered_escape") is not True or args.get("search_surface_bank") is not False):
+        return None
+    terminal = _fresh_terminal_observation(action, data)
+    relocation = data.get("relocation") or {}
+    measured, stopped = _cell(relocation.get("origin")), _cell(terminal.get("position")) if terminal else None
+    minimum = args.get("min_distance")
+    if (not terminal or terminal.get("world_id") != world_id or terminal.get("alive") is not True
+            or dimension_id(terminal.get("dimension")) != _OVERWORLD or measured != checkpoint or stopped is None
+            or type(minimum) is not int or not 8 <= minimum <= 48 or relocation.get("min_distance") != minimum
+            or type(relocation.get("dry_ground_extent")) not in (int, float)
+            or not minimum <= relocation["dry_ground_extent"] <= 80 or math.dist(stopped.values(), measured.values()) < 4):
+        return None
+    interrupted = (action.get("status") in {"failed", "blocked", "partial"} and data.get("reason") == "nearby_hostiles")
+    safety = (data.get("safety_interruption") or {}).get("safety_action_id")
+    preempted = action.get("status") == "preempted" and data.get("preempt_cause") == "safety_priority" and bool(safety)
+    if not (interrupted or preempted):
+        return None
+    return terminal, relocation
+
+
+def _settled_after_relocation(world: dict, feet: dict, terminal: dict, later: list[dict]) -> dict | None:
+    end = _cell(terminal.get("position"))
+    session, revision = world.get("session_id"), world.get("revision")
+    if (not session or type(revision) is not int or type(terminal.get("revision")) is not int
+            or not end or not 1 <= math.dist(feet.values(), end.values()) <= 12
+            or (session == terminal.get("session_id") and revision <= terminal["revision"])):
+        return None
+    for row in reversed(later):
+        if (row.get("tool") != "swim_out" or not row.get("action_id") or row.get("receipt_confirmed") is not True
+                or row.get("status") not in {"succeeded", "preempted"}
+                or row.get("baseline_world_id") != world.get("world_id") or row.get("session_id") != terminal.get("session_id")
+                or type(row.get("revision")) is not int or row["revision"] < terminal["revision"]):
+            continue
+        data = row.get("result_data") or {}
+        if data.get("started") is False or (data.get("admission") or {}).get("started") is False:
+            continue
+        sample = _fresh_terminal_observation(row, data)
+        last = _cell(sample.get("position")) if sample else None
+        if (not last or sample.get("world_id") != world.get("world_id") or sample.get("alive") is not True
+                or dimension_id(sample.get("dimension")) != _OVERWORLD or type(sample.get("revision")) is not int
+                or (session == sample.get("session_id") and revision <= sample["revision"])
+                or math.dist(feet.values(), last.values()) > 8):
+            continue
+        direct = row["status"] == "succeeded" and _safe_footing(sample)
+        interrupted = (data.get("preempt_cause") == "safety_priority"
+                and (data.get("safety_interruption") or {}).get("safety_action_id")
+                and (sample.get("surface_access") or {}).get("in_water") is True)
+        if direct or interrupted:
+            return {"recovery_swim_action_id": row["action_id"], "recovery_swim_session": sample["session_id"],
+                    "recovery_swim_terminal_revision": sample["revision"], "recovery_swim_status": row["status"]}
+    return None
+
+
+def verified_s4_relocation_swim_handoff(rule: dict, events: list[dict], world: dict | None = None) -> bool:
+    for event in events:
+        data = event.get("payload") or {}
+        if event.get("kind") != "goal_action_finished" or data.get("action_id") != rule.get("recovery_swim_action_id"):
+            continue
+        if data.get("tool") == "swim_out" and data.get("status") == rule.get("recovery_swim_status") == "succeeded":
+            # 直接结束的游水已经由动作回执中的安全脚位核验；旧事件只记录正常完成。
+            return True
+        bank = data.get("expected_condition") or {}
+        observed = data.get("observation_revision")
+        terminal = rule.get("recovery_swim_terminal_revision")
+        prior_session = rule.get("recovery_swim_session")
+        if (data.get("tool") == "swim_out" and data.get("status") == rule.get("recovery_swim_status") == "preempted"
+                and data.get("verified") is True and data.get("reconciled") is True and data.get("receipt_confirmed") is True
+                and bank == {"type": "result_event", "event": "dry_bank_reached"}
+                and type(observed) is int and type(terminal) is int and observed > terminal
+                and data.get("terminal_revision") == terminal and data.get("observation_session_id") == prior_session
+                and (world is None or world.get("session_id") != prior_session
+                     or type(world.get("revision")) is int and world["revision"] >= observed)):
+            return True
+    return False
+
+
+def _observed_ascent_heading(world: dict, feet: dict) -> str | None:
+    path = _observed_retreat(world, feet)
+    if not path or path[1]["y"] != feet["y"] + 1:
+        return None
+    return next((direction for direction, (dx, dz) in _CARDINAL.items()
+                 if path[1]["x"] - feet["x"] == dx and path[1]["z"] - feet["z"] == dz), None)
+
+
+def _dry_relocation_history(state: dict, world_id: str, checkpoint: dict) -> tuple[dict, dict, dict, list[dict]] | None:
+    history = state.get("action_history") or []
+    hazard = (state.get(S4_HORIZONTAL_HAZARD) or {}).get("action_id")
+    for index in range(len(history) - 1, -1, -1):
+        action = history[index]
+        if hazard and action.get("action_id") == hazard:
+            break
+        if not action.get("action_id") or not action.get("method_key") or action.get("goal_id") != state.get("goal_id"):
+            continue
+        evidence = _confirmed_dry_relocation_attempt(action, world_id, checkpoint)
+        if evidence is not None:
+            terminal, relocation = evidence
+            return action, terminal, relocation, history[index + 1:]
+    return None
+
+
+def choose_s4_interrupted_relocation(
+    world: dict, state: dict, failures: Callable[[str], int],
+) -> tuple[StepSpec, str] | None:
+    fact = state.get(S4_HORIZONTAL_HAZARD) or {}
+    checkpoint, world_id = fact.get("retreated_to"), world.get("world_id")
+    feet = _cell(world.get("position"))
+    health, food = world.get("health"), world.get("food")
+    if (not checkpoint or not feet or feet == checkpoint or world_id != fact.get("world_id")
+            or not isinstance(world_id, str) or not world_id or world_id == world.get("session_id")
+            or type(health) not in (int, float) or not 10 < health <= 20
+            or type(food) not in (int, float) or not 8 <= food <= 20
+            or not s4_hazard_step_matches_footing({"origin": feet, "world_id": world_id}, world)):
+        return None
+    evidence = _dry_relocation_history(state, world_id, checkpoint)
+    if evidence is None:
+        return None
+    action, terminal, relocation, later = evidence
+    action_id = action["action_id"]
+    key = f"{action['method_key']}:after_safety:{action_id}"
+    handoff = _settled_after_relocation(world, feet, terminal, later)
+    consumed = (state.get("autonomy") or {}).get("s4_interrupted_relocation_proofs") or []
+    if (not handoff or failures(key) or action_id in consumed
+            or any(row.get("method_key") == key and row.get("status") != "rejected_before_start" for row in later)):
+        return None
+    args = action["arguments"]
+    # 换起点后只避开实试过的换区终点和上一层矿井脚位，不扩大成整列封锁。
+    landings = [*(args.get("avoid_mining_landings") or []), *(relocation.get("attempted_positions") or [])]
+    cells = {tuple(cell.values()): cell for point in landings if (cell := _cell(point)) is not None}
+    route = {**args, "avoid_mining_landings": list(cells.values())[-12:]}
+    verify = {**action["expected_condition"], **handoff, "origin": feet, "continuation_of": action_id}
+    access = world.get("surface_access") or {}
+    exit_point, direction = _cell(access.get("exit")), _observed_ascent_heading(world, feet)
+    pickaxes = ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+    if (access.get("covered_footing") is True and exit_point and direction
+            and 2 <= exit_point["y"] - feet["y"] <= 24
+            and math.hypot(exit_point["x"] - feet["x"], exit_point["z"] - feet["z"]) <= 8
+            and any(inventory_count(world.get("inventory") or {}, pick) for pick in pickaxes)):
+        rise = min(8, exit_point["y"] - feet["y"])
+        rule = {**verify, "type": "min_height", "site": "s4_renewal_ascent", "observed_exit": exit_point,
+                "y": feet["y"] + rise, "renewal_action_id": action_id, "renewal_avoid_positions": route.get("avoid_positions") or [],
+                "renewal_avoid_mining_landings": route["avoid_mining_landings"]}
+        return StepSpec("从新干地沿已验证的第一阶向观测出口上行", "strip_mine", {"rise": rise, "direction": direction},
+                        rule, retries=0, timeout_s=160, effect_class="replan"), key
+    if _dry_link(world, feet):
+        return StepSpec("从脱险后的新干脚位继续沿连通矿道换区", "explore_mining_site", route, verify,
+                        retries=0, timeout_s=90, effect_class="replan"), key
+    return None
+
+
 def choose_s4_horizontal_hazard_route(
     step: StepSpec, method: str, world: dict, goal_state: dict, failures: Callable[[str], int],
-) -> tuple[StepSpec, str] | None:
+) -> tuple[StepSpec | None, str] | None:
     fact = goal_state.get(S4_HORIZONTAL_HAZARD) or {}
     if (step.verify.get("type") != "s4_surface_relocation" or not fact
             or not step.arguments.get("avoid_positions") or step.arguments["avoid_positions"][-1] != fact["position"]
@@ -276,6 +450,12 @@ def choose_s4_horizontal_hazard_route(
         return None
     anchor = fact["anchor"]
     route = f"{method}:horizontal:{anchor['x']}:{anchor['y']}:{anchor['z']}"
+    continuation = choose_s4_interrupted_relocation(world, goal_state, failures)
+    if continuation is not None:
+        return continuation
+    if (fact.get("retreated_to") and not (world.get("surface_access") or {}).get("in_water")
+            and _dry_relocation_history(goal_state, fact["world_id"], fact["retreated_to"])):
+        return None, "等待脱险后的新干地路线、上行阶梯或补给机会"
     if (fact.get("retreated_to") and _cell(world.get("position")) == fact["retreated_to"]):
         # 已验收返程后，从实际干燥落脚重新选矿区，避免再次从原井底开挖。
         route_args = _s4_landing_avoidance(

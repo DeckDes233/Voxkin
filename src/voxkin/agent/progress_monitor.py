@@ -568,6 +568,11 @@ def review(state: dict, world: dict, now: float, *,
             return "", survey
     if monitor["phase"] == "ESCALATING" and not due:
         return "", None
+    if (state.get("stage") == "S4" and paid_horizontal
+            and monitor.get("s4_horizontal_recovery_incident") == paid_horizontal and not can_escalate and not paid):
+        if due:
+            monitor["reason"] = due
+        return "budget_recovery_exhausted", None
     if due:
         _open_recovery_window(state, monitor, budget, watchdog, due, used, now)
     if not can_escalate and not paid:
