@@ -125,6 +125,7 @@ from voxkin.agent.progress_monitor import (
     _open_recovery_window,
     absolute_deadline,
     nether_site,
+    restore_s4_ledge_bypass_window,
     restore_s4_retreat_window,
     site_method,
 )
@@ -1239,7 +1240,9 @@ class GoalRuntime:
             if (resume and self.goal.stage == "S4" and (explicit_resume or task_status in {"blocked", "cancelled"})
                     and not has_pending_action
                     and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"):
-                restore_s4_retreat_window(self.state, state, self.store.events(task_id, limit=64))
+                events = self.store.events(task_id, limit=64)
+                restore_s4_ledge_bypass_window(self.state, state, events, time.time())
+                restore_s4_retreat_window(self.state, state, events)
                 self._restore_s4_furnace_progress(state)
             if resume and self.goal.stage == "S5" and not has_pending_action:
                 self._restore_s5_after_lost_worksite(state)

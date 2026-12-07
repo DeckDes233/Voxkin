@@ -213,6 +213,98 @@ def restore_s4_retreat_window(state: dict, world: dict, events: list[dict]) -> N
             break
 
 
+def _s4_ledge_method(method: object) -> tuple[str, int, int] | None:
+    if not isinstance(method, str) or not method.startswith("s4:explore_mining_site:"):
+        return None
+    route, _, tail = method.partition(":tunnel:")
+    fields = tail.split(":")
+    if len(fields) != 3 or fields[0] not in {"north", "south", "east", "west"}:
+        return None
+    try:
+        return route, int(fields[1]), int(fields[2])
+    except ValueError:
+        return None
+
+
+def _s4_ledge_bypass_resolves_failure(state: dict, action: dict, world: dict) -> bool:
+    monitor = state["autonomy"]
+    failed_id = monitor.get("failed_action_id")
+    action_id = action.get("action_id")
+    route = _s4_ledge_method(action.get("method_key"))
+    session, revision = action.get("session_id"), action.get("revision")
+    world_id = world.get("world_id")
+    if (state.get("stage") != "S4" or not action_id or not failed_id or not route
+            or action_id == monitor.get("s4_reviewed_ledge_bypass")
+            or action.get("tool") != "strip_mine" or action.get("goal_id") != state.get("goal_id")
+            or not session or type(revision) is not int
+            or not isinstance(world_id, str) or not world_id.strip() or world_id in {session, world.get("session_id")}
+            or not _s4_dry_retreat_footing(world)):
+        return False
+    failed = next((row for row in reversed(state.get("action_history") or []) if row.get("action_id") == failed_id), {})
+    if (failed.get("tool") != "strip_mine" or failed.get("goal_id") != state.get("goal_id")
+            or failed.get("receipt_confirmed") is not True or failed.get("status") not in {"blocked", "failed", "partial"}
+            or _s4_ledge_method(failed.get("method_key")) != route):
+        return False
+    terminal = _fresh_terminal_observation(failed, {}) or {}
+    earlier, feet = terminal.get("position"), world["position"]
+    return (terminal.get("session_id") == session and terminal.get("world_id") == world_id
+            and dimension_id(terminal.get("dimension")) == "minecraft:overworld"
+            and type(terminal.get("revision")) is int and terminal["revision"] <= revision
+            and bool(_cell(earlier)) and abs(feet["y"] - earlier["y"]) <= 1
+            and math.hypot(feet["x"] - earlier["x"], feet["z"] - earlier["z"]) >= 4
+            and math.hypot(feet["x"] - route[1], feet["z"] - route[2]) >= 7)
+
+
+def _consume_s4_ledge_failure(state: dict, action_id: str, session: str, now: float) -> None:
+    monitor = state["autonomy"]
+    watchdog = state.get("progress_watchdog") or {}
+    budget = state["budget"]
+    used = state["counters"]["actions"]
+    # 只消费已有旁路证据的旧事故。动作总数、失败账本、升级次数和硬时限仍使用原值。
+    _consume_s4_retreat_failures(state, session)
+    monitor.update(phase="PROGRESSING", reason="", incident_open=False, recent_routes=[],
+                   s4_reviewed_ledge_bypass=action_id)
+    state.pop("cognitive_checkpoint", None)
+    if watchdog and (now >= state["deadline_at"] or used >= watchdog.get("action_limit", budget["max_actions"])):
+        _open_recovery_window(state, monitor, budget, watchdog, "s4_verified_ledge_bypass", used, now)
+
+
+def restore_s4_ledge_bypass_window(state: dict, world: dict, events: list[dict], now: float) -> None:
+    monitor = state.get("autonomy") or {}
+    previous = state.get("last_observation") or {}
+    used = state["counters"]["actions"]
+    if (monitor.get("reason") != "budget_recovery_exhausted" or monitor.get("review_reason") != "REPEATED_FAILURE"
+            or state.get("pending_action") or state.get("unresolved_action")
+            or max(used, monitor["dispatches"]) >= state["budget"]["hard_actions"] or now >= absolute_deadline(state)
+            or not _s4_dry_retreat_footing(world) or previous.get("world_id") != world.get("world_id")
+            or dimension_id(previous.get("dimension")) != "minecraft:overworld"
+            or previous.get("ready") is not True or previous.get("alive") is not True):
+        return
+    feet, old_feet = world["position"], previous.get("position")
+    session, revision = world.get("session_id"), world.get("revision")
+    old_session, old_revision = previous.get("session_id"), previous.get("revision")
+    if (not session or not old_session or world.get("world_id") == session or type(revision) is not int
+            or type(old_revision) is not int or (session == old_session and revision <= old_revision)
+            or not _cell(old_feet) or any(math.floor(feet[a]) != math.floor(old_feet[a]) for a in "xyz")):
+        return
+    # 旧存档可由按顺序记录的已验收成功事件及最后观测恢复；中途另派动作则拒绝这份证据。
+    started, finished, finished_index = {}, {}, -1
+    for index, event in enumerate(events):
+        if event["kind"] == "goal_action_started":
+            started, finished = event["payload"], {}
+        elif event["kind"] == "goal_action_finished" and event["payload"].get("action_id") == started.get("action_id"):
+            finished, finished_index = event["payload"], index
+    action_id = started.get("action_id")
+    if (not action_id or monitor.get("receipt_ids", [])[-1:] != [action_id]
+            or finished.get("tool") != "strip_mine" or finished.get("status") != "succeeded"
+            or started.get("session_id") != old_session or type(started.get("revision")) is not int
+            or old_revision <= started["revision"]
+            or not _s4_ledge_bypass_resolves_failure(state, started, world)
+            or not _s4_resume_inventory_matches(previous, world, events[finished_index + 1:], state["goal_id"])):
+        return
+    _consume_s4_ledge_failure(state, action_id, session, now)
+
+
 def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *, verified: bool, now: float) -> None:
     monitor = state.get("autonomy")
     if monitor is None:
@@ -287,6 +379,11 @@ def record_terminal(state: dict, pending: dict, observation: dict, data: dict, *
         monitor["phase"] = "PROGRESSING" if progress else "STAGNATING"
         if not verified and not progress:
             monitor["review_reason"] = "RECOVERY_FAILED"
+    if (verified and condition == "s4_ledge_bypass" and pending.get("receipt_confirmed") is True
+            and observation.get("session_id") == pending.get("session_id")
+            and pending.get("baseline_world_id") == observation.get("world_id")
+            and _s4_ledge_bypass_resolves_failure(state, pending, observation)):
+        _consume_s4_ledge_failure(state, action_id, observation["session_id"], now)
     if progress:
         return
     if not verified:
