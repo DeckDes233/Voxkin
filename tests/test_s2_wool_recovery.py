@@ -203,17 +203,23 @@ async def test_normal_s2_dispatch_records_hunt_origin_and_stops_after_unproducti
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hard_exhausted", [False, True])
-async def test_verified_exit_uses_original_dispatch_budget_without_opening_a_new_recovery_window(tmp_path, hard_exhausted):
+@pytest.mark.parametrize("recovery_state", ["fresh_exit", "tried_exit", "foreign_exit", "unconfirmed_exit", "hard_exhausted"])
+async def test_verified_alternatives_use_original_dispatch_budget_and_recovery_window(tmp_path, recovery_state):
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()
     task = store.create_task("S2", stage="S2")
-    world = scene(in_pit=True)
+    prior_exit = recovery_state in {"tried_exit", "foreign_exit", "unconfirmed_exit"}
+    dispatch_expected = recovery_state in {"fresh_exit", "tried_exit"}
+    world = scene(in_pit=True, inventory={"spruce_log": 2} if prior_exit else {})
     world["time"] = 11_000
     at_dispatch = []
 
     async def dispatch(tool, arguments, _timeout, *, action_id, **_kwargs):
-        assert tool == "goto" and arguments["dry_only"] is True
+        assert dispatch_expected
+        if prior_exit:
+            assert tool == "craft" and arguments == {"item": "spruce_planks", "count": 3}
+        else:
+            assert tool == "goto" and arguments["dry_only"] is True
         at_dispatch.append(store.load_goal_state(task.id))
         world["revision"] += 1
         return ActionResult(action_id, False, status="blocked", data={"observation": deepcopy(world), "reason": "no_dry_route"})
@@ -221,11 +227,22 @@ async def test_verified_exit_uses_original_dispatch_budget_without_opening_a_new
     runtime = GoalRuntime(goal_for_stage("S2", budget_mode="adaptive"), store, dispatch, lambda: world)
     original = runtime._new_state()
     budget = original["budget"]
-    original["counters"]["actions"] = budget["hard_actions"] if hard_exhausted else 8
+    original["counters"]["actions"] = budget["hard_actions"] if recovery_state == "hard_exhausted" else 8
     original["action_history"] = [wool_receipt(world, i) for i in range(1, 4)]
     initialize_monitor(original)
     original["autonomy"].update(review_reason="NAV_LIVELOCK", phase="STAGNATING", failed_tool="hunt_material",
                                 local_recoveries=budget["max_local_recoveries"], escalations=budget["max_escalations"])
+    if prior_exit:
+        exit_plan = choose(world, original)
+        failed_exit = {**attempted(exit_plan), "action_id": "blocked-exit", "receipt_confirmed": recovery_state != "unconfirmed_exit",
+                       "goal_id": original["goal_id"],
+                       "session_id": world["session_id"], "revision": world["revision"] - 1,
+                       "result_data": {"observation": deepcopy(world), "reason": "no_dry_route"}}
+        if recovery_state == "foreign_exit":
+            failed_exit["result_data"]["observation"]["world_id"] = "other-world"
+        original["action_history"].append(failed_exit)
+        original["autonomy"].update(failed_tool="goto", failed_action_id="blocked-exit")
+        original["counters"]["method_failures"][exit_plan.method_key] = 1
     store.save_goal_state(task.id, original, task_status="active")
     try:
         result = await asyncio.wait_for(runtime.run(task.id, resume=True), timeout=3)
@@ -236,8 +253,8 @@ async def test_verified_exit_uses_original_dispatch_budget_without_opening_a_new
     assert checkpoint["autonomy"]["hard_deadline_at"] == original["autonomy"]["hard_deadline_at"]
     assert checkpoint["autonomy"]["local_recoveries"] == budget["max_local_recoveries"]
     assert checkpoint["autonomy"]["escalations"] == budget["max_escalations"]
-    assert checkpoint["counters"]["actions"] == original["counters"]["actions"] + (not hard_exhausted)
-    assert len(at_dispatch) == (0 if hard_exhausted else 1)
+    assert checkpoint["counters"]["actions"] == original["counters"]["actions"] + dispatch_expected
+    assert len(at_dispatch) == int(dispatch_expected)
     if at_dispatch:
         saved = at_dispatch[0]
         assert saved["deadline_at"] == original["deadline_at"]

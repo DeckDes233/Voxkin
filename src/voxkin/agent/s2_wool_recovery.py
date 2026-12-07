@@ -11,6 +11,7 @@ from voxkin.bridge.protocol import safety_holds_executor
 
 LOCAL_RADIUS = 2.0
 REPEATED_MISSES = 2
+PROVISION_TOOLS = {"observed_exit": "goto", "planks": "craft", "food": "hunt_animal", "dry_relocation": "explore_mining_site"}
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,36 @@ def _has_attempt(history: list[dict], scope: dict, feet: dict, kind: str, target
                 and (target is None or previous is None or _distance(previous, target) <= 1)):
             return True
     return False
+
+
+def relevant_stalled_wool_review(world: dict, checkpoint: dict, monitor: dict) -> bool:
+    failed_tool, failed_id = monitor.get("failed_tool"), monitor.get("failed_action_id")
+    if failed_tool in {"hunt_material", "shear_sheep"}:
+        return True
+    if not failed_id:
+        return False
+    row = next((entry for entry in reversed(checkpoint.get("action_history") or [])
+                if entry.get("action_id") == failed_id), {})
+    marker = (row.get("expected_condition") or {}).get("s2_wool_recovery")
+    if (not isinstance(marker, dict) or PROVISION_TOOLS.get(marker.get("kind")) != failed_tool
+            or row.get("tool") != failed_tool or row.get("goal_id") != checkpoint["goal_id"]
+            or row.get("status") not in {"partial", "failed", "blocked"} or row.get("receipt_confirmed") is not True):
+        return False
+    data = row.get("result_data") or {}
+    terminal = _terminal(row)
+    origin, feet = _position(marker.get("origin")), _position(world.get("position"))
+    settled = _position(terminal.get("position")) if terminal is not None else None
+    return bool(
+        terminal is not None and terminal.get("alive") is True
+        and data.get("started") is not False and (data.get("admission") or {}).get("started") is not False
+        and _same_world(world, marker) and _same_world(world, terminal) and _same_world(marker, terminal)
+        and dimension_id(world.get("dimension")) == dimension_id(terminal.get("dimension")) == "minecraft:overworld"
+        and (world.get("session_id") != terminal.get("session_id")
+             or type(world.get("revision")) is int and type(terminal.get("revision")) is int
+             and terminal["revision"] <= world["revision"])
+        and origin is not None and feet is not None and settled is not None
+        and _distance(origin, feet) <= LOCAL_RADIUS and _distance(settled, feet) <= LOCAL_RADIUS
+    )
 
 
 def choose_stalled_wool_recovery(world: dict, checkpoint: dict, wool_step: StepSpec | None) -> WoolRecovery | None:

@@ -1361,9 +1361,8 @@ class GoalRuntime:
                 stage_repair = stage_policy.next_repair(state, monitor, s5_exit) if monitor is not None else None
                 local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
                 if (local_repair is None and self.goal.stage == "S2" and self.policy is None and monitor is not None
-                        and monitor.get("failed_tool") in {"hunt_material", "shear_sheep"}
                         and self._progress.can_dispatch(self.state, time.time())):
-                    local_repair = stage_policy.stalled_wool_before_review(state)
+                    local_repair = stage_policy.stalled_wool_before_review(state, monitor)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
@@ -1444,7 +1443,10 @@ class GoalRuntime:
                 if monitor is not None and not admission_retry:
                     method_key = site_method(monitor, step, method_key, state)
                 planned_scope = (_s4_stable_world_id(state), dimension_id(state.get("dimension")))
-                if not local_repair and not shelter_before_review and step.verify.get("site") not in {_S5_FLINT_SURFACE, S2_DRY_BANK_RELOCATION} and step.verify.get("type") != FORTRESS_RECOVERY_SURVEY and (
+                planned_recovery = (step.verify.get("s2_wool_recovery")
+                                    or step.verify.get("site") in {_S5_FLINT_SURFACE, S2_DRY_BANK_RELOCATION}
+                                    or step.verify.get("type") == FORTRESS_RECOVERY_SURVEY)
+                if not local_repair and not shelter_before_review and not planned_recovery and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
                         or (self.interrupts_enabled and self.state.get("cognitive_failures"))
                         or self._method_failure_count(method_key) >= self.goal.budget.max_attempts_per_method):
