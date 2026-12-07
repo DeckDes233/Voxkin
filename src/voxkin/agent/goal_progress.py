@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from voxkin.agent.outcome_reconciler import ACTIVE_RECEIPTS, TERMINAL_RECEIPTS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, review
 
@@ -44,7 +45,9 @@ class ProgressTracker:
         if subtask is None:
             subtask = {"id": subtask_id, "tool": pending["tool"], "dispatches": 0}
         subtask["dispatches"] += 1
-        subtask.update(action_id=pending["action_id"], status="running")
+        subtask.update(action_id=pending["action_id"], status="running", receipt_confirmed=False)
+        subtask.pop("reason", None)
+        subtask.pop("needs_reconcile", None)
         subtasks[subtask_id] = subtask
         while len(subtasks) > MAX_SAVED_SUBTASKS:
             del subtasks[next(iter(subtasks))]
@@ -58,18 +61,73 @@ class ProgressTracker:
 
 
     @staticmethod
-    def settle_subtask(state: dict, pending: dict, data: dict) -> None:
+    def settle_subtask(state: dict, pending: dict, data: dict, *, needs_reconcile: bool = False) -> bool:
         subtask = (state.get("subtasks") or {}).get(pending.get("method_key"))
-        if not subtask or subtask.get("action_id") != pending.get("action_id"):
-            return
-        subtask.update(status=pending.get("status"), receipt_confirmed=pending.get("receipt_confirmed") is True)
+        action_id = pending.get("action_id")
+        status = pending.get("status")
+        if not isinstance(subtask, dict) or not action_id or subtask.get("action_id") != action_id or not status:
+            return False
+        updated = {**subtask, "status": status, "receipt_confirmed": pending.get("receipt_confirmed") is True}
         reason = data.get("reason")
         if isinstance(reason, str) and reason:
-            subtask["reason"] = reason
+            updated["reason"] = reason
         else:
-            subtask.pop("reason", None)
-        if (state.get("subtask") or {}).get("id") == subtask["id"]:
-            state["subtask"] = subtask
+            updated.pop("reason", None)
+        if needs_reconcile:
+            updated["needs_reconcile"] = True
+        else:
+            updated.pop("needs_reconcile", None)
+
+        current = state.get("subtask") or {}
+        is_current = current.get("id") == subtask.get("id") and current.get("action_id") == action_id
+        changed = updated != subtask or (is_current and current != updated)
+        if changed:
+            state["subtasks"][pending["method_key"]] = updated
+            if is_current:
+                state["subtask"] = updated
+        return changed
+
+    @staticmethod
+    def sync_subtasks(state: dict) -> bool:
+        subtasks = state.get("subtasks") or {}
+        if not subtasks:
+            return False
+        # 以方法键和动作 ID 一起匹配；同一方法的续作可能已经占据索引。
+        # 尚在对账的动作优先于历史记录，状态和是否待对账分别保存。
+        actions = {}
+        needs_reconcile = bool((state.get("recovery") or {}).get("needs_reconcile"))
+        for key in ("pending_action", "unresolved_action"):
+            action = state.get(key)
+            if isinstance(action, dict) and action.get("action_id"):
+                state_pending = key == "unresolved_action" or needs_reconcile or action.get("status") not in ACTIVE_RECEIPTS
+                actions.setdefault((action.get("method_key"), action["action_id"]), (action, state_pending))
+        for item in reversed(state.get("action_history") or []):
+            if not isinstance(item, dict) or not item.get("action_id"):
+                continue
+            status = item.get("status")
+            if (status in TERMINAL_RECEIPTS and item.get("receipt_confirmed") is True
+                    or status in {"rejected_before_start", "unknown", "unknown_reconciled_for_replan"}):
+                actions.setdefault((item.get("method_key"), item["action_id"]), (item, False))
+
+        changed = False
+        for method, subtask in tuple(subtasks.items()):
+            if not isinstance(subtask, dict):
+                continue
+            evidence = actions.get((method, subtask.get("action_id")))
+            if evidence is None:
+                # 无可靠回执的旧索引不能被判成成功，离开在途账本后仅保留未知。
+                status = subtask.get("status")
+                if subtask.get("needs_reconcile") or (subtask.get("action_id") and status in ACTIVE_RECEIPTS):
+                    changed |= ProgressTracker.settle_subtask(state, {
+                        "method_key": method, "action_id": subtask.get("action_id"),
+                        "status": "unknown" if status in ACTIVE_RECEIPTS else status,
+                        "receipt_confirmed": subtask.get("receipt_confirmed") if status not in ACTIVE_RECEIPTS else False,
+                    }, subtask)
+                continue
+            action, unsettled = evidence
+            data = action.get("result_data") or {}
+            changed |= ProgressTracker.settle_subtask(state, action, data, needs_reconcile=unsettled)
+        return changed
 
     @staticmethod
     def record(state: dict, pending: dict, data: dict, now: float, *, verified: bool = False) -> None:

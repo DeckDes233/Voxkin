@@ -914,6 +914,7 @@ class GoalRuntime:
         self.state.update(status=status, block_reason=reason, updated_at=time.time())
         self.state.setdefault("paused_at", self.state["updated_at"])
         if self.task_id is not None:
+            self._progress.sync_subtasks(self.state)
             self.store.save_goal_state(self.task_id, self.state, task_status="cancelled")
 
     @staticmethod
@@ -1110,6 +1111,8 @@ class GoalRuntime:
             terminal_status = "done" if saved.get("status") == "done" else "cancelled"
             if saved.get("schema_version") != GOAL_STATE_VERSION:
                 migrate_goal_checkpoint(saved, self.goal, now=time.time(), resume=True)
+                self.store.save_goal_state(task_id, saved, task_status=terminal_status)
+            elif self._progress.sync_subtasks(saved):
                 self.store.save_goal_state(task_id, saved, task_status=terminal_status)
             elif terminal_status == "done":
                 self.store.set_status(task_id, "done")
@@ -1562,6 +1565,7 @@ class GoalRuntime:
             if persisted is not None:
                 self.state["block_reason"] = persisted.get("block_reason", self.state.get("block_reason", ""))
         self.state["updated_at"] = time.time()
+        self._progress.sync_subtasks(self.state)
         if action_outcome:
             stored = self.store.save_goal_state(
                 self.task_id, self.state, action_outcome=action_outcome,
@@ -2069,6 +2073,7 @@ class GoalRuntime:
         self.state["pending_action"] = None
         assert self.task_id is not None
         self.state["updated_at"] = time.time()
+        self._progress.sync_subtasks(self.state)
         self.store.complete_goal(self.task_id, self.state)
         self.store.log_event(self.task_id, "goal_done", {"goal_id": self.goal.goal_id, "evidence": self.state.get("last_observation", {})})
         if self.announce is not None:
@@ -4851,6 +4856,7 @@ class GoalRuntime:
 
     def _store_terminal_receipt(self, pending: dict, status: str, data: dict, detail: str, *, confirmed: bool) -> None:
         pending.update(status=status, receipt_confirmed=confirmed, result_detail=detail, result_data=data)
+        self._progress.settle_subtask(self.state, pending, data, needs_reconcile=True)
         if confirmed:
             pending["terminal_saved"] = True
             self._save()

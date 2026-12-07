@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
+from voxkin.agent.goal_progress import ProgressTracker
 from voxkin.agent.goals import GoalSpec
 
 GOAL_STATE_VERSION = 3
@@ -35,3 +36,4 @@ def migrate_goal_checkpoint(state: dict, goal: GoalSpec, *, now: float, resume: 
         }
     if isinstance(state.get("subtask"), dict) and state["subtask"].get("id"):
         state.setdefault("subtasks", {}).setdefault(state["subtask"]["id"], state["subtask"])
+    ProgressTracker.sync_subtasks(state)
