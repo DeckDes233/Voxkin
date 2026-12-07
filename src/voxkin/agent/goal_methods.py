@@ -4,11 +4,12 @@ import math
 from dataclasses import replace
 from typing import Any
 
-from voxkin.agent.goals import inventory_count
+from voxkin.agent.goals import dimension_id, inventory_count
 from voxkin.agent.recovery_evidence import (
     SURFACE_IRON_RELOCATION,
     _fresh_terminal_observation,
     dry_overworld_surface,
+    failure_reason,
     s3_surface_iron_stair_blocked,
     s4_surface_iron_avoid_positions,
     surface_iron_relocation_tried,
@@ -1137,6 +1138,37 @@ def _s3_recover_furnace_work(state: dict[str, Any], goal_state: dict[str, Any]) 
     )
 
 
+def _s3_coal_tool_recovered(state: dict[str, Any], ledger: dict[str, Any]) -> bool:
+    # 煤矿搜索因工具耗尽中止时，原矿面没有被证实采空。只核对最近一次实际启动的煤动作。
+    failure = next((row for row in reversed(ledger.get("action_history") or [])
+                    if row.get("tool") == "mine_collect" and (row.get("arguments") or {}).get("block") == "coal_ore"
+                    and row.get("receipt_confirmed") is True and row.get("status") != "rejected_before_start"), {})
+    if failure_reason(failure) != "coal_pickaxe_missing":
+        return False
+    receipt = failure.get("result_data") or {}
+    if receipt.get("started") is False or (receipt.get("admission") or {}).get("started") is False:
+        return False
+    end = _fresh_terminal_observation(failure, receipt)
+    if not end or any(dimension_id(sample.get("dimension")) != "minecraft:overworld" for sample in (state, end)):
+        return False
+    current_world, old_world = state.get("world_id"), end.get("world_id")
+    if current_world and old_world:
+        if current_world != old_world:
+            return False
+    elif not state.get("session_id") or state["session_id"] != end.get("session_id"):
+        return False
+    before, current = end.get("inventory"), state.get("inventory") or {}
+    if not isinstance(before, dict) or not any(
+        inventory_count(current, p) > inventory_count(before, p) for p in S3_ANY_PICKAXES
+    ):
+        return False
+    position, lost_at = state.get("position") or {}, end["position"]
+    return (
+        all(type(point.get(a)) in (int, float) and math.isfinite(point[a]) for point in (position, lost_at) for a in "xyz")
+        and math.dist([position[a] for a in "xyz"], [lost_at[a] for a in "xyz"]) <= 4
+    )
+
+
 def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any]) -> StepSpec | None:
     """按缺失铁制品净成本选择采矿、熔炼与逐件合成动作。"""
     if goal_state.get("s3_low_oxygen_relocation_required"):
@@ -1231,9 +1263,10 @@ def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
         fuel_item = max(available, key=lambda name: available[name] * S3_FUEL_BURN[name])
         capacity = math.floor(available[fuel_item] * S3_FUEL_BURN[fuel_item])
         if capacity < 1:
+            has_coal_pick = any(inventory_count(inventory, item) > 0 for item in S3_ANY_PICKAXES)
             if (isinstance(state.get("resource_sites"), dict) and not goal_state.get("s3_coal_search_attempted")
                     and (_is_day(state) is True or state.get("collection_within_reach") is True)
-                    and any(inventory_count(inventory, item) > 0 for item in S3_ANY_PICKAXES)):
+                    and has_coal_pick):
                 return _s3_action(
                     "缺少熔炼燃料，采煤并顺路补充储备", "mine_collect",
                     {"block": "coal_ore", "count": 16, "minimum_count": coal + 1, "range": 48,
@@ -1241,15 +1274,25 @@ def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
                     {"type": "inventory", "items": {"coal": coal + 1}}, 250.0,
                 )
             surface = state.get("surface_access") or {}
-            if (goal_state.get("s3_coal_search_attempted") and _is_day(state) is False
+            attempts = (goal_state.get("counters") or {}).get("attempts") or {}
+            local_coal = (goal_state.get("subtasks") or {}).get("s3:nearby_coal") or {}
+            if (goal_state.get("s3_coal_search_attempted") and has_coal_pick
                     and state.get("collection_within_reach") is True and _s3_needs_surface_route(state)
                     and not surface.get("in_water") and not _danger_now(state)
                     and (state.get("health") or 0) >= 16 and (state.get("food") or 0) >= 14
-                    and any(inventory_count(inventory, p) for p in S3_MINING_PICKAXES)
-                    and not ((goal_state.get("counters") or {}).get("attempts") or {}).get("s3:nearby_coal")):
-                return _s3_action("井下缺燃料，沿干燥、有支撑的短通道采近处煤矿", "mine_collect",
-                                  {"block": "coal_ore", "count": coal + 1, "range": 12, "local_vein": True},
-                                  {"type": "inventory", "items": {"coal": coal + 1}}, 100.0)
+                    and not attempts.get("s3:nearby_coal") and local_coal.get("status") != "succeeded"):
+                if (surface.get("covered_footing") is True
+                        and state.get("overworld_mining_hostiles") == [] and state.get("on_fire") is False
+                        and not (state.get("executor") or {}).get("safety_handoff_pending")
+                        and _s3_coal_tool_recovered(state, goal_state)):
+                    return _s3_action("补回可采煤的镐后，从当前井底只采手边的煤矿", "mine_collect",
+                                      {"block": "coal_ore", "count": coal + 1, "range": 8,
+                                       "local_vein": True, "within_reach": True},
+                                      {"type": "inventory", "items": {"coal": coal + 1}}, 45.0)
+                if _is_day(state) is False and any(inventory_count(inventory, p) for p in S3_MINING_PICKAXES):
+                    return _s3_action("井下缺燃料，沿干燥、有支撑的短通道采近处煤矿", "mine_collect",
+                                      {"block": "coal_ore", "count": coal + 1, "range": 12, "local_vein": True},
+                                      {"type": "inventory", "items": {"coal": coal + 1}}, 100.0)
             fuel_inventory = {name: count for name, count in inventory.items() if not name.startswith(("crimson_", "warped_"))}
             return _s3_ensure_planks(fuel_inventory, reserve + math.ceil(batch_count / 1.5), "熔炼燃料", state, goal_state)
         batch_count = min(batch_count, capacity)
