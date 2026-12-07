@@ -36,16 +36,30 @@ export async function findBlocksWithExploration(ctx, ids, range, count, scanOver
     check();
     if (localOnly?.()) return [];
     const outcome = await ctx.exploreResource(state.steps++, state.heading, state);
+    if (outcome === 'unknown') {
+      const error = new Error('资源搜索期间的世界或落脚点发生变化，需重新观察');
+      error.code = 'UNKNOWN_TERRAIN';
+      error.data = { reason: 'navigation_world_changed', resource_search: { steps: state.steps, outcome } };
+      throw error;
+    }
     check();
     if (outcome === 'cancelled' || outcome === 'stopped') {
       throw new Error('资源探索已停止');
+    }
+    const position = { ...bot.entity.position };
+    if (outcome === 'resources_required') {
+      const error = new Error('资源探索需要先恢复体力或补给');
+      error.data = { reason: outcome, resource_search: { steps: state.steps, outcome, position } };
+      // 已有库存增量时由采集任务根据实际效果回报部分完成。
+      if (!ctx.harvestTask) error.status = 'blocked';
+      throw error;
     }
     if (!['reached', 'unreachable', 'no_target'].includes(outcome)) {
       throw new Error(`资源探索未完成（${outcome || '未知状态'}）`);
     }
     if (outcome !== 'reached') state.heading += Math.PI / 2;
     ctx.reportProgress?.('searching', `资源探索 ${state.steps}/5，${outcome}`, 0, {
-      resource_search: { steps: state.steps, outcome, position: { ...bot.entity.position } },
+      resource_search: { steps: state.steps, outcome, position },
     });
     if (outcome === 'no_target') continue;
     if (typeof bot.waitForChunksToLoad === 'function') {

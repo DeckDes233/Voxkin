@@ -7,7 +7,7 @@ import { surfaceSkyLight, waterLike } from '../water_escape.js';
 import { besideOpenWater, crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
 import { gatherRouteOres, leaveCoveredMiningSite } from './gather.js';
 import { setImmediate as yieldToGame } from 'node:timers/promises';
-import { exploreSegment, runDirectionalSegment } from '../directional_exploration.js';
+import { exploreSegment, runGatheringSegment } from '../directional_exploration.js';
 export { dryMiningFooting, miningRouteExclusion } from '../dry_footing.js';
 const horizontal = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const point = (p) => ({ x: p.x, y: p.y, z: p.z });
@@ -258,7 +258,7 @@ async function exploreMiningSite(args, ctx) {
       const direction = heading && horizontal(heading, start) > 0.1
         ? {x: heading.x - start.x, z: heading.z - start.z}
         : {x: -Math.sin(bot.entity.yaw ?? 0), z: -Math.cos(bot.entity.yaw ?? 0)};
-      const move = await runDirectionalSegment({direction, distance: minimum}, ctx, {
+      const move = await runGatheringSegment({direction, distance: minimum}, ctx, {
         authorize: check,
         accept: foot => horizontal(origin, foot) >= minimum + 0.5 && avoid.every(p => horizontal(p, foot) >= 9),
         onCandidate: target => attempted.push(point(target)),

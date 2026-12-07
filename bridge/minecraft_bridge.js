@@ -27,7 +27,7 @@ import { dragonCloudThreatens, dragonProjectileThreatens, dragonThreat, isDragon
 import { isEndKnockback, pearlLandingAim } from './ender_pearl_landing.js';
 import { createSkillInvoker } from './skill_invoker.js';
 import {currentOwner, runWithOwner, guardActionWrites, withWindowCleanup} from './action_ownership.js';
-import {runDirectionalSegment} from './directional_exploration.js';
+import {runGatheringSegment} from './directional_exploration.js';
 import {navigationPathfinderPlugin, runNavigationGoal, turnView, aimView} from './navigation_session.js';
 import {CombatSession, runCombatSession} from './combat_session.js';
 import { ExecutionController } from './execution_controller.js';
@@ -965,6 +965,7 @@ function outcomeEvidence(outcome) {
 
 function statusForError(error) {
   if (FINAL_ACTION_STATUSES.has(error?.status)) return error.status;
+  if (error?.data?.reason === 'resources_required') return 'blocked';
   if (error?.code === 'STALE_ACTION_OWNER') return 'cancelled';
   const text = String((error && error.message) || error || '');
   if (['UNKNOWN_WINDOW_STATE', 'UNKNOWN_TERRAIN'].includes(error?.code)) return 'unknown';
@@ -988,7 +989,9 @@ function reply(message, ok, detail, status, data = {}) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
   if (observation) socket.send(JSON.stringify({ type: 'state', data: observation }));
   socket.send(JSON.stringify(payload));
-  log(ok ? '动作完成' : '动作失败', message.tool, `${finalStatus} ${detail}`);
+  const label = {succeeded: '动作完成', partial: '动作部分完成', blocked: '动作受阻', cancelled: '动作已取消',
+    preempted: '动作交权', disconnected: '连接中断', unknown: '动作待核实', dead: '角色死亡'};
+  log(label[finalStatus] ?? '动作失败', message.tool, `${finalStatus} ${detail}`);
 }
 
 async function travelTo(x, y, z, radius = 2, {allowHorizontalArrival = false, policy = 'cruise'} = {}) {
@@ -4095,7 +4098,7 @@ async function exploreResource(step, heading, search = { visited: new Set() }) {
   if (!target) return 'no_target';
   const start = bot.entity.position.clone();
   const direction = {x: target.x + 0.5 - start.x, z: target.z + 0.5 - start.z};
-  const result = await runDirectionalSegment({direction, distance: Math.min(16, Math.max(4, Math.hypot(direction.x, direction.z) - 0.4))},
+  const result = await runGatheringSegment({direction, distance: Math.min(16, Math.max(4, Math.hypot(direction.x, direction.z) - 0.4))},
     buildSkillContext(null, currentOwner()), {
       timeoutMs: 12000,
       authorize: () => checkResourceExplorationSafety('附近有敌对生物，停止资源探索'),
@@ -4105,8 +4108,9 @@ async function exploreResource(step, heading, search = { visited: new Set() }) {
   if (externalCancelReason() || result.status === 'cancelled') return 'cancelled';
   checkResourceExplorationSafety('移动后发现敌对生物，停止资源探索');
   if (result.status === 'succeeded' || result.reason === 'exploration_frontier_reached') return 'reached';
-  if (result.status === 'unknown' || result.reason === 'resources_required' || !bot.entity ||
-      start.distanceTo(bot.entity.position) >= 0.5) return 'unreachable';
+  if (result.status === 'unknown' || !bot.entity) return 'unknown';
+  if (result.reason === 'resources_required') return 'resources_required';
+  if (start.distanceTo(bot.entity.position) >= 0.5) return 'unreachable';
   search.visited.add(`${target.x},${target.z}`);
   log('资源未找到，移动后继续搜索', `${step + 1}/5`, `(${target.x}, ${target.y}, ${target.z})`);
   const movements = bot.pathfinder?.movements;
@@ -4121,6 +4125,10 @@ async function exploreResource(step, heading, search = { visited: new Set() }) {
       movements.canDig = false;
       movements.allow1by1towers = false;
       movements.allowParkour = false;
+      if (bot.food < 9) {
+        previous.allowSprinting = movements.allowSprinting;
+        movements.allowSprinting = false;
+      }
     }
     outcome = await walkOnce(target.x, target.y, target.z, 1, 12000);
   } finally {

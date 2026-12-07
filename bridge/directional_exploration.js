@@ -11,7 +11,16 @@ export async function exploreSegment(args, ctx) {
   return runDirectionalSegment(args, ctx);
 }
 
-export async function runDirectionalSegment(args, ctx, {authorize, accept, onCandidate, onWaypoint, timeoutMs = 60000} = {}) {
+export function runDirectionalSegment(args, ctx, options) {
+  return runSegment(args, ctx, options, false);
+}
+
+export function runGatheringSegment(args, ctx, options) {
+  if (typeof options?.authorize !== 'function') throw new TypeError('短程资源搜索需要调用方的安全检查');
+  return runSegment(args, ctx, options, true);
+}
+
+async function runSegment(args, ctx, {authorize, accept, onCandidate, onWaypoint, timeoutMs = 60000} = {}, gathering) {
   const {bot} = ctx;
   const value = args.direction;
   if (!value || ![value.x, value.z].every(Number.isFinite) || (!value.x && !value.z)) {
@@ -60,7 +69,7 @@ export async function runDirectionalSegment(args, ctx, {authorize, accept, onCan
   const ready = () => {
     if (ctx.interrupted) { reason = 'navigation_cancelled'; return false; }
     if (discontinuity || !sameWorld()) { reason = 'navigation_world_changed'; return false; }
-    if (bot.health <= 10 || bot.food < 9) { reason = 'resources_required'; return false; }
+    if (!gathering && (bot.health <= 10 || bot.food < 9)) { reason = 'resources_required'; return false; }
     if (Date.now() >= deadline) { reason = 'navigation_timeout'; return false; }
     return true;
   };
@@ -133,7 +142,7 @@ export async function runDirectionalSegment(args, ctx, {authorize, accept, onCan
         walking.walkOnce = (x, y, z, radius, timeout) => ctx.walkOnce(x, y, z, radius, Math.max(1, Math.min(timeout, deadline - Date.now())));
         const outcome = await withDryGroundMovement(bot, () => nether
           ? followNetherPath(ctx, scan.parents, best.to)
-          : followDryGround(walking, scan.parents, best.to, check, onWaypoint, {walkElevationChanges: start.dimension === 'overworld'}));
+          : followDryGround(walking, scan.parents, best.to, check, onWaypoint, {walkElevationChanges: start.dimension === 'overworld'}), gathering);
         reason = outcome === 'reached' ? 'exploration_frontier_reached' : outcome === 'cancelled' ? 'navigation_cancelled' : 'exploration_edge_blocked';
         if (outcome !== 'reached' && outcome !== 'cancelled') failedEdges.push({...attempted, at_ms: Date.now()});
       }
