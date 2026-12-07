@@ -1850,20 +1850,53 @@ def _s4_stair_relocation_reason(data: dict) -> str | None:
     return None
 
 
+def _s4_partial_stair_stop(data: dict, observation: dict) -> bool:
+    stop = data.get("position")
+    feet = observation.get("position")
+    offsets = {"north": (0, -1), "south": (0, 1), "west": (-1, 0), "east": (1, 0)}
+    candidates = data.get("candidates")
+    access = observation.get("surface_access") or {}
+    if (observation.get("ready") is not True or observation.get("alive") is not True
+            or dimension_id(observation.get("dimension")) != "minecraft:overworld"
+            or not any(access.get(key) is True for key in ("dry_footing", "covered_footing"))
+            or access.get("in_water") is True
+            or not isinstance(stop, dict) or not isinstance(feet, dict)
+            or not all(type(stop.get(axis)) is int and type(feet.get(axis)) in (int, float)
+                       and math.isfinite(feet[axis]) and stop[axis] == math.floor(feet[axis]) for axis in "xyz")
+            or not isinstance(candidates, list) or len(candidates) != len(offsets)):
+        return False
+    # 每个候选的支撑格都必须与本次停步位置吻合，不能借别处的危险报告换矿区。
+    observed = set()
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            return False
+        direction = candidate.get("direction")
+        offset = offsets.get(direction) if isinstance(direction, str) else None
+        if (offset is None or direction in observed or candidate.get("loaded") is not True
+                or not isinstance(candidate.get("reason"), str) or not candidate["reason"]
+                or candidate.get("ground_position") != {
+                    "x": stop["x"] + offset[0], "y": stop["y"] - 2, "z": stop["z"] + offset[1],
+                }):
+            return False
+        observed.add(direction)
+    return True
+
+
 def mark_s4_known_no_safe_stair(
     goal_state: dict[str, Any], pending: dict[str, Any], status: str, data: dict[str, Any]
 ) -> bool:
     if (
         pending.get("tool") != "strip_mine"
         or not str(pending.get("method_key") or "").startswith("s4:descend:")
-        or status not in {"blocked", "failed"}
+        or status not in {"blocked", "failed", "partial"}
         or pending.get("receipt_confirmed") is not True
+        or data.get("started") is False
         or data.get("phase") != "safe_stop"
         or data.get("reason") != "no_safe_stair"
     ):
         return False
     observation = _fresh_terminal_observation(pending, data)
-    if observation is None:
+    if observation is None or (status == "partial" and not _s4_partial_stair_stop(data, observation)):
         return False
     admission = data.get("admission") or pending.get("admission")
     if isinstance(admission, dict) and admission.get("started") is False:

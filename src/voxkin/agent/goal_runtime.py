@@ -1133,7 +1133,7 @@ class GoalRuntime:
                 terminal = self._saved_terminal_result()
                 if terminal is not None:
                     return terminal
-            elif (self._recover_s4_known_stair_stop(unresolved, current)
+            elif ((known_s4_stop := self._recover_s4_known_stair_stop(unresolved, current))
                   or self._recover_s4_surface_fallback(unresolved, current)
                   or self._recover_s4_interrupted_mining(unresolved, current)
                   or self._late_action_recovery(unresolved, current)):
@@ -1141,13 +1141,23 @@ class GoalRuntime:
                 self.state["pending_action"] = None
                 self.state["status"] = "active"
                 self.state["block_reason"] = ""
-                self._save()
+                action_outcome = self._s4_partial_stop_outcome(unresolved) if known_s4_stop else None
+                if action_outcome:
+                    self.state.setdefault("recovery", {}).update(needs_reconcile=False, reason="known_terminal_s4_safe_stop_replanned")
+                self._save(task_status="active", action_outcome=action_outcome)
             else:
-                reason = str(saved.get("block_reason") or "非重放动作结果缺少可验证证据")
-                self.state["status"] = "blocked"
-                self._save()
-                self.store.set_status(task_id, "blocked")
-                return self._result(False, "blocked", reason)
+                reason = str(saved.get("block_reason") or "")
+                if not reason.startswith(("unknown_action_outcome:", "interrupted_non_replayable_action:")):
+                    tool, action_id = unresolved.get("tool") or "unknown", unresolved.get("action_id") or "unknown"
+                    if unresolved.get("status") == "unknown":
+                        reason = f"unknown_action_outcome:{tool}:{action_id}"
+                    else:
+                        cause = unresolved.get("reason") or "非重放动作结果缺少可验证证据"
+                        reason = f"interrupted_non_replayable_action:{tool}:{action_id}:{cause}"
+                self.state.update(status="blocked", block_reason=str(reason))
+                self.state.setdefault("recovery", {}).update(needs_reconcile=False, reason="unresolved_non_replayable_action")
+                self._save(task_status="blocked")
+                return self._result(False, "blocked", str(reason))
         if resume and saved is not None:
             recovery = saved.setdefault("recovery", {})
             if recovery.get("reason") != "known_terminal_s3_stripmine_replanned_from_fresh_observation":
@@ -4008,19 +4018,50 @@ class GoalRuntime:
 
     def _recover_s4_known_stair_stop(self, entry: dict, current: dict) -> bool:
         if (self._method_stage != "S4" or entry.get("tool") != "strip_mine" or entry.get("receipt_confirmed") is not True
-                or entry.get("status") not in {"failed", "blocked"} or current.get("alive") is not True
-                or current.get("ready") is not True or str(current.get("dimension")).removeprefix("minecraft:") != "overworld"):
+                or entry.get("status") not in {"failed", "blocked", "partial"} or current.get("alive") is not True
+                or current.get("ready") is not True or dimension_id(current.get("dimension")) != "minecraft:overworld"):
             return False
         row = next((r for r in reversed(self.state.get("action_history") or [])
-                    if entry.get("action_id") and r.get("action_id") == entry["action_id"]), {})
+                    if entry.get("action_id") and r.get("action_id") == entry["action_id"]), entry)
         if row.get("status") != entry["status"] or (row.get("expected_condition") or {}).get("type") != "s4_depth_reached":
             return False
+        data = row.get("result_data") or {}
+        if row["status"] == "partial":
+            terminal = _fresh_terminal_observation(row, data)
+            if not terminal or not self._state_usable(current)[0] or not self._s4_partial_stop_world_matches(terminal, current):
+                return False
         if self._recover_s4_mining_threat(row):
             return True
-        handled, new = self._record_s4_safe_stop(row, row["status"], row.get("result_data") or {})
+        handled, new = self._record_s4_safe_stop(row, row["status"], data)
         if new:
-            self._mark_attempt(row["method_key"])
+            self._mark_attempt(row["method_key"], pending=row)
         return handled
+
+    @staticmethod
+    def _s4_partial_stop_world_matches(terminal: dict, current: dict) -> bool:
+        access = current.get("surface_access") or {}
+        if (access.get("in_water") is True
+                or not any(access.get(key) is True for key in ("dry_footing", "covered_footing"))
+                or (current.get("executor") or {}).get("active_action_id")):
+            return False
+        end_session, now_session = terminal.get("session_id"), current.get("session_id")
+        end_world, now_world = terminal.get("world_id"), current.get("world_id")
+        if end_world and now_world and end_world != now_world:
+            return False
+        if end_session == now_session:
+            return type(current.get("revision")) is int and current["revision"] >= int(terminal["revision"])
+        # Bridge 重启后 revision 重新起算，只有原 Paper 世界的稳定身份可以续接。
+        return bool(end_world and end_world == now_world and end_world != end_session and now_world != now_session)
+
+    @staticmethod
+    def _s4_partial_stop_outcome(pending: dict) -> tuple[str, dict] | None:
+        action_id = pending.get("action_id")
+        if pending.get("status") != "partial" or not action_id:
+            return None
+        return ("goal_action_recovered", {
+            "action_id": action_id, "tool": "strip_mine", "status": "partial", "verified": False,
+            "recovery_reason": "known_terminal_s4_safe_stop_replanned",
+        })
 
     def _recover_s4_mining_threat(self, row: dict) -> bool:
         relocation = (row.get("expected_condition") or {}).get("type") if row.get("tool") == "explore_mining_site" else None
@@ -4734,11 +4775,11 @@ class GoalRuntime:
         )
         if safe_stop_handled:
             if is_new_safe_stop:
-                self._mark_attempt(str(pending.get("method_key") or tool))
+                self._mark_attempt(str(pending.get("method_key") or tool), pending=pending)
             recovery.update({"needs_reconcile": False, "reason": "known_terminal_s4_safe_stop_replanned"})
             self.state["status"] = "active"
             self.state["block_reason"] = ""
-            self._save()
+            self._save(action_outcome=self._s4_partial_stop_outcome(history_item))
             if self.task_id is not None:
                 self._mark_reconciliation_active()
                 self.store.log_event(
@@ -5222,8 +5263,7 @@ class GoalRuntime:
                 and step.tool == "throw_eye"
                 and self._effect_class(step.tool, step.effect_class) != "replan"
             ) or (status == "partial" and self._effect_class(step.tool, step.effect_class) != "replan"):
-                self._resolve_interrupted_action(pending, status, latest, data)
-                return "blocked"
+                return "done" if self._resolve_interrupted_action(pending, status, latest, data) else "blocked"
             self._record_s3_ore_outcome(pending, status, latest, reason)
             self._record_s4_action_outcomes(pending, status, latest, data)
             self._mark_attempt(method_key, pending=pending)

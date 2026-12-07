@@ -667,7 +667,8 @@ class RunManager:
                 goal_state["survival_plan"] = survival_plan
                 reopen_s2_survival_window(goal_state, self._state_provider() or {}, time.time())
             goal_state["status"] = "recovering"
-            goal_state["block_reason"] = ""
+            if not goal_state.get("unresolved_action"):
+                goal_state["block_reason"] = ""
             goal_state.setdefault("recovery", {})["needs_reconcile"] = True
             goal_state["recovery"]["reason"] = "explicit_resume"
             # 旧任务的 dead 状态供监督器重建死亡观察，由首次存活派发更新该行。
