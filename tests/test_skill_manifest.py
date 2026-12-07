@@ -11,8 +11,8 @@ BRIDGE_SOURCE = REPO_ROOT / "bridge" / "minecraft_bridge.js"
 MANIFEST_JSON = REPO_ROOT / "bridge" / "skills" / "manifest.json"
 SKILL_MODULES_DIR = REPO_ROOT / "bridge" / "skills"
 
-# chat 只在游戏内生效，Core 用 TTS 说话，不把它交给模型。
-BRIDGE_ONLY_SKILLS = {"chat"}
+# chat 由 Bridge 播发，探索路段由已持久化的目标选择。
+MODEL_HIDDEN_SKILLS = {"chat", "explore_segment"}
 
 
 def manifest_map() -> dict[str, dict]:
@@ -62,7 +62,8 @@ def test_manifest_covers_every_bridge_action():
 def test_core_tools_match_manifest_parameters():
     manifest = manifest_map()
     tools = tool_map()
-    assert set(tools) | BRIDGE_ONLY_SKILLS == set(manifest)
+    assert set(tools).isdisjoint(MODEL_HIDDEN_SKILLS)
+    assert set(tools) | MODEL_HIDDEN_SKILLS == set(manifest)
     for name, function in tools.items():
         skill = manifest[name]
         properties = function["parameters"]["properties"]

@@ -9,12 +9,12 @@ from voxkin.agent.actions import ActionError
 from voxkin.agent.arbiter import ActionArbiter
 from voxkin.agent.cognitive_recovery import FORTRESS_SAFETY_WAIT_REASON
 from voxkin.agent.goal_methods import choose_s3_preflight_action
-from voxkin.agent.goals import inventory_count
+from voxkin.agent.goals import HARD_GOAL_BUDGET_REASONS, inventory_count
 from voxkin.agent.progress import STAGES, stage_by_id
 from voxkin.agent.progress_budget import SURVIVAL_SHELTER_READY
 from voxkin.agent.run_manager import RunManager
 from voxkin.bridge.protocol import safety_holds_executor
-from voxkin.intent import is_stop
+from voxkin.intent import is_speech_stop, is_stop
 
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,7 @@ class PlayerIdle:
         self._resume_requested = False
         self._blocked_at: tuple[Any, ...] | None = None
         self._phase = "survival_paused" if self._pursuit_stopped else "waiting"
+        self._stop_on_hard_budget(saved.get("goal_status"), saved.get("blocked_reason"))
 
     @property
     def owns_run(self) -> bool:
@@ -88,7 +89,8 @@ class PlayerIdle:
     def status(self) -> dict[str, Any]:
         goals = {stage: self._runs.survival_goal_progress(task_id) for stage, task_id in self._tasks.items()}
         shelter = goals.get("S2")
-        if shelter and self._runs.s2_wool_recovery_ready(shelter["task_id"], self._world() or {}) is False:
+        if (shelter and shelter.get("block_reason") not in HARD_GOAL_BUDGET_REASONS
+                and self._runs.s2_wool_recovery_ready(shelter["task_id"], self._world() or {}) is False):
             shelter["status"] = "deferred"
         return {
             "enabled": True,
@@ -112,6 +114,8 @@ class PlayerIdle:
             return self.status()
         else:
             self._restore_checkpoint()
+        if self._task_id is not None and self._stop_on_hard_budget(*self._runs.goal_outcome(self._task_id)):
+            return self.status()
         self._takeover_offers.clear()
         self._survival_requested = True
         self._resume_requested = not self._runs.running
@@ -127,6 +131,17 @@ class PlayerIdle:
         self._blocked_at = None
         self._pursuit_stopped = True
         self._phase = "survival_paused"
+
+    def _stop_on_hard_budget(self, status: str | None, reason: str | None) -> bool:
+        if status != "blocked" or reason not in HARD_GOAL_BUDGET_REASONS:
+            return False
+        self._takeover_offers.clear()
+        self._survival_requested = False
+        self._resume_requested = False
+        self._blocked_at = None
+        self._pursuit_stopped = True
+        self._phase = "survival_blocked"
+        return True
 
     def _load_checkpoint(self, saved: dict[str, Any]) -> None:
         task_id, stage = saved.get("task_id"), saved.get("stage", "")
@@ -145,6 +160,11 @@ class PlayerIdle:
             self._load_checkpoint(self._runs.status())
 
     async def player_turn(self, text: str, player: str) -> tuple[str, dict[str, Any] | None]:
+        if is_speech_stop(text):
+            return "", None
+        if is_stop(text):
+            await self.player_interaction(stop=True)
+            return "", None
         answer = text.casefold().replace("，", "").replace(",", "").strip(" \t\r\n。！？、!?.")
         now = self._clock()
         self._takeover_offers = {name: expires for name, expires in self._takeover_offers.items() if now <= expires}
@@ -158,7 +178,7 @@ class PlayerIdle:
             self._takeover_offers[player] = now + TAKEOVER_OFFER_S
             activity = self._current_activity()
             return f"我在{activity}，要我现在过来吗？", None
-        await self.player_interaction(stop=is_stop(text))
+        await self.player_interaction()
         return "", None
 
     def _current_activity(self) -> str:
@@ -176,12 +196,12 @@ class PlayerIdle:
         self._takeover_offers.clear()
         if takeover:
             self._idle_delay_s = RESUME_AFTER_S
-        if stop and (self._survival_requested or self.owns_run):
-            self._pursuit_stopped = True
+        if stop:
+            self.stop_survival()
         self._survival_requested = False
         self._resume_requested = False
         self._blocked_at = None
-        self._phase = "waiting"
+        self._phase = "survival_paused" if self._pursuit_stopped else "waiting"
         if self.owns_run and self._runs.running:
             action_id = self._runs.pause_for_player(self._task_id, explicit=stop)
             if action_id:
@@ -244,11 +264,12 @@ class PlayerIdle:
                         if not ready and preparation is None:
                             return "", None
                 return stage, None
-            outcome, _ = self._runs.goal_outcome(task_id)
+            outcome, reason = self._runs.goal_outcome(task_id)
             if outcome == "done":
                 continue
             # S2 是保留的过夜目标，S3 的真实前置只有 S1 的工具。
-            if stage == "S2" and self._runs.s2_wool_recovery_ready(task_id, world) is False:
+            if (stage == "S2" and reason not in HARD_GOAL_BUDGET_REASONS
+                    and self._runs.s2_wool_recovery_ready(task_id, world) is False):
                 shelter_pending = True
                 continue
             return stage, task_id
@@ -280,6 +301,8 @@ class PlayerIdle:
             return
 
         outcome, reason = self._runs.goal_outcome(task_id)
+        if self._stop_on_hard_budget(outcome, reason):
+            return
         wool_ready = stage == "S2" and self._runs.s2_wool_recovery_ready(task_id, world) is True
         resume_requested = (
             resume_requested or wool_ready or (outcome == "waiting" and reason == SURVIVAL_SHELTER_READY)

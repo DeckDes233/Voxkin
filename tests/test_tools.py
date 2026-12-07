@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from voxkin.agent.skills import load_manifest
-from voxkin.agent.tools import BRIDGE_ONLY_SKILLS, MINECRAFT_TOOLS, TOOL_SYSTEM_HINT
+from voxkin.agent.tools import BRIDGE_ONLY_SKILLS, MINECRAFT_TOOLS, MODEL_HIDDEN_SKILLS, TOOL_SYSTEM_HINT
 from voxkin.pipeline import ConversationPipeline
 
 BRIDGE_SOURCE = Path(__file__).resolve().parents[1] / "bridge" / "minecraft_bridge.js"
@@ -67,14 +67,16 @@ def test_tool_list_follows_the_manifest():
     """工具清单由 bridge/skills/manifest.json 生成，不手工维护。"""
     manifest = manifest_map()
     tools = tool_map()
-    assert set(tools) | set(BRIDGE_ONLY_SKILLS) == set(manifest)
-    assert set(tools) == set(manifest) - set(BRIDGE_ONLY_SKILLS)
+    assert set(tools) | set(MODEL_HIDDEN_SKILLS) == set(manifest)
+    assert set(tools) == set(manifest) - set(MODEL_HIDDEN_SKILLS)
 
 
 def test_bridge_only_skills_are_not_exposed():
     """chat 只在游戏内生效，不交给模型。"""
     assert BRIDGE_ONLY_SKILLS == {"chat"}
     assert "chat" not in tool_map()
+    assert "explore_segment" in manifest_map()
+    assert "explore_segment" not in tool_map()
 
 
 def test_tool_parameters_follow_the_manifest():

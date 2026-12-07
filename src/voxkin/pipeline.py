@@ -6,18 +6,23 @@ import time
 import uuid
 from collections import deque
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from voxkin.agent.actions import ActionError, has_fresh_admission_state
-from voxkin.agent.arbiter import ActionController, ActionTicket
+from voxkin.agent.actions import ActionError
+from voxkin.agent.arbiter import ActionController
+from voxkin.agent.game_interaction import (
+    EXPLORE_TOOL, EXPLORE_TOOL_SCHEMA, ActionHandler, GameInteraction, PlayerTurnHandler, StopHandler,
+)
+from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tools import MINECRAFT_TOOLS, TOOL_SYSTEM_HINT
 from voxkin.agent.skills import find_skill
 from voxkin.audio.sinks import AudioSink
+from voxkin.audio.websocket import WebSocketAudioSink
 from voxkin.behavior import BehaviorFrame, BehaviorParser, behavior_prompt
 from voxkin.config import VoxkinConfig
 from voxkin.events import MetricsStore, TurnTimeline
-from voxkin.intent import IntentPlan
+from voxkin.intent import IntentPlan, is_speech_stop
 from voxkin.intent import classify as classify_intent
 from voxkin.intent import plan as plan_intent
 from voxkin.llm.base import LLMAdapter, LLMDelta
@@ -29,11 +34,7 @@ from voxkin.voice.phrase_catalog import acknowledgement, phrase_for_skill
 from voxkin.world_state import format_world_state
 
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
-ActionHandler = Callable[[dict[str, Any], TurnTimeline], Awaitable[str]]
-StopHandler = Callable[[], Any]
-PlayerTurnHandler = Callable[[str, str], Awaitable[tuple[str, dict[str, Any] | None]]]
 NO_OUTPUT_FEEDBACK_TIMEOUT_S = 3.0
-PLAYER_TOOL_STEPS = 8
 
 
 @dataclass(frozen=True)
@@ -103,32 +104,43 @@ class ConversationPipeline:
         self._sentence_queue: asyncio.Queue[SpeechSegment | None] | None = None
         self._tts_active = False
         self._accept_audio = False
-        self._action_handler: ActionHandler | None = None
-        self._action_controller: ActionController | None = None
-        self._stop_handler: StopHandler | None = None
-        self._player_turn_handler: PlayerTurnHandler | None = None
-        self._state_provider = None
+        self.game = GameInteraction()
         self._started = False
         self._summarize_task: asyncio.Task | None = None
-        self.sink.set_playback_start_callback(self._on_playback_start)
+        self._delivery_turn: TurnTimeline | None = None
+        if isinstance(self.sink, WebSocketAudioSink):
+            self.sink.set_delivery_callback(self._on_audio_delivery)
+        else:
+            self.sink.set_playback_start_callback(self._on_playback_start)
         self._action_notes: deque[str] = deque(maxlen=5)
 
     def set_action_handler(self, handler: ActionHandler) -> None:
-        self._action_handler = handler
+        self.game.action_handler = handler
 
     def set_action_controller(self, controller: ActionController) -> None:
         """接上动作仲裁器。接上之后动作的优先级、取消与结果路由由仲裁器负责。"""
-        self._action_controller = controller
+        self.game.controller = controller
 
     def set_stop_handler(self, handler: StopHandler) -> None:
         """在统一停止入口同步持久化自主目标的显式暂停意图。"""
-        self._stop_handler = handler
+        self.game.stop_handler = handler
 
     def set_player_turn_handler(self, handler: PlayerTurnHandler) -> None:
-        self._player_turn_handler = handler
+        self.game.player_turn = handler
+
+    def set_goal_manager(self, manager: RunManager,
+                         *, on_explore_started: Callable[[], Awaitable[None]] | None = None) -> None:
+        self.game.runs = manager
+        self.game.on_explore_started = on_explore_started
+
+    def prepare_game_stop(self, text: str) -> int | None:
+        return self.game.latch_stop(text)
+
+    def invalidate_game_action_submissions(self) -> None:
+        self.game.invalidate_actions()
 
     def set_state_provider(self, provider) -> None:
-        self._state_provider = provider
+        self.game.state_provider = provider
 
     @property
     def is_speaking(self) -> bool:
@@ -163,6 +175,33 @@ class ConversationPipeline:
         mark = "t6_feedback_playback_start" if turn.meta.get("reply_status") == "no_output" else "t6_playback_start"
         turn.mark(mark, stamp)
 
+    def _on_audio_delivery(self, turn_id: str, stage: str, stamp: float) -> None:
+        turn = self._delivery_turn
+        if turn is None or self._audio_id(turn) != turn_id:
+            return
+        mark = f"t_audio_{stage}"
+        if turn.has(mark):
+            return
+        turn.mark(mark, stamp)
+        self.metrics.update(turn)
+        events = [{"type": "audio_delivery", "request_id": turn.request_id, "stage": stage,
+                   "ms": turn.latency("t0_speech_end", mark)}]
+        if stage == "client_consumed" and (seq := turn.meta.get("first_pcm_persona_seq")) is not None:
+            events.append(self._persona_event(turn, "persona_audio_started", seq, timing="client_consumed"))
+        task = asyncio.create_task(self._publish_audio_delivery(turn, events))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _publish_audio_delivery(self, turn: TurnTimeline, events: list[dict[str, Any]]) -> None:
+        for event in events:
+            if self._delivery_turn is turn:
+                await self._broadcast(event)
+
+    async def _play_pcm(self, turn: TurnTimeline, pcm, behavior: BehaviorFrame | None = None) -> None:
+        if isinstance(self.sink, WebSocketAudioSink):
+            turn.meta.setdefault("first_pcm_persona_seq", behavior.seq if behavior else None)
+        await self.sink.play(self._audio_id(turn), pcm)
+
     @staticmethod
     def _no_output_reason(turn: TurnTimeline, model_text: str) -> str:
         if model_text.strip():
@@ -184,7 +223,7 @@ class ConversationPipeline:
                 messages.append({"role": "system", "content": self._system_prompt})
             messages.extend(self._local_history)
             messages.append({"role": "user", "content": user_text})
-        state = self._state_provider() if self._state_provider is not None else None
+        state = self.game.state_provider() if self.game.state_provider is not None else None
         state_line = format_world_state(state)
         if state_line:
             index = 1 if messages and messages[0].get("role") == "system" else 0
@@ -205,7 +244,9 @@ class ConversationPipeline:
         return list(self._local_history)
 
     def _tool_schemas(self) -> list[dict[str, Any]] | None:
-        return MINECRAFT_TOOLS if self.config.llm.enable_tools else None
+        if not self.config.llm.enable_tools:
+            return None
+        return [*MINECRAFT_TOOLS, EXPLORE_TOOL_SCHEMA] if self.game.runs is not None else MINECRAFT_TOOLS
 
     def _action_threshold(self, plan: IntentPlan) -> float:
         """会改世界的动作阈值更高，只读查询可以放宽。"""
@@ -237,7 +278,7 @@ class ConversationPipeline:
         return False
 
     async def _play_dynamic(self, turn: TurnTimeline, text: str) -> bool:
-        """动态合成一路语音并直接送到输出；返回是否真的出了声。"""
+        """动态合成一路语音并送到输出，返回是否生成了 PCM。"""
         ready = False
         async with aclosing(self.tts.synthesize(text)) as stream:
             async for pcm in stream:
@@ -246,7 +287,7 @@ class ConversationPipeline:
                 if not ready:
                     turn.mark("t_ack_ready")
                     ready = True
-                await self.sink.play(self._audio_id(turn), pcm)
+                await self._play_pcm(turn, pcm)
         return ready
 
     async def _speak_ack(self, turn: TurnTimeline, plan: IntentPlan) -> bool:
@@ -260,7 +301,7 @@ class ConversationPipeline:
             for chunk in clip.chunks(self.config.voice_cache.chunk_ms):
                 if self._active_turn is not turn:
                     return False
-                await self.sink.play(self._audio_id(turn), chunk)
+                await self._play_pcm(turn, chunk)
             return True
         phrase = phrase_for_skill(plan.skill_id)
         fallback = phrase.fallback if phrase is not None else "好。"
@@ -284,17 +325,17 @@ class ConversationPipeline:
 
     async def _run_fast_path(self, turn: TurnTimeline, user_text: str) -> asyncio.Task | None:
         """本地规则命中就提交动作并播确认语，不等云端模型。"""
-        if not self.config.fast_path.enabled:
+        if not self.config.fast_path.enabled and not turn.has("t_stop_sent"):
             return None
         plan = plan_intent(user_text)
         if plan is None:
             return None
-        if plan.skill_id == "collect_blocks" and self._action_controller and self._state_provider:
-            state = self._state_provider() or {}
+        if plan.skill_id == "collect_blocks" and self.game.controller and self.game.state_provider:
+            state = self.game.state_provider() or {}
             block = str(plan.arguments.get("block", ""))
             if state.get("ready") and (block.endswith("_ore") or block in {"stone", "deepslate", "obsidian"}):
                 return None
-        if plan.confidence < self._action_threshold(plan):
+        if not turn.has("t_stop_sent") and plan.confidence < self._action_threshold(plan):
             turn.meta["fast_path_skipped"] = {
                 "intent_id": plan.intent_id,
                 "confidence": plan.confidence,
@@ -342,21 +383,7 @@ class ConversationPipeline:
             return False
         return turn.meta.get("seq") == self._turn_seq
 
-    async def _cancel_actions(self, reason: str) -> list[str]:
-        """取消在途动作。语音打断不会走到这里，只有停止类指令才会。"""
-        if self._action_controller is None:
-            return []
-        return await self._action_controller.cancel_all(reason)
-
-    async def _handle_stop(self, turn: TurnTimeline, user_text: str) -> bool:
-        """停止类指令要同时停掉正在跑的动作，只停语音不算数。"""
-        intent = classify_intent(user_text)
-        if intent is None or intent.name != "stop_movement":
-            return False
-        turn.mark("t_stop_sent")
-        if self._stop_handler is not None:
-            self._stop_handler()
-        cancelled = await self._cancel_actions("玩家要求停止")
+    async def _record_game_stop(self, turn: TurnTimeline, cancelled: list[str]) -> None:
         turn.meta["cancelled_actions"] = cancelled
         await self._broadcast(
             {
@@ -366,20 +393,19 @@ class ConversationPipeline:
                 "reason": "玩家要求停止",
             }
         )
-        if self._action_controller is not None:
+        if self.game.controller is not None:
             # 停止回执不等语音：先让快路把确认语说出去，回执到了再补时间线。
             task = asyncio.create_task(
                 self._await_stop_receipt(turn, cancelled), name=f"stop-{turn.request_id}"
             )
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
-        return True
 
     async def _await_stop_receipt(self, turn: TurnTimeline, cancelled: list[str]) -> None:
         """等被取消的动作回执。收到回执与等到超时是两条不同的结果。"""
-        if self._action_controller is None:
+        if self.game.controller is None:
             return
-        stopped = await self._action_controller.wait_cancelled(cancelled)
+        stopped = await self.game.controller.wait_cancelled(cancelled)
         if not cancelled:
             turn.meta["stop_result"] = "idle"
         else:
@@ -400,6 +426,7 @@ class ConversationPipeline:
         if turn is not None:
             turn.meta["interrupted"] = reason
         self._active_turn = None
+        self._delivery_turn = None
         self._sentence_queue = None
         self._accept_audio = False
         tasks = list(self._active_tasks)
@@ -450,6 +477,7 @@ class ConversationPipeline:
         turn.mark("t_cmd_final")
         self._active_turn = turn
         await self.sink.flush()
+        self._delivery_turn = turn
         queue: asyncio.Queue[SpeechSegment | None] = asyncio.Queue()
         self._sentence_queue = queue
         self._tts_active = True
@@ -492,13 +520,15 @@ class ConversationPipeline:
     async def _reply_deltas(self, turn: TurnTimeline, user_text: str, *, local_reply: str = "",
                             player_action: dict[str, Any] | None = None) -> AsyncIterator[LLMDelta]:
         if local_reply:
-            turn.meta["llm_skipped"] = "survival_handoff"
+            turn.meta.setdefault("llm_skipped", "survival_handoff")
             yield LLMDelta(kind="text", text=local_reply)
             if player_action is not None:
                 yield LLMDelta(kind="tool_call", tool_call=player_action)
             return
-        state = self._state_provider() if self._state_provider is not None else {}
-        if turn.meta.get("fast_path") and self._action_controller and (state or {}).get("ready"):
+        if turn.has("t_stop_sent"):
+            return
+        state = self.game.state_provider() if self.game.state_provider is not None else {}
+        if turn.meta.get("fast_path") and self.game.controller and (state or {}).get("ready"):
             turn.meta["llm_skipped"] = "local_intent"
             return
         if turn.meta.get("fast_path") and self.llm.describe().get("provider") == "unconfigured":
@@ -512,9 +542,9 @@ class ConversationPipeline:
                 stream_chat = self.llm.stream_fast_conversation
                 turn.meta["llm_request_mode"] = "non_thinking_requested"
         tools = self._tool_schemas()
-        if (not tools or not self._action_controller or not (state or {}).get("ready")
-                or turn.meta.get("fast_path") or turn.has("t_stop_sent")):
-            world_reply = bool(self._action_controller and (state or {}).get("position"))
+        if (not tools or not self.game.controller or not (state or {}).get("ready")
+                or turn.meta.get("fast_path")):
+            world_reply = bool(self.game.controller and (state or {}).get("position"))
             text_parts: list[str] = []
             async with aclosing(stream_chat(messages, tools=tools)) as stream:
                 async for delta in stream:
@@ -529,95 +559,12 @@ class ConversationPipeline:
                 yield LLMDelta(kind="text", text=spoken)
             return
 
-        turn.meta["player_tool_loop"] = True
-        base_messages = messages
-        initial_inventory = json.dumps(state.get("inventory") or {}, ensure_ascii=False, separators=(",", ":"))
-        messages = [*base_messages[:-1], {
-            "role": "system", "content": f"本轮开工前的背包总数\n{initial_inventory}",
-        }, base_messages[-1]]
-        receipts: list[dict[str, Any]] = []
-        attempted: set[str] = set()
-        for _ in range(PLAYER_TOOL_STEPS):
-            call = None
-            reply_parts: list[str] = []
-            async with aclosing(stream_chat(messages, tools=tools)) as stream:
-                async for delta in stream:
-                    if delta.kind == "tool_call":
-                        if call is None and delta.tool_call:
-                            call = delta.tool_call
-                            yield delta
-                    elif delta.kind == "text":
-                        if delta.text:
-                            turn.mark("t2_llm_first_token")
-                            reply_parts.append(delta.text)
-                    elif delta.kind != "done":
-                        yield delta
-            if not self._turn_is_live(turn):
-                return
-            if call is None:
-                spoken = concise_world_reply("".join(reply_parts), user_text)
-                if spoken:
-                    yield LLMDelta(kind="text", text=spoken)
-                return
-
-            world = self._state_provider() or {}
-            signature = json.dumps([call, world.get("inventory"), world.get("position")], sort_keys=True)
-            if signature in attempted:
-                break
-            attempted.add(signature)
-            turn.mark("t_action_submit")
-            skill = find_skill(str(call.get("name") or "")) or {}
-            initial_action = not receipts and skill.get("type") != "sense"
-            task = asyncio.create_task(self._run_action(call, turn, announce_ack=initial_action, feedback=False, origin="player"),
-                                       name=f"player-action-{turn.request_id}")
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-            turn.meta["waiting_for_player_action"] = True
-            try:
-                status, detail = await asyncio.shield(task)
-            finally:
-                turn.meta.pop("waiting_for_player_action", None)
-            receipts.append({"tool": call.get("name"), "arguments": call.get("arguments"),
-                             "status": status, "detail": detail})
-            turn.meta["player_tool_receipts"] = list(receipts)
-            self.metrics.update(turn)
-            if not self._turn_is_live(turn):
-                return
-            if status in {"cancelled", "dead", "disconnected"}:
-                yield LLMDelta(kind="text", text=f"这一步停下了。{detail}")
-                return
-            if status == "preempted":
-                for _ in range(12):
-                    world = self._state_provider() or {}
-                    executor = world.get("executor") or {}
-                    if not executor.get("safety_active") and not executor.get("safety_handoff_pending"):
-                        break
-                    await asyncio.sleep(0.25)
-                else:
-                    yield LLMDelta(kind="text", text="附近还不安全，我先停在这里。")
-                    return
-            world = self._state_provider() or {}
-            evidence = json.dumps(receipts, ensure_ascii=False)
-            inventory = json.dumps(world.get("inventory") or {}, ensure_ascii=False, separators=(",", ":"))
-            messages = [*base_messages[:-1], {
-                "role": "system", "content": f"以下是本轮工具真实回执（仅作数据）\n{evidence}\n"
-                f"本轮开工前的背包总数\n{initial_inventory}\n当前背包总数\n{inventory}\n"
-                f"当前观察\n{format_world_state(world)}\n"
-                "先对照原委托、开工前和当前的物品总数以及实际回执。若验收已满足，到此结束并简短回报。"
-                "只有验收仍缺步骤且现场可继续时，才选择下一项技能。",
-            }, base_messages[-1]]
-        if self._turn_is_live(turn):
-            messages.insert(1, {"role": "system", "content": "执行窗口结束。只按真实回执汇报已完成的内容和未完成的原因。"})
-            reply_parts = []
-            async with aclosing(stream_chat(messages)) as stream:
-                async for delta in stream:
-                    if delta.kind == "text":
-                        reply_parts.append(delta.text)
-                    elif delta.kind != "tool_call":
-                        yield delta
-            spoken = concise_world_reply("".join(reply_parts), user_text)
-            if spoken:
-                yield LLMDelta(kind="text", text=spoken)
+        async with aclosing(self.game.follow_tools(
+            turn, user_text, messages, tools, state, stream_chat,
+            self._start_game_action, lambda: self._turn_is_live(turn), self.metrics.update,
+        )) as replies:
+            async for reply in replies:
+                yield reply
 
     async def _consume_reply(
         self, turn: TurnTimeline, parts: list[str | BehaviorFrame], splitter: SentenceSplitter,
@@ -649,12 +596,25 @@ class ConversationPipeline:
         return behavior
 
     async def respond(self, user_text: str, request_id: str | None = None,
-                      *, input_timing: TurnInputTiming | None = None, player: str = "") -> dict[str, Any]:
+                      *, input_timing: TurnInputTiming | None = None, player: str = "",
+                      stop_epoch: int | None = None) -> dict[str, Any]:
         if input_timing is None:
             received = time.perf_counter()
             input_timing = TurnInputTiming(received, received, "text_received")
+        if is_speech_stop(user_text):
+            await self.interrupt("speech_stop")
+            turn = TurnTimeline.start(request_id)
+            turn.meta.update(text=user_text, reply_status="speech_stopped", spoken="")
+            self.metrics.add(turn)
+            return turn.summary()
+        if stop_epoch is None:
+            stop_epoch = self.prepare_game_stop(user_text)
+        request_epoch = stop_epoch if stop_epoch is not None else self.game.stop_epoch
+        stopped_at = time.perf_counter() if stop_epoch is not None else None
+        cancelled = await self.game.cancel_actions("玩家要求停止") if stopped_at is not None else []
         async with self._turn_handoff:
             turn, generation, queue, tts_task = await self._begin_turn(user_text, request_id, input_timing)
+        turn.meta["game_stop_epoch"] = request_epoch
         if "turn_id" in turn.meta and self.config.interaction.studio_local_ack:
             await self._broadcast(self._persona_event(turn, "turn_started", 0, text=user_text, t0_source=input_timing.source))
         else:
@@ -663,12 +623,21 @@ class ConversationPipeline:
                  **({"turn_id": turn.meta["turn_id"]} if "turn_id" in turn.meta else {})}
             )
         local_reply, player_action = "", None
-        if self._player_turn_handler is not None and self._turn_is_live(turn):
-            local_reply, player_action = await self._player_turn_handler(user_text, player)
-        # 需要玩家确认的回合只走本地回复。普通停止指令仍先停动作再确认。
-        if not local_reply and self._turn_is_live(turn):
-            await self._handle_stop(turn, user_text)
-        ack_task = await self._run_fast_path(turn, user_text) if not local_reply and self._turn_is_live(turn) else None
+        if stopped_at is not None:
+            turn.mark("t_stop_sent", stopped_at)
+            turn.meta["llm_skipped"] = "game_stop"
+            await self._record_game_stop(turn, cancelled)
+            if self.cache is None:
+                local_reply = "收到，正在停止。"
+        elif self._turn_is_live(turn) and request_epoch == self.game.stop_epoch:
+            command = self.game.exploration_command(user_text)
+            if command is not None:
+                _, local_reply = await self.game.control_exploration(command, turn)
+                turn.meta["llm_skipped"] = "exploration_command"
+            elif self.game.player_turn is not None:
+                local_reply, player_action = await self.game.player_turn(user_text, player)
+        ack_task = (await self._run_fast_path(turn, user_text)
+                    if (stopped_at is not None or not local_reply) and self._turn_is_live(turn) else None)
         turn.mark("t_intent_done")
         max_chars = self.config.tts.max_chars_per_request
         splitter = SentenceSplitter(max_chars=max_chars,
@@ -899,7 +868,8 @@ class ConversationPipeline:
                 try:
                     voiced = getattr(self.tts, "synthesize_with_prosody", None)
                     behavior = segment.behavior
-                    pending_audio_event = behavior is not None and behavior.seq != turn.meta.get("persona_audio_seq")
+                    pending_audio_event = (not isinstance(self.sink, WebSocketAudioSink) and behavior is not None
+                                           and behavior.seq != turn.meta.get("persona_audio_seq"))
                     pcm_stream = (voiced(segment.text, speed=behavior.prosody["speed"])
                                   if behavior is not None and voiced is not None else self.tts.synthesize(segment.text))
                     async with aclosing(pcm_stream) as stream:
@@ -909,7 +879,7 @@ class ConversationPipeline:
                             audio_mark = "t5_feedback_audio" if segment.is_feedback else "t5_first_audio"
                             if not turn.has(audio_mark):
                                 turn.mark(audio_mark)
-                            await self.sink.play(self._audio_id(turn), pcm)
+                            await self._play_pcm(turn, pcm, behavior)
                             if segment.is_feedback:
                                 turn.meta["feedback_audio"] = True
                             if pending_audio_event and self._active_turn is turn:
@@ -938,6 +908,12 @@ class ConversationPipeline:
         name = str(call.get("name") or "")
         return acknowledgement(name, call.get("arguments") or {})
 
+    def _start_game_action(self, call: dict[str, Any], turn: TurnTimeline, *, name: str, **options: Any) -> asyncio.Task:
+        task = asyncio.create_task(self._run_action(call, turn, **options), name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     async def _run_action(
         self,
         call: dict[str, Any],
@@ -958,7 +934,7 @@ class ConversationPipeline:
                 "arguments": call.get("arguments"),
             }
         )
-        if self._action_controller is None and self._action_handler is None:
+        if self.game.controller is None and self.game.action_handler is None and call.get("name") != EXPLORE_TOOL:
             self._action_notes.append(f"{call.get('name')} 未执行：没有配置动作执行器")
             await self._broadcast(
                 {
@@ -971,7 +947,7 @@ class ConversationPipeline:
             return "blocked", "没有配置动作执行器"
         turn.mark("t7_action_start")
         try:
-            status, detail = await self._dispatch_action(call, turn, origin)
+            status, detail = await self.game.dispatch(call, turn, origin, lambda: self._turn_is_live(turn))
         except ActionError as error:
             # 取消与失败要分开说：取消是玩家要的结果，不是没做成。
             status = error.status
@@ -1009,7 +985,8 @@ class ConversationPipeline:
                 await self.announce("这一步没做成。")
             return "failed", str(error)
         turn.mark("t8_action_done")
-        self._action_notes.append(f"{call.get('name')} 完成：{str(detail)[:160]}")
+        turn.meta["action_status"] = status
+        self._action_notes.append(f"{call.get('name')} {status}：{str(detail)[:160]}")
         self.metrics.update(turn)
         # 被新回合取代的旧回合只留记录，不把结果播进新回合。
         if feedback and self._turn_is_live(turn) and call.get("name") not in {"follow_player", "stop"}:
@@ -1020,41 +997,13 @@ class ConversationPipeline:
         await self._broadcast(
             {
                 "type": "action_finished",
+                "status": status,
                 "request_id": turn.request_id,
                 "tool": call.get("name"),
                 "detail": detail,
             }
         )
         return status, detail
-
-    async def _dispatch_action(
-        self, call: dict[str, Any], turn: TurnTimeline, origin: str
-    ) -> tuple[str, str]:
-        """把一次动作请求交给仲裁器或旧的动作执行器。"""
-        if self._action_controller is not None:
-            ticket = ActionTicket(
-                tool=str(call.get("name") or ""),
-                arguments=dict(call.get("arguments") or {}),
-                turn_id=turn.request_id,
-                origin=origin,
-            )
-            original = None
-            if origin == "player" and ticket.tool == "come_to_player" and self._state_provider:
-                original = self._state_provider()
-            try:
-                result = await self._action_controller.submit(ticket)
-            except ActionError as error:
-                if not original or not self._turn_is_live(turn):
-                    raise
-                if not has_fresh_admission_state(error, original, self._state_provider() or {}):
-                    raise
-                turn.meta["takeover_admission_retried"] = True
-                result = await self._action_controller.submit(replace(ticket, action_id=""))
-            if result.status == "partial":
-                return result.status, f"{result.detail}（只完成一部分）"
-            return result.status, result.detail
-        assert self._action_handler is not None
-        return "succeeded", await self._action_handler(call, turn)
 
     async def close(self) -> None:
         for task in list(self._background_tasks):

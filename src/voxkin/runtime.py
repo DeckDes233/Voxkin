@@ -173,6 +173,7 @@ class Runtime:
             action_status=dispatcher.action_status,
             state_age_provider=dispatcher.state_age_s,
             cancel_actions=arbiter.cancel_all,
+            cancel_action=arbiter.cancel,
             brain_factory=(lambda: DecisionBrain(llm, config.brain))
             if config.brain.enabled and isinstance(llm, OpenAICompatLLM) else None,
             interrupts_enabled=config.brain.interrupts_enabled,
@@ -180,7 +181,18 @@ class Runtime:
         if config.interaction.player_idle_enabled:
             player_idle = PlayerIdle(arbiter, run_manager, dispatcher.state_snapshot, dispatcher.state_age_s)
             pipeline.set_player_turn_handler(player_idle.player_turn)
-        pipeline.set_stop_handler(run_manager.request_stop)
+
+        def latch_game_stop() -> None:
+            if player_idle is not None:
+                player_idle.stop_survival()
+            run_manager.request_stop()
+
+        async def on_explore_started() -> None:
+            if player_idle is not None:
+                await player_idle.player_interaction(takeover=True)
+
+        pipeline.set_stop_handler(latch_game_stop)
+        pipeline.set_goal_manager(run_manager, on_explore_started=on_explore_started)
         supervisor = ServiceSupervisor(Path("logs") / "services")
         if config.tts.manage_service:
             supervisor.register(
@@ -309,6 +321,7 @@ class Runtime:
             "audio": self.sink.describe(),
             "voice_cache": cache.describe() if cache is not None else {"enabled": False},
             "speaking": self.pipeline.is_speaking,
+            "persona": self.config.persona.name,
         }
         if studio:
             return engines
@@ -329,7 +342,6 @@ class Runtime:
             "run": self.run_manager.status() if self.run_manager is not None else {"running": False},
             "player_idle": self.player_idle.status() if self.player_idle is not None else {"enabled": False},
             "memory": self.memory.counts() if self.memory is not None else {"enabled": False},
-            "persona": self.config.persona.name,
             "project_root": str(Path.cwd()),
         }
 

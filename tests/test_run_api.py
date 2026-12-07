@@ -58,8 +58,10 @@ async def test_studio_engine_poll_skips_task_ledger_and_preserves_default_status
         manager.status.assert_not_called()
         full = await (await client.get("/api/status")).json()
     manager.status.assert_called_once_with()
-    assert set(compact) == {"llm", "tts", "audio", "stt", "voice_cache", "speaking"}
-    assert all(full[field] == value for field, value in compact.items())
+    assert set(compact) == {"llm", "tts", "audio", "stt", "voice_cache", "speaking", "persona", "uptime_s"}
+    assert compact["persona"] == runtime.config.persona.name
+    assert 0 <= compact["uptime_s"] <= full["uptime_s"]
+    assert all(full[field] == compact[field] for field in compact.keys() - {"uptime_s"})
     assert full["run"] == {"running": False}
 
 

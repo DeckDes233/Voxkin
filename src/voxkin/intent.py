@@ -8,6 +8,15 @@ from voxkin.agent.skills import block_aliases
 from voxkin.voice.phrase_catalog import phrase_for_intent, phrase_for_skill
 
 STOP = re.compile(r"(别跟|不要跟|不用跟|别再跟|停止跟随|停下|站住|停住|别动|取消当前|停止当前|(?:停止|取消)(?:自动|自主)通关)")
+STOP_EXPLICIT = re.compile(
+    r"^(?:请\s*|please\s+)?(?:停止|停|停一下|停一停|停吧|停止动作|停止行动|stop|stop moving)[。！!.\s]*$",
+    re.IGNORECASE,
+)
+STOP_SPEECH = re.compile(
+    r"^(?:请\s*|please\s+)?(?:(?:停止|暂停|停下)(?:语音)?播报|停止说话|暂停语音|"
+    r"别(?:再)?播报了?|别(?:再)?说了|别说话|stop (?:speaking|talking)|mute)"
+    r"[。！!.\s]*$", re.IGNORECASE,
+)
 # 「别挖了」这类否定式采集也是停止；不加进来会被采集规则误判成动作。
 STOP_COLLECT = re.compile(r"(别|不要|不用|停止|取消)(再)?(挖|采|收集|摘|砍)")
 FOLLOW = re.compile(r"(跟着我|跟上|跟我来|别掉队|离我近点|随我来)")
@@ -22,6 +31,19 @@ INVENTORY_LIST = re.compile(
     r"[呢啊吗]?[？?。！!]*$"
 )
 OBSERVE = re.compile(r"(你在哪|在哪|坐标|现在几点|什么时间|天亮了吗|天黑了)")
+EXPLORE_DIRECTIONS = {
+    "北": (0, -1), "南": (0, 1), "西": (-1, 0), "东": (1, 0),
+    "north": (0, -1), "south": (0, 1), "west": (-1, 0), "east": (1, 0),
+}
+EXPLORE_COMMANDS = {
+    "暂停探索": "pause", "先暂停探索": "pause", "pause exploration": "pause",
+    "继续探索": "resume", "resume exploration": "resume",
+    "取消探索": "cancel", "停止探索": "cancel", "cancel exploration": "cancel", "stop exploring": "cancel",
+    "探索进度": "status", "探索到哪了": "status", "exploration status": "status",
+}
+EXPLORE_START = re.compile(r"(?:一直|持续|长期)?\s*(?:朝|向|往)\s*([东西南北])(?:边|方)?\s*探索")
+EXPLORE_DIRECTION = re.compile(r"(?:改|换)(?:朝|向|往|成)?\s*([东西南北])(?:边|方)?(?:探索)?")
+EXPLORE_ENGLISH = re.compile(r"(keep exploring|explore|change direction to|head)\s+(north|south|east|west)")
 
 # 会改世界的采集说法：挖、采、收集、弄点、摘、砍。
 COLLECT = re.compile(r"(挖|采集|收集|弄点|摘点|砍点|砍)")
@@ -88,6 +110,10 @@ def classify(text: str) -> Intent | None:
     value = (text or "").strip()
     if not value:
         return None
+    if is_speech_stop(value):
+        return Intent(name="stop_speech", text=value, confidence=0.99)
+    if STOP_EXPLICIT.fullmatch(value):
+        return Intent(name="stop_movement", text=value, confidence=0.99)
     for name, pattern, confidence in (
         ("stop_movement", STOP, 0.95),
         ("stop_movement", STOP_COLLECT, 0.95),
@@ -109,6 +135,28 @@ def classify(text: str) -> Intent | None:
 def is_stop(text: str) -> bool:
     intent = classify(text)
     return intent is not None and intent.name == "stop_movement"
+
+
+def is_speech_stop(text: str) -> bool:
+    return STOP_SPEECH.fullmatch((text or "").strip()) is not None
+
+
+def explore_command(text: str, *, has_goal: bool) -> dict[str, Any] | None:
+    value = text.casefold().strip(" \t\r\n。！!").removeprefix("请").removeprefix("please ").strip()
+    operation = EXPLORE_COMMANDS.get(value)
+    if operation:
+        return {"operation": operation}
+    if value in {"继续", "你继续", "continue", "resume"} and has_goal:
+        return {"operation": "resume"}
+    for pattern, operation in ((EXPLORE_START, "start"), (EXPLORE_DIRECTION, "direction")):
+        if match := pattern.fullmatch(value):
+            x, z = EXPLORE_DIRECTIONS[match[1]]
+            return {"operation": operation, "direction": {"x": x, "z": z}}
+    if match := EXPLORE_ENGLISH.fullmatch(value):
+        x, z = EXPLORE_DIRECTIONS[match[2]]
+        operation = "direction" if match[1] in {"change direction to", "head"} else "start"
+        return {"operation": operation, "direction": {"x": x, "z": z}}
+    return None
 
 
 def _parse_count(text: str) -> int | None:

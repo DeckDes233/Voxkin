@@ -133,7 +133,10 @@ export function createPersonaView(stage, send) {
       return;
     }
     if (message.type === 'persona_audio_started') {
-      if (turn?.id === message.turn_id && !turn.finished && active?.seq === message.seq) audio.textContent = '首段语音已交给播放器';
+      if (turn?.id === message.turn_id && active?.seq === message.seq) {
+        if (message.timing === 'client_consumed') audio.textContent = 'Minecraft 客户端已开始读取语音';
+        else if (!turn.finished) audio.textContent = '首段语音已交给播放器';
+      }
       return;
     }
     if (turn?.id !== message.turn_id) {

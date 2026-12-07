@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 import time
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Iterable, Iterator, Sequence
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -129,9 +129,14 @@ class OpenAICompatLLM:
                     yield LLMDelta(kind="metadata", metadata={"model": data["model"]})
                 if isinstance(data.get("usage"), dict):
                     yield self._usage_delta(data["usage"])
-                text = data["choices"][0]["message"].get("content") or ""
+                choices = data.get("choices") or []
+                message = (choices[0].get("message") or {}) if choices else {}
+                text = message.get("content")
                 if text:
                     yield LLMDelta(kind="text", text=text)
+                tool_calls = [entry.get("function") or {} for entry in message.get("tool_calls") or []]
+                for delta in self._tool_deltas(tool_calls):
+                    yield delta
                 yield LLMDelta(kind="done")
                 return
             async for delta in self._iter_sse(response, observe_decision=observe_decision):
@@ -168,16 +173,23 @@ class OpenAICompatLLM:
                     slot["name"] = function["name"]
                 if function.get("arguments"):
                     slot["arguments"] += function["arguments"]
-        for index in sorted(tool_calls):
-            slot = tool_calls[index]
+        for delta in self._tool_deltas(tool_calls[index] for index in sorted(tool_calls)):
+            yield delta
+        yield LLMDelta(kind="done")
+
+    @staticmethod
+    def _tool_deltas(calls: Iterable[dict[str, Any]]) -> Iterator[LLMDelta]:
+        for slot in calls:
+            raw = slot.get("arguments") or "{}"
             try:
-                arguments = json.loads(slot["arguments"]) if slot["arguments"] else {}
+                arguments = json.loads(raw)
             except json.JSONDecodeError as error:
-                raise LLMError(f"工具调用参数不是合法 JSON: {slot['arguments'][:200]}") from error
+                raise LLMError(f"工具调用参数不是合法 JSON: {raw[:200]}") from error
+            if not isinstance(arguments, dict) or not isinstance(slot.get("name"), str) or not slot["name"]:
+                raise LLMError("工具调用缺少名称或参数不是 JSON 对象")
             yield LLMDelta(
                 kind="tool_call", tool_call={"name": slot["name"], "arguments": arguments}
             )
-        yield LLMDelta(kind="done")
 
 
 class TimedLLMProbe:

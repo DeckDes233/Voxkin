@@ -38,7 +38,9 @@ function renderPills(status) {
     item.textContent = `${label}：${text}`;
     box.appendChild(item);
   });
-  $("uptime").textContent = "本地控制终端";
+  const uptime = Number.isFinite(status.uptime_s) ? Math.floor(status.uptime_s) : null;
+  const duration = uptime === null ? "" : uptime < 60 ? `${uptime} 秒` : `${Math.floor(uptime / 60)} 分钟`;
+  $("uptime").textContent = [status.persona || "本地控制终端", duration && `已运行 ${duration}`].filter(Boolean).join(" · ");
 }
 
 async function loadStatus() {
@@ -119,6 +121,17 @@ function fmt(value) {
   return value === null || value === undefined ? "-" : value;
 }
 
+function audioDelivery(turn) {
+  const stages = [
+    ["客户端开始读取", turn.audio_client_consumed_ms],
+    ["客户端收到", turn.audio_received_ms],
+    ["已发送", turn.audio_sent_ms],
+    ["输出已接收", turn.first_audible_ms],
+  ];
+  const stage = stages.find(([, ms]) => Number.isFinite(ms));
+  return stage ? `${stage[0]} ${stage[1]} ms` : "无交付记录";
+}
+
 function renderTurns() {
   const body = $("latencyTable").querySelector("tbody");
   body.replaceChildren();
@@ -130,7 +143,7 @@ function renderTurns() {
       fmt(turn.llm_ttft_ms),
       fmt(turn.first_sentence_ms),
       fmt(turn.tts_first_audio_ms),
-      fmt(turn.first_audible_ms),
+      audioDelivery(turn),
       fmt(turn.ttfm_ack_ms ?? state.personaReceipts.get(turn.meta?.turn_id)),
       fmt(turn.studio_local_ack_ms),
     ];
@@ -214,13 +227,16 @@ function handleEvent(payload) {
     case "tts_failed":
       pushEvent("语音失败", payload.error || payload.text || "合成失败", "error");
       break;
+    case "audio_delivery":
+      refreshMetrics();
+      break;
     case "turn_finished": {
       const s = payload.summary;
       streamRows.delete(s.request_id);
       const stt = s.stt_ms ? `识别 ${s.stt_ms}ms · ` : "";
       pushEvent(
         "完成",
-        `${stt}首字 ${fmt(s.llm_ttft_ms)}ms · 首次可听 ${fmt(s.first_audible_ms)}ms`,
+        `${stt}首字 ${fmt(s.llm_ttft_ms)}ms · ${audioDelivery(s)}`,
         "sentence"
       );
       refreshMetrics();
@@ -266,7 +282,7 @@ function handleEvent(payload) {
     case "mic_reply": {
       const spoken = payload.summary.meta.spoken;
       $("micLog").textContent = ($("micLog").textContent + `\n沃心：${spoken}`).slice(-8000);
-      pushEvent("回复", `首次可听 ${payload.summary.first_audible_ms} ms`, "sentence");
+      pushEvent("回复", audioDelivery(payload.summary), "sentence");
       break;
     }
     case "bridge_state":

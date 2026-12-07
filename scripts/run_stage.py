@@ -30,6 +30,8 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from voxkin.agent.goals import HARD_GOAL_BUDGET_REASONS
+
 ROOT = Path(__file__).resolve().parent.parent
 DESCRIPTION = "在固定 seed 的评测服务器上重复跑一个阶段，统计成功率与用时"
 _ENV_JAVA = os.environ.get("MINECRAFT_RUNTIME_JAVA", "").strip()
@@ -325,7 +327,7 @@ def continuation_manifest(server: Path, task_id: int, *, natural: bool = False) 
             resumable.add("active")
             block_reason = goal.get("block_reason")
             if (row[1] == "blocked" and goal.get("status") == "blocked" and block_reason
-                    and block_reason not in {"budget_hard_limit", "budget_elapsed", "budget_actions"}):
+                    and block_reason not in HARD_GOAL_BUDGET_REASONS):
                 # 路况或方法挂起可经同一任务重新核验。动作和时限上限单独校验。
                 resumable.add("blocked")
             pending = goal.get("pending_action")
@@ -672,6 +674,20 @@ def _launch_bridge(args: argparse.Namespace) -> subprocess.Popen[bytes]:
     env["MC_PORT"] = str(args.port)
     env["MC_HOST"] = args.host
     env["VOXKIN_INDEPENDENT"] = "1"
+    if getattr(args, "isolated_mode", False) and getattr(args, "server_dir", None):
+        # Paper 的主世界 UID 随存档复制，在同一种子的其他世界里仍有不同的身份。
+        env.pop("VOXKIN_WORLD_ID", None)
+        env.pop("VOXKIN_PAPER_UID_FILE", None)
+        server_dir = Path(args.server_dir)
+        properties_file = server_dir / "server.properties"
+        lines = properties_file.read_text(encoding="utf-8").splitlines() if properties_file.is_file() else ()
+        properties = dict(line.split("=", 1) for line in lines if "=" in line)
+        level = properties.get("level-name", "world").strip()
+        if level and Path(level).name == level and level not in {".", ".."}:
+            uid = server_dir / level / "uid.dat"
+            env["VOXKIN_PAPER_UID_FILE"] = str(uid.resolve())
+            if uid.is_file() and uid.stat().st_size == 16:
+                env["VOXKIN_WORLD_ID"] = "paper:" + uid.read_bytes().hex()
     env["PYTHONUTF8"] = "1"
     if getattr(args, "isolated_mode", False):
         studio_host, studio_port = studio_endpoint(args.studio)
@@ -1528,6 +1544,7 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
     observed_done_at: dict[int, float] = {}
     history: list[dict] = []
     last_state: dict = {}
+    hard_budget_reason = ""
     disconnected_at: float | None = None
     while time.monotonic() - started_at < sum(budgets.values()):
         status = _current_run_status(args)
@@ -1577,6 +1594,13 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
                 outcome, detail = ("done", "已完成连续生存目标") if complete and original_task else (
                     "invalid_survival_result", "连续生存结束时缺少原任务验收回执")
                 break
+            exhausted = next((goal for stage, goal in sorted(goals.items())
+                              if stage in required and goal["status"] == "blocked"
+                              and goal.get("block_reason") in HARD_GOAL_BUDGET_REASONS), None)
+            if exhausted is not None:
+                hard_budget_reason = exhausted["block_reason"]
+                outcome, detail = "blocked", exhausted.get("detail") or "阶段目标的累计动作或时限预算已用完"
+                break
             if phase == "survival_paused" and requested is False:
                 outcome, detail = "stopped", "玩家已停止连续生存"
                 break
@@ -1616,6 +1640,7 @@ def run_adaptive_survival(args: argparse.Namespace, index: int, initial_observat
         "paper_started": True,
         "duration_s": round(time.monotonic() - started_at, 1),
         "detail": detail,
+        **({"block_reason": hard_budget_reason} if hard_budget_reason else {}),
         "stages": stage_records,
         "outer_timeout_s": sum(budgets.values()),
         "initial_observation": initial_observation,

@@ -9,6 +9,7 @@ from voxkin.agent.runner import StepSpec
 
 
 GOAL_IMMUTABLE_STATES = frozenset({"done"})
+HARD_GOAL_BUDGET_REASONS = frozenset({"budget_hard_limit", "budget_elapsed", "budget_actions"})
 GOAL_AUTO_TERMINAL_STATES = frozenset({"done", "paused_by_user", "cancelled", "blocked", "failed"})
 
 

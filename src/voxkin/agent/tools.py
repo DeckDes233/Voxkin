@@ -6,6 +6,8 @@ from voxkin.agent.skills import load_manifest, tool_schemas
 
 # chat 只在游戏内生效：Core 用 TTS 说话，不把它当成模型可调的工具。
 BRIDGE_ONLY_SKILLS: frozenset[str] = frozenset({"chat"})
+# 模型用持久探索目标工具，短路段由 Core 运行器派发。
+MODEL_HIDDEN_SKILLS = BRIDGE_ONLY_SKILLS | {"explore_segment"}
 
 # 清单里写成联合类型的参数是桥接侧的宽松约定，模型侧按文本清单给。
 UNION_TYPE_HINTS: dict[str, str] = {
@@ -49,7 +51,7 @@ def build_tools(manifest: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     tools: list[dict[str, Any]] = []
     for schema in tool_schemas(source):
         name = str(schema["function"]["name"])
-        if name in BRIDGE_ONLY_SKILLS:
+        if name in MODEL_HIDDEN_SKILLS:
             continue
         skill = skills.get(name)
         if skill is None:

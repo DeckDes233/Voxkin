@@ -325,7 +325,7 @@ async def test_survival_chat_keeps_world_ownership_until_the_player_turn_handler
     )
 
     async def handoff(text, player):
-        assert (text, player) == ("停下", "Steve")
+        assert (text, player) == ("你忙吗", "Steve")
         processed.set()
         return "我在挖矿，要我现在过来吗？", None
 
@@ -334,7 +334,7 @@ async def test_survival_chat_keeps_world_ownership_until_the_player_turn_handler
     try:
         assert (await ws.receive_json(timeout=1))["type"] == "welcome"
         assert await ws.receive_json(timeout=1) == {"type": "survival_activity", "running": True}
-        await ws.send_json({"type": "chat", "text": "停下", "player": "Steve"})
+        await ws.send_json({"type": "chat", "text": "你忙吗", "player": "Steve"})
         await asyncio.wait_for(processed.wait(), 1)
         assert not stops
 

@@ -143,7 +143,7 @@ async def test_survival_handoff_replies_without_stopping_until_a_local_action_is
 
     async def handoff(text, player):
         assert player == "Alex"
-        if text == "停下":
+        if text == "你忙吗":
             return "我在找钻石，要我现在过来吗？", None
         assert text == "好"
         return "好，我现在过来。", {"name": "come_to_player", "arguments": {"player": "Alex"}}
@@ -153,7 +153,7 @@ async def test_survival_handoff_replies_without_stopping_until_a_local_action_is
     pipeline.set_action_controller(Controller())
     pipeline.set_stop_handler(lambda: stops.append(True))
     try:
-        offer = await pipeline.respond("停下", player="Alex")
+        offer = await pipeline.respond("你忙吗", player="Alex")
         assert offer["meta"]["spoken"] == "我在找钻石，要我现在过来吗？"
         assert not stops and not actions and "t2_llm_first_token" not in offer["marks"]
         await pipeline.respond("好", player="Alex")
