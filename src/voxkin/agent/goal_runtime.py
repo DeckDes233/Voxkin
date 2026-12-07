@@ -5132,9 +5132,9 @@ class GoalRuntime:
                 and method_key == followup.get("original_method")
                 and (followup.get("accepted_condition") or {}).get("type") == "cognitive_fortress_move"
                 and type(epoch) is int and isinstance(state_before.get("inventory"), dict)
-                and (site := fortress_survey_site(state_before))):
+                and (fortress_site := fortress_survey_site(state_before))):
             pending["blaze_followup_admission"] = {
-                "site": site, "inventory": dict(state_before["inventory"]), "epoch": epoch,
+                "site": fortress_site, "inventory": dict(state_before["inventory"]), "epoch": epoch,
                 "health": state_before["health"], "step": asdict(step),
             }
         if self.goal.stage == "S5" and step.tool == "collect_obsidian":
