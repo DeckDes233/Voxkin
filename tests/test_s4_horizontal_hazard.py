@@ -9,12 +9,15 @@ from voxkin.agent.goal_runtime import GoalRuntime
 from voxkin.agent.goals import GOALS, goal_for_stage
 from voxkin.agent.progress_budget import observe_progress
 from voxkin.agent.progress_monitor import initialize_monitor
-from voxkin.agent.s4_horizontal_recovery import S4_HORIZONTAL_FALLBACK, S4_HORIZONTAL_HAZARD
+from voxkin.agent.s4_horizontal_recovery import (
+    S4_HORIZONTAL_FALLBACK, S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RELOCATION, _s4_landing_avoidance,
+)
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult
 
 
 WORLD_ID = "paper:fixture"
+GOAL_ID = "stage:s4"
 STOP = {"x": 50, "y": 51, "z": 236}
 FEET = {"x": 50.4998, "y": 51, "z": 236.7}
 START_METHOD = {"length": 12, "branches": 0, "branchLength": 1, "shaft": False, "torchInterval": 0}
@@ -251,6 +254,8 @@ async def test_expired_soft_window_uses_remaining_local_recovery_once_for_the_sa
 @pytest.mark.parametrize("scenario", [
     "dry_retreat", "missing_scan", "unknown_support", "wrong_path", "wrong_world_history",
     "already_used", "old_action_window_empty", "hard_expired", "can_dig_but_soft_expired",
+    "continue_from_middle", "continue_zero_progress", "continue_already_used", "continue_unconfirmed",
+    "continue_wrong_path", "continue_stale", "live_partial_then_continue", "live_partial_wrong_prefix",
 ])
 async def test_paid_horizontal_recovery_can_only_finish_on_verified_terrain(tmp_path, scenario):
     store = TaskStore(tmp_path / "tasks.db")
@@ -286,7 +291,17 @@ async def test_paid_horizontal_recovery_can_only_finish_on_verified_terrain(tmp_
         calls.append((tool, args))
         during.append(store.load_goal_state(task.id))
         if tool == "goto":
-            snapshot.update(position=target, revision=3)
+            if scenario in {"live_partial_then_continue", "live_partial_wrong_prefix"} and len(calls) == 1:
+                snapshot.update(position=step_up, revision=snapshot["revision"] + 1)
+                snapshot["overworld_mining_exits"] = {"origin": step_up, "candidates": [],
+                    "retreat": {"position": target, "path": [step_up, target]}}
+                returned_step = step_up if scenario == "live_partial_then_continue" else {**step_up, "x": 49}
+                return ActionResult(action_id, True, status="partial", data={
+                    "reason": "coordinate_unreachable", "started": True, "observation": dict(snapshot),
+                    "observed": {"target": target, "position": step_up, "origin": STOP,
+                                 "steps": [returned_step], "on_ground": True, "dimension": "overworld"},
+                })
+            snapshot.update(position=target, revision=snapshot["revision"] + 1)
             snapshot.pop("overworld_mining_exits")
             return ActionResult(action_id, True, status="succeeded", data={"observation": dict(snapshot)})
         return ActionResult(action_id, False, status="unknown")
@@ -327,6 +342,34 @@ async def test_paid_horizontal_recovery_can_only_finish_on_verified_terrain(tmp_
     elif scenario == "can_dig_but_soft_expired":
         exits["retreat"] = None
         exits["candidates"][1].update(feasible=True, reason="covered_opening")
+    if scenario.startswith("continue_"):
+        last_key = "s4:explore_mining_site:default:horizontal:50:51:236:retreat:50:53:234"
+        middle = STOP if scenario == "continue_zero_progress" else step_up
+        older = world(session="failed-bridge", revision=8, andesite=23)
+        older["position"] = middle
+        checkpoint["action_history"].append({
+            "action_id": "incomplete-walk", "tool": "goto", "method_key": last_key,
+            "goal_id": GOAL_ID, "status": "failed", "receipt_confirmed": scenario != "continue_unconfirmed",
+            "session_id": "failed-bridge", "revision": 6, "baseline_world_id": WORLD_ID, "baseline_position": STOP,
+            "expected_condition": {"type": "position", "site": "s4_horizontal_retreat", "origin": STOP,
+                                   "target": target, "world_id": WORLD_ID, "incident_action_id": "first-south",
+                                   "route_proof": "walked-down"},
+            "arguments": {**target, "dry_only": True, "exact_surface": True},
+            "result_data": {"observation": older, "reason": "coordinate_unreachable",
+                            "started": True, "target": target, "position": middle},
+        })
+        snapshot["position"] = middle
+        remaining = [STOP, step_up, target] if middle == STOP else [step_up, target]
+        if scenario == "continue_wrong_path":
+            remaining = [step_up, {**target, "z": 233}, target]
+        snapshot["overworld_mining_exits"] = {"origin": middle, "candidates": [],
+                                              "retreat": {"path": remaining, "position": target}}
+        if scenario == "continue_stale":
+            snapshot.update(session_id="failed-bridge", revision=7)
+        monitor.update(failed_action_id="incomplete-walk", receipt_ids=["failed-east", "incomplete-walk"],
+                       s4_horizontal_late_retreat_incident="first-south", s4_horizontal_recovery_methods=[last_key])
+        if scenario == "continue_already_used":
+            monitor["s4_horizontal_recovery_methods"].append(last_key + ":continuation:50:52:235")
     store.save_goal_state(task.id, checkpoint, task_status="blocked",
                           action_outcome=("goal_action_recovered", {"action_id": last["action_id"]}))
 
@@ -337,16 +380,72 @@ async def test_paid_horizontal_recovery_can_only_finish_on_verified_terrain(tmp_
     assert saved["autonomy"]["local_recoveries"] == 1 and saved["autonomy"]["escalations"] == 2
     assert saved[S4_HORIZONTAL_HAZARD]["tried_directions"] == ["south", "east"]
     assert saved["s4_descent_segments"] == 4
-    if scenario == "dry_retreat":
-        assert calls[0] == ("goto", {**target, "dry_only": True, "exact_surface": True})
-        assert calls[1][0] == "explore_mining_site" and STOP in calls[1][1]["avoid_positions"]
-        assert calls[1][1]["covered_escape"] is True and calls[1][1]["min_distance"] == 12
+    if scenario in {"dry_retreat", "continue_from_middle", "live_partial_then_continue"}:
+        goto_args = {**target, "dry_only": True, "exact_surface": True, "mining_return": True}
+        retreat_count = 2 if scenario == "live_partial_then_continue" else 1
+        assert calls[:retreat_count] == [("goto", goto_args)] * retreat_count
+        assert calls[-1][0] == "explore_mining_site" and STOP in calls[-1][1]["avoid_mining_landings"]
+        assert calls[-1][1]["covered_escape"] is True and calls[-1][1]["min_distance"] == 12
+        assert calls[-1][1]["connected_route"] is True and calls[-1][1]["search_surface_bank"] is False
         assert during[0]["deadline_at"] == checkpoint["deadline_at"]
         assert during[0]["progress_watchdog"]["action_limit"] == 31
         assert saved[S4_HORIZONTAL_HAZARD]["retreated_to"] == target
-        assert saved["autonomy"]["dispatches"] == 33 and saved["counters"]["actions"] == 29
+        assert saved["autonomy"]["dispatches"] == 32 + retreat_count
+        assert saved["counters"]["actions"] == 28 + retreat_count
+        if scenario in {"continue_from_middle", "live_partial_then_continue"}:
+            resumed = during[retreat_count - 1]["pending_action"]["expected_condition"]
+            previous = [entry for entry in saved["action_history"] if entry["action_id"] == resumed["continuation_of"]]
+            assert len(previous) == 1 and previous[0]["status"] in {"failed", "partial"}
+            assert resumed["origin"] == step_up and resumed["target"] == target
         assert result["status"] == "unknown"
+    elif scenario == "live_partial_wrong_prefix":
+        assert len(calls) == 1 and calls[0][0] == "goto"
+        assert result["status"] == "blocked" and not saved[S4_HORIZONTAL_HAZARD].get("retreated_to")
+        assert saved["counters"]["actions"] == 28 and saved["deadline_at"] == checkpoint["deadline_at"]
     else:
         assert calls == [] and result["status"] == "blocked"
         assert saved["deadline_at"] == checkpoint["deadline_at"] and saved["counters"]["actions"] == 27
     store.close()
+
+
+def test_only_proven_same_world_stair_stops_move_to_elevation_aware_avoidance():
+    verified = {"x": 56, "y": 53, "z": 226}
+    unwitnessed = {"x": 55, "y": 59, "z": 217}
+    foreign = {"x": 47, "y": 59, "z": 217}
+
+    def blocked_stair(position, observed_world):
+        observation = world("old-bridge", revision=15)
+        observation.update(position=position, world_id=observed_world)
+        return {"tool": "strip_mine", "status": "partial", "receipt_confirmed": True, "revision": 14,
+                "session_id": "old-bridge", "baseline_world_id": observed_world,
+                "expected_condition": {"type": "s4_depth_reached"}, "result_data": {
+                    "phase": "safe_stop", "reason": "no_safe_stair", "position": position, "observation": observation,
+                    "candidates": [{"direction": heading, "ground_position": {
+                        "x": position["x"] + dx, "y": position["y"] - 2, "z": position["z"] + dz,
+                    }, "loaded": True, "reason": "hazard", "name": "water"} for heading, (dx, dz) in OFFSETS.items()],
+                }}
+
+    args = {"avoid_positions": [STOP, verified, unwitnessed, foreign]}
+    history = [blocked_stair(verified, WORLD_ID), blocked_stair(foreign, "paper:other")]
+    route = _s4_landing_avoidance(args, {"world_id": WORLD_ID, "position": STOP}, history)
+    assert route["avoid_positions"] == [unwitnessed, foreign]
+    assert route["avoid_mining_landings"] == [STOP, verified]
+
+
+@pytest.mark.parametrize(("height", "ordinary", "allowed"), [(57, False, True), (53, False, False), (57, True, False)])
+def test_higher_dry_floor_can_pass_old_landing_but_respects_ordinary_avoidance(tmp_path, height, ordinary, allowed):
+    origin = {"x": 50.5, "y": 53, "z": 234.5}
+    end = {"x": 63.5, "y": height, "z": 234.5}
+    nearby = {"x": 63, "y": 53, "z": 234}
+    state = world(revision=20)
+    state["position"] = end
+    rule = {"type": "s4_surface_relocation", "site": S4_HORIZONTAL_RELOCATION,
+            "world_id": WORLD_ID, "min_distance": 12}
+    action = {"tool": "explore_mining_site", "expected_condition": rule, "receipt_confirmed": True,
+              "session_id": "old-bridge", "revision": 18, "baseline_world_id": WORLD_ID, "baseline_position": origin,
+              "arguments": {"avoid_positions": [nearby] if ordinary else [],
+                            "avoid_mining_landings": [nearby] if not ordinary else []}}
+    data = {"observation": state, "relocation": {"origin": origin, "destination": end}}
+    runtime = GoalRuntime(GOALS["S4"], TaskStore(tmp_path / "unused.db"), None, lambda: state)
+    ok, _ = runtime._verify_pending_method_condition(rule, state, action, "succeeded", data)
+    assert ok is allowed

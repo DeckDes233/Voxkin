@@ -146,8 +146,10 @@ from voxkin.agent.recovery_evidence import (
 from voxkin.agent.s4_horizontal_recovery import (
     S4_HORIZONTAL_FALLBACK,
     S4_HORIZONTAL_HAZARD,
+    S4_HORIZONTAL_RELOCATION,
     S4_HORIZONTAL_RETREAT,
     confirmed_s4_horizontal_hazard,
+    continue_s4_verified_retreat,
     remember_s4_horizontal_hazard,
     s4_hazard_step_matches_footing,
     verified_s4_hazard_retreat,
@@ -2258,6 +2260,14 @@ class GoalRuntime:
                 return False, "未在主世界确认新的露天干地落点"
             if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
                 return False, "未在主世界确认新的露天找木落脚点"
+            if condition.get("site") == S4_HORIZONTAL_RELOCATION:
+                end = observation.get("position")
+                if (not self._finite_position(end) or condition.get("world_id") != pending.get("baseline_world_id")
+                        or state.get("world_id") != observation.get("world_id")):
+                    return False, "换矿区缺少原世界可立足的干地回执"
+                end_rule = {**condition, "origin": {a: math.floor(end[a]) for a in "xyz"}}
+                if not s4_hazard_step_matches_footing(end_rule, observation):
+                    return False, "换矿区缺少原世界可立足的干地回执"
             if condition.get("mining_threat") and observation.get("overworld_mining_hostiles") != []:
                 return False, "撤离后还未确认采矿警戒区清空"
             if condition.get("wool_search_threat") and observation.get("overworld_search_hostiles") != []:
@@ -2290,9 +2300,12 @@ class GoalRuntime:
                 distance = math.hypot(actual["x"] - origin["x"], actual["z"] - origin["z"])
                 baseline_error = math.dist([origin[a] for a in "xyz"], [baseline[a] for a in "xyz"])
                 endpoint_error = math.dist([actual[a] for a in "xyz"], [destination[a] for a in "xyz"])
-                avoid = (pending.get("arguments") or {}).get("avoid_positions") or []
+                args = pending.get("arguments") or {}
+                avoid = args.get("avoid_positions") or []
                 if distance < float(condition.get("min_distance", 16)) or baseline_error > 3 or endpoint_error > 3:
                     return False, "换矿区实际位置或位移未达要求"
+                if condition.get("site") == S4_HORIZONTAL_RELOCATION:
+                    avoid = [*avoid, *(p for p in args.get("avoid_mining_landings") or [] if abs(actual["y"] - p["y"]) <= 1)]
                 if any(math.hypot(actual["x"] - p["x"], actual["z"] - p["z"]) < 8 for p in avoid):
                     return False, "换矿区仍在已尝试区域"
             except (TypeError, ValueError, KeyError):
@@ -3553,7 +3566,8 @@ class GoalRuntime:
                     or confirmed_dragon_combat_window(pending) is not None):
                 current = dict(self.state_provider() or state)
                 return self._resolve_interrupted_action(pending, "partial", current, result.data)
-            if result.status in {"failed", "blocked"}:
+            if (result.status in {"failed", "blocked"}
+                    or (result.status == "partial" and expected.get("site") == S4_HORIZONTAL_RETREAT)):
                 current = dict(self.state_provider() or state)
                 if self._effect_class(str(pending.get("tool") or ""), str(pending.get("effect_class") or "")) != "replan":
                     return self._resolve_interrupted_action(pending, result.status, current, result.data)
@@ -3872,8 +3886,13 @@ class GoalRuntime:
         if (pending.get("expected_condition") or {}).get("type") == "s4_threat_relocation":
             self.state.pop("s4_threat_position", None)
         if self._method_stage == "S4" and (pending.get("expected_condition") or {}).get("type") in {"s4_surface_relocation", "s4_ledge_bypass"}:
-            sites = (pending.get("arguments") or {}).get("avoid_positions") or [
-                *(self.state.get("s4_surface_stops") or []), pending["expected_condition"]["hazard"]]
+            args = pending.get("arguments") or {}
+            if condition.get("site") == S4_HORIZONTAL_RELOCATION:
+                sites = [*(self.state.get("s4_surface_stops") or []), *(args.get("avoid_positions") or []),
+                         *(args.get("avoid_mining_landings") or [])]
+            else:
+                sites = args.get("avoid_positions") or [
+                    *(self.state.get("s4_surface_stops") or []), pending["expected_condition"]["hazard"]]
             self.state["s4_surface_stops"] = s4_distinct_surface_stops(sites)
             self.state["s4_safe_route_fallback_pending"] = False
             self.state.pop("s4_horizontal_stop", None)
@@ -4098,27 +4117,40 @@ class GoalRuntime:
         action_id = fact.get("action_id")
         history = self.state.get("action_history") or []
         paid = incident and monitor.get("s4_horizontal_recovery_incident") == incident
-        if (not incident or not action_id or bool(paid) != followup or fact.get("retreated_to")
-                or not history or history[-1].get("action_id") != action_id
-                or not self.store.has_action_outcome(self.task_id, action_id)
-                or (soft_elapsed and monitor.get("s4_horizontal_late_retreat_incident") == incident)):
+        if not incident or not action_id or bool(paid) != followup or fact.get("retreated_to") or not history:
             return None
-        decision = self._stage_policy._choose_s4(current)
-        if decision.step is None or not decision.method_key:
-            return None
-        site = decision.step.verify.get("site")
-        if site not in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT} or (soft_elapsed and site != S4_HORIZONTAL_RETREAT):
-            return None
+        latest = history[-1]
+        latest_id = latest.get("action_id")
+        if (latest.get("expected_condition") or {}).get("site") == S4_HORIZONTAL_RETREAT:
+            # 已经从原点实走到中间台阶，只能在同一付费窗口内选择剩余子段。
+            if (not followup or latest_id != monitor.get("failed_action_id")
+                    or latest_id not in (monitor.get("receipt_ids") or [])):
+                return None
+            continuation = continue_s4_verified_retreat(current, self.state)
+            if continuation is None:
+                return None
+            step, key = continuation
+        else:
+            if (latest_id != action_id or not self.store.has_action_outcome(self.task_id, action_id)
+                    or (soft_elapsed and monitor.get("s4_horizontal_late_retreat_incident") == incident)):
+                return None
+            decision = self._stage_policy._choose_s4(current)
+            if decision.step is None or not decision.method_key:
+                return None
+            step, key = decision.step, decision.method_key
+            site = step.verify.get("site")
+            if site not in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT} or (soft_elapsed and site != S4_HORIZONTAL_RETREAT):
+                return None
         tried = monitor.get("s4_horizontal_recovery_methods") or []
         if not followup:
             monitor["s4_horizontal_recovery_incident"] = incident
             tried = []
-        if decision.method_key in tried:
+        if key in tried or self._method_failure_count(key):
             return None
-        monitor["s4_horizontal_recovery_methods"] = [*tried, decision.method_key]
+        monitor["s4_horizontal_recovery_methods"] = [*tried, key]
         if soft_elapsed:
             monitor["s4_horizontal_late_retreat_incident"] = incident
-        return decision.step, decision.method_key
+        return step, key
 
     def _record_s4_horizontal_stop(
         self, pending: dict, status: str, data: dict, current: dict,
@@ -4976,10 +5008,7 @@ class GoalRuntime:
         if self._stop_requested or self.state.get("pending_action"):
             return "cancelled" if self._stop_requested else "waiting"
         state_before = dict(self.state_provider() or {})
-        if (step.verify.get("site") in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT}
-                and not s4_hazard_step_matches_footing(step.verify, state_before)):
-            return "retry"
-        if step.arguments.get("known_unsupported_landings"):
+        if step.arguments.get("known_unsupported_landings") or step.arguments.get("avoid_mining_landings"):
             current_scope = (_s4_stable_world_id(state_before), dimension_id(state_before.get("dimension")))
             # 等待策略选择期间世界可能重连；坐标只在已核验的原世界和维度有效。
             if planned_scope != current_scope or not all(current_scope):
@@ -4987,6 +5016,9 @@ class GoalRuntime:
                     "method_key": method_key, "tool": step.tool, "reason": "landing_world_scope_changed",
                 })
                 return "retry"
+        if (step.verify.get("site") in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
+                and not s4_hazard_step_matches_footing(step.verify, state_before)):
+            return "retry"
         counters = self.state.get("counters") or {}
         if int(counters.get("recovery_budget_version", 0) or 0) < RECOVERY_BUDGET_VERSION:
             self._initialize_recovery_budgets()
@@ -5320,7 +5352,8 @@ class GoalRuntime:
             consumed = self._consume_s6_stronghold_partial(pending, status, data, detail)
             if consumed is not None:
                 return "done" if consumed == "continue" else "blocked"
-        if status in {"failed", "blocked", "cancelled"} or not getattr(outcome, "ok", True):
+        if (status in {"failed", "blocked", "cancelled"} or not getattr(outcome, "ok", True)
+                or (status == "partial" and step.verify.get("site") == S4_HORIZONTAL_RETREAT)):
             if status == "cancelled":
                 pending["status"] = "cancelled"
                 pending["result_data"] = data

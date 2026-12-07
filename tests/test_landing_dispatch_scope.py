@@ -30,7 +30,8 @@ def _observation() -> dict:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["same_world", "different_world", "unknown_world", "fallback_session", "other_dimension"])
-async def test_waiting_for_strategy_does_not_dispatch_landings_from_another_scope(tmp_path, monkeypatch, scope):
+@pytest.mark.parametrize("argument", ["known_unsupported_landings", "avoid_mining_landings"])
+async def test_waiting_for_strategy_does_not_dispatch_landings_from_another_scope(tmp_path, monkeypatch, scope, argument):
     monkeypatch.setattr("voxkin.agent.goal_runtime.MAX_READY_WAIT_S", 0.05)
     store = TaskStore(tmp_path / "tasks.db")
     store.initialize()
@@ -49,6 +50,12 @@ async def test_waiting_for_strategy_does_not_dispatch_landings_from_another_scop
         "world_id": ORIGINAL_WORLD, "dimension": "minecraft:overworld",
         "position": LANDING, "action_id": "observed-stair-stop",
     }])
+    if argument == "avoid_mining_landings":
+        checkpoint.update(
+            s4_safe_route_fallback_pending=True, s4_horizontal_stop=LANDING,
+            s4_horizontal_hazard={"position": LANDING, "anchor": LANDING, "world_id": ORIGINAL_WORLD,
+                                  "dimension": "minecraft:overworld", "retreated_to": {"x": 39, "y": 68, "z": 218}},
+        )
     store.save_goal_state(task.id, checkpoint)
 
     async def wait_for_strategy(step, method_key, index, observation):
@@ -62,7 +69,7 @@ async def test_waiting_for_strategy_does_not_dispatch_landings_from_another_scop
     running = asyncio.create_task(runtime.run(task.id, resume=True))
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        assert choices[0]["known_unsupported_landings"] == [LANDING]
+        assert choices[0][argument] == [LANDING]
         world.update(session_id="new-bridge", revision=3)
         if scope == "different_world":
             world["world_id"] = "paper:other-world"
@@ -83,16 +90,16 @@ async def test_waiting_for_strategy_does_not_dispatch_landings_from_another_scop
 
         if scope == "same_world":
             assert not discarded and len(sent) == 1
-            assert sent[0][1]["known_unsupported_landings"] == [LANDING]
+            assert sent[0][1][argument] == [LANDING]
         else:
             assert len(discarded) == 1
-            assert all("known_unsupported_landings" not in args for _, args in sent)
+            assert all(argument not in args for _, args in sent)
         if scope == "different_world":
             assert result["block_reason"] == "goal_world_changed"
             assert not sent
         elif scope in {"unknown_world", "fallback_session"}:
             assert len(choices) == 2 and len(sent) == 1
-            assert sent[0][0] == "strip_mine"
+            assert sent[0][0] == ("strip_mine" if argument == "known_unsupported_landings" else "explore_mining_site")
         assert saved["counters"]["actions"] == len(sent)
         assert saved["counters"]["attempts"] == {}
     finally:
