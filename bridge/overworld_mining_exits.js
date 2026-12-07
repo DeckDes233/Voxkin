@@ -6,8 +6,9 @@ import { surfaceSkyLight } from './water_escape.js';
 const point = p => ({x: p.x, y: p.y, z: p.z});
 const center = p => p.offset(0.5, 0, 0.5);
 
-function dryWalkEdge(bot, from, to) {
+export function overworldMiningRetreatEdge(bot, from, to) {
   const rise = to.y - from.y;
+  if (Math.abs(to.x - from.x) + Math.abs(to.z - from.z) !== 1 || rise < 0 || rise > 1) return false;
   if (!dryMiningFooting(bot, from) || !dryMiningFooting(bot, to)) return false;
   if (rise > 0) {
     const extraHeadroom = bot.blockAt(from.offset(0, 2, 0), false);
@@ -31,7 +32,7 @@ export function inspectOverworldMiningStep(bot, from, heading, {coveredOnly = fa
   const front = from.offset(heading.x, 0, heading.z);
   const raised = front.offset(0, 1, 0);
   const result = {direction: heading.name, position: point(front), loaded: true, feasible: false};
-  if (dryWalkEdge(bot, from, raised)) result.up_step = point(raised);
+  if (overworldMiningRetreatEdge(bot, from, raised)) result.up_step = point(raised);
   const stop = (reason, message, pos, block) => ({...result, reason, message,
     ...(pos ? {obstruction: {position: point(pos), block: block?.name ?? null, reason}} : {})});
 
@@ -98,7 +99,7 @@ function findUpwardRetreat(bot, origin) {
       for (const dy of [1, 0]) {
         const to = current.position.offset(x, dy, z);
         const key = to.toString();
-        if (queue.length >= 64 || visited.has(key) || !dryWalkEdge(bot, current.position, to)) continue;
+        if (queue.length >= 64 || visited.has(key) || !overworldMiningRetreatEdge(bot, current.position, to)) continue;
         visited.add(key);
         queue.push({position: to, parent: current, depth: current.depth + 1});
       }

@@ -248,6 +248,8 @@ module.exports = {
           items: {type: 'object', properties: {x: {type: 'number'}, y: {type: 'number'}, z: {type: 'number'}}, required: ['x', 'y', 'z']}},
         {name: 'nether_column', type: 'boolean', required: false, default: false, description: '沿脚下同列的已观察开口垫脚回到干燥上层，最多升到给定 y。'},
         {name: 'dry_only', type: 'boolean', required: false, default: false, description: '沿已有干地行走，禁止挖掘、跑酷和入水。'},
+        {name: 'exact_surface', type: 'boolean', required: false, default: false, description: '到达指定坐标并确认在干燥地面站稳。'},
+        {name: 'mining_return', type: 'boolean', required: false, default: false, description: '从当前位置沿已核实的矿道台阶逐格返回指定干地，行进前复核支撑和净空。'},
       ],
       preconditions: '桥接已连接且 bot 已进入世界；目标坐标可寻路。',
       observations: '实时读取 bot.entity.position。',

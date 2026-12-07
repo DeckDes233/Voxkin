@@ -29,6 +29,7 @@ import { createSkillInvoker } from './skill_invoker.js';
 import {currentOwner, runWithOwner, guardActionWrites, withWindowCleanup} from './action_ownership.js';
 import {runGatheringSegment} from './directional_exploration.js';
 import {navigationPathfinderPlugin, runNavigationGoal, turnView, aimView} from './navigation_session.js';
+import {walkObservedMiningRetreat} from './overworld_mining_retreat.js';
 import {CombatSession, runCombatSession} from './combat_session.js';
 import { ExecutionController } from './execution_controller.js';
 import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
@@ -852,7 +853,9 @@ async function runAction(message, token) {
         break;
       }
       case 'goto':
-        if (args.obsidian_return === true) {
+        if (args.mining_return === true) {
+          detail = await walkObservedMiningRetreat(buildSkillContext(null, token, message), vec(args.x, args.y, args.z));
+        } else if (args.obsidian_return === true) {
           detail = await returnToObsidianFooting(buildSkillContext(null, token, message), vec(args.x, args.y, args.z),
             Array.isArray(args.old_exits) ? args.old_exits.slice(-16) : []);
         } else if (args.nether_column === true) {

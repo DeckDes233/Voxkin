@@ -6,6 +6,8 @@ import blockFactory from 'prismarine-block';
 import physicsModule from 'prismarine-physics';
 import {Vec3} from 'vec3';
 import {walkDryCell} from '../dry_footing.js';
+import {inspectNavigationEdge} from '../navigation_risk.js';
+import {walkObservedMiningRetreat} from '../overworld_mining_retreat.js';
 import {skills} from '../skills/gather.js';
 import {createObservation} from '../world_observation.js';
 
@@ -78,6 +80,67 @@ test('生产观察只读报告四向横移和实走可达的向上回程', async
   }
   assert.equal(writes.some(([type]) => type === 'dig'), false);
   assert.equal(Boolean(controls.forward || controls.jump), false);
+});
+
+test('矿道返程经过真实物理的两级台阶，第一阶帧位置重定时后仍能精确到达', async () => {
+  const {bot, ctx, controls, writes} = miningWorld();
+  const frame = ctx.sleep;
+  let retimed = false;
+  ctx.sleep = async () => {
+    await frame();
+    if (retimed || !bot.entity.onGround || Math.floor(bot.entity.position.z) !== northStep.z || bot.entity.position.y !== northStep.y) return;
+    retimed = true;
+    // N07 的采样脚位仍有一小截身体位于上一格低顶板下。重定时去掉进入该格时的惯性。
+    bot.entity.position.set(50.50063956619261, 52, 235.77593715383924);
+    bot.entity.velocity.set(0, 0, 0);
+    assert.equal(inspectNavigationEdge(bot, bot.entity.position, vec(northAnchor).offset(0.5, 0, 0.5),
+      {policy: 'retreat'}).reason, 'body_collision');
+  };
+  const result = await walkObservedMiningRetreat(ctx, vec(northAnchor));
+  assert.equal(retimed, true);
+  assert.equal(result.status, 'succeeded', JSON.stringify(result));
+  assert.deepEqual(result.observed.steps, [northStep, northAnchor]);
+  assert.deepEqual(bot.entity.position.floored(), vec(northAnchor));
+  assert.equal(result.observed.on_ground, true);
+  assert.equal(writes.some(([type]) => type === 'dig'), false);
+  assert.equal(Boolean(controls.forward || controls.jump), false);
+});
+
+test('从 N07 保存的第一级脚位续接只走剩余阶梯', async () => {
+  const {bot, ctx} = miningWorld();
+  bot.entity.position.set(50.50063956619261, 52, 235.65908028117468);
+  const result = await walkObservedMiningRetreat(ctx, vec(northAnchor));
+  assert.equal(result.status, 'succeeded', JSON.stringify(result));
+  assert.deepEqual(result.observed.origin, northStep);
+  assert.deepEqual(result.observed.steps, [northAnchor]);
+  assert.deepEqual(bot.entity.position.floored(), vec(northAnchor));
+  assert.equal(result.observed.on_ground, true);
+});
+
+test('下一阶的支撑中途消失，只回报已真实站稳的第一级', async () => {
+  const {bot, ctx, controls, set} = miningWorld();
+  const frame = ctx.sleep;
+  ctx.sleep = async () => {
+    await frame();
+    const {position, onGround} = bot.entity;
+    if (onGround && position.y === northStep.y && position.z < 235.685) set(50, 52, 234, null);
+  };
+  const result = await walkObservedMiningRetreat(ctx, vec(northAnchor));
+  assert.equal(result.status, 'partial', JSON.stringify(result));
+  assert.equal(result.reason, 'coordinate_unreachable');
+  assert.deepEqual(result.observed.steps, [northStep]);
+  assert.deepEqual(result.observed.target, northAnchor);
+  assert.deepEqual(bot.entity.position.floored(), vec(northStep));
+  assert.equal(Boolean(controls.forward || controls.jump), false);
+});
+
+test('目标在另一列时不会替换已证实的矿道返程方向', async () => {
+  const {ctx, writes} = miningWorld();
+  const result = await walkObservedMiningRetreat(ctx, new Vec3(49, 53, 236));
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reason, 'mining_retreat_route_unverified');
+  assert.deepEqual(result.observed.steps, []);
+  assert.deepEqual(writes, []);
 });
 
 test('观察省略忙碌时的出口，方块未知时保留未知并拒绝横挖', async () => {
