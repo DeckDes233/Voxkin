@@ -11,7 +11,8 @@ import {navigationPathfinderPlugin, navigationViewSnapshot, runNavigationGoal} f
 
 const registry = minecraftData('1.21.1');
 const Block = blockFactory('1.21.1');
-function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5, 64, 0.5), yaw = -Math.PI / 2} = {}) {
+function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5, 64, 0.5), yaw = -Math.PI / 2,
+  plugin = pathfinder.pathfinder} = {}) {
   const controls = {forward: false, back: false, left: false, right: false, jump: false, sprint: false, sneak: false};
   const world = {getBlock(position) {
     const cell = position.floored();
@@ -33,7 +34,7 @@ function terrainFixture(blockAt, {dimension = 'overworld', start = new Vec3(0.5,
     clearControlStates() {for (const key of Object.keys(controls)) controls[key] = false;},
   });
   let elapsed = 0;
-  navigationPathfinderPlugin(pathfinder.pathfinder, {now: () => elapsed})(bot);
+  navigationPathfinderPlugin(plugin, {now: () => elapsed})(bot);
   Object.assign(bot.pathfinder.movements, {canDig: false, allowParkour: false, allowSprinting: false,
     allow1by1towers: false, maxDropDown: 2, infiniteLiquidDropdownDistance: false});
   const observed = [];
@@ -150,6 +151,38 @@ test('服务端反复留在同脚位时居中耗尽帧数并停止', async () =>
   assert.equal(fixture.bot.entity.position.y, 65);
   assert.equal(fixture.controls.forward || fixture.controls.jump, false);
   assert.deepEqual(stairEvents(fixture.bot).map(({event}) => event), ['stair_centering']);
+});
+
+test('长时间导航的居中记忆只保留最近 24 条边', () => {
+  // 保持同一个动态目标，用简化的寻路器请求一系列实际有支撑的边。
+  const {bot} = terrainFixture(p => lowRoofStairs({...p, x: p.x % 4}), {plugin(actor) {
+    actor.pathfinder = {
+      movements: {exclusionAreasStep: []},
+      setGoal(goal) {this.goal = goal;},
+      setMovements() {actor.emit('path_reset', 'movements_updated');},
+    };
+    actor.on('physicsTick', () => actor.setControlState('forward', true));
+  }});
+  const goal = {};
+  bot.pathfinder.setGoal(goal, true);
+  function tryEdge(index) {
+    const x = 4 * index + 0.5;
+    const sequence = navigationViewSnapshot(bot).view_events.at(-1).sequence;
+    bot.entity.position.set(x, 65, 1.77594);
+    bot.emit('path_update', {status: 'success', path: [new Vec3(x, 66, 0.5)]});
+    bot.emit('physicsTick');
+    const centered = navigationViewSnapshot(bot, {afterEvent: sequence}).view_events.some(({event}) => event === 'stair_centering');
+    if (centered) {
+      bot.entity.position.set(x, 65, 1.5);
+      bot.emit('physicsTick');
+    }
+    return centered;
+  }
+  for (let index = 0; index < 25; index++) assert.equal(tryEdge(index), true);
+  assert.equal(tryEdge(24), false);
+  assert.equal(tryEdge(0), true);
+  assert.equal(tryEdge(23), false);
+  assert.equal(bot.pathfinder.goal, goal);
 });
 
 test('取消居中后旧寻路停止，下一动作可以继续', async () => {

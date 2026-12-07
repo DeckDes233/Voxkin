@@ -11,6 +11,7 @@ const MAX_PITCH_RATE = 120 * Math.PI / 180;
 const ARRIVAL_ANGLE = 0.035;
 const STAIR_CENTER_RADIUS = 0.185;
 const STAIR_CENTER_FRAMES = 20;
+const STAIR_CENTER_HISTORY = 24;
 const MOVEMENT = new Set(['forward', 'back', 'left', 'right', 'jump', 'sprint']);
 const TERRAIN_CHANGE = new Set(['body_collision', 'hazardous_block', 'water', 'unsupported_edge', 'unsupported_landing', 'unsafe_drop']);
 const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
@@ -253,6 +254,7 @@ class NavigationSession {
     const stage = {foot, center, to, options, frames: 0};
     if (!this.stairCenteringSafe(path, stage, position)) return;
     path.centeredEdges.add(key);
+    if (path.centeredEdges.size > STAIR_CENTER_HISTORY) path.centeredEdges.delete(path.centeredEdges.values().next().value);
     path.stairCentering = stage;
     this.event('stair_centering', {cell: foot.toString(), next: destination.toString()});
   }
