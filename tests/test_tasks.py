@@ -8,6 +8,35 @@ import pytest
 from voxkin.agent.tasks import TaskStore
 
 
+def test_start_event_and_pending_action_commit_together(tmp_path):
+    store = TaskStore(tmp_path / "start.db")
+    store.initialize()
+    try:
+        task = store.create_task("采石", "S1").id
+        store.set_status(task, "paused")
+        initial = {"status": "paused", "pending_action": None}
+        store.save_goal_state(task, initial)
+        event = {"action_id": "craft", "revision": 117}
+        active = {"status": "active", "pending_action": event}
+        with pytest.raises(ValueError):
+            store.save_goal_state(task, active, action_started={"action_id": "another"})
+        with sqlite3.connect(store.path) as db:
+            db.execute("create trigger reject_start before insert on events when new.kind='goal_action_started' "
+                       "begin select raise(abort, 'test'); end")
+        with pytest.raises(sqlite3.IntegrityError):
+            store.save_goal_state(task, active, task_status="active", action_started=event)
+        assert store.load_goal_state(task) == initial
+        assert store.get_task(task).status == "paused" and not store.events(task)
+        with sqlite3.connect(store.path) as db:
+            db.execute("drop trigger reject_start")
+        store.save_goal_state(task, active, task_status="active", action_started=event)
+        assert store.load_goal_state(task) == active and store.get_task(task).status == "active"
+        assert [(row["kind"], row["payload"]) for row in store.events(task)] == [("goal_action_started", event)]
+        assert not store.has_action_outcome(task, "craft")
+    finally:
+        store.close()
+
+
 def test_action_outcome_is_atomic_with_goal_snapshot_and_unique_by_action(tmp_path):
     store = TaskStore(tmp_path / "outcome.db")
     store.initialize()

@@ -1615,7 +1615,7 @@ class GoalRuntime:
         }
 
     def _save(self, *, migrating_terminal_receipt: bool = False, task_status: str | None = None,
-              action_outcome: tuple[str, dict] | None = None) -> None:
+              action_outcome: tuple[str, dict] | None = None, action_started: dict | None = None) -> None:
         if self.task_id is None:
             return
         persisted = self.store.load_goal_state(self.task_id)
@@ -1639,9 +1639,9 @@ class GoalRuntime:
                 self.state["block_reason"] = persisted.get("block_reason", self.state.get("block_reason", ""))
         self.state["updated_at"] = time.time()
         self._progress.sync_subtasks(self.state)
-        if action_outcome:
+        if action_outcome or (action_started is not None and self.state["status"] == "active"):
             stored = self.store.save_goal_state(
-                self.task_id, self.state, action_outcome=action_outcome,
+                self.task_id, self.state, action_outcome=action_outcome, action_started=action_started,
                 task_status=task_status if task_status == self.state["status"] else None,
             )
             if stored is False:
@@ -5338,18 +5338,16 @@ class GoalRuntime:
             # 首个经过准入的新动作和任务总表一起提交；普通观察与后续派发不写任务总表。
             if respawn.get("lifecycle_id"):
                 self.state["last_respawn_lifecycle_id"] = respawn["lifecycle_id"]
-            self._save(task_status="active")
-        else:
-            self._save()
-        if goal_state_blocks_automatic_transition(self.state["status"]):
-            return "cancelled" if self.state["status"] == "paused_by_user" else self.state["status"]
         action_event = {key: pending[key] for key in ("action_id", "goal_id", "method_id", "method_key", "tool", "arguments", "session_id", "revision")}
         cognitive = pending.get("cognitive_recovery") or pending.get("cognitive_probe")
         if cognitive:
             action_event.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
                                 diagnosis_request_id=cognitive.get("diagnosis_request_id"))
         action_event.update(pending.get("strategy_selection") or {})
-        self.store.log_event(self.task_id, "goal_action_started", action_event)
+        # 在途记录和派发事件一次落盘，派发前不再等待第二次同步提交。
+        self._save(task_status="active" if respawn is not None else None, action_started=action_event)
+        if goal_state_blocks_automatic_transition(self.state["status"]):
+            return "cancelled" if self.state["status"] == "paused_by_user" else self.state["status"]
         try:
             outcome = await self._dispatch_step(step, action_id)
         except asyncio.CancelledError:

@@ -534,11 +534,17 @@ class TaskStore:
         return int(checkpoint["cursor"]) if checkpoint else 0
 
     def save_goal_state(self, task_id: int, payload: dict[str, Any], *, task_status: str | None = None,
-                        action_outcome: tuple[str, dict] | None = None) -> bool:
-        return self._persist_goal(task_id, payload, task_status, action_outcome)
+                        action_outcome: tuple[str, dict] | None = None, action_started: dict | None = None) -> bool:
+        if action_started is not None:
+            action_id = action_started.get("action_id")
+            pending = payload.get("pending_action")
+            if (action_outcome or not action_id or not isinstance(pending, dict)
+                    or pending.get("action_id") != action_id or payload.get("status") != "active"):
+                raise ValueError("派发事件与在途动作不符")
+        return self._persist_goal(task_id, payload, task_status, action_outcome, action_started)
 
     def _persist_goal(self, task_id: int, payload: dict[str, Any], task_status: str | None,
-                      action_outcome: tuple[str, dict] | None = None) -> bool:
+                      action_outcome: tuple[str, dict] | None = None, action_started: dict | None = None) -> bool:
         now = time.time()
         with self._connection:
             if action_outcome:
@@ -563,6 +569,11 @@ class TaskStore:
                         "insert into events (task_id,kind,payload,created_at) values (?,'goal_event',?,?)",
                         (task_id, json.dumps({"event": event, **evidence}, ensure_ascii=False), now),
                     )
+            if action_started is not None:
+                self._connection.execute(
+                    "insert into events (task_id,kind,payload,created_at) values (?,'goal_action_started',?,?)",
+                    (task_id, json.dumps(action_started, ensure_ascii=False), now),
+                )
             if action_outcome:
                 kind, evidence = action_outcome
                 if evidence.get("action_id"):
