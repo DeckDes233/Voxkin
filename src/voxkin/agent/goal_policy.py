@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Protocol
 
@@ -67,7 +68,7 @@ from voxkin.agent.recovery_evidence import (
     s2_wool_survey_positions,
     surface_wood_evidence,
 )
-from voxkin.agent.resource_policy import batch_resource_step
+from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.s2_shoreline_recovery import plan_s2_dirt_shoreline
 from voxkin.agent.s2_wool_recovery import choose_stalled_wool_recovery, relevant_stalled_wool_review
@@ -76,6 +77,7 @@ from voxkin.agent.s4_horizontal_recovery import (
 )
 from voxkin.agent.s4_surface_renewal import S4_RENEWAL_ASCENT, choose_s4_surface_renewal
 from voxkin.agent.s4_water_layer_recovery import choose_s4_water_layer_recovery
+from voxkin.agent.station_craft_recovery import station_craft_evidence, station_craft_method, station_craft_step_matches
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -1977,6 +1979,27 @@ class StageGoalPolicy:
                          {"min_distance": 8, "avoid_positions": [dict(feet)], "wool_search_recovery": True},
                          {"type": "s2_threat_relocation", "min_distance": 8, "wool_search_threat": True},
                          timeout_s=45, effect_class="replan"), hold["method"])
+
+    def station_craft_repair(self, world: dict, completed_events: set[str]) -> tuple[StepSpec, str, dict] | None:
+        evidence = station_craft_evidence(self.state, world)
+        if evidence is None:
+            return None
+        # 预检阶段策略是否仍要合成同一物品。其探索账本只由正常选路推进。
+        preview = copy(self)
+        preview.state = deepcopy(self.state)
+        supply = (None if self.goal.stage == "S3" and self.state.get("s3_low_oxygen_relocation_required")
+                  else choose_supply_opportunity(self.goal.stage, world, preview.state))
+        if supply and supply[1] == evidence["original_method"]:
+            step, key = supply
+        else:
+            decision = preview.choose(world, completed_events)
+            step, key = decision.step, decision.method_key
+            if step is None or key is None:
+                return None
+        step, key, _ = preview.prepare(world, step, key, None)
+        if key != evidence["original_method"] or not station_craft_step_matches(step, evidence, world):
+            return None
+        return replace(step, description="在安全干地让开台位后合成", retries=1), station_craft_method(key), evidence
 
     def next_repair(
         self, world: dict, monitor: dict, s5_exit: tuple[StepSpec | None, str] | None,

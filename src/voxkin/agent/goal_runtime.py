@@ -181,6 +181,9 @@ from voxkin.agent.s4_water_layer_recovery import (
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.runner import StepSpec, Verifier
 from voxkin.agent.s2_shoreline_recovery import S2_DRY_BANK_RELOCATION, confirmed_s2_shoreline_preemption
+from voxkin.agent.station_craft_recovery import (
+    STATION_CRAFT_RECOVERY, station_craft_evidence, station_craft_method, station_craft_step_matches,
+)
 from voxkin.agent.strategy_choices import (
     OPTIONAL_STRATEGIES,
     WoodPrefetch,
@@ -1414,6 +1417,12 @@ class GoalRuntime:
                     local_repair = stage_policy.stalled_wool_before_review(state, monitor)
                 if local_repair is None and monitor is not None:
                     local_repair = self._s4_interrupted_relocation_before_review(state, monitor)
+                station_craft = None
+                if local_repair is None and self.policy is None and self._progress.can_dispatch(self.state, time.time()):
+                    station_repair = stage_policy.station_craft_repair(state, completed_events)
+                    if station_repair:
+                        repair_step, repair_key, station_craft = station_repair
+                        local_repair = (repair_step, repair_key)
                 if local_repair:
                     recovery_step, recovery_key = local_repair
                 elif monitor is not None and (not shelter_before_review or
@@ -1523,7 +1532,9 @@ class GoalRuntime:
                         await self._wait_for_observation()
                         continue
                     step, method_key, step_index = mining
-                outcome = await self._execute_step(step, method_key, step_index, planned_scope=planned_scope)
+                outcome = await self._execute_step(
+                    step, method_key, step_index, planned_scope=planned_scope, station_craft=station_craft,
+                )
                 if outcome == "preempted":
                     preemptions += 1
                     if step.tool == "fight_dragon" and self._record_dragon_damage(state):
@@ -1776,6 +1787,10 @@ class GoalRuntime:
         counters = self.state["counters"]
         retries = counters["admission_retries"]
         s4_reservation_released = self._release_unstarted_s4_relocation(pending, data)
+        if (pending.get(STATION_CRAFT_RECOVERY) and data.get("started") is not True
+                and (pending.get("receipt_confirmed") is True or admission.get("source") == "core")
+                and counters["admission_rejections_total"][method_key] < MAX_ADMISSION_RETRIES):
+            self.state["station_craft_attempts"].pop(method_key, None)
         pending["status"] = "rejected_before_start"
         for hold_key in ("mining_threat_hold", "s2_wool_threat_hold"):
             hold = self.state.get(hold_key) or {}
@@ -1836,6 +1851,10 @@ class GoalRuntime:
         if (pending.get("blaze_followup_admission") and not safety and admission["reason"] == "stale_observation"
                 and pending.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")):
             return self._hold_original_blaze_admission(pending, data)
+        if (pending.get(STATION_CRAFT_RECOVERY)
+                and method_key in (self.state.get("station_craft_attempts") or {})):
+            self._block("budget_admission_retries", "工作台回中没有获得启动许可，已保留尝试记录")
+            return "blocked"
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
             if s4_reservation_released:
                 self._block("budget_admission_retries", "采矿撤离续接多次未获准启动，保留原有恢复额度")
@@ -2228,6 +2247,14 @@ class GoalRuntime:
         status: str,
         data: dict[str, Any],
     ) -> tuple[bool, str]:
+        if pending.get(STATION_CRAFT_RECOVERY):
+            observation = _fresh_terminal_observation(pending, data)
+            if (status != "succeeded" or pending.get("receipt_confirmed") is not True or not observation
+                    or observation.get("ready") is not True or observation.get("alive") is not True
+                    or observation.get("world_id") != pending.get("baseline_world_id")
+                    or dimension_id(observation.get("dimension")) != "minecraft:overworld"):
+                return False, "尚未在工作台恢复动作的新鲜回执中确认合成结果"
+            return self.verifier.check(condition, observation, data)
         if condition.get("site") in {S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT}:
             observation = _fresh_terminal_observation(pending, data) or {}
             access = observation.get("surface_access") or {}
@@ -3066,8 +3093,11 @@ class GoalRuntime:
     ) -> bool:
         self._record_known_terminal_failure(pending, status, current, data, detail)
         self.state["pending_action"] = None
-        self._mark_attempt(str(pending.get("method_key") or pending.get("tool") or "unknown"), pending=pending)
+        method_key = str(pending.get("method_key") or pending.get("tool") or "unknown")
+        self._mark_attempt(method_key, pending=pending)
         self.state.setdefault("recovery", {}).update({"needs_reconcile": False, "reason": "known_terminal_failure_replanned"})
+        if self._hold_exhausted_station_craft(method_key):
+            return False
         self.state["status"] = "active"
         self.state["block_reason"] = ""
         self._save()
@@ -3707,7 +3737,7 @@ class GoalRuntime:
                 self._save(action_outcome=("goal_action_recovered", {
                     "action_id": action_id, "tool": tool, "status": result.status, "verified": False,
                 }))
-                return True
+                return not self._hold_exhausted_station_craft(str(pending.get("method_key") or tool))
             self.state["status"] = "blocked"
             self.state["block_reason"] = f"known_action_without_goal_evidence:{tool}:{reason}"
             recovery.update({"needs_reconcile": False, "reason": "known_action_missing_evidence"})
@@ -3941,6 +3971,16 @@ class GoalRuntime:
             self.state.pop("cognitive_checkpoint", None)
         now = time.time()
         self._progress.record(self.state, pending, data, now, verified=True)
+        station_craft = pending.get(STATION_CRAFT_RECOVERY)
+        if station_craft:
+            checkpoint = self.state.get("cognitive_checkpoint") or {}
+            facts = checkpoint.get("facts") or {}
+            if (checkpoint.get("original_method") == station_craft["original_method"]
+                    and facts.get("failed_action_id") == station_craft["failed_action_id"]
+                    and self.state.get("cognitive_signal") == facts.get("interrupt")):
+                self.state.pop("cognitive_signal", None)
+                self.state.pop("cognitive_checkpoint", None)
+            self._archive_terminal(pending, data, str(pending.get("result_detail") or ""))
         site = (pending.get("expected_condition") or {}).get("site")
         if site in S4_WATER_LAYER_STEPS:
             self._archive_terminal(pending, data, str(pending.get("result_detail") or ""))
@@ -4519,6 +4559,16 @@ class GoalRuntime:
             failures = counters.setdefault("method_failures", {})
             failures[method_key] = int(failures.get(method_key, 0)) + 1
 
+    def _hold_exhausted_station_craft(self, method_key: str) -> bool:
+        monitor = self.state.get("autonomy") or {}
+        if (method_key not in (self.state.get("station_craft_attempts") or {})
+                or monitor.get("reason") != "budget_recovery_exhausted"):
+            return False
+        # 当前恢复没有取得实际成果，继续保持原有挂起状态和时间窗口。
+        monitor["reason"] = monitor.get("review_reason") or "RETRY_EXHAUSTED"
+        self._block("budget_recovery_exhausted", "工作台回中恢复未验证出合成结果，保留当前目标")
+        return True
+
     def _retry_or_block_method(self, method_key: str, detail: str, step: StepSpec | None = None) -> str:
         if step is not None and step.verify.get("mining_threat") and self.state.get("mining_threat_hold"):
             # 这条撤离路线已用过。下轮保留阶段目标，由当前敌情决定等待或恢复采矿。
@@ -4578,7 +4628,15 @@ class GoalRuntime:
             self.state["block_reason"] = "本次煤矿搜索未完成，按现有燃料重规划"
             self._save()
             return "retry"
+        if self._hold_exhausted_station_craft(method_key):
+            return "blocked"
         if failures >= self.goal.budget.max_attempts_per_method:
+            if self.policy is None and step is not None and step.tool == "craft":
+                world = dict(self.state_provider() or {})
+                if (self._progress.can_dispatch(self.state, time.time()) and self._state_usable(world)[0]
+                        and (evidence := station_craft_evidence(self.state, world))
+                        and method_key == evidence["original_method"] and station_craft_step_matches(step, evidence, world)):
+                    return "retry"
             if (method_key.startswith("l2:") or (step is not None and self.interrupts_enabled and interrupt_plan(
                         self.goal.stage, self.state_provider() or {}, self.state, step, method_key) is not None)):
                 return "retry"
@@ -5130,6 +5188,7 @@ class GoalRuntime:
     async def _execute_step(
         self, step: StepSpec, method_key: str, step_index: int | None, *,
         planned_scope: tuple[str | None, str] | None = None,
+        station_craft: dict | None = None,
     ) -> str:
         strategy, self._strategy_selection = self._strategy_selection, None
         self._strategy_admission_retry = None
@@ -5144,6 +5203,13 @@ class GoalRuntime:
                     "method_key": method_key, "tool": step.tool, "reason": "landing_world_scope_changed",
                 })
                 return "retry"
+        if station_craft and (
+            not self._state_usable(state_before)[0]
+            or station_craft_evidence(self.state, state_before) != station_craft
+            or method_key != station_craft_method(station_craft["original_method"])
+            or not station_craft_step_matches(step, station_craft, state_before)
+        ):
+            return "retry"
         verification_site = step.verify.get("site")
         if (verification_site in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
                 and not s4_hazard_step_matches_footing(step.verify, state_before)):
@@ -5328,6 +5394,12 @@ class GoalRuntime:
             proofs = self.state["autonomy"].setdefault("s4_interrupted_relocation_proofs", [])
             proofs.append(continuation_proof)
             del proofs[:-32]
+        if station_craft:
+            pending[STATION_CRAFT_RECOVERY] = station_craft
+            self.state.setdefault("station_craft_attempts", {})[method_key] = action_id
+            if not self.state.get("autonomy"):
+                step = replace(step, timeout_s=min(step.timeout_s, absolute_deadline(self.state) - time.time()))
+                pending["timeout_s"] = step.timeout_s
         self._progress.reserve(self.state, pending, time.time())
         if step.verify.get("mining_threat") and self.state.get("mining_threat_hold"):
             self.state["mining_threat_hold"]["retreat_action_id"] = action_id
