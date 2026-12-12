@@ -1,3 +1,4 @@
+import {playerOverlapsBlock} from './placement.js';
 import {managedNavigationBot, turnView} from './navigation_session.js';
 
 const DIRECTIONS = [
@@ -139,19 +140,6 @@ function isSafeStandingCell(support, feet, above) {
     && !isHazard(feet)
     && isOpen(above)
     && !isHazard(above);
-}
-
-function playerOverlapsBlock(entity, block) {
-  const position = entity?.position;
-  if (!position || ![position.x, position.y, position.z].every(Number.isFinite)) return false;
-  const width = Number.isFinite(entity.width) && entity.width > 0 ? entity.width : 0.6;
-  const height = Number.isFinite(entity.height) && entity.height > 0 ? entity.height : 1.8;
-  return position.x + width / 2 > block.x
-    && position.x - width / 2 < block.x + 1
-    && position.y + height > block.y
-    && position.y < block.y + 1
-    && position.z + width / 2 > block.z
-    && position.z - width / 2 < block.z + 1;
 }
 
 function assertActive(token) {

@@ -17,8 +17,71 @@ import {
   placeAboveVisibleSupport,
   placementHeightOffsets,
   placementOffsets,
+  playerOverlapsBlock,
   visiblePlacementSupport,
 } from '../placement.js';
+import {centerForStation, observeStationReposition} from '../station_reposition.js';
+import {createObservation} from '../world_observation.js';
+
+function crampedShaft() {
+  const registry = minecraftData('1.21.1'), Block = blockFactory('1.21.1');
+  const blockAt = p => {
+    const position = p.floored();
+    const name = position.y < 65 ? 'stone' : 'air';
+    return Object.assign(Block.fromStateId(registry.blocksByName[name].defaultState, 0), {position});
+  };
+  return {registry, blockAt, game: {dimension: 'overworld'}, health: 20, food: 20, entities: {},
+    entity: {position: new Vec3(1.5316, 65, 102.14559), onGround: true, width: 0.6, height: 1.8},
+    inventory: {items: () => [{name: 'crafting_table', count: 1}]},
+    world: {getBlock: blockAt, raycast: WorldSync.prototype.raycast}};
+}
+
+test('矿井唯一可见台位压住脚边时，未让开前不发放置包', async () => {
+  const bot = crampedShaft(), target = new Vec3(1, 65, 101);
+  assert.ok(visiblePlacementSupport(bot, target));
+  assert.equal(playerOverlapsBlock(bot.entity, target), true);
+  assert.equal(playerOverlapsBlock(bot.entity, target.offset(0, -1, 0)), false);
+  assert.equal(playerOverlapsBlock(bot.entity, target.offset(0, 1, 0)), true);
+  assert.equal(await placeAboveVisibleSupport(bot, target, () => {}), false);
+  bot.entity.position.z = 102.3;
+  assert.equal(playerOverlapsBlock(bot.entity, target), false);
+  bot.lookAt = async () => { bot.entity.position.z = 102.29; };
+  bot._placeBlockWithOptions = () => assert.fail('转身后身体已重新压入台位');
+  assert.equal(await placeAboveVisibleSupport(bot, target, () => {}), false);
+});
+
+test('同格回中只报告空闲、已加载、可安全走到的台位', () => {
+  const bot = crampedShaft();
+  const read = (extra = {}) => createObservation(bot, {ready: true, executor: {}, overworldMiningHostiles: [],
+    makeVec: (x, y, z) => new Vec3(x, y, z), ...extra}).station_reposition;
+  assert.deepEqual(read(), {origin: {x: 1, y: 65, z: 102}, target: {x: 1, y: 65, z: 101}});
+  assert.equal(read({executor: {safety_handoff_pending: true}}), undefined);
+  assert.equal(read({overworldMiningHostiles: [{}]}), undefined);
+  bot.entity.isInWater = true;
+  assert.equal(read(), undefined);
+  bot.entity.isInWater = false;
+  bot.entity.position.z = 102.4;
+  assert.equal(read(), undefined);
+});
+
+test('回中必须实际让开，遇敌、取消或切换世界都停止', async () => {
+  for (const event of ['centered', 'hostile', 'session', 'cancel', 'displaced']) {
+    const bot = crampedShaft(), plan = observeStationReposition(bot), controls = {};
+    let ticks = 0;
+    bot.look = async (yaw, pitch) => Object.assign(bot.entity, {yaw, pitch});
+    bot.setControlState = (key, value) => { controls[key] = value; };
+    const result = await centerForStation({bot, sameWorldSession: () => !(ticks && event === 'session'),
+      findHostile: () => ticks && event === 'hostile', get interrupted() { return ticks && event === 'cancel'; },
+      async sleep() {
+        assert.equal(controls.forward, true);
+        ticks++;
+        bot.entity.position.z = event === 'displaced' ? 103.1 : ticks === 1 ? 102.2432 : 102.39411;
+      }}, plan);
+    assert.equal(result, event === 'centered', event);
+    assert.equal(ticks, event === 'centered' ? 2 : 1, event);
+    assert.equal(controls.forward, false);
+  }
+});
 
 test('无碰撞的郁金香、农作物和人造方块不进入干地工作站落点', () => {
   const data = minecraftData('1.21.1'), Block = blockFactory('1.21.1');

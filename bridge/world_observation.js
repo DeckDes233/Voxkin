@@ -1,5 +1,6 @@
 import { inspectResourceSites } from './resource_sites.js';
 import { observeOverworldMiningExits } from './overworld_mining_exits.js';
+import { observeStationReposition } from './station_reposition.js';
 import { coveredWorkFooting, stationarySites } from './stationary_station.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
 import { dryFootCell, dryMiningFooting } from './dry_footing.js';
@@ -290,6 +291,10 @@ export function createObservation(bot, options) {
   for (const item of items) {
     inventory[item.name] = (inventory[item.name] || 0) + item.count;
   }
+  const stationReposition = ready && inventory.crafting_table && !bot.currentWindow &&
+    !executor?.active_action_id && !executor?.safety_active && !executor?.safety_handoff_pending &&
+    Array.isArray(options.overworldMiningHostiles) && options.overworldMiningHostiles.length === 0
+    ? observeStationReposition(bot) : null;
   const offHand = bot?.inventory?.slots?.[45];
   const slots = bot?.inventory?.slots;
   const armorSlots = Array.isArray(slots) && slots.length >= 9
@@ -339,6 +344,7 @@ export function createObservation(bot, options) {
     nearby_food_animal: Boolean(nearbyFoodAnimal),
     nearby_crafting_table: Boolean(nearbyCraftingTable || nearbyOwnedCraftingTable),
     surface_access: surfaceAccess,
+    ...(stationReposition ? {station_reposition: stationReposition} : {}),
     ...(miningExits ? {overworld_mining_exits: miningExits} : {}),
     ...(Array.isArray(options.overworldMiningHostiles) ? {overworld_mining_hostiles: options.overworldMiningHostiles} : {}),
     ...(Array.isArray(options.overworldSearchHostiles) ? {overworld_search_hostiles: options.overworldSearchHostiles} : {}),

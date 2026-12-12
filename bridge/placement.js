@@ -3,6 +3,19 @@ import { waterLike } from './water_escape.js';
 // Java 1.21.1 可替换方块中适合干地施工的空气和草蕨。液体、花、作物与设施保留。
 const DRY_PLACEMENT_TARGETS = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'large_fern']);
 
+export function playerOverlapsBlock(entity, block) {
+  const position = entity?.position;
+  if (!position || ![position.x, position.y, position.z].every(Number.isFinite)) return false;
+  const width = Number.isFinite(entity.width) && entity.width > 0 ? entity.width : 0.6;
+  const height = Number.isFinite(entity.height) && entity.height > 0 ? entity.height : 1.8;
+  return position.x + width / 2 > block.x
+    && position.x - width / 2 < block.x + 1
+    && position.y + height > block.y
+    && position.y < block.y + 1
+    && position.z + width / 2 > block.z
+    && position.z - width / 2 < block.z + 1;
+}
+
 export function isDryPlacementTarget(block) {
   return block?.boundingBox === 'empty' && DRY_PLACEMENT_TARGETS.has(block.name) && !waterLike(block);
 }
@@ -143,7 +156,7 @@ export function visiblePlacementSupport(bot, target) {
 export async function placeAboveVisibleSupport(bot, target, check) {
   const actor = bot.entity;
   const readSupport = () => bot.entity === actor && actor?.position?.distanceTo(target) <= 4 &&
-    isDryPlacementTarget(bot.blockAt(target)) ? visiblePlacementSupport(bot, target) : null;
+    !playerOverlapsBlock(actor, target) && isDryPlacementTarget(bot.blockAt(target)) ? visiblePlacementSupport(bot, target) : null;
   check();
   const support = readSupport();
   if (!support) return false;
@@ -152,14 +165,16 @@ export async function placeAboveVisibleSupport(bot, target, check) {
 
 export async function placeAgainstSupport(bot, support, face, check, readSupport) {
   const actor = bot.entity;
-  if (!bot.pathfinder?.movements?.interactableBlocks?.has(support.name)) {
+  const interactive = bot.pathfinder?.movements?.interactableBlocks?.has(support.name);
+  if (!interactive && (!bot._placeBlockWithOptions || !bot.lookAt)) {
+    check();
     await bot.placeBlock(support, face);
+    check();
     return true;
   }
-
-  const startSneaking = !bot.getControlState('sneak');
+  const startSneaking = interactive && !bot.getControlState('sneak');
   try {
-    // 先潜行再瞄准交互方块，转向完成后重新核对脚位、支撑面和准入。
+    // 交互方块需要潜行。所有支撑面均在转向完成后重新核对脚位、支撑和准入。
     if (startSneaking) bot.setControlState('sneak', true);
     await bot.lookAt(support.position.offset(0.5 + face.x / 2, 0.5 + face.y / 2, 0.5 + face.z / 2), true);
     check();
@@ -178,7 +193,7 @@ export function dryStationAlcove(bot) {
   const ordinary = new Set(['stone', 'andesite', 'diorite', 'granite', 'cobblestone', 'tuff', 'deepslate', 'dirt', 'grass_block']);
   for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
     const target = origin.offset(dx, 0, dz), floor = bot.blockAt(target.offset(0, -1, 0));
-    if (floor?.boundingBox !== 'block' || !ordinary.has(floor.name)) continue;
+    if (playerOverlapsBlock(bot.entity, target) || floor?.boundingBox !== 'block' || !ordinary.has(floor.name)) continue;
     const cells = [target.offset(0, 1, 0), target];
     if (!cells.every(p => {
       const block = bot.blockAt(p);

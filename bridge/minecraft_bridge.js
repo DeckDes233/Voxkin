@@ -51,7 +51,8 @@ import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
 import { BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
-import { dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, placeAboveVisibleSupport, placeAgainstSupport, visiblePlacementSupport } from './placement.js';
+import { centerForStation, observeStationReposition } from './station_reposition.js';
+import { playerOverlapsBlock, dryStationAlcove, inspectSupportedPlacementTargets, isDryPlacementTarget, placeAboveVisibleSupport, placeAgainstSupport, visiblePlacementSupport } from './placement.js';
 import {coveredWorkFooting, openStationSite, pinnedStation} from './stationary_station.js';
 import { inspectPositionTerrain } from './world_readiness.js';
 import { installBridgeSessionLifecycle } from './session_lifecycle.js';
@@ -1433,8 +1434,13 @@ async function placeBlock(args, {dryTarget = false} = {}) {
     try {
       const face = vec(-dx, -dy, -dz);
       if (dryTarget && name === 'furnace') {
-        const check = () => assertDryTarget(bot.blockAt(target));
-        if (!await placeAgainstSupport(bot, reference, face, check, () => bot.blockAt(reference.position))) continue;
+        const token = executor.active?.token;
+        const check = () => assertActionToken(token);
+        const readSupport = () => {
+          assertDryTarget(bot.blockAt(target));
+          return playerOverlapsBlock(bot.entity, target) ? null : bot.blockAt(reference.position);
+        };
+        if (!readSupport() || !await placeAgainstSupport(bot, reference, face, check, readSupport)) continue;
       } else {
         await bot.placeBlock(reference, face);
       }
@@ -1884,18 +1890,34 @@ async function craftWithWindow(recipe, window, width, height, times, token = exe
 }
 
 async function placeInventoryBlock(name, label, searchRadius = 1) {
-  const base = bot.entity.position;
+  const base = bot.entity.position.clone();
   const token = executor.active?.token;
+  const ctx = buildSkillContext(null, token);
+  const actor = bot.entity;
+  const check = () => {
+    assertActionToken(token);
+    if (ctx.interrupted || !ctx.sameWorldSession() || bot.entity !== actor) throw new Error('放置动作已失效');
+  };
+  check();
   const scan = inspectSupportedPlacementTargets({
     base,
     searchRadius,
     getBlock: ({ x, y, z }) => bot.blockAt(vec(x, y, z)),
   });
   const table = name === 'crafting_table';
-  const spots = table ? scan.targets.filter(({target}) => {
+  const spots = scan.targets.filter(({target}) => {
+    if (playerOverlapsBlock(actor, target)) return false;
     const position = vec(target.x, target.y, target.z);
-    return base.distanceTo(position) <= 4 && visiblePlacementSupport(bot, position);
-  }) : scan.targets;
+    return !table || (base.distanceTo(position) <= 4 && visiblePlacementSupport(bot, position));
+  });
+  const reposition = table && !spots.length && observeStationReposition(bot);
+  if (reposition) {
+    const centered = await centerForStation(ctx, reposition);
+    check();
+    if (!centered) throw new Error('未能安全让出工作台位置');
+    log('同格内让出工作台位置', JSON.stringify(reposition));
+    spots.push({target: reposition.target});
+  }
   if (dryMiningFooting(bot, base) && !spots.some(({target}) => base.distanceTo(vec(target.x, target.y, target.z)) <= 4)) {
     const alcove = dryStationAlcove(bot);
     if (alcove && (!table || !findHostile(8))) {
@@ -1905,8 +1927,10 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
         if (block?.boundingBox === 'empty') continue;
         if (!block || !bot.canDigBlock(block) || !dryStationAlcove(bot)?.target.equals(alcove.target)) break;
         await equipToolFor(block);
-        if (interrupted || executor.active?.token?.cancelled) throw new Error('工作台站位准备已取消');
+        check();
+        if (!dryStationAlcove(bot)?.target.equals(alcove.target) || bot.blockAt(point)?.type !== block.type) break;
         await bot.dig(block);
+        check();
       }
       if (dryMiningFooting(bot, alcove.target) && (!table || visiblePlacementSupport(bot, alcove.target))) {
         spots.unshift({target: alcove.target});
@@ -1921,13 +1945,16 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
       const distance = bot.entity.position.distanceTo(targetPosition);
       if (!table && distance > 4) await travelTo(target.x, target.y, target.z, 2);
       if (interrupted) throw new Error('被新的指令打断');
-      if (!isDryPlacementTarget(bot.blockAt(targetPosition))) continue;
+      check();
+      if (playerOverlapsBlock(actor, targetPosition) || !isDryPlacementTarget(bot.blockAt(targetPosition))) continue;
       openSpots += 1;
       if (table) {
         const item = bot.inventory.items().find(entry => entry.name === name);
         if (!item) throw new Error('背包里没有工作台');
         await bot.equip(item, 'hand');
-        if (!await placeAboveVisibleSupport(bot, targetPosition, () => assertActionToken(token))) continue;
+        check();
+        if (!await placeAboveVisibleSupport(bot, targetPosition, check)) continue;
+        check();
       } else {
         await placeBlock({ block: name, x: target.x, y: target.y, z: target.z }, {dryTarget: true});
       }
@@ -1935,7 +1962,7 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
       if (placed?.name === name) return placed;
       log('放置后没看到方块', `${label} (${target.x}, ${target.y}, ${target.z})`);
     } catch (error) {
-      if (interrupted) throw error;
+      check();
       log('这个位置放不下', `${label} (${target.x}, ${target.y}, ${target.z}): ${error.message}`);
     }
   }

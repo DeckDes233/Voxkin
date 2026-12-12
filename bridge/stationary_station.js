@@ -1,3 +1,4 @@
+import {playerOverlapsBlock} from './placement.js';
 import {dryMiningFooting} from './dry_footing.js';
 import {waterLike} from './water_escape.js';
 
@@ -26,12 +27,6 @@ function visibleAt(bot, point, target) {
   return length > 0 && length <= 3 && bot.world.raycast(eye, ray.scaled(1 / length), length + 0.02)?.position.equals(target);
 }
 
-function overlapsBody(position, cell) {
-  return cell.y + 1 > position.y && cell.y < position.y + 1.8
-    && cell.x + 1 > position.x - 0.3 && cell.x < position.x + 0.3
-    && cell.z + 1 > position.z - 0.3 && cell.z < position.z + 0.3;
-}
-
 export function stationarySites(bot) {
   const sites = {};
   if (!coveredWorkFooting(bot)) return sites;
@@ -44,7 +39,7 @@ export function stationarySites(bot) {
         sites[block.name] ??= block;
       }
       if (sites.placement || !['air', 'cave_air'].includes(block?.name)
-          || overlapsBody(bot.entity.position, p) || !dryMiningFooting(bot, p)) continue;
+          || playerOverlapsBlock(bot.entity, p) || !dryMiningFooting(bot, p)) continue;
       const support = p.offset(0, -1, 0);
       if (visibleAt(bot, p.offset(0.5, 0, 0.5), support)) sites.placement = bot.blockAt(support);
     }
