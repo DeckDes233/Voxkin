@@ -12,6 +12,16 @@
 | 普通攻击与特殊战斗 | attack_target / attack_nearest → CombatSession，Blaze、Enderman、Golem 和 Dragon 复用攻击与观测原语 | 每次攻击关联具体实体及会话，按实际装备属性计算冷却。死亡事件、目标消失、受伤和掉落到账各自记录。 |
 | 语音与音频 | ConversationPipeline → AudioSink → WebSocket → Fabric AudioRuntime / PcmStream | 回执按连接、代次和序号核对。客户端收齐、声音引擎开始消费各有时间点。设备实际发声时间需另行测量。 |
 
+## 一次动作如何执行
+
+1. `GoalRuntime` 获取世界快照和观察年龄。`GoalObservation` 检查世界、会话、版本、复活基线、执行权和时效。等待新帧时，玩家随时可以暂停或取消。
+2. 自主生存和玩家探索分别选路。探索任务直接交给 `ExplorePolicy`。生存任务由 `StageGoalPolicy` 选择，S5 的黑曜石和要塞规划器可以单独用历史观察测试。新旧调用共用 `step_spec.StepSpec`。
+3. 运行器在发送前重新读取现场。`ActionPlan` 核对原计划依赖的位置和世界。`prepare_action` 根据传入的时间和 ID 生成在途记录与开始事件。若已有在途动作，先对账。
+4. `reserve_action` 与 `ProgressTracker.reserve` 更新内存。运行器在一次 SQLite 事务中保存检查点和开始事件。写入失败时恢复已保存的状态。确定提交成功且玩家没有喊停后才进入动作队列。
+5. `OutcomeReconciler` 关联原动作和回执。`MethodVerifier` 检查阶段步骤的后置条件。探索进度按原方向和位移验收。确认效果与进度放在同一事务，重复回执沿用已记录的结果。
+
+S4 在下台阶时可能先收到 `stair_landing_unconfirmed`。运行器最多等待 5 秒，也受当前任务期限限制。只有同一世界、同一列、原高度或低一格的新鲜干地观察，且安全执行器已交权时，才可用当前位置和库存重新规划。换会话还须核对稳定的世界 ID 和实时观察年龄。缺证据时保留原动作供之后对账。即使 Y 正好等于目标高度，也不把这次下探算作成功。
+
 ## 回执
 
 `action_id` 关联一次派发，`goal_id` 与 `intent_id` 关联上层目标。`session_id` 与 `state_revision` 标记发起动作时使用的观察。回执里的 `data.observation` 带自己的新修订。读取世界和动作账本可以在长动作执行期间返回。

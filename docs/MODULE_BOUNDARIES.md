@@ -18,9 +18,12 @@
 | Python Core | 仓库内 `src/voxkin/` | 单个 Python 3.10+ 服务进程，由 `voxkin serve` 启动 | `Runtime.create()` 组装对象；`StudioServer` 经 aiohttp 对外提供 HTTP 与 WS | 已实现；同一进程中的 package 不是微服务 |
 | Python 对话与语音模块 | 仓库内 `pipeline.py`、`voice/`、`stt/`、`tts/`、`audio/`、`llm/` 等 | Python Core 进程；`WhisperSTT` 在该进程加载模型，VoiceLoop 把转写调用放到工作线程 | 普通 Python 方法/async 方法、队列与适配器接口；LLM/TTS 另有网络边界 | 已实现；package 拆分不代表独立部署 |
 | Python 动作与持久目标 | `agent/` | Core 进程 | `RunManager` → `GoalRuntime` → `ActionArbiter` → `ActionDispatcher` | `StageGoalPolicy` 与玩家探索策略选择子任务。运行器独占派发和持久化，阶段验收见 `goals.py`。 |
+| 观察、派发准备和验收 | `goal_observation.py`、`goal_dispatch.py`、`method_verifier.py`、`s4_stair_evidence.py` | Core 进程 | 观察快照、动作、检查点 → 可用性、待提交记录或验收结论 | 运行器提供时钟、ID 和观察，应用预约并提交。判断函数没有数据库或游戏连接。 |
+| S5 路线规划 | `s5_obsidian_policy.py`、`s5_fortress_policy.py`、`terrain_policy.py` | Core 进程 | 现场与已有证据 → 路线和进度变化 | `StageGoalPolicy` 负责读入证据及更新旧字段。 |
 | Python Bridge 协议 | 仓库内 `bridge/protocol.py` | Python Core 进程内的类型/解析代码 | JSON 消息结构和动作状态枚举，与 Node Bridge 通过 `/ws/bridge` 交换 | 已实现；字段契约跨语言维护，非独立进程 |
 | Node Minecraft Bridge | 仓库内 `bridge/minecraft_bridge.js` | 独立 Node.js 进程，mineflayer 作为游戏客户端连接 MC 服务端 | 对 Core 使用 `ws` 的 `/ws/bridge`；对 Minecraft 使用 mineflayer/Minecraft 客户端协议 | 已实现；连接 Minecraft 的是 bot，不是 Fabric Mod 或 Core |
 | Bridge 执行队列与本地安全 | 仓库内 `bridge/execution_controller.js`、`minecraft_bridge.js` | Node Bridge 进程内 | `ExecutionController` 管理实际队列、当前动作、有限 action ledger、跟随/闲逛、护甲维护及安全动作抢占；普通动作 `ready` 还要求当前位置区块及 ground/feet/head 方块可读 | 已实现；Bridge 账本限于进程内且有界，重启后不能证明旧动作状态 |
+| 工作台与熔炉 | `bridge/workstations.js` | Node Bridge 进程 | `observe` 提供拥有的设施，`forAction` 绑定本次执行上下文 | 复用原队列、世界和会话检查、窗口同步与动作取消令牌。 |
 | JS 技能模块 | 仓库内 `bridge/skills/*.js` | Node Bridge 进程内，Bridge 启动时由 `registry.js` 动态 import | `skills` 导出对象；handler 接收 `(args, buildSkillContext())`；共享同一个 bot/context | 已实现模块化加载；模块边界是 JS 文件/对象，不是进程或权限沙箱 |
 | 技能机器可读清单 | 仓库内 `bridge/skills/manifest.js`、生成的 `manifest.json` | JS 源清单由脚本校验/合并，Node 运行时读 JSON；Python 读 JSON 生成 LLM 工具 schema | 以 skill ID、类型、参数、前置/完成/失败信息描述并映射工具名 | 部分：有描述与 schema；清单更新/模块注册需构建或启动期加载，不是在线注册协议 |
 | Fabric 音频 Mod | 仓库内 `mod/` | 作为 Fabric 客户端 Mod 加载在 Minecraft 客户端 JVM；不独立启动 Voxkin 进程 | Java WebSocket 客户端连接 Core `/ws/audio`；调用 Minecraft 客户端声音系统 | 代码与构建已实现；文档记录尚未通过真实客户端端到端验收 |

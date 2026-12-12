@@ -27,6 +27,9 @@
 | `src/voxkin/agent/late_game_methods.py` | S5/S6 的库存、维度与生存前置规划；不做外部 I/O，沿用 `GoalRuntime` 的派发与持久化所有权 |
 | `src/voxkin/agent/resource_policy.py` | 阶段储备软目标、村庄与铁傀儡机会补给；只规划和更新目标内存账本，执行与对账由 `GoalRuntime` 负责 |
 | `src/voxkin/agent/goal_runtime.py`、`goal_policy.py`、`outcome_reconciler.py`、`goal_progress.py` | 唯一目标运行器、阶段策略、回执对账和进度记账。旧导入 `goal_supervisor.py` 兼容已有调用方 |
+| `src/voxkin/agent/goal_observation.py`、`method_verifier.py`、`s4_stair_evidence.py` | 分开核对观察时效、步骤验收和未站稳的下探证据。等待与写入由运行器负责 |
+| `src/voxkin/agent/step_spec.py`、`goal_dispatch.py` | 共用步骤类型、派发前复查和在途记录构造。事件与检查点同事务提交后才发送 |
+| `src/voxkin/agent/terrain_policy.py`、`s5_obsidian_policy.py`、`s5_fortress_policy.py` | 地形判定、黑曜石和要塞路线选择。阶段策略接收结果并更新路线进度 |
 | `src/voxkin/agent/strategy_choices.py`、`decision_brain.py` | 前者从世界观察生成可行策略，后者向已配置的 LLM 异步询问候选 ID，由调度器核验并派发 |
 | `src/voxkin/agent/recovery_evidence.py`、`progress_budget.py` | 从已确认的动作回执和世界状态提取恢复证据，计算自主模式的无进展窗口 |
 | `src/voxkin/bridge/protocol.py` | 桥接消息结构 |
@@ -36,6 +39,7 @@
 | `src/voxkin/audio/websocket.py` | 向客户端 Mod 广播 PCM 分块 |
 | `mod/` | Fabric 1.21.1 客户端音频 Mod（Java 21 与 Gradle 8.12） |
 | `bridge/minecraft_bridge.js` | mineflayer 客户端，执行动作并回报结果 |
+| `bridge/workstations.js` | 工作台和熔炉的放置、使用与回收，沿用执行器分配的动作令牌 |
 | `tools/dev_llm_server.py` | 本地测试 LLM，不访问外网 |
 | `docs/` | 事实来源：审计、架构、评估、决策、路线图、状态、基准 |
 

@@ -129,6 +129,27 @@ sequenceDiagram
     Arb-->>Pipe: ActionResult
 ```
 
+### 目标执行与恢复
+
+```mermaid
+flowchart LR
+    M[RunManager] --> R[GoalRuntime]
+    R --> O[GoalObservation]
+    O --> G1[StageGoalPolicy]
+    O --> G2[ExplorePolicy]
+    G1 --> P[ActionPlan]
+    G2 --> P
+    P --> A[重新核对现场并准备动作]
+    A --> T[TaskStore 同事务保存动作和开始事件]
+    T -->|提交成功| B[Arbiter 与 Dispatcher]
+    B --> E[Bridge 执行器]
+    E --> C[OutcomeReconciler 核对回执]
+    C --> V[按目标验收并记录进展]
+    V --> R
+```
+
+`GoalRuntime` 调用图中的判定模块，统一负责等待、取消、预算和写入。阶段策略可以更新路线账本。世界观察、动作准备和验收使用传入的快照，各自有独立测试。具体接口、旧检查点恢复流程和故障示例见[目标执行](GOAL_EXECUTION.md)和[架构验收记录](evidence/RUNTIME_ARCHITECTURE_20261212.md)。
+
 标准 S0–S6 与玩家定向探索共用 `RunManager → GoalRuntime → ActionArbiter → ActionDispatcher`。阶段验收由 `goals.py::GOALS` 声明。`StageGoalPolicy` 结合世界与检查点选择下一步，探索目标使用 `ExplorePolicy`。`OutcomeReconciler` 关联 action ID、会话和派发修订，`ProgressTracker` 记录净进展与预算。`GoalRuntime` 串行派发并通过 `TaskStore` 持久化。旧导入名 `GoalSupervisor` 指向同一个运行器。S2、S3、S4 使用有限的观察驱动策略；Core 的部分 S6 方法可根据末影之眼 overhead 证据选择有界下探与框架扫描，Bridge `end.js` 提供相应执行路径。Combat 采用有界搜索并检查血量/取消；Nether 已有 portal 进入、到达坐标记录与有界巡逻策略。上述方法已进入生产代码和自动化回归。S4 已从自然存档续跑取得钻石镐，S5–S6 的连续自然通关仍待验证；S6 最终仍须满足末影龙击杀事件与返回主世界的验收条件。S5 已确认过门回执中的 source portal 与 arrival checkpoint 进入 SQLite goal state；换 Bridge session 后恢复为寻路线索，并在穿门前重新读取实际 portal block。刚到达且地形未 ready 时也可保存已确认坐标，但动作准入仍需 ready。普通维度 respawn 包保留 session/revision，死亡和断线才轮换生命周期；此链路已过自动化回归，尚未实机验收。动作描述、函数无异常或进度游标都不能替代目标验收。
 
 `TaskStore` 在 `data/tasks.db` 保存任务、旧式 steps/checkpoints、事件和版本为 3 的 `goal_states` 快照。`goal_states` 保存当前目标状态、方法位置、最后观察、动作预算/计数、恢复原因以及 `pending_action`（含 action ID、会话/观察版本、参数和预期条件）。标准 S0–S6 的恢复以该快照为准；旧 `TaskRunner` checkpoint 仍用于兼容的线性评测任务，不是 GoalSupervisor 的恢复权威。

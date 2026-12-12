@@ -2,6 +2,8 @@
 
 [返回文档导航](../README.md)
 
+[目标调度、工作站与 S4 落地恢复（2026-12-12）](RUNTIME_ARCHITECTURE_20261212.md)
+
 [目标执行重构交付与 F01–F10（2026-12-07）](RUNTIME_REFACTOR_DELIVERY_20261207.md) · [独立审查与对照测试](RUNTIME_REFACTOR_INDEPENDENT_20261207.md)
 
 按文件名索引保留每次运行和修复的原始摘要。当前结论先读 [STATUS](../STATUS.md)；同一天多轮运行的先后以正文为准，不按文件名猜测。离线替身、物理回放和 Minecraft 实机分别解读。

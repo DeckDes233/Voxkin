@@ -162,3 +162,37 @@ Core 只从相同世界和维度的已确认下探回执记录四向皆无支撑
 通过标准 `RunManager` 对 N07 SQLite 的只读副本复演。原 `goto` 终态和新 handler 生成的嵌套部分回执分别只触发一次同目标 `goto`，带 `mining_return`，从最后已确认的 Y52 脚位继续。错误的已走脚位、缺少新几何、不同世界各为零派发。各组保留原软硬截止、动作窗口和已用局部恢复次数。只在回放副本替换旧回执来验证新协议形状，原 SQLite 散列不变。日志为 `stamp-31d40d9def96/natural-07-legacy-return.log`、`natural-07-bridge-return.log`、`natural-07-bad-steps.log`、`natural-07-no-geometry.log` 和 `natural-07-foreign-world.log`。
 
 该版本的独立 Python 全套 1519 项通过、1 项默认跳过、72 项警告，真实 Edge 另跑 2 项通过。Bridge 全套 818 项通过、零失败、零跳过，实际入口加载 49 项动态技能，实装物理组合 49 项通过。S2 与 S4 专项 97 项通过。70 项清单重新生成后的 SHA256 为 `20e9fd1fc06df6a100dee96b3f660fa36d2d1e3bca6a6901fc5d13e0de15283d`，与提交一致。隔离安装的 wheel 读取清单、标签和四个 Studio 文件，均与该提交逐字节相同。日志位于 `stamp-31d40d9def96/`。
+
+## S4 地表续跑与验收门槛
+
+`dd6aba80fa4c` 的正向回放使用 N07 原 SQLite 的只读副本、完整的世界观察，以及离线采集到的实际换区、上行和落脚帧。标准 `RunManager` 依次派发北侧返程、连通换位到 Y56、两次向北上行到 Y72、走向 Y73 出口、沿露天干路换位约 24 格，再恢复打井。原任务的硬截止、一次局部恢复和两次升级均保留。动作数从 28 增至 35，派发数从 32 增至 39。正向回放在对应动作真实落脚后更新软窗口，源数据库散列不变。日志为 `stamp-dd6aba80fa4c/independent-surface-chain.log`。
+
+Agent 3 否决 `dd6aba80fa4c` 的验收门槛。用实测 Y64 与 Y72 脚位构造当前观察，旧会话终态、当前脚位不同、当前已死亡和明确未准入的回执仍会被判成功。更换 Bridge 会话后旧终态把账本抬到 Y72 并刷新软截止。计划后日落或者出口不再可观察时仍会派发 `goto`。缺回执已能拒绝，Y72 只有干燥落脚时没有被当作封闭地点等待天亮。日志为 `stamp-dd6aba80fa4c/independent-surface-guard-replay-baseline.log`。
+
+该提交的 Python 全套 1516 项通过、11 项失败、1 项跳过。S5 的堡垒重新准入分支把步骤类型变量覆盖为坐标列表，随后成员判断抛出 `TypeError`。Bridge 全套 820 项通过，入口加载 49 项技能，实装物理和观察专项 71 项通过。wheel 隔离安装的清单、标签和四个 Studio 文件逐字节匹配。日志位于 `stamp-dd6aba80fa4c/`。
+
+## S4 干岸续接与 S5 碉堡重新准入
+
+从 `0dde0c9f394ab49ecb7552aefd788d2e2bd2af9f` 导出源码，Bridge 全套 829 项通过，零失败、零跳过，实际入口加载 49 项技能。针对先前 11 个失败的 S5 堡垒重新准入用例，11 项全部通过。Python 测试的导入路径指向该提交的源码快照，Bridge 复用同一锁文件已安装的依赖。日志位于 `stamp-0dde0c9f394a/`。
+
+同一提交通过此前 S4 验收门槛的 14 个独立回放场景。旧会话、旧修订、异世界、脚位变化、死亡和未开始的回执均不入账。重连后的旧回执保留 Y64 及软硬截止，日落或出口观察消失时零派发、零扣动作。有效干燥落脚仍可验收。N07 的正向回放保留原硬截止、一次局部恢复和两次升级，依同一任务执行原 7 步，源 SQLite 散列不变。Agent 3 撤销 `dd6aba80fa4c` 上述验收门槛的否决。日志为 `independent-surface-guard-replay.log` 和 `independent-surface-chain.log`。
+
+按 N08 原检查点时间进行离线回放，同一任务从干燥脚位 `(54,56,219)` 派出向南上行 8 格。缺少已确认的脱险交接时零派发。首次回报未通过准入时，用新动作 ID 再派一次，只扣实际开始的一次动作。三组均保留原软硬截止、局部恢复次数和升级次数，源 SQLite 散列不变。日志为 `natural-08-historical-bank.log`、`natural-08-historical-no-handoff.log` 和 `natural-08-historical-stale-admission.log`。
+
+按 2026-12-12 的实际系统时间，从 N08 原 SQLite 的只读副本调用标准 `RunManager` 恢复任务 5。硬截止为北京时间 2026-12-07 18:13:23。调度器保留原软硬截止、32 次动作和 41 次派发，返回 `blocked/budget_hard_limit`，新增派发为零。源数据库散列不变。同一时段直接调用实机启动前的只读验证入口，旧存档配置的 Paper 端口正在使用，验证在端口检查处拒绝且没有创建目标目录。日志分别为 `natural-08-wall-clock-runtime.log` 和 `natural-08-wall-clock-refusal.log`。
+
+`e8acb47146d23a09f212379509561dd28a122740` 的 Bridge 专项 9 项通过。已加载水格、干燥实心支撑、空气和未知块分别回报。指定方向的有顶短巷在第一次开挖失败和同一路径的缓存拒绝两种情况下均停步，旁边存在可挖候选也没有改向。修正世界后同一入口沿指定方向验收真实脚位和步数。日志为 `stamp-e8acb47146d2/water-bridge-focused.log`。
+
+## 含水层短巷和恢复下探
+
+从 `e8acb47146d2` 导出的 Bridge 全套 831 项通过，实际入口加载 49 项技能。70 项生成清单的前后 SHA256 均为 `90f982e9223f13b3061540b2917ccb129eec84f4f9a2b10d2d248ec23f868c16`。用 N08 原 Anvil 地形及实装 Java 1.21.1 物理回放上行、换矿区和重新下探。角色在 `(75,50,234)` 因相邻方向的四处下一级支撑均为水而停步。两个有顶短巷沿同一个南向各推进 8 格，到达 Z242 和 Z250，随后观测到南侧碎石支撑，并用标准下探到达 Y38。915 个物理帧中无一帧进水，区域与玩家文件散列不变。证据位于 `stamp-e8acb47146d2/` 的 `bridge.log`、`modules.log`、`manifest.log` 和 `water-physics-independent.json`。
+
+从 `60555ffd0f5f` 导出的 Core 使用上述实测地形、脚位和 Bridge handler 回执数据。标准 `GoalRuntime` 实际选择并派发安全停步、两次定向短探和恢复下探四个动作，经协议解析后分别入账。前 3 个动作扣除实际动作数，软硬截止、动作窗口、已验证进展和已达深度段数保持原值。第四步经回执与当前落脚确认后才增加一个已达深度段和一项进展。硬截止、局部恢复次数和升级次数全程保持原值。水层、干岸、地表续跑和清单专项合计 96 项通过，其中包含查询旧 action ID 后续接而不重放、变更脚位及部分进度降级、无干支撑时转回原换区。日志为 `stamp-60555ffd0f5f/water-core-physics-replay.log` 和 `water-core-focused-nvme.log`。Agent 3 的水层接线验收通过。
+
+## 工作台候选与测试磁盘复核
+
+从关闭的 Dec12 第一轮 SQLite 只读检查任务 2，另用保存的 Anvil 和玩家文件驱动 `c93295174eb4` 的工作台重居中逻辑。9 次已启动的工作台合成失败和 7 次未启动的石镐合成都属于同一任务，累计 11 次计入执行的动作与 18 次派发，保存状态无在途或未对账动作。原站位与唯一落点 `(1,65,101)` 的放置碰撞盒重叠。重居中在 2 个物理帧内清除重叠，脚位始终在原干格 `(1,65,102)`。三份源文件的散列保持不变。日志为 `dec12-station-ledger-independent.log`、`stamp-c93295174eb4/station-physics-independent.json`。这轮复演验证移动和落点，合成回执由实机另行核验。
+
+`0dde0c9f394a` 全量 Python 最初使用 F 盘的临时数据库。S0 决策夹具在本机 loopback 超时，`dd6aba80fa4c` 单项也在同一环境超时，关闭第三方 pytest 插件后仍可复现。把同一夹具的 SQLite 依次置于 F 盘文件、内存、F 盘文件，结果分别为超时、通过、超时。记录将大部分等待定位到 SQLite 同步事务与建表，F 盘映射 USB 磁盘。保持源码和归档在 F，后续按授权把 pytest 临时数据库放在 D 盘 NVMe 的新忽略目录。使用内存数据库的诊断不计入功能验收。证据为 `stamp-0dde0c9f394a/loopback-sqlite-diagnosis.log`、`python-experience.log`、`python-experience-minimal-plugin.log` 和 `stamp-dd6aba80fa4c/python-experience-dec12.log`。
+
+Dec12 实机释放 Paper 端口后，重新调用 `0dde0c9f394a` 的预检入口，按实际墙钟拒绝 N08 的自然续跑并报告没有剩余预算。没有创建目标目录，源数据库散列不变。日志为 `stamp-0dde0c9f394a/natural-08-wall-clock-refusal-after-port-release.log`。
