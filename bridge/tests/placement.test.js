@@ -57,6 +57,8 @@ test('同格回中只报告空闲、已加载、可安全走到的台位', () =>
   assert.deepEqual(read(), {origin: {x: 1, y: 65, z: 102}, target: {x: 1, y: 65, z: 101}});
   assert.equal(read({executor: {safety_handoff_pending: true}}), undefined);
   assert.equal(read({overworldMiningHostiles: [{}]}), undefined);
+  assert.equal(read({nearbyCraftingTable: true}), undefined);
+  assert.equal(read({nearbyOwnedCraftingTable: true}), undefined);
   bot.entity.isInWater = true;
   assert.equal(read(), undefined);
   bot.entity.isInWater = false;

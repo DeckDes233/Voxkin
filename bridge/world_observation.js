@@ -291,7 +291,7 @@ export function createObservation(bot, options) {
   for (const item of items) {
     inventory[item.name] = (inventory[item.name] || 0) + item.count;
   }
-  const stationReposition = ready && inventory.crafting_table && !bot.currentWindow &&
+  const stationReposition = ready && inventory.crafting_table && !nearbyCraftingTable && !nearbyOwnedCraftingTable && !bot.currentWindow &&
     !executor?.active_action_id && !executor?.safety_active && !executor?.safety_handoff_pending &&
     Array.isArray(options.overworldMiningHostiles) && options.overworldMiningHostiles.length === 0
     ? observeStationReposition(bot) : null;

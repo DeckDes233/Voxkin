@@ -1971,6 +1971,7 @@ async function placeInventoryBlock(name, label, searchRadius = 1) {
     bot_position: { x: base.x, y: base.y, z: base.z },
     supported_targets: supported,
     placement_attempts: openSpots,
+    ...(reposition ? {station_reposition_attempted: true} : {}),
   };
   if (token) {
     token.progressData = {
