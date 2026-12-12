@@ -167,6 +167,17 @@ from voxkin.agent.s4_surface_renewal import (
     s4_renewal_dispatch_eligible,
     verify_s4_renewal_achievement,
 )
+from voxkin.agent.s4_water_layer_recovery import (
+    S4_WATER_LAYER,
+    S4_WATER_LAYER_DESCENT,
+    S4_WATER_LAYER_PROBE,
+    S4_WATER_LAYER_ROUTE_STOPPED,
+    S4_WATER_LAYER_STEPS,
+    record_s4_water_layer_recovery,
+    s4_water_layer_dispatch_eligible,
+    verify_s4_water_layer_descent,
+    verify_s4_water_layer_probe,
+)
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
 from voxkin.agent.runner import StepSpec, Verifier
 from voxkin.agent.s2_shoreline_recovery import S2_DRY_BANK_RELOCATION, confirmed_s2_shoreline_preemption
@@ -294,6 +305,13 @@ class GoalRuntime:
     def _refresh_stage_recovery(self, state: dict) -> None:
         if self._method_stage == "S4":
             latest = (self.state.get("action_history") or [{}])[-1]
+            if self.state.get("s4_safe_route_fallback_pending") and not self.state.get(S4_WATER_LAYER):
+                failed_id = (self.state.get("s4_last_descent_failure") or {}).get("action_id")
+                original = next((row for row in reversed(self.state.get("action_history") or [])
+                                 if failed_id and row.get("action_id") == failed_id), None)
+                if original:
+                    record_s4_water_layer_recovery(self.state, original, original.get("status"),
+                                                   original.get("result_data") or {}, state)
             last_position = (latest.get("terminal_observation") or {}).get("position")
             if (latest.get("action_id") and latest["action_id"] != self.state.get("s4_last_threat_action")
                     and self._finite_position(last_position) and self._finite_position(state.get("position"))
@@ -1482,6 +1500,7 @@ class GoalRuntime:
                 planned_scope = (_s4_stable_world_id(state), dimension_id(state.get("dimension")))
                 planned_recovery = (step.verify.get("s2_wool_recovery")
                                     or step.verify.get("site") in {_S5_FLINT_SURFACE, S2_DRY_BANK_RELOCATION}
+                                    or step.verify.get("site") in S4_WATER_LAYER_STEPS
                                     or step.verify.get("type") == FORTRESS_RECOVERY_SURVEY)
                 if not local_repair and not shelter_before_review and not planned_recovery and (
                         self.decision_brain is not None or self.state.get("cognitive_signal")
@@ -2255,6 +2274,11 @@ class GoalRuntime:
             reached = (status == "succeeded" and _fresh_terminal_state(pending, status, state)
                        and fortress_move_verified(pending, data))
             return reached, "已实际抵达选中的要塞干地" if reached else "缺少更新后的要塞落脚点或未到达所选走廊"
+        if self._method_stage == "S4" and condition.get("site") in S4_WATER_LAYER_STEPS:
+            check = (verify_s4_water_layer_probe if condition["site"] == S4_WATER_LAYER_PROBE
+                     else verify_s4_water_layer_descent)
+            verified = self._state_usable(state)[0] and check(pending, status, data, state)
+            return verified, "已确认计划的干燥脚位" if verified else "缺少原动作的同世界干燥脚位证据"
         if self._method_stage == "S4" and condition.get("site") in {S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}:
             verified = self._state_usable(state)[0] and verify_s4_renewal_achievement(pending, status, data, state)
             return verified, "已确认上行的新脚位" if verified else "缺少新鲜回执确认上行高度或露天出口"
@@ -2560,6 +2584,11 @@ class GoalRuntime:
         if self._method_stage != "S4" or not str(pending.get("action_id") or ""):
             return
         pending = {**pending, "result_data": data}
+        site = (pending.get("expected_condition") or {}).get("site")
+        if site in S4_WATER_LAYER_STEPS:
+            water_result = record_s4_water_layer_recovery(self.state, pending, status, data, state)
+            if water_result != S4_WATER_LAYER_DESCENT:
+                return
         observation = self._s4_fresh_terminal_observation(pending, status, state, data)
         if observation is None:
             return
@@ -2584,6 +2613,15 @@ class GoalRuntime:
     ) -> tuple[bool, bool]:
         if self._method_stage != "S4":
             return False, False
+        site = (pending.get("expected_condition") or {}).get("site")
+        if site in S4_WATER_LAYER_STEPS:
+            if self._s4_action_event_seen(pending, "safe_stop"):
+                return True, False
+            if record_s4_water_layer_recovery(self.state, pending, status, data, current) != S4_WATER_LAYER_ROUTE_STOPPED:
+                return False, False
+            self._mark_s4_action_event(pending, "safe_stop")
+            self._progress.record(self.state, {**pending, "status": status}, data, time.time())
+            return True, True
         handled, fresh = self._record_s4_horizontal_stop(pending, status, data, current)
         if handled:
             return handled, fresh
@@ -2593,6 +2631,8 @@ class GoalRuntime:
                 and not self._recover_s4_surface_fallback(
                     {**pending, "status": status}, self.state_provider() or {})):
             return False, False
+        if record_s4_water_layer_recovery(self.state, pending, status, data, current) == S4_WATER_LAYER:
+            self._progress.record(self.state, {**pending, "status": status}, data, time.time())
         self._mark_s4_action_event(pending, "safe_stop")
         return True, True
 
@@ -3654,6 +3694,8 @@ class GoalRuntime:
                     "condition": reason, "verified": True, "reconciled": True,
                 }))
                 return True
+            if expected.get("site") in S4_WATER_LAYER_STEPS:
+                return self._resolve_interrupted_action(pending, result.status, current, result.data)
             tool = str(pending.get("tool") or "")
             self.state["pending_action"] = None
             record_original_attempt(self.store, self.task_id, self.state, pending, result.data)
@@ -3900,6 +3942,8 @@ class GoalRuntime:
         now = time.time()
         self._progress.record(self.state, pending, data, now, verified=True)
         site = (pending.get("expected_condition") or {}).get("site")
+        if site in S4_WATER_LAYER_STEPS:
+            self._archive_terminal(pending, data, str(pending.get("result_detail") or ""))
         if site == S4_HORIZONTAL_RETREAT:
             receipt = _fresh_terminal_observation(pending, data)
             if receipt:
@@ -3953,6 +3997,7 @@ class GoalRuntime:
             self.state["s4_safe_route_fallback_pending"] = False
             self.state.pop("s4_horizontal_stop", None)
             self.state.pop(S4_HORIZONTAL_HAZARD, None)
+            self.state.pop(S4_WATER_LAYER, None)
             self.state["s4_diamond_no_progress"] = 0
         if self._method_stage == "S4" and (pending.get("expected_condition") or {}).get("type") in {"s4_water_relocation", "s4_water_bypass"}:
             self.state.pop("s4_flooded_shaft", None)
@@ -4276,7 +4321,9 @@ class GoalRuntime:
         action_id = pending.get("action_id")
         horizontal = self.state.get(S4_HORIZONTAL_HAZARD) or {}
         horizontal_match = bool(action_id and horizontal.get("action_id") == action_id)
-        if not action_id or (pending.get("status") != "partial" and not horizontal_match):
+        water_match = ((self.state.get(S4_WATER_LAYER) or {}).get("action_id") == action_id
+                       or (pending.get("expected_condition") or {}).get("site") in S4_WATER_LAYER_STEPS)
+        if not action_id or (pending.get("status") != "partial" and not horizontal_match and not water_match):
             return None
         evidence = {
             "action_id": action_id, "tool": "strip_mine", "status": pending["status"], "verified": False,
@@ -5101,6 +5148,10 @@ class GoalRuntime:
         if (verification_site in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
                 and not s4_hazard_step_matches_footing(step.verify, state_before)):
             return "retry"
+        if verification_site in S4_WATER_LAYER_STEPS and (
+            not self._state_usable(state_before)[0] or not s4_water_layer_dispatch_eligible(step.verify, state_before)
+        ):
+            return "retry"
         if verification_site in S4_RENEWAL_STEPS and (
             not self._state_usable(state_before)[0] or not s4_renewal_dispatch_eligible(step.verify, state_before)
         ):
@@ -5121,6 +5172,9 @@ class GoalRuntime:
                 self._block_elapsed()
             else:
                 self._block("budget_actions", "目标动作预算耗尽")
+            return "blocked"
+        if verification_site in S4_WATER_LAYER_STEPS and absolute_deadline(self.state) - time.time() < 5:
+            self._block_elapsed()
             return "blocked"
         if self._transport_recovery_budget_exhausted():
             self._block_transport_recovery_budget(method_key=method_key)
@@ -5211,7 +5265,7 @@ class GoalRuntime:
         if (step.verify.get("type") in {"cognitive_relocation", "cognitive_fortress_move"} or (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and step.tool == "explore_mining_site")
                 or step.verify.get("type") in {"s4_water_bypass", "s4_ledge_bypass", "s5_shaft_displacement", "s4_depth_reached"}
                 or method_key == S4_HORIZONTAL_FALLBACK
-                or verification_site in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT, S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}
+                or verification_site in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT, S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT, S4_WATER_LAYER_PROBE}
                 or (self.goal.stage == "S5" and step.tool == "strip_mine" and step.verify.get("dimension") == "the_nether")):
             pending["baseline_position"] = dict(state_before.get("position") or {})
         if step.tool == "explore_segment":
@@ -5251,7 +5305,7 @@ class GoalRuntime:
             pending["baseline_position"] = dict(state_before.get("position") or {})
             step = replace(step, timeout_s=min(step.timeout_s, remaining))
             pending["timeout_s"] = step.timeout_s
-        elif self.policy is not None:
+        elif self.policy is not None or verification_site in S4_WATER_LAYER_STEPS:
             step = replace(step, timeout_s=min(step.timeout_s, absolute_deadline(self.state) - time.time()))
             pending["timeout_s"] = step.timeout_s
         if survey_site:
@@ -5514,6 +5568,8 @@ class GoalRuntime:
                 step.verify, latest, pending, status, data
             )
         if not verified or status != "succeeded":
+            if verification_site in S4_WATER_LAYER_STEPS:
+                return "done" if self._resolve_interrupted_action(pending, status, latest, data) else "blocked"
             self.state["pending_action"] = None
             record_original_attempt(self.store, self.task_id, self.state, pending, data)
             self._progress.record(self.state, pending, data, time.time())

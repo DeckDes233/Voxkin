@@ -7,6 +7,7 @@ from typing import Any, Callable, Protocol
 
 from voxkin.agent.cognitive_recovery import FORTRESS_PASSAGE, safe_at_fortress
 from voxkin.agent.goal_methods import (
+    S4_DIAMOND_TARGET,
     S2_SHELTER_BLOCKS,
     S3_MINING_PICKAXES,
     S3_OVERWORLD_WOOD_LOGS,
@@ -74,6 +75,7 @@ from voxkin.agent.s4_horizontal_recovery import (
     S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RELOCATION, choose_s4_horizontal_hazard_route, verified_s4_relocation_swim_handoff,
 )
 from voxkin.agent.s4_surface_renewal import S4_RENEWAL_ASCENT, choose_s4_surface_renewal
+from voxkin.agent.s4_water_layer_recovery import choose_s4_water_layer_recovery
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -442,6 +444,12 @@ class StageGoalPolicy:
             return PolicyDecision(wait_reason=str(self.state.get("s4_preflight_wait_reason") or "等待 S4 下矿前置条件满足"))
         self.state.pop("s4_resource_block_reason", None)
         if preflight_step is None and not self.state.get("s4_threat_position"):
+            if (self.state.get("s4_safe_route_fallback_pending") and not self.state.get("s4_flooded_shaft")
+                    and not self.state.get(S4_HORIZONTAL_HAZARD)
+                    and inventory_count(state.get("inventory") or {}, "diamond") < S4_DIAMOND_TARGET):
+                water_route = choose_s4_water_layer_recovery(state, self.state, self._method_failure_count)
+                if water_route is not None:
+                    return PolicyDecision(*water_route)
             renewal = choose_s4_surface_renewal(state, self.state, self._method_failure_count)
             if renewal is not None:
                 proposed, route = renewal

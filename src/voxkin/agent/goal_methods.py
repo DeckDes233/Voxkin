@@ -1959,7 +1959,7 @@ def _s4_stair_relocation_reason(data: dict) -> str | None:
         return None
     if any(c.get("reason") == "known_unsupported_landing" for c in candidates):
         return "离开通向已复查无支撑井底的路线，再另择矿点"
-    if all(c.get("reason") == "hazard" and c.get("name") == "water" for c in candidates):
+    if all(c.get("reason") == "hazard" and c.get("name") in {"water", "flowing_water"} for c in candidates):
         return "离开四面有水的下探点，再从干地开矿"
     if (any(c.get("reason") == "unsupported" for c in candidates)
             and all(c.get("reason") in {"unsupported", "up_stair_support"} for c in candidates)):

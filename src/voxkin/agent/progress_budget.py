@@ -17,6 +17,7 @@ from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_WOOD_RELOCATION, s2_wool_search_receipt, s2_wool_survey_positions,
 )
 from voxkin.agent.s4_surface_renewal import S4_RENEWAL_PROGRESS_SITES
+from voxkin.agent.s4_water_layer_recovery import S4_WATER_LAYER_STEPS, s4_water_layer_ground
 from voxkin.agent.resource_policy import FOOD_TARGETS, STOCK_TARGETS
 from voxkin.agent.strategy_choices import safe_to_deliberate
 from voxkin.bridge.protocol import safety_holds_executor
@@ -263,6 +264,7 @@ def observe_progress(state: dict, observation: dict, now: float) -> None:
     # 仅越过区块边界可能只移动了一步；新区域还须有实际水平位移。
     site = watchdog["last_site"]
     if (region and region not in watchdog["regions"] and watchdog["exploration_credits"] < 3
+            and not s4_water_layer_ground(state, observation)
             and (site is None or site[0] != dimension or math.hypot(x - site[1], z - site[2]) >= 24)):
         watchdog["regions"].append(region)
         watchdog["last_site"] = [dimension, x, z]
@@ -289,6 +291,9 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
     monitor = state.get("autonomy")
     action_id = pending.get("action_id")
     condition = pending.get("expected_condition") or {}
+    if condition.get("site") in S4_WATER_LAYER_STEPS and not verified:
+        record_terminal(state, pending, receipt, data, verified=False, now=now)
+        return
     if state.get("stage") == "S4" and condition.get("site") in S4_RENEWAL_PROGRESS_SITES and not verified:
         # 仍记成功条件未达，但不能把旧终态里的位置和物资当当前进展。
         record_terminal(state, pending, {}, {}, verified=False, now=now)
