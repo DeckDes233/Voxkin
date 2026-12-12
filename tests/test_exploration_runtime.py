@@ -7,6 +7,7 @@ import pytest
 from voxkin.agent.actions import ActionDispatcher
 from voxkin.agent.arbiter import ActionArbiter, ActionTicket
 from voxkin.agent.exploration_intent import ExploreConflict
+from voxkin.agent.goal_policy import StageGoalPolicy
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult, ActionStatusResult
@@ -85,7 +86,12 @@ REQUEST = {"request_id": "head-east", "direction": {"x": 1, "z": 0}}
 
 
 @pytest.mark.asyncio
-async def test_explore_idempotent_create_and_finite_arrival(explore_bridge):
+async def test_explore_idempotent_create_and_finite_arrival(explore_bridge, monkeypatch):
+    def forbid_stage_planning(*args, **kwargs):
+        pytest.fail("玩家探索不能触发通关阶段脚本")
+
+    monkeypatch.setattr(StageGoalPolicy, "choose", forbid_stage_planning)
+    monkeypatch.setattr(StageGoalPolicy, "next_repair", forbid_stage_planning)
     bridge = explore_bridge
     manager = bridge.manager
     request = {**REQUEST, "direction": {"x": 2, "z": 0}, "target_distance_blocks": 20}

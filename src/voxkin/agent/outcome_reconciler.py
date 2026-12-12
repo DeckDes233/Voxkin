@@ -2,13 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from voxkin.agent.tasks import TaskStore
-from voxkin.bridge.protocol import ActionStatusResult
+from voxkin.bridge.protocol import ActionResult, ActionStatusResult
 
 ACTIVE_RECEIPTS = frozenset({"queued", "accepted", "running", "cancelling", "preempting"})
 TERMINAL_RECEIPTS = frozenset({"succeeded", "partial", "failed", "blocked", "cancelled", "preempted", "dead", "disconnected"})
+
+
+@dataclass(frozen=True)
+class ActionDelivery:
+    status: str
+    data: dict
+    detail: str
+    confirmed: bool
+    ok: bool
+    exception: bool = False
+    reported: bool = True
 
 
 class OutcomeReconciler:
@@ -46,6 +58,24 @@ class OutcomeReconciler:
             # 旧桥可能把另一会话的图像嵌入原动作失败回执。丢弃效果，只允许按当前缺口重选。
             return status, {}, False
         return "unknown", {}, False
+
+    def classify_delivery(self, pending: dict, result: object) -> ActionDelivery:
+        # 老派发器只返回说明文字。异常不能靠携带 status 就取得正式回执的可信度。
+        if isinstance(result, Exception):
+            status = str(getattr(result, "status", "failed"))
+            data = dict(getattr(result, "data", {}) or {})
+            action_id = str(getattr(result, "action_id", "") or pending["action_id"])
+            reported = bool(getattr(result, "receipt_confirmed", False))
+            status, data, confirmed = self.validate_delivery(pending, action_id, status, data, confirmed=reported)
+            return ActionDelivery(status, data, str(result), confirmed, False, exception=True, reported=reported)
+        if isinstance(result, ActionResult):
+            status = result.status or ("succeeded" if result.ok else "failed")
+            status, data, confirmed = self.validate_delivery(
+                pending, result.action_id or pending["action_id"], status, result.data,
+                confirmed=status in TERMINAL_RECEIPTS,
+            )
+            return ActionDelivery(status, data, result.detail, confirmed, result.ok)
+        return ActionDelivery("succeeded", {}, str(result), True, True)
 
     @staticmethod
     def history_entry(pending: dict, data: dict, detail: str) -> dict:

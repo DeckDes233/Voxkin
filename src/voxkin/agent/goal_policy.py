@@ -4,9 +4,8 @@ import math
 import time
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Protocol
+from typing import Callable, Protocol
 
-from voxkin.agent.cognitive_recovery import FORTRESS_PASSAGE, safe_at_fortress
 from voxkin.agent.goal_methods import (
     S4_DIAMOND_TARGET,
     S2_SHELTER_BLOCKS,
@@ -49,14 +48,14 @@ from voxkin.agent.late_game_methods import (
     s5_rearm_for_food,
     s5_supply_ascent_detour,
 )
-from voxkin.agent.obsidian_return import next_obsidian_waypoint, restore_obsidian_trip
+from voxkin.agent.obsidian_return import restore_obsidian_trip
 from voxkin.agent.plans import S6_STEPS
 from voxkin.agent.progress_budget import (
     S5_WOOD_FRONTIER_PROBE,
     S5_WOOD_LEDGE_ASCENT,
     S5_WOOD_NEW_GROUND,
 )
-from voxkin.agent.progress_monitor import absolute_deadline, nether_site
+from voxkin.agent.progress_monitor import absolute_deadline
 from voxkin.agent.recovery_evidence import (
     S4_SURFACE_SUPPLY_ASCENT,
     S4_SURFACE_SUPPLY_EXIT,
@@ -69,7 +68,7 @@ from voxkin.agent.recovery_evidence import (
     surface_wood_evidence,
 )
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
-from voxkin.agent.runner import StepSpec
+from voxkin.agent.step_spec import StepSpec
 from voxkin.agent.s2_shoreline_recovery import plan_s2_dirt_shoreline
 from voxkin.agent.s2_wool_recovery import choose_stalled_wool_recovery, relevant_stalled_wool_review
 from voxkin.agent.s4_horizontal_recovery import (
@@ -77,8 +76,23 @@ from voxkin.agent.s4_horizontal_recovery import (
 )
 from voxkin.agent.s4_surface_renewal import S4_RENEWAL_ASCENT, choose_s4_surface_renewal
 from voxkin.agent.s4_water_layer_recovery import choose_s4_water_layer_recovery
+from voxkin.agent.s5_fortress_policy import (
+    FortressSurveyProgress,
+    fortress_terrain_exhausted,
+    plan_fortress_portal_exit,
+    plan_fortress_scout,
+)
+from voxkin.agent.s5_obsidian_policy import ObsidianRouteProgress, inspect_obsidian_site, plan_obsidian_route
 from voxkin.agent.station_craft_recovery import station_craft_evidence, station_craft_method, station_craft_step_matches
 from voxkin.agent.strategy_choices import safe_to_deliberate, unsearched_wood_arrival
+from voxkin.agent.terrain_policy import (
+    can_climb_for_supply,
+    failed_attempts,
+    finite_number,
+    finite_position,
+    plan_surface_ascent,
+    relocation_emergency as _s3_relocation_emergency,
+)
 from voxkin.bridge.protocol import safety_holds_executor
 
 S2_WOOL_THREAT_WAIT = "等待找羊警戒区清空，再继续原任务"
@@ -274,7 +288,6 @@ class StageGoalPolicy:
             return PolicyDecision.blocked("early_dependencies", "目标未验收且没有可执行依赖")
         resource = step.arguments.get("block") or step.arguments.get("item") or "default"
         method_key = f"{self.goal.stage.lower()}:{step.tool}:{resource}"
-        step_index = None
         return PolicyDecision(step, method_key)
 
 
@@ -380,7 +393,6 @@ class StageGoalPolicy:
                 surveyed = s2_wool_survey_positions(self.state.get("action_history") or [], state)
                 if surveyed:
                     step = replace(step, arguments={**step.arguments, "surveyed_positions": surveyed})
-        step_index: int | None = None
         return PolicyDecision(step, method_key)
 
 
@@ -401,7 +413,6 @@ class StageGoalPolicy:
                 "s3_ore_route_exhausted",
                 str(self.state.get("s3_resource_block_reason") or "当前观察下没有可执行的 S3 资源动作"),
             )
-        step_index = None
         resource = step.arguments.get("block") or step.arguments.get("item") or "default"
         if step.tool == "mine_collect" and resource in {"iron_ore", "deepslate_iron_ore"}:
             resource = f"{resource}:raw{inventory_count(state.get('inventory') or {}, 'raw_iron')}:region{int(self.state.get('s3_ore_regions', 0))}:route{int(self.state.get('s3_ore_expose_used', 0))}"
@@ -462,7 +473,6 @@ class StageGoalPolicy:
                 "s4_resource_route_exhausted",
                 str(self.state.get("s4_resource_block_reason") or "当前观察下没有可执行的 S4 资源动作"),
             )
-        step_index = None
         method_key = s4_method_key(step, state, self.state)
         horizontal = choose_s4_horizontal_hazard_route(step, method_key, state, self.state, self._method_failure_count)
         if horizontal is not None:
@@ -583,7 +593,6 @@ class StageGoalPolicy:
             timeout_s=120,
             effect_class="non_replayable",
         )
-        step_index = None
         method_key = f"s6:stronghold_search:{search_id}:layer:{layers}"
         if isinstance(corridor, dict):
             step = replace(step, description="沿已观察的要塞走廊探索并核对门框")
@@ -624,50 +633,12 @@ class StageGoalPolicy:
                 return True
         return False
 
-    @staticmethod
-    def _can_climb_for_supply(state: dict, *, require_daylight: bool = True) -> bool:
-        return ((not require_daylight or state.get("is_day") is True)
-                and str(state.get("dimension")).removeprefix("minecraft:") == "overworld"
-                and not _s3_relocation_emergency(state)
-                and any(inventory_count(state.get("inventory") or {}, p) for p in S3_MINING_PICKAXES))
+    _can_climb_for_supply = staticmethod(can_climb_for_supply)
 
     def _surface_ascent(self, state: dict, route_key: str, target: dict | None = None) -> tuple[StepSpec, str]:
-        position = state["position"]
-        start_y = math.floor(position["y"])
-        args = {"rise": 6}
-        target = target or (state.get("surface_access") or {}).get("exit")
-        if self._finite_position(target) and target["y"] > position["y"]:
-            args["rise"] = min(6, max(1, math.floor(target["y"]) - start_y))
-            dx, dz = target["x"] - position["x"], target["z"] - position["z"]
-            if max(abs(dx), abs(dz)) >= 1:
-                args["direction"] = ("east" if dx > 0 else "west") if abs(dx) > abs(dz) else ("south" if dz > 0 else "north")
-        key = f"{route_key}:ascent:{start_y}"
-        if not any(inventory_count(state.get("inventory") or {}, item) for item in (*S3_MINING_PICKAXES, "wooden_pickaxe", "golden_pickaxe")):
-            args.update(rise=min(2, args["rise"]), clear_by_hand=True)
-            key += ":hand"
-        for row in reversed(self.state.get("action_history", [])):
-            if not str(row.get("method_key") or "").startswith(f"{route_key}:ascent:") or failure_reason(row) != "no_safe_ascent":
-                continue
-            terminal = _fresh_terminal_observation(row, row.get("result_data") or {}) or {}
-            stop = terminal.get("position")
-            if (terminal.get("session_id") != state.get("session_id") or not self._finite_position(stop)
-                    or math.floor(stop["y"]) != start_y
-                    or math.dist([position[a] for a in "xyz"], [stop[a] for a in "xyz"]) >= 4):
-                continue
-            gap_key = f"{key}:fill_gaps"
-            if inventory_count(state.get("inventory") or {}, "cobblestone") and not self._method_failure_count(gap_key):
-                args["fill_gaps"] = True
-                key = gap_key
-                break
-            escape_args = {"min_distance": 8, "avoid_positions": [stop], "connected_route": True}
-            if self._finite_position(target):
-                escape_args["toward"] = target
-            return (StepSpec("沿已连通的干地离开卡住的阶梯", "explore_mining_site", escape_args,
-                             {"type": "surface_ascent_relocation", "min_distance": 8}, retries=1, timeout_s=120,
-                             effect_class="replan"), f"{key}:dry_route")
-        return (StepSpec("沿安全台阶分段返回地表", "strip_mine", args,
-                         {"type": "min_height", "y": start_y + args["rise"]}, retries=1, timeout_s=160,
-                         effect_class="replan"), key)
+        return plan_surface_ascent(
+            state, route_key, target, self.state.get("action_history", []), self._method_failure_counts(),
+        )
 
     def _plan_s2_dirt_collection(self, step: StepSpec, key: str, state: dict) -> tuple[StepSpec | None, str]:
         history = self.state.get("action_history", [])
@@ -823,11 +794,17 @@ class StageGoalPolicy:
                               verification, retries=1, timeout_s=180, effect_class="replan")
         return relocation, short_key if use_short else connected_key if connected else relocation_key
 
+    def _fortress_survey_progress(self) -> FortressSurveyProgress:
+        return FortressSurveyProgress(
+            history=self.state.get("action_history") or [],
+            failures=self._method_failure_counts(),
+            excavated_from=self.state.get("s5_scout_after_excavation"),
+            traversed_passages=self.state.get("s5_passage_traversals") or [],
+            max_attempts_per_method=self.goal.budget.max_attempts_per_method,
+        )
+
     def _fortress_scout_method(self, step: StepSpec, world: dict, key: str) -> tuple[StepSpec, str]:
-        # 局部失败次数属于已走到的区块；阶段总预算仍覆盖全部区块。
-        pos = world["position"]
-        key += f":chunk:{math.floor(pos['x'] / 16)}:{math.floor(pos['z'] / 16)}"
-        return self._fortress_portal_exit(step, world, key)
+        return plan_fortress_scout(step, world, key, self._fortress_survey_progress())
 
     def _s5_terrain_detour(self, world: dict) -> tuple[StepSpec, str] | None:
         if self.goal.stage != "S5" or world.get("on_fire"):
@@ -839,20 +816,7 @@ class StageGoalPolicy:
                 if original and original.tool == "hunt_animal":
                     return detour, late_method_key("S5", detour)
             return None
-        if not safe_at_fortress(world):
-            return None
-        history = self.state.get("action_history") or []
-        scout = next((row for row in reversed(history) if row.get("tool") == "raid_fortress"), {})
-        data = scout.get("result_data") or {}
-        evidence = data.get("fortress_evidence") or {}
-        route = evidence.get("route") or {}
-        terminal = _fresh_terminal_observation(scout, data) or {}
-        if (scout.get("receipt_confirmed") is not True or scout.get("status") != "blocked"
-                or route.get("terrain_exhausted") is not True or evidence.get("observed_blocks")
-                or route.get("origin") != world.get("nether_footing")
-                or nether_site(terminal) != nether_site(world)
-                or type(terminal.get("revision")) is not int or type(world.get("revision")) is not int
-                or terminal["revision"] > world["revision"]):
+        if not fortress_terrain_exhausted(world, self.state.get("action_history") or []):
             return None
         scout_step, _ = choose_s5_action(world, self.state)
         if scout_step is None or scout_step.tool != "raid_fortress" or not scout_step.arguments.get("scout_only"):
@@ -864,549 +828,51 @@ class StageGoalPolicy:
         return None
 
     def _fortress_portal_exit(self, step: StepSpec, state: dict, key: str) -> tuple[StepSpec, str]:
-        position = state["position"]
-        history = self.state.get("action_history") or []
-        # 本区可步行地形已走遍，按实到过的位置向外开巷。每次开挖仍由桥接逐格检查。
-        scout = next((a for a in reversed(history) if a.get("tool") == "raid_fortress"
-                      and a.get("receipt_confirmed") and a.get("status") in {"failed", "blocked"}), {})
-        evidence = (scout.get("result_data") or {}).get("fortress_evidence") or {}
-        route = evidence.get("route") or {}
-        origin = route.get("origin")
-        scoped_key = str(scout.get("method_key") or "")
-        observed_survey = self._finite_position(origin) and bool(step.arguments.get("surveyed"))
-        x, y, z = (math.floor(position[a]) for a in "xyz")
-        footing_y = state.get("nether_footing_y")
-        if type(footing_y) is int and footing_y == y + 1 and footing_y - position["y"] <= 0.15:
-            y = footing_y
-        stay_high = step.arguments.get("min_survey_y")
-        gallery = f"{key}:gallery:{x // 8}:{y // 4}:{z // 8}"
-        if type(stay_high) is int:
-            gallery += f":shelf:{stay_high}"
-        excavated = self.state.get("s5_scout_after_excavation")
-        if self._finite_position(excavated) and math.dist((x + 0.5, y, z + 0.5), tuple(excavated[a] for a in "xyz")) <= 2:
-            sample_key = f"{gallery}:sample:{x}:{y}:{z}"
-            if not any(a.get("method_key") == sample_key and a.get("receipt_confirmed")
-                       and a.get("status") != "rejected_before_start" for a in history):
-                return step, sample_key
-        for descent in reversed(history):
-            if (descent.get("tool") != "strip_mine" or not descent.get("receipt_confirmed")
-                    or (descent.get("result_data") or {}).get("reason") != "no_safe_stair"):
-                continue
-            before = descent.get("baseline_position")
-            after = (descent.get("terminal_observation") or {}).get("position")
-            departure_y = before["y"] if self._finite_position(before) else None
-            rule = descent.get("expected_condition") or {}
-            shaft = (descent.get("arguments") or {}).get("shaft")
-            if (departure_y is None and str(descent.get("method_key") or "").endswith(":descend")
-                    and rule.get("type") == "max_height" and rule.get("dimension") == "the_nether"
-                    and type(rule.get("y")) is int and type(shaft) is int and 2 <= shaft <= 8):
-                departure_y = rule["y"] + shaft
-            if (departure_y is not None and self._finite_position(after)
-                    and 2 <= departure_y - y <= 8 and math.dist((x + 0.5, y, z + 0.5), tuple(after[a] for a in "xyz")) <= 3):
-                recovery_key = f"{gallery}:restore_stairs:{x}:{y}:{z}"
-                if (not self._method_failure_count(recovery_key) and not _s3_relocation_emergency(state)
-                        and inventory_count(state.get("inventory") or {}, "cobblestone") >= 4):
-                    rise = math.ceil(departure_y - y)
-                    return (StepSpec("补上断开的落脚格，沿原坡回到下探前的高度", "strip_mine",
-                                     {"rise": rise, "fill_gaps": True},
-                                     {"type": "min_height", "y": y + rise, "dimension": "the_nether"},
-                                     retries=1, timeout_s=110, effect_class="replan"), recovery_key)
-            break
-        lengths = None
-        for action in reversed(history):
-            if not action.get("receipt_confirmed") or action.get("status") == "rejected_before_start":
-                continue
-            terminal = action.get("terminal_observation") or {}
-            if not state.get("session_id") or terminal.get("session_id") != state["session_id"]:
-                continue
-            data = action.get("result_data") or {}
-            passages = data.get("nether_passages") or {}
-            if (action.get("tool") == "strip_mine" and passages.get("origin") == {"x": x, "y": y, "z": z}
-                    and isinstance(passages.get("lengths"), dict)):
-                lengths = passages["lengths"]
-                break
-            # 角色从当前格启程并实际改动地形后，需要重新测这格。原地失败的步行和观察保留证据。
-            start = action.get("baseline_position")
-            if (action.get("tool") in {"strip_mine", "safe_descend", "raid_fortress"}
-                    and self._finite_position(start) and tuple(math.floor(start[a]) for a in "xyz") == (x, y, z)
-                    and action.get("status") == "succeeded"):
-                break
-        revisiting = observed_survey and self._method_failure_count(gallery) >= 2
-        local_origins = [
-            (((a.get("result_data") or {}).get("fortress_evidence") or {}).get("route") or {}).get("origin")
-            for a in history if a.get("tool") == "raid_fortress" and a.get("status") == "blocked" and a.get("receipt_confirmed")
-        ][-12:]
-        nearby_heights = [p["y"] for p in local_origins if self._finite_position(p)
-                          and math.hypot(x - p["x"], z - p["z"]) <= 24]
-        same_level = observed_survey and sum(abs(y - h) < 4 for h in nearby_heights) >= 4
-        no_lower_bank = sum(
-            1 for a in history[-32:] if a.get("tool") in {"safe_descend", "strip_mine"} and a.get("receipt_confirmed")
-            and (a.get("result_data") or {}).get("reason") == "no_exit_bank"
-            and self._finite_position(p := (a.get("terminal_observation") or {}).get("position"))
-            and abs(y - p["y"]) <= 1 and math.hypot(x - p["x"], z - p["z"]) <= 8
-        ) >= 2
-        if (observed_survey and y <= 64 and route.get("attempted_waypoints") == 0
-                and not evidence.get("observed_blocks") and not _s3_relocation_emergency(state)
-                and state.get("nether_mining_hostiles") == []):
-            no_exit = [p for p in local_origins if self._finite_position(p)
-                       and abs(p["y"] - y) <= 0.15 and math.hypot(x + 0.5 - p["x"], z + 0.5 - p["z"]) <= 2]
-            escape_key = f"{gallery}:column_exit:{x}:{y}:{z}"
-            if len(no_exit) >= 2 and not self._method_failure_count(escape_key):
-                return (StepSpec("底层已反复确认无路，沿已观察竖井回到上层", "goto",
-                                 {"x": x, "y": y + 32, "z": z, "nether_column": True},
-                                 {"type": "min_height", "y": y + 4, "dimension": "the_nether"},
-                                 retries=1, timeout_s=75, effect_class="replan"), escape_key)
-        branch_key = f"{gallery}:branch"
-        if (observed_survey and step.arguments.get("allow_branch_change")
-                and not any(a.get("method_key") == branch_key and a.get("receipt_confirmed")
-                            and a.get("status") != "rejected_before_start" for a in history)):
-            return step, branch_key
-        short_passages_only = lengths is not None and not any(type(n) is int and n >= 4 for n in lengths.values())
-        resurvey_key = f"{gallery}:resurvey:{x}:{y}:{z}"
-        if observed_survey and short_passages_only and not any(
-            a.get("method_key") == resurvey_key and a.get("status") != "rejected_before_start" for a in history
-        ) and (not lengths or any(
-            a.get("tool") == "strip_mine" and a.get("receipt_confirmed")
-            and (a.get("terminal_observation") or {}).get("session_id") == state.get("session_id")
-            and str(a.get("method_key") or "").startswith(f"{key}:passage:{x}:{y}:{z}:")
-            for a in history
-        )):
-            return replace(step, arguments={**step.arguments, "allow_branch_change": True}), resurvey_key
-        wide_ledge_key = f"{gallery}:widen:{x}:{y}:{z}"
-        if (observed_survey and route.get("attempted_waypoints") == 0 and state.get("nether_mining_hostiles") == []
-                and inventory_count(state.get("inventory") or {}, "cobblestone") >= 4
-                and any(inventory_count(state.get("inventory") or {}, p) for p in S3_MINING_PICKAXES)
-                and not _s3_relocation_emergency(state) and not self._method_failure_count(wide_ledge_key)):
-            for action in reversed(history[-32:]):
-                terminal = (action.get("terminal_observation") or {}).get("position")
-                if (action.get("tool") == "strip_mine" and action.get("receipt_confirmed")
-                        and (action.get("result_data") or {}).get("reason") == "no_safe_ascent"
-                        and self._finite_position(terminal)
-                        and math.dist((x + 0.5, y, z + 0.5), tuple(terminal[a] for a in "xyz")) <= 2):
-                    return (StepSpec("先加宽可见岩台，再沿干地开两级台阶", "strip_mine", {"rise": 2, "fill_gaps": True},
-                                     {"type": "min_height", "y": y + 2, "dimension": "the_nether"},
-                                     retries=1, timeout_s=110, effect_class="replan"), wide_ledge_key)
-        stationary = (scoped_key.startswith(key + ":") and (scoped_key.endswith(":follow_cells") or ":gallery:" in scoped_key)
-                      and not route.get("visited") and self._finite_position(origin))
-        if ((revisiting or stationary or same_level or no_lower_bank)
-                and any(inventory_count(state.get("inventory") or {}, p) for p in S3_MINING_PICKAXES)
-                and not _s3_relocation_emergency(state)):
-            if not (revisiting or same_level or no_lower_bank) and math.dist((x, y, z), tuple(origin[a] for a in "xyz")) >= 4:
-                return step, gallery
-            ascent_key = f"{gallery}:ascend"
-            if state.get("nether_mining_hostiles") == [] and any(
-                a.get("method_key") == ascent_key and a.get("receipt_confirmed")
-                and (a.get("result_data") or {}).get("reason") == "nearby_hostiles" for a in history
-            ):
-                ascent_key += ":threat_cleared"
-            ascent_ceiling = 90 if no_lower_bank or step.arguments.get("allow_branch_change") else 72
-            if ((same_level or no_lower_bank) and y < ascent_ceiling
-                    and not any(abs(y + 6 - h) < 3 for h in nearby_heights)
-                    and not self._method_failure_count(ascent_key)):
-                return (StepSpec("当前高度已反复侦察，开安全上行台阶到未走过的岩层", "strip_mine", {"rise": 6},
-                                 {"type": "min_height", "y": y + 6, "dimension": "the_nether"},
-                                 retries=1, timeout_s=140, effect_class="replan"), ascent_key)
-            descent_key = f"{gallery}:descend"
-            shelf = next((a.get("result_data") or {} for a in reversed(history)
-                          if a.get("method_key") == descent_key and a.get("receipt_confirmed")
-                          and (a.get("result_data") or {}).get("reason") == "no_safe_stair"), {})
-            column_key = f"{gallery}:column:{x}:{z}"
-            if (y >= 54 and stay_high is None and not no_lower_bank and len(shelf.get("candidates") or []) == 4
-                    and all(c.get("reason") == "unsupported" for c in shelf["candidates"])
-                    and not self._method_failure_count(column_key)
-                    and any(inventory_count(state.get("inventory") or {}, item) >= 8 for item in
-                            ("cobblestone", "dirt", "stone", "deepslate", "netherrack", "cobbled_deepslate"))):
-                return (StepSpec("核对玄武岩台地下方落脚点，逐层垫方块下降", "safe_descend",
-                                 {"targetY": y - 8, "maxLayers": 8, "fill": True, "detour": False, "require_exit_bank": True},
-                                 {"type": "max_height", "y": y - 8, "dimension": "the_nether"},
-                                 retries=1, timeout_s=130, effect_class="replan"), column_key)
-            if ((revisiting or same_level) and stay_high is None and not no_lower_bank
-                    and y >= 54 and not any(abs(y - 6 - h) < 3 for h in nearby_heights)
-                    and not self._method_failure_count(descent_key)):
-                return (StepSpec("从反复走过的高台开六级安全台阶，换一层侦察要塞", "strip_mine",
-                                 {"shaft": 6, "length": 1, "branches": 0, "torchInterval": 0, "require_exit_bank": True},
-                                 {"type": "max_height", "y": y - 6, "dimension": "the_nether"},
-                                 retries=1, timeout_s=140, effect_class="replan"), descent_key)
-            surveyed = [p for p in step.arguments.get("surveyed", []) if isinstance(p, dict)
-                        and self._finite_number(p.get("x")) and self._finite_number(p.get("z"))]
-            occupied_cells = set()
-            for action in history[-48:]:
-                if action.get("tool") not in {"raid_fortress", "strip_mine"} or not action.get("receipt_confirmed"):
-                    continue
-                terminal = action.get("terminal_observation") or {}
-                ground = terminal.get("position")
-                if (str(terminal.get("dimension")).removeprefix("minecraft:") == "the_nether"
-                        and self._finite_position(ground) and abs(ground["y"] - y) <= 0.15):
-                    occupied_cells.add((math.floor(ground["x"]), math.floor(ground["z"])))
-            structures = [entry["position"] for entry in (evidence.get("observed_blocks") or [])
-                          if isinstance(entry, dict) and self._finite_position(entry.get("position"))]
-            toward = min(structures, key=lambda p: math.hypot(x - p["x"], z - p["z"]), default=None)
-            directions = [("east", 1, 0), ("south", 0, 1), ("west", -1, 0), ("north", 0, -1)]
-            length = 24 if revisiting else 12
-            def frontier_score(direction):
-                _, dx, dz = direction
-                end_x, end_z = x + length * dx, z + length * dz
-                if toward:
-                    return -math.hypot(end_x - toward["x"], end_z - toward["z"])
-                distances = [math.hypot(end_x - p["x"], end_z - p["z"]) for p in surveyed]
-                return min(distances) + distances[0] if distances else 0
-            directions.sort(key=frontier_score, reverse=True)
-            for heading, dx, dz in directions:
-                dig_key = f"{key}:passage:{x}:{y}:{z}:{heading}"
-                if self._method_failure_count(dig_key):
-                    continue
-                span = length
-                if lengths is not None:
-                    safe = lengths.get(heading, 0)
-                    if type(safe) is not int or not 1 <= safe <= 4:
-                        continue
-                    if safe < 4:
-                        span = safe
-                if span < 4 and (x + span * dx, z + span * dz) in occupied_cells:
-                    continue
-                start, stop = sorted([[x, y, z], [x + span * dx, y, z + span * dz]])
-                if any(isinstance(leg, list) and len(leg) == 2 and all(isinstance(p, list) and len(p) == 3 for p in leg)
-                       and all(leg[0][a] <= start[a] <= stop[a] <= leg[1][a] for a in range(3))
-                       for leg in self.state.get("s5_passage_traversals") or []):
-                    continue
-                target = {"x": x + span * dx + 0.5, "y": y, "z": z + span * dz + 0.5}
-                return (StepSpec("沿有支撑的下界岩层开巷，到新位置侦察要塞", "strip_mine",
-                                 {"direction": heading, "length": span, "branches": 0, "torchInterval": 0},
-                                 {"type": "position", "target": target, "radius": 0.45 if span < 4 else 2,
-                                  "dimension": "the_nether", "site": FORTRESS_PASSAGE},
-                                 retries=1, timeout_s=140, effect_class="replan"), dig_key)
-        if not observed_survey and not self._method_failure_count(key):
-            return step, key
-        for action in reversed(self.state.get("action_history") or []):
-            if action.get("method_key") != key or action.get("status") not in {"failed", "blocked"}:
-                continue
-            route = ((action.get("result_data") or {}).get("fortress_evidence") or {}).get("route") or {}
-            origin = route.get("origin")
-            if route.get("attempted_waypoints") != 0 or not self._finite_position(origin):
-                break
-            position = state["position"]
-            y = math.floor(position["y"])
-            if abs(y - origin["y"]) >= 4:
-                return step, f"{key}:layer:{y // 4}"
-            bank = state.get("nether_portal_bank")
-            if (bank in {"north", "south", "west", "east"} and not _s3_relocation_emergency(state)
-                    and any(inventory_count(state.get("inventory") or {}, p) for p in S3_MINING_PICKAXES)):
-                return (StepSpec("从下界门旁的实心岩坡分段上行", "strip_mine", {"rise": 4, "direction": bank},
-                                 {"type": "min_height", "y": y + 4}, retries=1, timeout_s=150, effect_class="replan"),
-                        f"{key}:bank:{bank}:{y}")
-            break
-        if observed_survey and (lengths is not None or self._method_failure_count(gallery) >= self.goal.budget.max_attempts_per_method):
-            # 穷尽当前落脚点后，沿已走过的下界干地回到另一个路口，再从那里向外找。
-            tried = {a.get("method_key") for a in history if a.get("status") != "rejected_before_start"}
-            candidates = []
-            for entry in reversed(history):
-                if entry.get("tool") != "raid_fortress" or not entry.get("receipt_confirmed"):
-                    continue
-                route = ((entry.get("result_data") or {}).get("fortress_evidence") or {}).get("route") or {}
-                if str(route.get("dimension")).removeprefix("minecraft:") != "the_nether":
-                    continue
-                for p in route.get("visited") or []:
-                    if self._finite_position(p) and abs(y - p["y"]) <= 4 and (stay_high is None or p["y"] >= stay_high):
-                        distance = math.hypot(x - p["x"], z - p["z"])
-                        if 8 <= distance <= 24:
-                            candidates.append((abs(distance - 14), p))
-            for _, p in sorted(candidates, key=lambda candidate: candidate[0]):
-                target = {a: math.floor(p[a]) for a in "xyz"}
-                move_key = f"{gallery}:regroup:{target['x']}:{target['y']}:{target['z']}"
-                if move_key not in tried:
-                    return (StepSpec("沿实走过的安全路线回到另一个下界路口", "goto", {**target, "nether_safe": True},
-                                     {"type": "position", "target": target, "radius": 2, "dimension": "the_nether"},
-                                     timeout_s=90, effect_class="replan"), move_key)
-        if observed_survey:
-            return step, gallery
-        return step, key
+        return plan_fortress_portal_exit(step, state, key, self._fortress_survey_progress())
 
     def _s5_obsidian_site(self, step: StepSpec, state: dict, key: str) -> tuple[StepSpec, str]:
         region = int(self.state.get("s5_obsidian_region", 0))
+        history = self.state.get("action_history", [])
         sites = self.state.setdefault("s5_obsidian_avoid_positions", [])
-        position = state.get("position") or {}
-        access = state.get("surface_access") or {}
-        inventory = state.get("inventory") or {}
-        sky = access.get("sky_light")
-        loaded_lava_only = self._finite_number(sky) and sky < 12 and inventory_count(inventory, "water_bucket") > 0
-        if loaded_lava_only:
-            step = replace(step, arguments={**step.arguments, "range": 16, "loaded_lava_only": True})
-            key += ":loaded_lava"
-        water_failures = ("没有装到水", "没有已加载的静止水源")
-        local_failures = (*water_failures, "静止岩浆源耗尽")
-        water_unreachable = False
-        exhausted_lava = None
-        for entry in reversed(self.state.get("action_history", [])):
-            if entry.get("status") == "succeeded" and str(entry.get("method_key") or "").startswith("s5:obsidian_retreat:"):
-                break
-            if entry.get("tool") != "collect_obsidian" or not entry.get("receipt_confirmed") or entry.get("status") == "rejected_before_start":
-                continue
-            if failure_reason(entry) == "nearby_hostiles":
-                data = entry.get("result_data") or {}
-                hostiles = data.get("hostiles") or []
-                if (loaded_lava_only and state.get("overworld_mining_hostiles") == [] and hostiles
-                        and all(isinstance(hostile, dict) and self._finite_number(hostile.get("distance"))
-                                and hostile["distance"] > 8 for hostile in hostiles)):
-                    # 扩区搜索的十格警戒圈仍有效。在原地扫描时，沿用更近的采矿警戒圈。
-                    break
-                terminal = _fresh_terminal_observation(entry, data) or {}
-                stop = terminal.get("position")
-                if (terminal.get("session_id") == state.get("session_id") and self._finite_position(stop)
-                        and self._finite_position(position) and math.dist(
-                            [position[a] for a in "xyz"], [stop[a] for a in "xyz"]) < 12):
-                    site = ":".join(str(math.floor(stop[a] / 8)) for a in "xyz")
-                    retreat_key = f"s5:obsidian_retreat:{site}"
-                    walk = not self._method_failure_count(retreat_key)
-                    retreat = StepSpec("先离开有敌怪的黑曜石采集点", "explore_mining_site",
-                                       {"min_distance": 12, "avoid_positions": [stop], "connected_route": walk, "covered_escape": True},
-                                       {"type": "late_threat_relocation", "min_distance": 12},
-                                       retries=1, timeout_s=160, effect_class="replan")
-                    return retreat, retreat_key if walk else f"{retreat_key}:covered"
-            detail = str(entry.get("result_detail") or "")
-            if entry.get("status") in {"blocked", "failed", "partial"} and any(reason in detail for reason in local_failures):
-                site = (entry.get("terminal_observation") or (entry.get("result_data") or {}).get("observation") or {}).get("position")
-                water_unreachable = any(reason in detail for reason in water_failures)
-                if self._finite_position(site):
-                    if "静止岩浆源耗尽" in detail:
-                        exhausted_lava = site
-                    if not any(abs(float(site["y"]) - p["y"]) < 5 and math.hypot(float(site["x"]) - p["x"], float(site["z"]) - p["z"]) < 8 for p in sites):
-                        sites.append({a: float(site[a]) for a in "xyz"})
-                        del sites[:-128]
-            break
-        looking_for_water = water_unreachable and inventory_count(inventory, "bucket") and not inventory_count(inventory, "water_bucket")
+        failures = self._method_failure_counts()
+        evidence = inspect_obsidian_site(state, history, sites, failures)
+        if evidence.avoid_positions is not sites:
+            sites[:] = evidence.avoid_positions
+        if evidence.retreat is not None:
+            return evidence.retreat
+
+        # 旧存档的回程先从运行器提供的已确认事件补全，再交给路线规划。
         if self.state.get("stage") == "S5" and not self.state.get("s5_obsidian_trip_restored"):
             restore_obsidian_trip(self.state, lambda: self._events(2048) if self._events else [])
             self.state["s5_obsidian_trip_restored"] = True
         trip = self.state.get("s5_obsidian_trip")
-        if (trip and not trip["closed"] and state.get("overworld_mining_hostiles") == [] and not access.get("in_water")
-                and not _s3_relocation_emergency(state)
-                and self._finite_position(position) and state.get("ready") and state.get("alive")
-                and str(state.get("dimension")).removeprefix("minecraft:") == "overworld"):
-            if inventory_count(inventory, "water_bucket"):
-                target = next_obsidian_waypoint(trip, state)
-                if target:
-                    if math.dist([position[a] for a in "xyz"], [trip["outward"][0][a] for a in "xyz"]) <= 3:
-                        return replace(step, arguments={**step.arguments, "range": 16, "loaded_lava_only": True}), key
-                    label = ":".join(str(target[a]) for a in "xyz")
-                    args = {**target, "obsidian_return": True}
-                    if target["y"] < position["y"] - 3 and trip.get("old_exits"):
-                        args["old_exits"] = trip["old_exits"][-16:]
-                    return (StepSpec("沿已走过的干地返回原黑曜石采集点", "goto", args,
-                                     {"type": "position", "target": target, "radius": 2.5, "site": "obsidian_return"},
-                                     retries=1, timeout_s=150, effect_class="replan"), f"s5:obsidian_return:{trip['source_id']}:{label}")
-            if inventory_count(inventory, "bucket") and not inventory_count(inventory, "water_bucket"):
-                step = replace(step, arguments={**step.arguments, "water_only": True},
-                               verify={"type": "inventory", "items": {"water_bucket": 1}})
-        if (looking_for_water and self._finite_position(position) and self._finite_number(sky) and sky < 12
-                and not access.get("in_water") and self._can_climb_for_supply(state, require_daylight=False)):
-            # 上升一段仍在地下时继续向地表走，避免每升几格就重搜同一批无法取用的水源。
-            route_key = f"s5:water_surface:{region}"
-            anchor = self.state.get("s5_water_ascent_anchor")
-            lowered_position = self.state.get("s5_water_lowered_position")
-            beneath_blocked_level = self._finite_position(lowered_position) and math.floor(position["y"]) == math.floor(lowered_position["y"])
-            ascent_key = route_key
-            if self._finite_position(anchor):
-                ascent_key += ":" + ":".join(str(math.floor(anchor[axis])) for axis in "xyz")
-            exit_point = access.get("exit")
-            y = math.floor(position["y"])
-            if not beneath_blocked_level and self._finite_position(exit_point) and exit_point["y"] >= y + 2:
-                exit_key = f"{ascent_key}:exit:{y}"
-                if not self._method_failure_count(exit_key):
-                    args = {**exit_point, **({"obsidian_return": True} if trip and not trip["closed"] else {})}
-                    return (StepSpec("沿已观察的出口到地表找水", "goto", args,
-                                     {"type": "position", "target": dict(exit_point), "radius": 2},
-                                     retries=1, timeout_s=100, effect_class="replan"), exit_key)
-            climb, climb_key = self._surface_ascent(state, ascent_key, exit_point)
-            if self._method_failure_count(climb_key) and not beneath_blocked_level:
-                failed = [row for row in self.state.get("action_history", []) if row.get("method_key") == climb_key
-                          and row.get("status") in {"failed", "blocked", "partial"}]
-                if (len(failed) >= self._method_failure_count(climb_key)
-                        and all(failure_reason(row) == "nearby_hostiles" for row in failed)):
-                    # 敌怪打断采矿仅证明当时不能开工，未证明上方顶板不可通过。
-                    climb_key += ":after_hostiles"
-            if not beneath_blocked_level and not self._method_failure_count(climb_key):
-                return climb, climb_key
-            # 上行受阻后沿有支撑的侧壁换到另一处。成功退低一层后先横移，避免走回原顶板。
-            x, z = (math.floor(position[axis]) for axis in ("x", "z"))
-            tried = {
-                tuple(math.floor(start[axis]) for axis in "xyz")
-                for row in self.state.get("action_history", [])
-                if row.get("receipt_confirmed") and row.get("status") in {"blocked", "failed", "partial"}
-                and str(row.get("method_key") or "").startswith(f"{route_key}:under_roof:")
-                and self._finite_position(start := row.get("baseline_position"))
-            }
-            headings = {"north": (0, -1), "east": (1, 0), "south": (0, 1), "west": (-1, 0)}
-            for heading in sorted(headings, key=lambda h: (x + headings[h][0], y, z + headings[h][1]) in tried):
-                bypass_key = f"{route_key}:under_roof:cell:{x}:{y}:{z}:{heading}"
-                if not self._method_failure_count(bypass_key):
-                    return (StepSpec("绕开阻挡上行的顶板，再继续找地表水源", "strip_mine",
-                                     {"direction": heading, "length": 5, "branches": 0, "torchInterval": 0, "keep_roof": True},
-                                     {"type": "s5_shaft_displacement"},
-                                     retries=1, timeout_s=120, effect_class="replan"), bypass_key)
-            lower_key = f"{route_key}:lower:{x // 8}:{y}:{z // 8}"
-            if not beneath_blocked_level and not self._method_failure_count(lower_key):
-                return (StepSpec("退到下一层有支撑的岩石，再横移避开水底顶板", "safe_descend",
-                                 {"targetY": y - 1, "maxLayers": 1, "fill": False, "detour": False},
-                                 {"type": "max_height", "y": y - 1, "dimension": "overworld"},
-                                 retries=1, timeout_s=45, effect_class="replan"), lower_key)
-        near_failed_site = self._finite_position(position) and any(
-            abs(position["y"] - p["y"]) < 5 and math.hypot(position["x"] - p["x"], position["z"] - p["z"]) < 12
-            for p in sites
+        progress = ObsidianRouteProgress(
+            history=history,
+            failures=failures,
+            region=region,
+            trip=trip,
+            ascent_anchor=self.state.get("s5_water_ascent_anchor"),
+            lowered_position=self.state.get("s5_water_lowered_position"),
+            wet_region=self.state.get("s5_wet_region"),
+            completed_bypasses=self.state.get("s5_lava_bypasses") or (),
         )
-        # 底层开巷一旦离开已扫描的矿点，先从新落脚点扫描，不继续盲目开巷。
-        leaving_aquifer = self.state.get("s5_wet_region") == region and (
-            not self._finite_position(position) or position["y"] > -54 or near_failed_site
-        )
-        if self._finite_position(position) and (leaving_aquifer or near_failed_site):
-            y = math.floor(float(position["y"]))
-            cell = f"{math.floor(position['x'] / 8)}:{math.floor(position['z'] / 8)}"
-            descent_key = f"s5:lava_descent:{region}:{y}:{cell}"
-            # 分段下探可能在新高度才遇到含水层。用实际停点识别同一障碍，保留起点的原始回执。
-            wet_stop = next(((row.get("terminal_observation") or {}).get("position")
-                             for row in reversed(self.state.get("action_history", []))
-                             if row.get("receipt_confirmed") and row.get("status") in {"failed", "blocked"}
-                             and str(row.get("method_key") or "").startswith(f"s5:lava_descent:{region}:")
-                             and "竖井连通水层" in str(row.get("result_detail") or "")), None)
-            obstructed = self._method_failure_count(descent_key) or (
-                self._finite_position(wet_stop) and abs(position["y"] - wet_stop["y"]) < 3
-                and math.hypot(position["x"] - wet_stop["x"], position["z"] - wet_stop["z"]) < 4)
-            if (not leaving_aquifer and exhausted_lava and abs(y - float(exhausted_lava["y"])) < 5 and y > -54
-                    and inventory_count(state.get("inventory") or {}, "water_bucket") and not obstructed):
-                target = max(-54, y - 8)
-                descend = StepSpec("带水桶分段下探，在新高度重新寻找岩浆", "safe_descend",
-                                   {"targetY": target, "maxLayers": y - target, "fill": True, "detour": False},
-                                   {"type": "position", "target": {**position, "y": target}, "radius": 1.5},
-                                   retries=1, timeout_s=110, effect_class="replan")
-                return descend, descent_key
-            if ((not leaving_aquifer or y <= -54) and exhausted_lava and inventory_count(state.get("inventory") or {}, "water_bucket")
-                    and (obstructed or y <= -54)):
-                completed = self.state.get("s5_lava_bypasses") or []
-                if y <= -54:
-                    # 同一片砾石的转角有不同落脚格。保留每个格子的开路回执。
-                    cell = f"cell:{math.floor(position['x'])}:{math.floor(position['z'])}"
-                for heading in ("east", "north", "west", "south"):
-                    bypass_key = f"s5:lava_bypass:{region}:{math.floor(y / 8)}:{cell}:{heading}"
-                    if bypass_key in completed or self._method_failure_count(bypass_key):
-                        continue
-                    bypass = StepSpec("沿有支撑的岩层横移，再寻找可达岩浆源", "strip_mine",
-                                      {"direction": heading, "length": 8, "branches": 0, "torchInterval": 0, "keep_roof": True},
-                                      {"type": "s5_shaft_displacement"}, retries=1, timeout_s=120, effect_class="replan")
-                    return bypass, bypass_key
-                if y <= -54:
-                    rise_key = f"s5:lava_bypass:{region}:{y}:{cell}:over_ledge"
-                    if rise_key not in completed and not self._method_failure_count(rise_key):
-                        return (StepSpec("沿安全台阶抬高两层，绕开低处的阻挡", "strip_mine", {"rise": 2},
-                                         {"type": "min_height", "y": y + 2},
-                                         retries=1, timeout_s=90, effect_class="replan"), rise_key)
-                self.state["s5_wet_region"] = region
-                leaving_aquifer = True
-            surface_exit = (state.get("surface_access") or {}).get("exit")
-            exit_key = f"s5:obsidian_exit:{region}:{y}"
-            exit_above = self._finite_position(surface_exit) and float(surface_exit["y"]) > float(position["y"]) + 1
-            exit_beside = (leaving_aquifer and self._finite_position(surface_exit) and not exit_above
-                           and float(surface_exit["y"]) >= y
-                           and math.hypot(surface_exit["x"] - position["x"], surface_exit["z"] - position["z"]) > 2)
-            if exit_beside:
-                exit_key += ":ledge"
-            if ((not exhausted_lava or leaving_aquifer) and (exit_above or exit_beside)
-                    and self._method_failure_count(exit_key) < 2):
-                target = {**surface_exit, "y": min(surface_exit["y"], y + 6)} if leaving_aquifer else dict(surface_exit)
-                climb = StepSpec("向已观察到的出口上行，再换干地寻找资源", "goto", target,
-                                 {"type": "position", "target": target, "radius": 2},
-                                 retries=1, timeout_s=100, effect_class="replan")
-                return climb, exit_key
-            avoided = list(sites)
-            relocation_key = f"s5:obsidian_relocate:{region}"
-            if ((state.get("surface_access") or {}).get("sky_light") == 0
-                    and self._can_climb_for_supply(state, require_daylight=False)):
-                exhausted = next((row for row in reversed(self.state.get("action_history", []))
-                                  if str(row.get("method_key") or "").startswith(relocation_key)
-                                  and row.get("tool") == "explore_mining_site"
-                                  and row.get("receipt_confirmed") is True and row.get("status") in {"blocked", "failed"}), {})
-                data = exhausted.get("result_data") or {}
-                origin = (data.get("relocation") or {}).get("origin")
-                if ((data.get("relocation") or {}).get("attempted_positions") == []
-                        and _fresh_terminal_observation(exhausted, data)
-                        and self._finite_position(origin)
-                        and math.dist([origin[a] for a in "xyz"], [position[a] for a in "xyz"]) < 4):
-                    climb, climb_key = self._surface_ascent(state, relocation_key, surface_exit)
-                    if self._method_failure_count(climb_key) < 1:
-                        if state.get("is_day") is True:
-                            return climb, climb_key
-                        if (state.get("is_day") is False and not (state.get("surface_access") or {}).get("in_water")
-                                and state.get("overworld_mining_hostiles") == []):
-                            wait_key = f"{climb_key}:daybreak"
-                            if not self._method_failure_count(wait_key):
-                                return StepSpec("留在干燥矿道等天亮，再沿台阶上行", "wait_for_day", {"timeout_s": 280},
-                                                {"type": "daylight", "min_health": 1}, retries=1, timeout_s=295,
-                                                effect_class="replan"), wait_key
-            for entry in reversed(self.state.get("action_history", [])):
-                prior_key = str(entry.get("method_key") or "")
-                if (prior_key != relocation_key and not prior_key.startswith(relocation_key + ":")) or entry.get("status") not in {"failed", "blocked"}:
-                    continue
-                route = (entry.get("result_data") or {}).get("relocation") or {}
-                # 井底出发时无法走到的岸上落点，上岸后应按新的连通地形重新寻路。
-                origin = route.get("origin")
-                if leaving_aquifer and self._finite_position(origin) and abs(float(origin["y"]) - y) >= 8:
-                    continue
-                avoided.extend(p for p in route.get("attempted_positions", []) if self._finite_position(p))
-            if leaving_aquifer and self._finite_number(sky) and sky >= 12:
-                # 天光能照进竖井。先实测相通的干地，走不通才给井口挖台阶。
-                cell = ":".join(str(math.floor(position[axis] / 8)) for axis in "xyz")
-                land_connected = access.get("connected_land") is True
-                surface_key = f"{relocation_key}:surface:{cell}:{'connected' if land_connected else 'shaft'}"
-                if not self._method_failure_count(surface_key):
-                    return (StepSpec("沿连通的干地离开含水层", "explore_mining_site",
-                                     {"min_distance": 24, "avoid_positions": [p for p in sites if abs(p["y"] - y) < 8],
-                                      "connected_route": True, "prefer_higher_ground": True},
-                                     {"type": "s5_obsidian_relocation", "min_distance": 24},
-                                     retries=1, timeout_s=160, effect_class="replan"), surface_key)
-                if not land_connected and self._can_climb_for_supply(state, require_daylight=False):
-                    climb, climb_key = self._surface_ascent(state, f"{surface_key}:shaft_lip", surface_exit)
-                    if not self._method_failure_count(climb_key):
-                        return climb, climb_key
-            relocation = StepSpec("前往新的干燥区域寻找水源和岩浆", "explore_mining_site",
-                                  {"min_distance": 32, "avoid_positions": avoided[:128]},
-                                  {"type": "s5_obsidian_relocation", "min_distance": 32},
-                                  retries=1, timeout_s=160, effect_class="replan")
-            if looking_for_water and self._finite_number(sky) and sky >= 12:
-                # 地表的水源搜索是新路线，井底的换位失败不占用地表搜索次数。
-                return relocation, f"{relocation_key}:surface_water"
-            return relocation, f"{relocation_key}:{math.floor(y / 8)}" if leaving_aquifer else relocation_key
-        if self._finite_position(position):
-            # 重生后可能带着空桶在完全不同的矿区，正在找水和已经带水找岩浆也需要单独对账。
-            search = "lava" if inventory_count(state.get("inventory") or {}, "water_bucket") else "water"
-            x, y, z = (math.floor(position[a] / d) for a, d in (("x", 32), ("y", 8), ("z", 32)))
-            return step, f"{key}:region{region}:{search}:{x}:{y}:{z}"
-        return step, f"{key}:region{region}" if region else key
+        plan = plan_obsidian_route(step, state, key, evidence, progress)
+        if plan.wet_region is not None:
+            self.state["s5_wet_region"] = plan.wet_region
+        if plan.return_index is not None:
+            trip["return_index"] = plan.return_index
+        return plan.step, plan.method_key
 
-    def _method_failure_count(self, method_key: str) -> int:
+    def _method_failure_counts(self) -> dict:
         counters = self.state.get("counters") or {}
         method_failures = counters.get("method_failures")
-        if isinstance(method_failures, dict):
-            try:
-                return max(0, int(method_failures.get(method_key, 0) or 0))
-            except (TypeError, ValueError):
-                return 0
-        attempts = counters.get("attempts") or {}
-        try:
-            return max(0, int(attempts.get(method_key, 0) or 0))
-        except (TypeError, ValueError):
-            return 0
+        return method_failures if isinstance(method_failures, dict) else counters.get("attempts") or {}
 
-    @staticmethod
-    def _finite_number(value: Any) -> bool:
-        if isinstance(value, bool):
-            return False
-        try:
-            return math.isfinite(float(value))
-        except (TypeError, ValueError):
-            return False
+    def _method_failure_count(self, method_key: str) -> int:
+        return failed_attempts(self._method_failure_counts(), method_key)
 
-    @classmethod
-    def _finite_position(cls, value: Any) -> bool:
-        return isinstance(value, dict) and all(cls._finite_number(value.get(axis)) for axis in "xyz")
-
+    _finite_number = staticmethod(finite_number)
+    _finite_position = staticmethod(finite_position)
 
     def _wood_probe_after_relocation(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         if self.goal.stage != "S3" or self._events is None or self.state.get("s3_low_oxygen_relocation_required"):
@@ -2024,15 +1490,6 @@ class StageGoalPolicy:
             if proposal is not None:
                 return proposal
         return None
-
-
-def _s3_relocation_emergency(state: dict[str, Any]) -> bool:
-    try:
-        health = float(state.get("health", 0))
-        food = float(state.get("food", 0))
-    except (TypeError, ValueError):
-        return True
-    return not math.isfinite(health) or not math.isfinite(food) or health <= 10 or food < 8 or _danger_now(state)
 
 
 def method_stage(stage: str, checkpoint: dict) -> str:

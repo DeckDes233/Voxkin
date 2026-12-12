@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from voxkin.agent.terrain_policy import failed_attempts
 from voxkin.agent.outcome_reconciler import ACTIVE_RECEIPTS, TERMINAL_RECEIPTS
 from voxkin.agent.progress_budget import observe_progress, record_action_progress
 from voxkin.agent.progress_monitor import absolute_deadline, initialize_monitor, review
@@ -11,6 +12,12 @@ class ProgressTracker:
     initialize = staticmethod(initialize_monitor)
     observe = staticmethod(observe_progress)
     review = staticmethod(review)
+
+    @staticmethod
+    def method_failures(state: dict, method_key: str) -> int:
+        counters = state.get("counters") or {}
+        failed = counters.get("method_failures")
+        return failed_attempts(failed if isinstance(failed, dict) else counters.get("attempts") or {}, method_key)
 
     @staticmethod
     def action_limit(state: dict) -> int:

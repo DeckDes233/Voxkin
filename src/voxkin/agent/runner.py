@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.action_effects import action_effect_class
+from voxkin.agent.step_spec import StepSpec as StepSpec
 from voxkin.agent.tasks import TaskStore
 from voxkin.bridge.protocol import ActionResult
 
@@ -28,17 +29,6 @@ _VANILLA_DIMENSIONS = {
 def _dimension_id(value: Any) -> str:
     dimension = str(value or "").strip().lower()
     return _VANILLA_DIMENSIONS.get(dimension, dimension)
-
-
-@dataclass(frozen=True)
-class StepSpec:
-    description: str
-    tool: str
-    arguments: dict[str, Any]
-    verify: dict[str, Any]
-    retries: int = 1
-    timeout_s: float = 60.0
-    effect_class: str = "reconcile"
 
 
 class Verifier:

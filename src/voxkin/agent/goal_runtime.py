@@ -6,7 +6,7 @@ import math
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from typing import Any, Awaitable, Callable
 
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
@@ -19,10 +19,7 @@ from voxkin.agent.cognitive_recovery import (
     FORTRESS_RECOVERY_SURVEY,
     FORTRESS_SAFETY_WAIT_REASON,
     Interrupt,
-    bind_original_attempt,
     diagnosis_ready,
-    fortress_move_verified,
-    fortress_recovery_survey_verified,
     fortress_safety_wait_ready,
     fortress_survey_site,
     interrupt_plan,
@@ -35,18 +32,16 @@ from voxkin.agent.cognitive_recovery import (
     terminal_failure,
 )
 from voxkin.agent.decision_brain import DecisionBrain
+from voxkin.agent.goal_dispatch import ActionPlan, PreparedAction, StrategySelection, prepare_action, reserve_action
+from voxkin.agent.goal_observation import GoalObservation, maybe_int, s4_fresh_terminal_observation
+from voxkin.agent.method_verifier import MethodVerifier
 from voxkin.agent.goal_checkpoint import GOAL_STATE_VERSION, migrate_goal_checkpoint
 from voxkin.agent.goal_methods import (
     S3_MINING_PICKAXES,
-    S3_OVERWORLD_WOOD_LOGS,
     S4_HORIZONTAL_LENGTH,
-    _bed_inside,
     _danger_now,
-    _fresh_terminal_state,
     _is_day,
-    _s3_wood_search_context,
     _s4_stable_world_id,
-    _shelter_structurally_ready,
     canonical_s5_portal_dimension,
     mark_s4_known_no_safe_stair,
     normalize_s5_portal_transition,
@@ -57,7 +52,6 @@ from voxkin.agent.goal_methods import (
     s4_distinct_surface_stops,
     s5_portal_hint,
     start_s3_ore_region,
-    verify_s4_depth_reached,
 )
 from voxkin.agent.goal_methods import (
     choose_early_action as choose_early_action,
@@ -83,6 +77,7 @@ from voxkin.agent.goal_policy import (
     S6_STRONGHOLD_MAX_DESCENT_LAYERS,
     S6_STRONGHOLD_SEGMENT_LAYERS,
     GoalPolicy,
+    PolicyDecision,
     StageGoalPolicy,
     method_stage,
 )
@@ -102,7 +97,6 @@ from voxkin.agent.late_game_methods import (
     _S5_FLINT_SURFACE,
     _S5_GRAVEL_RECOVERY,
     S5_COVERED_EXIT_ASCENT,
-    S5_DRY_SURFACE_RETREAT,
     S5_FOOD_REARM,
     S5_FURNACE_RETREAT,
     choose_s5_action,
@@ -114,10 +108,10 @@ from voxkin.agent.obsidian_return import record_obsidian_trip
 from voxkin.agent.outcome_reconciler import (
     ACTIVE_RECEIPTS,
     TERMINAL_RECEIPTS,
+    ActionDelivery,
     OutcomeReconciler,
 )
 from voxkin.agent.progress_budget import (
-    S5_WOOD_NEW_GROUND,
     SURVIVAL_SHELTER_READY,
     _extend,
     observe_s5_rebuild_baseline,
@@ -125,7 +119,6 @@ from voxkin.agent.progress_budget import (
 from voxkin.agent.progress_monitor import (
     _open_recovery_window,
     absolute_deadline,
-    nether_site,
     record_s4_hazard_retreat,
     restore_s4_ledge_bypass_window,
     restore_s4_retreat_window,
@@ -133,19 +126,13 @@ from voxkin.agent.progress_monitor import (
     stage_progress,
 )
 from voxkin.agent.recovery_evidence import (
-    S4_SURFACE_SUPPLY_ASCENT,
-    S4_SURFACE_SUPPLY_EXIT,
-    S4_SURFACE_WOOD_RELOCATION,
-    SURFACE_IRON_RELOCATION,
     SurfaceWoodEvidence,
     _fresh_terminal_observation,
     confirmed_blaze_safety_preemption,
     confirmed_dragon_combat_window,
-    dry_overworld_surface,
     failure_reason,
 )
 from voxkin.agent.s4_horizontal_recovery import (
-    S4_HORIZONTAL_FALLBACK,
     S4_HORIZONTAL_HAZARD,
     S4_HORIZONTAL_RELOCATION,
     S4_HORIZONTAL_RETREAT,
@@ -153,36 +140,28 @@ from voxkin.agent.s4_horizontal_recovery import (
     confirmed_s4_horizontal_hazard,
     continue_s4_verified_retreat,
     remember_s4_horizontal_hazard,
-    s4_hazard_step_matches_footing,
-    verified_s4_hazard_retreat,
     verified_s4_relocation_swim_handoff,
 )
+from voxkin.agent.s4_stair_evidence import classify_s4_stair_evidence
 from voxkin.agent.s4_surface_renewal import (
     S4_RENEWAL_ASCENT,
-    S4_RENEWAL_EXIT,
     S4_RENEWAL_GROUND,
     S4_RENEWAL_STEPS,
     record_s4_surface_renewal,
-    s4_current_renewal_receipt,
-    s4_renewal_dispatch_eligible,
-    verify_s4_renewal_achievement,
 )
 from voxkin.agent.s4_water_layer_recovery import (
     S4_WATER_LAYER,
     S4_WATER_LAYER_DESCENT,
-    S4_WATER_LAYER_PROBE,
     S4_WATER_LAYER_ROUTE_STOPPED,
     S4_WATER_LAYER_STEPS,
     record_s4_water_layer_recovery,
-    s4_water_layer_dispatch_eligible,
-    verify_s4_water_layer_descent,
-    verify_s4_water_layer_probe,
 )
 from voxkin.agent.resource_policy import batch_resource_step, choose_supply_opportunity
-from voxkin.agent.runner import StepSpec, Verifier
+from voxkin.agent.runner import Verifier
+from voxkin.agent.step_spec import StepSpec
 from voxkin.agent.s2_shoreline_recovery import S2_DRY_BANK_RELOCATION, confirmed_s2_shoreline_preemption
 from voxkin.agent.station_craft_recovery import (
-    STATION_CRAFT_RECOVERY, station_craft_evidence, station_craft_method, station_craft_step_matches,
+    STATION_CRAFT_RECOVERY, station_craft_evidence, station_craft_step_matches,
 )
 from voxkin.agent.strategy_choices import (
     OPTIONAL_STRATEGIES,
@@ -225,19 +204,6 @@ def _safety_rejection(pending: dict, data: dict) -> tuple[bool, int | None]:
             # 旧桥可以同时回报 stale_observation 和一个已生效的本地安全反射。
             return True, revision
     return (data.get("admission") or {}).get("reason") in {"safety_active", "mining_hostiles"}, None
-
-
-@dataclass(frozen=True)
-class _StrategySelection:
-    event_key: str
-    request_id: str
-    candidate: str
-    original_method: str
-    step: StepSpec
-    context: dict[str, Any]
-    revision: int
-    expires_at: float
-    retry_of_action_id: str | None = None
 
 
 class GoalRuntime:
@@ -284,8 +250,8 @@ class GoalRuntime:
         self._fortress_decision = False
         self._diagnosing_recovery = False
         self._wood_prefetch: WoodPrefetch | None = None
-        self._strategy_selection: _StrategySelection | None = None
-        self._strategy_admission_retry: _StrategySelection | None = None
+        self._strategy_selection: StrategySelection | None = None
+        self._strategy_admission_retry: StrategySelection | None = None
         self._decision_after: tuple[str, int | None] | None = None
         self._s6_reflex_generation = 0
         self.task_id: int | None = None
@@ -329,7 +295,7 @@ class GoalRuntime:
                 self._late_action_recovery(collect, state)
 
     def _method_failure_count(self, method_key: str) -> int:
-        return self._stage_policy._method_failure_count(method_key)
+        return self._progress.method_failures(self.state, method_key)
 
     def _surface_ascent(self, state: dict, route_key: str, target: dict | None = None) -> tuple[StepSpec, str]:
         return self._stage_policy._surface_ascent(state, route_key, target)
@@ -755,7 +721,7 @@ class GoalRuntime:
             ):
                 context = self._strategy_admission_context(fresh)
                 if context is not None and type(fresh.get("revision")) is int:
-                    self._strategy_selection = _StrategySelection(
+                    self._strategy_selection = StrategySelection(
                         fork.key, request_id, chosen, method_key, fork.options[chosen], context, fresh["revision"],
                         time.time() + min(brain.config.result_ttl_s, MAX_READY_WAIT_S),
                     )
@@ -777,7 +743,7 @@ class GoalRuntime:
                 "position": dict(world["position"]), "inventory": dict(world["inventory"]),
                 "health": world["health"], "food": world["food"], "epoch": executor["epoch"]}
 
-    def _strategy_admission_matches(self, selection: _StrategySelection, world: dict) -> bool:
+    def _strategy_admission_matches(self, selection: StrategySelection, world: dict) -> bool:
         revision = world.get("revision")
         return (not self._stop_requested
                 and time.time() < min(selection.expires_at, self.state["deadline_at"], absolute_deadline(self.state))
@@ -1178,7 +1144,9 @@ class GoalRuntime:
         if saved and isinstance(saved.get("unresolved_action"), dict):
             self.state = saved
             unresolved = saved["unresolved_action"]
-            current = dict(self.state_provider() or {})
+            current = await self._await_landing(unresolved, dict(self.state_provider() or {}))
+            if self._stop_requested:
+                return self._result(False, "cancelled", self._stop_reason)
             if (unresolved.get("tool") == "fight_dragon" and unresolved.get("status") == "preempted"
                     and unresolved.get("receipt_confirmed") is True and str(current.get("dimension")).removeprefix("minecraft:") == "the_end"):
                 # 重连时地形往往先于实体和 Boss 栏到达。等待同一末地内的服务器观察。
@@ -1243,7 +1211,6 @@ class GoalRuntime:
             )
         self.state = saved or self._new_state()
         migrate_goal_checkpoint(self.state, self.goal, now=time.time(), resume=resume)
-        budget = self.state["budget"]
         counters = self.state.setdefault("counters", {"actions": 0, "attempts": {}})
         counters.setdefault("actions", 0)
         self._progress.initialize(self.state)
@@ -1274,7 +1241,7 @@ class GoalRuntime:
             if expired and not has_pending_action:
                 return await self._finish_at_deadline()
             reconciliation_baseline = (
-                self._pending_reconciliation_baseline(pending)
+                self._observation_checks.pending_reconciliation_baseline(pending)
                 if has_pending_action
                 else None
             )
@@ -1373,167 +1340,23 @@ class GoalRuntime:
                     self.state.update(status="waiting", block_reason=SURVIVAL_SHELTER_READY, detail=detail)
                     self._save()
                     return self._result(False, "waiting", detail)
-                limit = self._progress.action_limit(self.state)
-                recovery_step = None
-                monitor = self.state.get("autonomy")
-                shelter_before_review = (self.goal.stage == "S2" and state.get("is_day") is False
-                                         and bool(self.state.get("s2_wool_threat_hold")))
-                stage_policy = self._stage_policy
-                wool_hold = self.state.get("s2_wool_threat_hold")
-                wool_recovery = stage_policy._plan_s2_wool_threat(state) if self.goal.stage == "S2" else None
-                if wool_hold and not self.state.get("s2_wool_threat_hold"):
-                    self._save()
-                if wool_recovery is not None and wool_recovery[0] is None:
-                    if self.state.get("status") != "waiting" or self.state.get("block_reason") != S2_WOOL_THREAT_WAIT:
-                        self.state.update(status="waiting", block_reason=S2_WOOL_THREAT_WAIT)
-                        self._save()
-                    await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
-                    continue
-                if original_retry:
-                    admission_retry = self._retry_original_blaze_admission(state)
-                    if admission_retry is None:
-                        return self._saved_terminal_result()
-                else:
-                    admission_retry = self._retry_fortress_admission(state) if monitor is not None else None
-                wood_probe = stage_policy._wood_probe_after_relocation(state, monitor) if monitor is not None and not admission_retry else None
-                furnace_repair = stage_policy._furnace_before_review(state, monitor) if monitor is not None else None
-                if furnace_repair is not None and furnace_repair[0] is None:
-                    wait_reason = furnace_repair[1]
-                    if self.state.get("status") != "waiting" or self.state.get("block_reason") != wait_reason:
-                        self.state.update(status="waiting", block_reason=wait_reason)
-                        self._save()
-                    await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
-                    continue
-                s5_exit = stage_policy._s5_covered_exit_before_review(state, monitor) if monitor is not None else None
-                if s5_exit is not None and s5_exit[0] is None:
-                    self.state.update(status="waiting", block_reason=s5_exit[1])
-                    self._save()
-                    await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
-                    continue
-                stage_repair = stage_policy.next_repair(state, monitor, s5_exit) if monitor is not None else None
-                local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
-                if (local_repair is None and self.goal.stage == "S2" and self.policy is None and monitor is not None
-                        and self._progress.can_dispatch(self.state, time.time())):
-                    local_repair = stage_policy.stalled_wool_before_review(state, monitor)
-                if local_repair is None and monitor is not None:
-                    local_repair = self._s4_interrupted_relocation_before_review(state, monitor)
-                station_craft = None
-                if local_repair is None and self.policy is None and self._progress.can_dispatch(self.state, time.time()):
-                    station_repair = stage_policy.station_craft_repair(state, completed_events)
-                    if station_repair:
-                        repair_step, repair_key, station_craft = station_repair
-                        local_repair = (repair_step, repair_key)
-                if local_repair:
-                    recovery_step, recovery_key = local_repair
-                elif monitor is not None and (not shelter_before_review or
-                        max(monitor["dispatches"], self.state["counters"]["actions"]) >= budget["hard_actions"]):
-                    review_time = time.time()
-                    disposition, recovery_step = self._progress.review(
-                        self.state, state, review_time,
-                        terrain_detour=lambda: self._s4_horizontal_terrain_detour(state)
-                        or stage_policy._s5_terrain_detour(state),
-                        terrain_followup=lambda: self._s4_horizontal_terrain_detour(
-                            state, followup=True, soft_elapsed=review_time >= self.state["deadline_at"],
-                        ),
-                    )
-                    if disposition == "interrupt":
-                        self.request_cognitive_interrupt(monitor["reason"])
-                    elif disposition:
-                        return self._block(disposition, "达到任务硬上限" if disposition == "budget_hard_limit" else "可用的局部恢复和认知升级次数已用完")
-                if monitor is None and int(self.state["counters"]["actions"]) >= limit:
-                    if budget["mode"] == "adaptive":
-                        return self._block("budget_no_progress", f"连续 {budget['max_actions']} 个动作未取得新进展")
-                    return self._block("budget_actions", "目标动作预算耗尽")
-
-                supply = (None if self.policy is not None or recovery_step is not None or self.goal.stage == "S3" and self.state.get("s3_low_oxygen_relocation_required")
-                          else choose_supply_opportunity(self.goal.stage, state, self.state))
-                if recovery_step is not None:
-                    step = recovery_step
-                    method_key = (recovery_key if local_repair else monitor.pop("local_stage_method", None)
-                                  or f"autonomy:recovery:{step.tool}")
-                    step_index = None
-                elif supply is not None:
-                    step, method_key = supply
-                    step_index = None
-                elif self.policy is not None or self.goal.stage in {"S0", "S1", "S2", "S3", "S4", "S5", "S6"}:
-                    if self.policy is None:
-                        self._refresh_stage_recovery(state)
-                        decision = stage_policy.choose(state, completed_events)
-                    else:
-                        decision = self.policy.choose(state, self.state)
-                    if decision.block_reason:
-                        return self._block(decision.block_reason, decision.detail)
-                    if decision.wait_reason:
-                        self.state.update(status="waiting", block_reason=decision.wait_reason)
-                        self._save()
-                        timeout = absolute_deadline(self.state) - time.time() if shelter_before_review else decision.wait_timeout
-                        await self._wait_for_observation(timeout=timeout)
-                        continue
-                    if decision.refresh:
-                        self._save()
-                        continue
-                    if decision.step is None or not decision.method_key:
-                        return self._block("invalid_policy_decision", "目标策略没有提供可执行动作或子任务身份")
-                    step, method_key, step_index = decision.step, decision.method_key, decision.step_index
-                else:
-                    steps = self._method_steps()
-                    step_index = int(self.state.get("method_index", 0))
-                    while step_index < len(steps):
-                        candidate = steps[step_index]
-                        if candidate.verify.get("type") != "always":
-                            verified, _ = self.verifier.check(candidate.verify, state)
-                            if verified:
-                                self.state["method_index"] = step_index + 1
-                                self._save()
-                                self.store.log_event(task_id, "method_step_reconciled", {"index": step_index, "tool": candidate.tool})
-                                step_index += 1
-                                continue
-                        break
-                    self.state["method_index"] = step_index
-                    self._save()
-                    if step_index >= len(steps):
-                        if not self.state.get("replanned_after_method_exhaustion"):
-                            self.state["method_index"] = 0
-                            self.state["replanned_after_method_exhaustion"] = True
-                            self.store.log_event(task_id, "method_replanned_from_observation", {"reason": reason})
-                            self._save()
-                            continue
-                        return self._block("method_exhausted", f"方法已执行完，但目标条件仍不满足：{reason}")
-                    step = steps[step_index]
-                    method_key = f"{self.goal.method_id}:{step_index}"
-
                 if self.policy is None:
-                    step, method_key, step_index = stage_policy.prepare(state, step, method_key, step_index)
-                if monitor is not None and not admission_retry:
-                    method_key = site_method(monitor, step, method_key, state)
-                planned_scope = (_s4_stable_world_id(state), dimension_id(state.get("dimension")))
-                planned_recovery = (step.verify.get("s2_wool_recovery")
-                                    or step.verify.get("site") in {_S5_FLINT_SURFACE, S2_DRY_BANK_RELOCATION}
-                                    or step.verify.get("site") in S4_WATER_LAYER_STEPS
-                                    or step.verify.get("type") == FORTRESS_RECOVERY_SURVEY)
-                if not local_repair and not shelter_before_review and not planned_recovery and (
-                        self.decision_brain is not None or self.state.get("cognitive_signal")
-                        or (self.interrupts_enabled and self.state.get("cognitive_failures"))
-                        or self._method_failure_count(method_key) >= self.goal.budget.max_attempts_per_method):
-                    selection = await self._select_strategy(step, method_key, step_index, state)
-                    if selection is None:
-                        if self.state.get("status") == "blocked":
-                            return self._result(False, "blocked", self.state["detail"])
-                        continue
-                    step, method_key, step_index = selection
-                if self.policy is None and step.verify.get("site") != S5_FOOD_REARM:
-                    step = batch_resource_step(self.goal.stage, step, state)
-                if (self.policy is None and step.tool == "strip_mine"
-                        and str(state.get("dimension", "")).removeprefix("minecraft:") == "overworld"):
-                    mining = stage_policy._mining_threat_handoff(step, method_key, step_index, state)
-                    if mining is None:
-                        self.state.update(status="waiting", block_reason="暂停采矿，等待八格警戒区清空或安全反射接管")
-                        self._save()
-                        await self._wait_for_observation()
-                        continue
-                    step, method_key, step_index = mining
+                    plan = await self._plan_stage_action(state, completed_events, reason, original_retry)
+                else:
+                    # 玩家委托走自己的策略，不进入通关补给、阶段恢复或认知选路。
+                    if not self._progress.can_dispatch(self.state, time.time()):
+                        if time.time() >= absolute_deadline(self.state):
+                            return self._block_elapsed()
+                        return self._block("budget_actions", "目标动作预算耗尽")
+                    plan = await self._resolve_decision(self.policy.choose(state, self.state))
+                if plan is None:
+                    continue
+                if not isinstance(plan, ActionPlan):
+                    return plan
+                step = plan.step
                 outcome = await self._execute_step(
-                    step, method_key, step_index, planned_scope=planned_scope, station_craft=station_craft,
+                    step, plan.method_key, plan.step_index, planned_scope=plan.planned_scope,
+                    station_craft=plan.station_craft,
                 )
                 if outcome == "preempted":
                     preemptions += 1
@@ -1594,6 +1417,177 @@ class GoalRuntime:
             self.store.set_status(task_id, "disconnected")
             raise
 
+    async def _resolve_decision(
+        self, decision: PolicyDecision, *, shelter: bool = False,
+    ) -> ActionPlan | dict | None:
+        # 两种策略用同一结构交付结果。只有运行器能等待、保存或结束目标。
+        if decision.block_reason:
+            return self._block(decision.block_reason, decision.detail)
+        if decision.wait_reason:
+            self.state.update(status="waiting", block_reason=decision.wait_reason)
+            self._save()
+            timeout = absolute_deadline(self.state) - time.time() if shelter else decision.wait_timeout
+            await self._wait_for_observation(timeout=timeout)
+            return None
+        if decision.refresh:
+            self._save()
+            return None
+        if decision.step is None or not decision.method_key:
+            return self._block("invalid_policy_decision", "目标策略没有提供可执行动作或子任务身份")
+        return ActionPlan(decision.step, decision.method_key, decision.step_index)
+
+    def _linear_plan(self, state: dict, reason: str) -> ActionPlan | dict | None:
+        task_id = self.task_id
+        steps = self._method_steps()
+        step_index = int(self.state.get("method_index", 0))
+        while step_index < len(steps):
+            candidate = steps[step_index]
+            if candidate.verify.get("type") != "always":
+                verified, _ = self.verifier.check(candidate.verify, state)
+                if verified:
+                    self.state["method_index"] = step_index + 1
+                    self._save()
+                    self.store.log_event(task_id, "method_step_reconciled", {"index": step_index, "tool": candidate.tool})
+                    step_index += 1
+                    continue
+            break
+        self.state["method_index"] = step_index
+        self._save()
+        if step_index >= len(steps):
+            if not self.state.get("replanned_after_method_exhaustion"):
+                self.state["method_index"] = 0
+                self.state["replanned_after_method_exhaustion"] = True
+                self.store.log_event(task_id, "method_replanned_from_observation", {"reason": reason})
+                self._save()
+                return None
+            return self._block("method_exhausted", f"方法已执行完，但目标条件仍不满足：{reason}")
+        step = steps[step_index]
+        method_key = f"{self.goal.method_id}:{step_index}"
+        return ActionPlan(step, method_key, step_index)
+
+    async def _wait_for_repair(self, reason: str) -> None:
+        if self.state.get("status") != "waiting" or self.state.get("block_reason") != reason:
+            self.state.update(status="waiting", block_reason=reason)
+            self._save()
+        await self._wait_for_observation(timeout=absolute_deadline(self.state) - time.time())
+
+    async def _plan_stage_action(
+        self, state: dict, completed_events: set[str], reason: str, original_retry: dict | None,
+    ) -> ActionPlan | dict | None:
+        budget = self.state["budget"]
+        limit = self._progress.action_limit(self.state)
+        recovery_step = None
+        monitor = self.state.get("autonomy")
+        shelter_before_review = (self.goal.stage == "S2" and state.get("is_day") is False
+                                 and bool(self.state.get("s2_wool_threat_hold")))
+        stage_policy = self._stage_policy
+        wool_hold = self.state.get("s2_wool_threat_hold")
+        wool_recovery = stage_policy._plan_s2_wool_threat(state) if self.goal.stage == "S2" else None
+        if wool_hold and not self.state.get("s2_wool_threat_hold"):
+            self._save()
+        if wool_recovery is not None and wool_recovery[0] is None:
+            await self._wait_for_repair(S2_WOOL_THREAT_WAIT)
+            return None
+        if original_retry:
+            admission_retry = self._retry_original_blaze_admission(state)
+            if admission_retry is None:
+                return self._saved_terminal_result()
+        else:
+            admission_retry = self._retry_fortress_admission(state) if monitor is not None else None
+        wood_probe = stage_policy._wood_probe_after_relocation(state, monitor) if monitor is not None and not admission_retry else None
+        furnace_repair = stage_policy._furnace_before_review(state, monitor) if monitor is not None else None
+        if furnace_repair is not None and furnace_repair[0] is None:
+            await self._wait_for_repair(furnace_repair[1])
+            return None
+        s5_exit = stage_policy._s5_covered_exit_before_review(state, monitor) if monitor is not None else None
+        if s5_exit is not None and s5_exit[0] is None:
+            await self._wait_for_repair(s5_exit[1])
+            return None
+        stage_repair = stage_policy.next_repair(state, monitor, s5_exit) if monitor is not None else None
+        local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
+        if (local_repair is None and self.goal.stage == "S2" and monitor is not None
+                and self._progress.can_dispatch(self.state, time.time())):
+            local_repair = stage_policy.stalled_wool_before_review(state, monitor)
+        if local_repair is None and monitor is not None:
+            local_repair = self._s4_interrupted_relocation_before_review(state, monitor)
+        station_craft = None
+        if local_repair is None and self._progress.can_dispatch(self.state, time.time()):
+            station_repair = stage_policy.station_craft_repair(state, completed_events)
+            if station_repair:
+                repair_step, repair_key, station_craft = station_repair
+                local_repair = (repair_step, repair_key)
+        if local_repair:
+            recovery_step, recovery_key = local_repair
+        elif monitor is not None and (not shelter_before_review or
+                max(monitor["dispatches"], self.state["counters"]["actions"]) >= budget["hard_actions"]):
+            review_time = time.time()
+            disposition, recovery_step = self._progress.review(
+                self.state, state, review_time,
+                terrain_detour=lambda: self._s4_horizontal_terrain_detour(state)
+                or stage_policy._s5_terrain_detour(state),
+                terrain_followup=lambda: self._s4_horizontal_terrain_detour(
+                    state, followup=True, soft_elapsed=review_time >= self.state["deadline_at"],
+                ),
+            )
+            if disposition == "interrupt":
+                self.request_cognitive_interrupt(monitor["reason"])
+            elif disposition:
+                return self._block(disposition, "达到任务硬上限" if disposition == "budget_hard_limit" else "可用的局部恢复和认知升级次数已用完")
+        if monitor is None and int(self.state["counters"]["actions"]) >= limit:
+            if budget["mode"] == "adaptive":
+                return self._block("budget_no_progress", f"连续 {budget['max_actions']} 个动作未取得新进展")
+            return self._block("budget_actions", "目标动作预算耗尽")
+
+        supply = (None if recovery_step is not None or self.goal.stage == "S3" and self.state.get("s3_low_oxygen_relocation_required")
+                  else choose_supply_opportunity(self.goal.stage, state, self.state))
+        if recovery_step is not None:
+            step = recovery_step
+            method_key = (recovery_key if local_repair else monitor.pop("local_stage_method", None)
+                          or f"autonomy:recovery:{step.tool}")
+            step_index = None
+        elif supply is not None:
+            step, method_key = supply
+            step_index = None
+        else:
+            if self.goal.stage in {"S0", "S1", "S2", "S3", "S4", "S5", "S6"}:
+                self._refresh_stage_recovery(state)
+                plan = await self._resolve_decision(stage_policy.choose(state, completed_events), shelter=shelter_before_review)
+            else:
+                plan = self._linear_plan(state, reason)
+            if not isinstance(plan, ActionPlan):
+                return plan
+            step, method_key, step_index = plan.step, plan.method_key, plan.step_index
+        step, method_key, step_index = stage_policy.prepare(state, step, method_key, step_index)
+        if monitor is not None and not admission_retry:
+            method_key = site_method(monitor, step, method_key, state)
+        planned_scope = (_s4_stable_world_id(state), dimension_id(state.get("dimension")))
+        planned_recovery = (step.verify.get("s2_wool_recovery")
+                            or step.verify.get("site") in {_S5_FLINT_SURFACE, S2_DRY_BANK_RELOCATION}
+                            or step.verify.get("site") in S4_WATER_LAYER_STEPS
+                            or step.verify.get("type") == FORTRESS_RECOVERY_SURVEY)
+        if not local_repair and not shelter_before_review and not planned_recovery and (
+                self.decision_brain is not None or self.state.get("cognitive_signal")
+                or (self.interrupts_enabled and self.state.get("cognitive_failures"))
+                or self._method_failure_count(method_key) >= self.goal.budget.max_attempts_per_method):
+            selection = await self._select_strategy(step, method_key, step_index, state)
+            if selection is None:
+                if self.state.get("status") == "blocked":
+                    return self._result(False, "blocked", self.state["detail"])
+                return None
+            step, method_key, step_index = selection
+        if step.verify.get("site") != S5_FOOD_REARM:
+            step = batch_resource_step(self.goal.stage, step, state)
+        if (step.tool == "strip_mine"
+                and str(state.get("dimension", "")).removeprefix("minecraft:") == "overworld"):
+            mining = stage_policy._mining_threat_handoff(step, method_key, step_index, state)
+            if mining is None:
+                self.state.update(status="waiting", block_reason="暂停采矿，等待八格警戒区清空或安全反射接管")
+                self._save()
+                await self._wait_for_observation()
+                return None
+            step, method_key, step_index = mining
+        return ActionPlan(step, method_key, step_index, planned_scope, station_craft)
+
     def _new_state(self) -> dict[str, Any]:
         now = time.time()
         return {
@@ -1643,6 +1637,10 @@ class GoalRuntime:
             and (not explicit_resume or self._stop_requested)
             and not migrated
         ):
+            if action_started is not None:
+                # 准备期间用户已停止。未发出的动作不能占用在途位置和预算。
+                self.state = persisted
+                return
             # 保持用户暂停/blocked 作为当前状态，但仍持久化取消竞态产生的
             # pending receipt、结构化进度与恢复元数据。
             self.state["status"] = persisted_status
@@ -1651,10 +1649,16 @@ class GoalRuntime:
         self.state["updated_at"] = time.time()
         self._progress.sync_subtasks(self.state)
         if action_outcome or (action_started is not None and self.state["status"] == "active"):
-            stored = self.store.save_goal_state(
-                self.task_id, self.state, action_outcome=action_outcome, action_started=action_started,
-                task_status=task_status if task_status == self.state["status"] else None,
-            )
+            try:
+                stored = self.store.save_goal_state(
+                    self.task_id, self.state, action_outcome=action_outcome, action_started=action_started,
+                    task_status=task_status if task_status == self.state["status"] else None,
+                )
+            except Exception:
+                # SQLite 已回滚。后续的暂停或退出不能把未提交的预约重新写入。
+                if persisted is not None:
+                    self.state = persisted
+                raise
             if stored is False:
                 self.state = self.store.load_goal_state(self.task_id) or self.state
         elif task_status is not None and task_status == self.state["status"]:
@@ -1757,7 +1761,7 @@ class GoalRuntime:
         method_key: str,
         *,
         s6_admission_baseline: tuple[dict[str, Any], int] | None = None,
-        strategy_selection: _StrategySelection | None = None,
+        strategy_selection: StrategySelection | None = None,
     ) -> str | None:
         admission = data.get("admission")
         if not isinstance(admission, dict) or not (
@@ -1906,7 +1910,7 @@ class GoalRuntime:
         self._save()
         return "retry"
 
-    def _hold_strategy_admission(self, selection: _StrategySelection | None, pending: dict, data: dict) -> None:
+    def _hold_strategy_admission(self, selection: StrategySelection | None, pending: dict, data: dict) -> None:
         admission = data["admission"]
         if (selection is None or selection.retry_of_action_id or pending.get("receipt_confirmed") is not True
                 or admission.get("source") not in (None, "bridge") or admission["reason"] != "stale_observation"):
@@ -2227,205 +2231,19 @@ class GoalRuntime:
         if event not in events:
             events.append(event)
 
-    def _s4_fresh_terminal_observation(
-        self,
-        pending: dict[str, Any],
-        status: str,
-        state: dict[str, Any],
-        data: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        for observation in (state, data.get("observation")):
-            if isinstance(observation, dict) and _fresh_terminal_state(pending, status, observation):
-                return observation
-        return None
+    _s4_fresh_terminal_observation = staticmethod(s4_fresh_terminal_observation)
+
+    @property
+    def _method_verifier(self) -> MethodVerifier:
+        return MethodVerifier(
+            goal_stage=self.goal.stage, method_stage=self._method_stage, verifier=self.verifier,
+            observation=self._observation_checks,
+        )
 
     def _verify_pending_method_condition(
-        self,
-        condition: dict[str, Any],
-        state: dict[str, Any],
-        pending: dict[str, Any],
-        status: str,
-        data: dict[str, Any],
+        self, condition: dict, state: dict, pending: dict, status: str, data: dict,
     ) -> tuple[bool, str]:
-        if pending.get(STATION_CRAFT_RECOVERY):
-            observation = _fresh_terminal_observation(pending, data)
-            if (status != "succeeded" or pending.get("receipt_confirmed") is not True or not observation
-                    or observation.get("ready") is not True or observation.get("alive") is not True
-                    or observation.get("world_id") != pending.get("baseline_world_id")
-                    or dimension_id(observation.get("dimension")) != "minecraft:overworld"):
-                return False, "尚未在工作台恢复动作的新鲜回执中确认合成结果"
-            return self.verifier.check(condition, observation, data)
-        if condition.get("site") in {S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT}:
-            observation = _fresh_terminal_observation(pending, data) or {}
-            access = observation.get("surface_access") or {}
-            safe_footing = dry_overworld_surface(observation) or (condition["site"] == S4_SURFACE_SUPPLY_ASCENT
-                and access.get("covered_footing") is True and not access.get("in_water"))
-            if (status != "succeeded" or pending.get("receipt_confirmed") is not True
-                    or not _fresh_terminal_state(pending, status, state) or not safe_footing
-                    or dimension_id(observation.get("dimension")) != "minecraft:overworld"
-                    or observation.get("overworld_search_hostiles") != []):
-                return False, "返程后尚未确认计划高度上的安全干地"
-            return self.verifier.check(condition, observation, data)
-        if condition.get("site") == _S5_FLINT_SURFACE and condition.get("leg") != "gravel":
-            observation = _fresh_terminal_observation(pending, data)
-            access = (observation or {}).get("surface_access") or {}
-            exposed = (type(access.get("sky_light")) is int and access["sky_light"] >= 12
-                       and (access.get("connected_land") is True or access.get("dry_footing") is True))
-            on_dry_ground = (not access.get("in_water") and
-                             (exposed or condition.get("leg") not in {"exit", "shore"} and access.get("covered_footing") is True))
-            if (status != "succeeded" or pending.get("receipt_confirmed") is not True or not _fresh_terminal_state(pending, status, state)
-                    or str((observation or {}).get("dimension")).removeprefix("minecraft:") != "overworld" or not on_dry_ground):
-                return False, "上行或换岸后缺少主世界干地的新鲜回执"
-            if condition.get("leg") == "bank_rise":
-                ascent = data.get("surface_ascent")
-                ascent = ascent if isinstance(ascent, dict) else {}
-                feet, landed = observation.get("position"), ascent.get("position")
-                extent = ascent.get("connected_extent")
-                if (not self._finite_position(feet) or not self._finite_position(landed)
-                        or any(math.floor(float(feet[a])) != math.floor(float(landed[a])) for a in "xz")
-                        or abs(float(feet["y"]) - float(landed["y"])) > 1
-                        or not self._finite_number(extent) or float(extent) < 8
-                        or access.get("connected_land") is not True):
-                    return False, "短台阶后还没有确认通向新干地的实际落脚"
-            if condition.get("type") in {"min_height", "position"}:
-                return self._verify_method_condition(condition, observation)
-        if condition.get("type") == COGNITIVE_OBSERVATION:
-            observation = _fresh_terminal_observation(pending, data)
-            measured = (status == "succeeded" and pending.get("receipt_confirmed") is True and observation is not None
-                        and self._state_usable(observation)[0])
-            return measured, "已收到 Bridge 同会话的新鲜观察" if measured else "缺少 Bridge 同会话的新鲜观察"
-        if condition.get("type") == FORTRESS_RECOVERY_SURVEY:
-            measured = status == "succeeded" and fortress_recovery_survey_verified(condition, pending, data)
-            return measured, "已确认当前脚位的要塞观察" if measured else "原地侦察缺少同一脚位的新鲜干地回执"
-        if condition.get("type") == "cognitive_fortress_move":
-            reached = (status == "succeeded" and _fresh_terminal_state(pending, status, state)
-                       and fortress_move_verified(pending, data))
-            return reached, "已实际抵达选中的要塞干地" if reached else "缺少更新后的要塞落脚点或未到达所选走廊"
-        if self._method_stage == "S4" and condition.get("site") in S4_WATER_LAYER_STEPS:
-            check = (verify_s4_water_layer_probe if condition["site"] == S4_WATER_LAYER_PROBE
-                     else verify_s4_water_layer_descent)
-            verified = self._state_usable(state)[0] and check(pending, status, data, state)
-            return verified, "已确认计划的干燥脚位" if verified else "缺少原动作的同世界干燥脚位证据"
-        if self._method_stage == "S4" and condition.get("site") in {S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT}:
-            verified = self._state_usable(state)[0] and verify_s4_renewal_achievement(pending, status, data, state)
-            return verified, "已确认上行的新脚位" if verified else "缺少新鲜回执确认上行高度或露天出口"
-        if self._method_stage == "S4" and condition.get("site") == S4_HORIZONTAL_RETREAT:
-            settled = verified_s4_hazard_retreat(pending, status, data, state)
-            return settled, "已确认退回原来走过的干燥检查点" if settled else "缺少在旧干地脚位落脚的终态证据"
-        if (self._method_stage, condition.get("type")) in {
-            ("S4", "s4_water_bypass"), ("S4", "s4_ledge_bypass"),
-            ("S5", "s5_shaft_displacement"), ("S5", "s5_nether_portal_detour"), ("S5", "s5_nether_short_retreat"),
-        }:
-            observation = _fresh_terminal_observation(pending, data)
-            origin = pending.get("baseline_position")
-            end = (observation or {}).get("position")
-            if (not self._finite_position(origin) or not self._finite_position(end)
-                    or pending.get("receipt_confirmed") is not True or not _fresh_terminal_state(pending, status, state)):
-                return False, "改道缺少新鲜位置回执"
-            distance = math.hypot(end["x"] - origin["x"], end["z"] - origin["z"])
-            if condition.get("type") in {"s5_nether_portal_detour", "s5_nether_short_retreat"} and canonical_s5_portal_dimension(observation.get("dimension")) != "minecraft:the_nether":
-                return False, "返门改道后未观察到角色仍在下界"
-            if condition.get("type") == "s5_nether_short_retreat":
-                arrived = observation.get("nether_footing")
-                if (not isinstance(arrived, dict) or any(type(arrived.get(a)) is not int for a in "xyz")
-                        or any(arrived[a] != math.floor(end[a]) for a in "xz")
-                        or arrived["y"] not in {math.floor(end["y"]), math.ceil(end["y"])}):
-                    return False, "未确认短撤后已踩到安全干地"
-                moved = any(arrived[a] != math.floor(origin[a]) for a in "xz")
-                return status == "succeeded" and moved, "已短撤到新的干地" if moved else "短撤后仍在原格"
-            if self._method_stage == "S4":
-                hazard = condition.get("hazard") or {}
-                if (not self._finite_position(hazard) or math.hypot(end["x"] - hazard["x"], end["z"] - hazard["z"]) < 7
-                        or (observation.get("surface_access") or {}).get("in_water")):
-                    return False, "尚未在离进水点足够远的干地确认新矿道"
-            if condition.get("site") == _S5_GRAVEL_RECOVERY:
-                access = observation.get("surface_access") or {}
-                if (str(observation.get("dimension")).removeprefix("minecraft:") != "overworld"
-                        or access.get("covered_footing") is not True or access.get("in_water")):
-                    return False, "横移后缺少有顶干地回执"
-                target = condition.get("gravel_target")
-                if (self._finite_position(target)
-                        and math.hypot(end["x"] - target["x"] - 0.5, end["z"] - target["z"] - 0.5) > 1.5):
-                    return False, "实际横移后尚未到已观察的砂砾旁"
-            minimum = condition.get("min_distance", 4) if condition.get("site") == _S5_GRAVEL_RECOVERY else 4
-            return status == "succeeded" and distance >= minimum, f"已观察到水平位移 {distance:.1f} 格"
-        if condition.get("type") in {"surface_ascent_relocation", "cognitive_relocation", "autonomy_relocation"} or (self._method_stage, condition.get("type")) in {
-            ("S3", "s3_mining_relocation"), ("S3", "s3_wood_relocation"), ("S2", "s2_wool_relocation"), ("S2", "s3_wood_relocation"),
-            ("S4", "s3_wood_relocation"), ("S5", "s3_wood_relocation"), ("S6", "s3_wood_relocation"),
-            ("S2", "s2_threat_relocation"), ("S4", "s4_water_relocation"), ("S4", "s4_surface_relocation"), ("S4", "s4_threat_relocation"),
-            ("S4", "s4_iron_relocation"),
-            ("S5", "s5_obsidian_relocation"), ("S5", "s5_portal_relocation"),
-            ("S5", "late_threat_relocation"), ("S6", "late_threat_relocation"),
-            ("S5", "late_material_relocation"), ("S6", "late_material_relocation"),
-        }:
-            observation = _fresh_terminal_observation(pending, data)
-            if status != "succeeded" or pending.get("receipt_confirmed") is not True or observation is None or not _fresh_terminal_state(pending, status, state):
-                return False, "换矿区缺少成功回执及同 session 新鲜观察"
-            if (condition.get("site") in {SURFACE_IRON_RELOCATION, S5_DRY_SURFACE_RETREAT, S5_WOOD_NEW_GROUND, S5_FOOD_REARM, S2_DRY_BANK_RELOCATION}
-                    and not dry_overworld_surface(observation)):
-                return False, "未在主世界确认新的露天干地落点"
-            if condition.get("site") == S4_SURFACE_WOOD_RELOCATION and not dry_overworld_surface(observation):
-                return False, "未在主世界确认新的露天找木落脚点"
-            if (condition.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_GROUND}
-                    and (not self._state_usable(state)[0] or s4_current_renewal_receipt(pending, status, data, state) is None)):
-                return False, "缺少当前同会话、同脚位的安全换矿落脚证据"
-            if condition.get("mining_threat") and observation.get("overworld_mining_hostiles") != []:
-                return False, "撤离后还未确认采矿警戒区清空"
-            if condition.get("wool_search_threat") and observation.get("overworld_search_hostiles") != []:
-                return False, "撤离后还未确认找羊警戒区清空"
-            if condition.get("site") == S5_FURNACE_RETREAT:
-                access = observation.get("surface_access") or {}
-                if (dimension_id(observation.get("dimension")) != "minecraft:overworld"
-                        or observation.get("overworld_search_hostiles") != [] or access.get("in_water")
-                        or not (access.get("covered_footing") or access.get("dry_footing"))):
-                    return False, "撤离后还未确认主世界干地及开炉警戒区清空"
-            if condition.get("site") == "s5_supply_ascent_detour":
-                access = observation.get("surface_access") or {}
-                if (str(observation.get("dimension")).removeprefix("minecraft:") != "overworld"
-                        or access.get("in_water") or not (access.get("covered_footing") or access.get("dry_footing"))):
-                    return False, "补粮改道后还未在主世界确认干地落脚点"
-            if condition.get("type") == "autonomy_relocation":
-                expected = str(condition["dimension"]).removeprefix("minecraft:")
-                if (str(observation.get("dimension")).removeprefix("minecraft:") != expected or
-                        (expected == "the_nether" and nether_site(observation) is None)):
-                    return False, "没有在原维度确认新的稳定落点"
-            relocation = data.get("relocation") or {}
-            origin = relocation.get("origin") or {}
-            destination = relocation.get("destination") or {}
-            actual = observation.get("position") or {}
-            baseline = pending.get("baseline_position") or {}
-            try:
-                numbers = [float(p[a]) for p in (origin, destination, actual, baseline) for a in "xyz"]
-                if not all(math.isfinite(v) for v in numbers):
-                    raise ValueError
-                distance = math.hypot(actual["x"] - origin["x"], actual["z"] - origin["z"])
-                baseline_error = math.dist([origin[a] for a in "xyz"], [baseline[a] for a in "xyz"])
-                endpoint_error = math.dist([actual[a] for a in "xyz"], [destination[a] for a in "xyz"])
-                args = pending.get("arguments") or {}
-                avoid = args.get("avoid_positions") or []
-                if distance < float(condition.get("min_distance", 16)) or baseline_error > 3 or endpoint_error > 3:
-                    return False, "换矿区实际位置或位移未达要求"
-                if condition.get("site") in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_GROUND}:
-                    avoid = [*avoid, *(p for p in args.get("avoid_mining_landings") or [] if abs(actual["y"] - p["y"]) <= 1)]
-                if any(math.hypot(actual["x"] - p["x"], actual["z"] - p["z"]) < 8 for p in avoid):
-                    return False, "换矿区仍在已尝试区域"
-            except (TypeError, ValueError, KeyError):
-                return False, "换矿区坐标无效"
-            if condition.get("site") == S5_FOOD_REARM and condition.get("wood_worksite"):
-                target = (pending.get("arguments") or {}).get("toward")
-                if (not self._finite_position(target)
-                        or math.hypot(origin["x"] - target["x"], origin["z"] - target["z"])
-                        - math.hypot(actual["x"] - target["x"], actual["z"] - target["z"]) < 12):
-                    return False, "尚未实走到更靠近已知木材的干地"
-            return True, "已在新鲜观察中确认换矿区"
-        if self._method_stage == "S4" and condition.get("type") == "s4_depth_reached":
-            if status not in {"succeeded", "blocked", "failed"}:
-                return False, f"S4 下探只接受 confirmed terminal receipt，当前状态={status}"
-            observation = self._s4_fresh_terminal_observation(pending, status, state, data)
-            if observation is None:
-                return False, "等待同一 Bridge session 中 revision 前进后的 S4 下探观察"
-            return verify_s4_depth_reached(condition, observation)
-        return self._verify_method_condition(condition, state)
+        return self._method_verifier.verify_pending(condition, state, pending, status, data)
 
     def _s5_portal_result(
         self,
@@ -2571,6 +2389,36 @@ class GoalRuntime:
                     self.state["s5_food_wood_worksite"] = {"position": trunks[action], "action_id": action}
                     return
 
+    def _is_unsettled_descent(self, action: dict) -> bool:
+        return (self.policy is None and self._method_stage == "S4"
+                and classify_s4_stair_evidence(action) is not None)
+
+    def _landing_evidence(self, action: dict, world: dict):
+        usable = self._state_usable(world)[0]
+        return classify_s4_stair_evidence(
+            action, world if usable else None,
+            current_is_fresh=usable and self.state_age_provider is not None,
+        )
+
+    async def _await_landing(self, action: dict, current: dict) -> dict:
+        # 原回执不可覆盖。只等待独立观察，原期限和动作预算保持不变。
+        if not self._is_unsettled_descent(action):
+            return current
+        wait = min(MAX_READY_WAIT_S, 5.0, absolute_deadline(self.state) - time.time())
+        deadline = time.monotonic() + wait
+        while not self._stop_requested:
+            evidence = self._landing_evidence(action, current)
+            if not evidence or evidence.disposition != "awaiting_footing":
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._observation_event is not None:
+                self._observation_event.clear()
+            await self._wait_for_observation(timeout=min(0.5, remaining))
+            current = dict(self.state_provider() or {})
+        return current
+
     async def _wait_for_s4_depth_observation(
         self,
         pending: dict[str, Any],
@@ -2641,6 +2489,20 @@ class GoalRuntime:
         if self._method_stage != "S4":
             return False, False
         site = (pending.get("expected_condition") or {}).get("site")
+        if data.get("reason") == "stair_landing_unconfirmed":
+            entry = {**pending, "status": status, "result_data": data}
+            evidence = self._landing_evidence(entry, current)
+            if not evidence or evidence.disposition != "replan":
+                return False, False
+            if self._s4_action_event_seen(pending, "safe_stop"):
+                return True, False
+            self.state["s4_last_resolved_footing"] = {
+                "action_id": evidence.action_id, "position": evidence.settled_position,
+                "terminal_revision": evidence.terminal_revision, "observation_revision": evidence.observed_revision,
+                "session_id": current.get("session_id"), "world_id": current.get("world_id"),
+            }
+            self._mark_s4_action_event(pending, "safe_stop")
+            return True, True
         if site in S4_WATER_LAYER_STEPS:
             if self._s4_action_event_seen(pending, "safe_stop"):
                 return True, False
@@ -3124,271 +2986,30 @@ class GoalRuntime:
         if save:
             self._save()
 
-    def _known_world_changed(self, state: dict) -> bool:
-        if self.policy is not None:
-            return False
-        previous = self.state.get("last_observation") or {}
-        old_world, new_world = previous.get("world_id"), state.get("world_id")
-        # 无服务器世界身份时，Bridge 退回会话 ID。重连只会刷新这种临时标识。
-        return (
-            isinstance(old_world, str) and bool(old_world) and old_world != previous.get("session_id")
-            and isinstance(new_world, str) and bool(new_world) and new_world != state.get("session_id")
-            and old_world != new_world
+    @property
+    def _observation_checks(self) -> GoalObservation:
+        # 重连与复活可替换整个检查点，不能缓存旧的会话基线。
+        return GoalObservation(
+            require_protocol=self.require_protocol, allow_world_change=self.policy is not None,
+            last_observation=self.state.get("last_observation") or {},
+            pending_respawn=self.state.get("pending_respawn") or {},
+            recovery=self.state.get("recovery") or {},
+            age_s=self.state_age_provider() if self.state_age_provider is not None else 0.0,
         )
 
-    def _state_usable(self, state: dict[str, Any], *, after: tuple[str, int | None] | None = None) -> tuple[bool, str]:
-        if not state:
-            return False, "缺少世界观察"
-        if self._known_world_changed(state):
-            return False, "goal_world_changed"
-        strict = self.require_protocol or "session_id" in state or "ready" in state
-        if strict and safety_holds_executor(state):
-            return False, "等待本地安全反射确认脱险并交还执行权"
-        if strict and state.get("ready") is not True:
-            return False, "Bridge 尚未 ready"
-        if state.get("alive") is not True:
-            return False, "角色未确认存活"
-        try:
-            health = float(state.get("health"))
-        except (TypeError, ValueError):
-            return False, "血量观察无效"
-        if not math.isfinite(health) or health <= 0:
-            return False, "角色血量无效"
-        position = state.get("position") or {}
-        try:
-            valid_position = all(math.isfinite(float(position[axis])) for axis in "xyz")
-        except (KeyError, TypeError, ValueError):
-            valid_position = False
-        if strict and not valid_position:
-            return False, "位置观察无效"
-        executor = state.get("executor") or {}
-        if strict and executor.get("safety_active") is not False:
-            return False, "Bridge 安全执行器仍在工作"
-        if strict and "active_action_id" not in executor:
-            return False, "Bridge 未报告 active_action_id"
-        if strict and executor.get("active_action_id"):
-            return False, "Bridge 仍有动作在执行"
-        if strict:
-            try:
-                revision = int(state.get("revision"))
-            except (TypeError, ValueError):
-                return False, "缺少单调状态 revision"
-            if not str(state.get("session_id") or ""):
-                return False, "缺少 Bridge session_id"
-            death = self.state.get("pending_respawn") or {}
-            death_revision = self._maybe_int(death.get("revision"))
-            if state.get("session_id") == death.get("session_id") and death_revision is not None and revision <= death_revision:
-                return False, "等待死亡事件后的存活观察"
-            if after is not None:
-                previous_session, previous_revision = after
-                current_session = str(state.get("session_id") or "")
-                if previous_session and current_session == previous_session and previous_revision is not None and revision <= previous_revision:
-                    return False, "等待 revision 前进后的观察"
-        if self.state_age_provider is not None:
-            age = self.state_age_provider()
-            if age is None or not math.isfinite(float(age)) or float(age) > 15.0:
-                return False, "世界观察已过期"
-        return True, "ready"
-
-    def _fresh_reconciliation_observation(
-        self, pending: dict[str, Any], state: dict[str, Any]
-    ) -> tuple[bool, str]:
-        fresh, reason = self._observation_after_pending_action(pending, state)
-        if not fresh:
-            return False, reason
-        return self._state_usable(state)
-
-    def _terminal_reconciliation_requires_fresh_observation(
-        self,
-        pending: dict[str, Any],
-        state: dict[str, Any],
-        result_data: dict[str, Any],
-    ) -> bool:
-        admission = result_data.get("admission") if isinstance(result_data, dict) else None
-        if (
-            isinstance(admission, dict)
-            and admission.get("started") is False
-            and admission.get("retryable") is True
-            and admission.get("reason") in {"stale_observation", "safety_active", "mining_hostiles"}
-        ):
-            return False
-        if self.require_protocol:
-            return True
-        # 保留非协议调用方的旧终态回执兼容路径；RunManager 始终启用协议校验。
-        recovery = self.state.get("recovery") or {}
-        last_observation = self.state.get("last_observation") or {}
-        receipt_observation = result_data.get("observation") if isinstance(result_data, dict) else None
-        sources = (pending, state, recovery, last_observation, receipt_observation)
-        return any(
-            isinstance(source, dict)
-            and (
-                bool(str(source.get("session_id") or ""))
-                or source.get("revision") is not None
-                or source.get("ready") is not None
-            )
-            for source in sources
-        )
+    def _state_usable(self, state: dict, *, after: tuple[str, int | None] | None = None) -> tuple[bool, str]:
+        return self._observation_checks.state_usable(state, after=after)
 
     def _fresh_terminal_receipt_observation(
-        self,
-        pending: dict[str, Any],
-        result_data: dict[str, Any],
-        current: dict[str, Any],
-        *,
-        status: str,
+        self, pending: dict, result_data: dict, current: dict, *, status: str,
     ) -> tuple[bool, str]:
-        terminal = result_data.get("observation") if isinstance(result_data, dict) else None
-        if not isinstance(terminal, dict):
-            return self._fresh_terminal_receipt_without_observation(
-                pending, current, status=status, receipt_session=None
-            )
-        fresh, reason = self._observation_after_pending_action(pending, terminal)
-        if not fresh:
-            return False, f"终态 observation 无效：{reason}"
-        terminal_executor = terminal.get("executor")
-        if not isinstance(terminal_executor, dict) or "active_action_id" not in terminal_executor:
-            return False, "终态 observation 缺少 executor.active_action_id"
-        if str(terminal_executor.get("active_action_id") or "") == str(pending.get("action_id") or ""):
-            terminal_session = str(terminal.get("session_id") or "")
-            terminal_revision = self._maybe_int(terminal.get("revision"))
-            if terminal_session and terminal_revision is not None:
-                pending["terminal_receipt_baseline"] = {
-                    "session_id": terminal_session,
-                    "revision": terminal_revision,
-                }
-            return self._fresh_terminal_receipt_without_observation(
-                pending,
-                current,
-                status=status,
-                receipt_session=terminal_session or None,
-            )
-
-        usable, reason = self._state_usable(current)
-        if not usable:
-            terminal_session = str(terminal.get("session_id") or "")
-            terminal_revision = self._maybe_int(terminal.get("revision"))
-            if terminal_session and terminal_revision is not None:
-                pending["terminal_receipt_baseline"] = {
-                    "session_id": terminal_session,
-                    "revision": terminal_revision,
-                }
-            return False, reason
-        fresh, reason = self._observation_after_pending_action(pending, current)
-        if not fresh:
-            return False, f"当前 observation 无效：{reason}"
-        terminal_session = str(terminal.get("session_id") or "")
-        terminal_revision = self._maybe_int(terminal.get("revision"))
-        current_session = str(current.get("session_id") or "")
-        current_revision = self._maybe_int(current.get("revision"))
-        if not terminal_session or terminal_revision is None or not current_session or current_revision is None:
-            return False, "当前或终态 observation 缺少 session_id/revision"
-        if current_session == terminal_session and current_revision < terminal_revision:
-            pending["terminal_receipt_baseline"] = {
-                "session_id": terminal_session,
-                "revision": terminal_revision,
-            }
-            return False, "当前 observation 早于 Bridge terminal receipt 的终态 observation"
-        if current_session != terminal_session:
-            dispatch_baseline = self._dispatch_action_baseline(pending)
-            dispatch_session = dispatch_baseline[0] if dispatch_baseline is not None else ""
-            if terminal_session != dispatch_session:
-                if current_session == dispatch_session:
-                    return False, "当前 observation 仍是原动作 session；终态 receipt observation 属于其他 session"
-                return False, "当前 session 与终态 receipt 不一致，且 receipt 不属于原动作 session"
-        return True, "ready"
-
-    def _fresh_terminal_receipt_without_observation(
-        self,
-        pending: dict[str, Any],
-        current: dict[str, Any],
-        *,
-        status: str,
-        receipt_session: str | None,
-    ) -> tuple[bool, str]:
-        fresh, reason = self._observation_after_pending_action(pending, current)
-        if not fresh:
-            return False, f"当前 observation 无效：{reason}"
-        usable, reason = self._state_usable(current)
-        if not usable:
-            return False, reason
-
-        baseline = pending.get("terminal_receipt_baseline")
-        current_session = str(current.get("session_id") or "")
-        dispatch_baseline = self._dispatch_action_baseline(pending)
-        dispatch_session = dispatch_baseline[0] if dispatch_baseline is not None else ""
-        if status in {"dead", "disconnected"} and current_session and current_session != dispatch_session:
-            if receipt_session and receipt_session not in {dispatch_session, current_session}:
-                return False, "dead/disconnected receipt 与当前 session 都不同于原动作 session"
-            return True, "新 Bridge session 的 ready/alive/idle observation 已越过 dead/disconnected 回执"
-        if not isinstance(baseline, dict):
-            baseline_session = current_session
-            baseline_revision = self._maybe_int(current.get("revision"))
-            if baseline_session and baseline_revision is not None:
-                pending["terminal_receipt_baseline"] = {
-                    "session_id": baseline_session,
-                    "revision": baseline_revision,
-                }
-            return False, "終态回执没有 observation；等待回执之后的新 revision 或新 session"
-
-        baseline_session = str(baseline.get("session_id") or "")
-        baseline_revision = self._maybe_int(baseline.get("revision"))
-        current_revision = self._maybe_int(current.get("revision"))
-        if not current_session or current_revision is None:
-            return False, "当前 observation 缺少 session_id/revision"
-        if current_session != baseline_session and baseline_session != dispatch_session:
-            return False, "当前 session 与回执基线不一致，且回执 session 不属于原动作 session"
-        if current_session == baseline_session and (
-            baseline_revision is None or current_revision <= baseline_revision
-        ):
-            return False, "等待 Bridge terminal receipt 之后的 revision 前进"
-        return True, "ready"
-
-    def _pending_reconciliation_baseline(
-        self, pending: dict[str, Any]
-    ) -> tuple[str, int | None] | None:
-        receipt_baseline = pending.get("terminal_receipt_baseline")
-        if isinstance(receipt_baseline, dict):
-            session_id = str(receipt_baseline.get("session_id") or "")
-            revision = self._maybe_int(receipt_baseline.get("revision"))
-            if session_id and revision is not None:
-                return session_id, revision
-
-        return self._dispatch_action_baseline(pending)
-
-    def _dispatch_action_baseline(
-        self, pending: dict[str, Any]
-    ) -> tuple[str, int | None] | None:
-        recovery = self.state.get("recovery") or {}
-        last_observation = self.state.get("last_observation") or {}
-        session_id = str(
-            pending.get("session_id")
-            or recovery.get("baseline_session_id")
-            or last_observation.get("session_id")
-            or ""
+        evidence = self._observation_checks.fresh_terminal_receipt_observation(
+            pending, result_data, current, status=status,
         )
-        revision = self._maybe_int(pending.get("revision"))
-        if revision is None:
-            revision = self._maybe_int(recovery.get("baseline_revision"))
-        if revision is None:
-            revision = self._maybe_int(last_observation.get("revision"))
-        if not session_id or revision is None:
-            return None
-        return session_id, revision
-
-    def _observation_after_pending_action(
-        self, pending: dict[str, Any], state: dict[str, Any]
-    ) -> tuple[bool, str]:
-        baseline = self._dispatch_action_baseline(pending)
-        if baseline is None:
-            return False, "原动作缺少 session_id/revision 基线，无法证明当前观察新鲜"
-        baseline_session, baseline_revision = baseline
-        observed_session = str(state.get("session_id") or "")
-        observed_revision = self._maybe_int(state.get("revision"))
-        if not observed_session or observed_revision is None:
-            return False, "observation 缺少 session_id/revision，无法证明相对原动作的新鲜度"
-        if observed_session == baseline_session and observed_revision <= baseline_revision:
-            return False, "等待原 session revision 前进后的观察"
-        return True, "ready"
+        if evidence.baseline is not None:
+            session, revision = evidence.baseline
+            pending["terminal_receipt_baseline"] = {"session_id": session, "revision": revision}
+        return evidence.fresh, evidence.reason
 
     async def _wait_for_observation(self, *, timeout: float | None = None) -> None:
         # 正式 Bridge 推送时唤醒。独立调用者只提供快照时仍按原间隔轮询。
@@ -3475,7 +3096,7 @@ class GoalRuntime:
             self.state.update(status="waiting", block_reason=FORTRESS_SAFETY_WAIT_REASON)
             self._save()
             return None
-        world_changed = self._known_world_changed(latest)
+        world_changed = self._observation_checks.known_world_changed(latest)
         recoverable = self.policy is not None or after is not None or safety_holds_executor(latest) or world_changed
         self.state["status"] = "disconnected" if not latest else "waiting" if recoverable else "blocked"
         self.state["block_reason"] = "goal_world_changed" if world_changed else "等待 ready 新鲜观察超时"
@@ -3515,12 +3136,7 @@ class GoalRuntime:
         )
         return await self._wait_for_usable_state(after=baseline)
 
-    @staticmethod
-    def _maybe_int(value: Any) -> int | None:
-        try:
-            return int(value) if value is not None else None
-        except (TypeError, ValueError):
-            return None
+    _maybe_int = staticmethod(maybe_int)
 
     def _persist_cognitive_terminal(self, pending: dict) -> None:
         data = pending.get("result_data") or {}
@@ -3589,7 +3205,7 @@ class GoalRuntime:
                     pending.update(confirmed)
                     self._save()
             current = dict(self.state_provider() or state)
-            if self._terminal_reconciliation_requires_fresh_observation(
+            if self._observation_checks.terminal_reconciliation_requires_fresh_observation(
                 pending, current, result.data
             ):
                 fresh, fresh_reason = self._fresh_terminal_receipt_observation(
@@ -3635,6 +3251,11 @@ class GoalRuntime:
             pending["result_detail"] = result.detail
             pending["result_data"] = result.data
             self.store.log_event(self.task_id, "pending_action_reconciled", {"action_id": action_id, "status": result.status})
+            if self._is_unsettled_descent(pending):
+                current = await self._await_landing(pending, current)
+                if self._stop_requested:
+                    return False
+                return self._resolve_interrupted_action(pending, result.status, current, result.data)
             if self.policy is not None and result.status not in {"dead", "disconnected"}:
                 self._settle_policy_action(pending, result.status, result.data, result.detail)
                 return True
@@ -3755,7 +3376,7 @@ class GoalRuntime:
         recovery: dict[str, Any],
     ) -> bool:
         action_id = str(pending.get("action_id") or "")
-        fresh, fresh_reason = self._fresh_reconciliation_observation(pending, current)
+        fresh, fresh_reason = self._observation_checks.fresh_reconciliation_observation(pending, current)
         if not fresh:
             self.state["status"] = "waiting"
             self.state["block_reason"] = f"动作结果未知；等待新鲜 observation：{fresh_reason}"
@@ -4236,7 +3857,14 @@ class GoalRuntime:
         if row.get("status") != entry["status"] or (row.get("expected_condition") or {}).get("type") != "s4_depth_reached":
             return False
         data = row.get("result_data") or {}
-        if row["status"] == "partial":
+        if data.get("reason") == "stair_landing_unconfirmed":
+            if self._outcomes.consumed(self.task_id, row.get("action_id")):
+                return False
+            if any(row.get(key) != entry.get(key) for key in (
+                "goal_id", "intent_id", "session_id", "revision", "baseline_world_id", "method_key", "result_data",
+            )):
+                return False
+        elif row["status"] == "partial":
             terminal = _fresh_terminal_observation(row, data)
             if not terminal or not self._state_usable(current)[0] or not self._s4_partial_stop_world_matches(terminal, current):
                 return False
@@ -4363,12 +3991,16 @@ class GoalRuntime:
         horizontal_match = bool(action_id and horizontal.get("action_id") == action_id)
         water_match = ((self.state.get(S4_WATER_LAYER) or {}).get("action_id") == action_id
                        or (pending.get("expected_condition") or {}).get("site") in S4_WATER_LAYER_STEPS)
-        if not action_id or (pending.get("status") != "partial" and not horizontal_match and not water_match):
+        footing = self.state.get("s4_last_resolved_footing") or {}
+        landed = footing.get("action_id") == action_id
+        if not action_id or (pending.get("status") != "partial" and not horizontal_match and not water_match and not landed):
             return None
         evidence = {
             "action_id": action_id, "tool": "strip_mine", "status": pending["status"], "verified": False,
             "recovery_reason": "known_terminal_s4_safe_stop_replanned",
         }
+        if landed:
+            evidence["settled_footing"] = dict(footing)
         if horizontal_match:
             evidence.update({key: horizontal[key] for key in ("position", "danger", "direction", "inventory_net", "tunnel_steps")})
         return "goal_action_recovered", evidence
@@ -5005,7 +4637,7 @@ class GoalRuntime:
                     and safety.get("event") == "low_oxygen" and bool(safety.get("safety_action_id")))
         if s3_water:
             location = safety.get("position") or {}
-            baseline = self._dispatch_action_baseline(pending)
+            baseline = self._observation_checks.dispatch_action_baseline(pending)
             usable, _ = self._state_usable(state, after=baseline) if baseline else (False, "")
             if (not usable or state.get("session_id") != pending.get("session_id")
                     or not all(isinstance(location.get(a), (int, float)) and math.isfinite(location[a]) for a in "xyz")):
@@ -5190,44 +4822,72 @@ class GoalRuntime:
         planned_scope: tuple[str | None, str] | None = None,
         station_craft: dict | None = None,
     ) -> str:
+        plan = ActionPlan(step, method_key, step_index, planned_scope, station_craft)
+        admitted = self._admit_step(plan)
+        if isinstance(admitted, str):
+            return admitted
+        action, strategy, dragon_baseline = admitted
+        pending = action.pending
+        respawned = reserve_action(self.state, action)
+        self._progress.reserve(self.state, pending, pending["started_at"])
+        # 检查点和开始事件要一起提交。保存失败、暂停或停止时不得向 Bridge 发包。
+        self._save(task_status="active" if respawned else None, action_started=action.started_event)
+        if self._stop_requested or goal_state_blocks_automatic_transition(self.state["status"]):
+            return "cancelled" if self._stop_requested or self.state["status"] == "paused_by_user" else self.state["status"]
+        action_id = pending["action_id"]
+        try:
+            outcome = await self._dispatch_step(action.step, action_id)
+        except asyncio.CancelledError:
+            pending["status"] = "unknown"
+            self.state["status"] = "recovering"
+            self.state["block_reason"] = "Core 等待动作中断，保留 action_id 待 Bridge 对账"
+            self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "await_cancelled"})
+            self._save()
+            raise
+        except Exception as error:
+            outcome = error
+        delivery = self._outcomes.classify_delivery(pending, outcome)
+        if self._stop_requested:
+            if delivery.confirmed:
+                self._settle_stopped_receipt(action_id, delivery.status, delivery.data, delivery.detail)
+            return "cancelled"
+        if (delivery.status == "unknown" and isinstance(outcome, ActionResult) and outcome.status == "succeeded"
+                and step.tool == "nether_travel" and step.verify.get("type") == "dimension"
+                and not outcome.data.get("session_id")
+                and self._outcomes.receipt_matches(pending, outcome.action_id, outcome.data)):
+            latest = dict(self.state_provider() or {})
+            if (latest.get("session_id") == pending["session_id"]
+                    and self._observation_checks.fresh_reconciliation_observation(pending, latest)[0]):
+                # 忽略旧版传错的门坐标，单独以原会话的新维度观察验收。
+                pending["untrusted_terminal_receipt"] = {
+                    "status": outcome.status, "detail": outcome.detail, "data": outcome.data,
+                }
+                recovery = self.state.setdefault("recovery", {})
+                return "done" if self._reconcile_unknown_pending(pending, latest, recovery) else "blocked"
+        return await self._settle_delivery(action, delivery, strategy, dragon_baseline)
+
+    def _admit_step(
+        self, plan: ActionPlan,
+    ) -> tuple[PreparedAction, StrategySelection | None, tuple[dict, int] | None] | str:
+        step, method_key = plan.step, plan.method_key
         strategy, self._strategy_selection = self._strategy_selection, None
         self._strategy_admission_retry = None
         if self._stop_requested or self.state.get("pending_action"):
             return "cancelled" if self._stop_requested else "waiting"
         state_before = dict(self.state_provider() or {})
-        if step.arguments.get("known_unsupported_landings") or step.arguments.get("avoid_mining_landings"):
-            current_scope = (_s4_stable_world_id(state_before), dimension_id(state_before.get("dimension")))
-            # 等待策略选择期间世界可能重连；坐标只在已核验的原世界和维度有效。
-            if planned_scope != current_scope or not all(current_scope):
+        if plan.needs_fresh_footing and not self._state_usable(state_before)[0]:
+            return "retry"
+        if stale := plan.stale_reason(self.state, state_before):
+            if stale == "landing_world_scope_changed":
                 self.store.log_event(self.task_id, "goal_coordinate_plan_discarded", {
-                    "method_key": method_key, "tool": step.tool, "reason": "landing_world_scope_changed",
+                    "method_key": method_key, "tool": step.tool, "reason": stale,
                 })
-                return "retry"
-        if station_craft and (
-            not self._state_usable(state_before)[0]
-            or station_craft_evidence(self.state, state_before) != station_craft
-            or method_key != station_craft_method(station_craft["original_method"])
-            or not station_craft_step_matches(step, station_craft, state_before)
-        ):
             return "retry"
-        verification_site = step.verify.get("site")
-        if (verification_site in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
-                and not s4_hazard_step_matches_footing(step.verify, state_before)):
-            return "retry"
-        if verification_site in S4_WATER_LAYER_STEPS and (
-            not self._state_usable(state_before)[0] or not s4_water_layer_dispatch_eligible(step.verify, state_before)
-        ):
-            return "retry"
-        if verification_site in S4_RENEWAL_STEPS and (
-            not self._state_usable(state_before)[0] or not s4_renewal_dispatch_eligible(step.verify, state_before)
-        ):
-            return "retry"
-        continuation_proof = None
-        if verification_site in {S4_HORIZONTAL_RELOCATION, S4_RENEWAL_ASCENT} and step.verify.get("continuation_of"):
+        if plan.continuation:
             monitor = self.state.get("autonomy")
             if not monitor or self._s4_interrupted_relocation_before_review(state_before, monitor) != (step, method_key):
                 return "retry"
-            continuation_proof = step.verify["continuation_of"]
+        verification_site = step.verify.get("site")
         counters = self.state.get("counters") or {}
         if int(counters.get("recovery_budget_version", 0) or 0) < RECOVERY_BUDGET_VERSION:
             self._initialize_recovery_budgets()
@@ -5254,7 +4914,6 @@ class GoalRuntime:
                 f"方法 {method_key} 已达到物理失败次数上限 {self._method_failure_count(method_key)}/{self.goal.budget.max_attempts_per_method}",
             )
             return "blocked"
-        action_id = uuid.uuid4().hex[:12]
         if strategy and (method_key != f"{strategy.original_method}:{strategy.candidate}" or step != strategy.step
                          or not self._strategy_admission_matches(strategy, state_before)):
             if strategy.retry_of_action_id:
@@ -5264,294 +4923,55 @@ class GoalRuntime:
         dragon_retry = step.tool == "fight_dragon" and dragon_window.get("waiting") is True
         if dragon_retry and not self._new_safe_dragon_opportunity(state_before, dragon_window):
             return "retry"
-        recovery = self.state.get("cognitive_checkpoint") or {}
-        diagnosis = recovery.get("diagnosis_attempt") or {}
-        is_probe = (method_key == diagnosis.get("method_key")
-                    and step.verify.get("type") in {COGNITIVE_OBSERVATION, FORTRESS_RECOVERY_SURVEY})
-        if is_probe and (state_before.get("session_id") != diagnosis["session_id"]
-                         or not diagnosis_ready(state_before, self.state)):
-            return "retry"
         s6_admission_baseline = ((state_before, self._s6_reflex_generation)
                                  if self.goal.stage == "S6" and step.tool == "fight_dragon" else None)
-        survey_site = None
-        if step.verify.get("type") == FORTRESS_RECOVERY_SURVEY:
-            survey_site = fortress_survey_site(state_before)
-            if not survey_site or state_before["nether_footing"] != step.verify["origin"]:
-                return "retry"
         if self.state.get("pending_respawn") is not None:
             usable, reason = self._state_usable(state_before)
             if not usable or state_before.get("ready") is not True:
                 self.state.update(status="dead", block_reason=reason)
                 self._save(task_status="dead")
                 return "dead"
-        pending = {
-            "action_id": action_id,
-            "goal_id": self.goal.goal_id,
-            "intent_id": f"{self.goal.goal_id}:{self.state.get('method_index', 0)}:{step.tool}",
-            "method_id": self.goal.method_id,
-            "method_key": method_key,
-            "step_index": step_index,
-            "tool": step.tool,
-            "arguments": dict(step.arguments),
-            "timeout_s": float(step.timeout_s),
-            "expected_condition": dict(step.verify),
-            "effect_class": self._effect_class(step.tool, step.effect_class),
-            "session_id": state_before.get("session_id", ""),
-            "revision": state_before.get("revision"),
-            "baseline_world_id": state_before.get("world_id"),
-            "dimension": state_before.get("dimension"),
-            "started_at": time.time(),
-            "status": "running",
-        }
-        if method_key == recovery.get("method_key"):
-            pending["cognitive_recovery"] = dict(recovery)
-        if is_probe:
-            pending["cognitive_probe"] = dict(diagnosis)
-        if strategy:
-            pending["strategy_selection"] = {"event_key": strategy.event_key, "request_id": strategy.request_id,
-                                             "strategy_candidate": strategy.candidate}
-            if strategy.retry_of_action_id:
-                pending["strategy_selection"]["retry_of_action_id"] = strategy.retry_of_action_id
-        bind_original_attempt(self.state, pending, state_before)
-        followup = (pending.get("cognitive_followup") or {}).get("evidence") or {}
-        epoch = (state_before.get("executor") or {}).get("epoch")
-        if (self.goal.stage == "S5" and self.state.get("autonomy") and step.tool == "collect_blaze_rods"
-                and method_key == followup.get("original_method")
-                and (followup.get("accepted_condition") or {}).get("type") == "cognitive_fortress_move"
-                and type(epoch) is int and isinstance(state_before.get("inventory"), dict)
-                and (fortress_site := fortress_survey_site(state_before))):
-            pending["blaze_followup_admission"] = {
-                "site": fortress_site, "inventory": dict(state_before["inventory"]), "epoch": epoch,
-                "health": state_before["health"], "step": asdict(step),
-            }
-        if self.goal.stage == "S5" and step.tool == "collect_obsidian":
-            pending["baseline_obsidian"] = inventory_count(state_before.get("inventory") or {}, "obsidian")
-        if self.goal.stage == "S5" and method_key.startswith("s5:water_surface:"):
-            pending["baseline_position"] = dict(state_before.get("position") or {})
-        if (step.verify.get("type") in {"cognitive_relocation", "cognitive_fortress_move"} or (self.goal.stage in {"S2", "S3", "S4", "S5", "S6"} and step.tool == "explore_mining_site")
-                or step.verify.get("type") in {"s4_water_bypass", "s4_ledge_bypass", "s5_shaft_displacement", "s4_depth_reached"}
-                or method_key == S4_HORIZONTAL_FALLBACK
-                or verification_site in {"s5_nether_portal_approach", S4_HORIZONTAL_RETREAT, S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT, S4_WATER_LAYER_PROBE}
-                or (self.goal.stage == "S5" and step.tool == "strip_mine" and step.verify.get("dimension") == "the_nether")):
-            pending["baseline_position"] = dict(state_before.get("position") or {})
-        if step.tool == "explore_segment":
-            pending["baseline_position"] = dict(state_before.get("position") or {})
-        if step.verify.get("type") == "s4_depth_reached":
-            pending["baseline_connected_land"] = (state_before.get("surface_access") or {}).get("connected_land") is True
-        if self.goal.stage in {"S5", "S6"} and step.tool == "hunt_material":
-            pending["baseline_position"] = dict(state_before.get("position") or {})
-        if (self.goal.stage == "S2" and (step.tool == "shear_sheep" or
-                (step.tool == "hunt_material" and step.arguments.get("item") == "wool"))
-                and state_before.get("session_id") and dimension_id(state_before.get("dimension")) == "minecraft:overworld"
-                and self._finite_position(state_before.get("position"))):
-            pending["baseline_position"] = dict(state_before["position"])
-        if self.goal.stage == "S3" and step.tool == "mine_collect" and (step.arguments.get("block") in {"iron_ore", "deepslate_iron_ore"}):
-            pending["baseline_raw_iron"] = inventory_count(state_before.get("inventory") or {}, "raw_iron")
-        if self.goal.stage == "S3" and step.tool == "mine_collect" and step.arguments.get("block") in {*S3_OVERWORLD_WOOD_LOGS, "wood_log"}:
-            pending["wood_search_context"] = _s3_wood_search_context(state_before)
-        if self._method_stage == "S4" and step.tool == "mine_collect":
-            block = str(step.arguments.get("block") or "")
-            if block == "diamond_ore":
-                pending["baseline_health"] = state_before.get("health")
-                pending["baseline_diamond_count"] = inventory_count(
-                    state_before.get("inventory") or {}, "diamond"
-                )
-            elif block in {*S3_OVERWORLD_WOOD_LOGS, "wood_log"}:
-                pending["baseline_wood_count"] = inventory_count(
-                    state_before.get("inventory") or {}, block
-                )
-                pending["wood_search_context"] = _s3_wood_search_context(state_before)
-        self.state["pending_action"] = pending
-        self.state["status"] = "active"
-        self.state["block_reason"] = ""
-        if dragon_retry:
-            dragon_window.update(waiting=False, used=True)
-        if monitor := self.state.get("autonomy"):
-            remaining = monitor["hard_deadline_at"] - time.time()
-            pending["baseline_position"] = dict(state_before.get("position") or {})
-            step = replace(step, timeout_s=min(step.timeout_s, remaining))
-            pending["timeout_s"] = step.timeout_s
-        elif self.policy is not None or verification_site in S4_WATER_LAYER_STEPS:
-            step = replace(step, timeout_s=min(step.timeout_s, absolute_deadline(self.state) - time.time()))
-            pending["timeout_s"] = step.timeout_s
-        if survey_site:
-            surveyed = self.state.setdefault("s5_recovery_survey_sites", [])
-            if survey_site not in surveyed:
-                pending["fortress_survey_reservation"] = survey_site
-                surveyed.append(survey_site)
-                pending["fortress_survey_trimmed"] = surveyed[:-32]
-                del surveyed[:-32]
-        if method_key.startswith("s3:wood_after_relocation:"):
-            probed = self.state.setdefault("s3_wood_probed_moves", [])
-            probed.append(method_key.rsplit(":", 1)[-1])
-            del probed[:-32]
-            stock = state_before.get("inventory") or {}
-            pending["s3_probe_wood_stock"] = {name: inventory_count(stock, name) for name in S3_OVERWORLD_WOOD_LOGS}
-        if method_key.startswith("s3:craft_recovered_wood:"):
-            self.state.pop("s3_recovered_wood", None)
-        if continuation_proof:
-            pending["s4_interrupted_relocation_reservation"] = continuation_proof
-            proofs = self.state["autonomy"].setdefault("s4_interrupted_relocation_proofs", [])
-            proofs.append(continuation_proof)
-            del proofs[:-32]
-        if station_craft:
-            pending[STATION_CRAFT_RECOVERY] = station_craft
-            self.state.setdefault("station_craft_attempts", {})[method_key] = action_id
-            if not self.state.get("autonomy"):
-                step = replace(step, timeout_s=min(step.timeout_s, absolute_deadline(self.state) - time.time()))
-                pending["timeout_s"] = step.timeout_s
-        self._progress.reserve(self.state, pending, time.time())
-        if step.verify.get("mining_threat") and self.state.get("mining_threat_hold"):
-            self.state["mining_threat_hold"]["retreat_action_id"] = action_id
-        if step.verify.get("wool_search_threat") and self.state.get("s2_wool_threat_hold"):
-            self.state["s2_wool_threat_hold"]["retreat_action_id"] = action_id
-        respawn = self.state.pop("pending_respawn", None)
-        if respawn is not None:
-            # 首个经过准入的新动作和任务总表一起提交；普通观察与后续派发不写任务总表。
-            if respawn.get("lifecycle_id"):
-                self.state["last_respawn_lifecycle_id"] = respawn["lifecycle_id"]
-        action_event = {key: pending[key] for key in ("action_id", "goal_id", "method_id", "method_key", "tool", "arguments", "session_id", "revision")}
-        cognitive = pending.get("cognitive_recovery") or pending.get("cognitive_probe")
-        if cognitive:
-            action_event.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
-                                diagnosis_request_id=cognitive.get("diagnosis_request_id"))
-        action_event.update(pending.get("strategy_selection") or {})
-        # 在途记录和派发事件一次落盘，派发前不再等待第二次同步提交。
-        self._save(task_status="active" if respawn is not None else None, action_started=action_event)
-        if goal_state_blocks_automatic_transition(self.state["status"]):
-            return "cancelled" if self.state["status"] == "paused_by_user" else self.state["status"]
-        try:
-            outcome = await self._dispatch_step(step, action_id)
-        except asyncio.CancelledError:
-            pending["status"] = "unknown"
-            self.state["status"] = "recovering"
-            self.state["block_reason"] = "Core 等待动作中断，保留 action_id 待 Bridge 对账"
-            self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "await_cancelled"})
-            self._save()
-            raise
-        except Exception as error:
-            status = str(getattr(error, "status", "failed"))
-            returned_id = str(getattr(error, "action_id", "") or action_id)
-            data = dict(getattr(error, "data", {}) or {})
-            confirmed = bool(getattr(error, "receipt_confirmed", False))
-            status, data, confirmed = self._outcomes.validate_delivery(
-                pending, returned_id, status, data, confirmed=confirmed,
-            )
-            if self._stop_requested:
-                if confirmed:
-                    self._settle_stopped_receipt(action_id, status, data, str(error))
-                return "cancelled"
-            self._store_terminal_receipt(pending, status, data, str(error), confirmed=confirmed)
-            self._persist_cognitive_terminal(pending)
-            if status == "partial" and self._record_partial_night_observation(pending, data, dict(self.state_provider() or {})):
-                return "done"
-            if status in {"partial", "preempted"} and pending["receipt_confirmed"] is True:
-                consumed = self._consume_s6_stronghold_partial(pending, status, data, str(error))
-                if consumed is not None:
-                    return "done" if consumed == "continue" else "blocked"
-            if status == "blocked":
-                admission_outcome = await self._handle_admission_rejection(
-                    pending, data, method_key, s6_admission_baseline=s6_admission_baseline, strategy_selection=strategy,
-                )
-                if admission_outcome is not None:
-                    return admission_outcome
-            if getattr(error, "receipt_confirmed", False) and status != "unknown":
-                self._reset_admission_retry_streak(method_key)
-            if self.policy is not None and confirmed and status not in {"dead", "disconnected", "unknown"}:
-                return self._settle_policy_action(pending, status, data, str(error))
-            if status == "preempted":
-                pending["status"] = "preempted"
-                pending["result_data"] = data
-                pending["result_detail"] = str(error)
-                self.state["pending_action"] = pending
-                self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "preempted"})
-                self._save()
-                return "preempted"
-            if status in {"dead", "disconnected", "unknown"}:
-                pending["action_id"] = action_id
-                pending["status"] = status
-                pending["result_data"] = data
-                self.state["status"] = status if status != "unknown" else "unknown"
-                self.state["block_reason"] = f"{status}:{step.tool}:{action_id}"
-                self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": status})
-                self._save(task_status=status)
-                return status
-            if status == "cancelled":
-                pending["status"] = "cancelled"
-                pending["result_data"] = data
-                pending["result_detail"] = str(error)
-                if self._stop_requested:
-                    self.state["pending_action"] = pending
-                    self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "user_stop"})
-                    self.stop(self._stop_reason)
-                    return "cancelled"
-                self.state["pending_action"] = pending
-                self.state["status"] = "active"
-                self.state["block_reason"] = "Bridge 确认动作取消，等待新观察后重评"
-                self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "cancelled"})
-                self._save()
-                return "preempted"
-            self.state["pending_action"] = None
-            if self._effect_class(step.tool, step.effect_class) != "replan":
-                current = dict(self.state_provider() or {})
-                if self._resolve_interrupted_action(pending, status, current, data):
-                    return "done"
-                return "blocked"
-            current = dict(self.state_provider() or {})
-            if pending.get("receipt_confirmed") is True:
-                self._record_known_terminal_failure(pending, status, current, data, str(error))
-            else:
-                self._record_s3_ore_outcome(pending, status, current, str(error))
-            self._mark_attempt(method_key, pending=pending)
-            self.state["status"] = "active"
-            self.state["block_reason"] = str(error)
-            self._save()
-            self.store.log_event(self.task_id, "goal_action_failed", {"action_id": action_id, "tool": step.tool, "status": status, "detail": str(error)[:240]})
-            return self._retry_or_block_method(method_key, str(error), step)
+        action = prepare_action(
+            self.goal, self._method_stage, plan, self.state, state_before,
+            action_id=uuid.uuid4().hex[:12], now=time.time(), strategy=strategy,
+            limit_to_deadline=self.policy is not None,
+        )
+        if action is None:
+            return "retry"
+        return action, strategy, s6_admission_baseline
 
-        if isinstance(outcome, ActionResult):
-            status = outcome.status or ("succeeded" if outcome.ok else "failed")
-            data = outcome.data
-            detail = outcome.detail
-            status, data, confirmed = self._outcomes.validate_delivery(
-                pending, outcome.action_id or action_id, status, data, confirmed=status in TERMINAL_RECEIPTS,
-            )
-        else:
-            status, data, detail, confirmed = "succeeded", {}, str(outcome), True
-        if self._stop_requested:
-            if confirmed:
-                self._settle_stopped_receipt(action_id, status, data, detail)
-            return "cancelled"
-        if (status == "unknown" and isinstance(outcome, ActionResult) and outcome.status == "succeeded"
-                and step.tool == "nether_travel" and step.verify.get("type") == "dimension"
-                and not outcome.data.get("session_id")
-                and self._outcomes.receipt_matches(pending, outcome.action_id, outcome.data)):
-            latest = dict(self.state_provider() or {})
-            if (latest.get("session_id") == pending["session_id"]
-                    and self._fresh_reconciliation_observation(pending, latest)[0]):
-                # 忽略旧版传错的门坐标，单独以原会话的新维度观察验收。
-                pending["untrusted_terminal_receipt"] = {
-                    "status": outcome.status, "detail": outcome.detail, "data": outcome.data,
-                }
-                recovery = self.state.setdefault("recovery", {})
-                return "done" if self._reconcile_unknown_pending(pending, latest, recovery) else "blocked"
-        self._store_terminal_receipt(pending, status, data, detail, confirmed=confirmed)
+    async def _settle_delivery(
+        self, action: PreparedAction, delivery: ActionDelivery,
+        strategy: StrategySelection | None, s6_admission_baseline: tuple[dict, int] | None,
+    ) -> str:
+        step, pending = action.step, action.pending
+        status, data, detail = delivery.status, delivery.data, delivery.detail
+        action_id, method_key = pending["action_id"], pending["method_key"]
+        self._store_terminal_receipt(pending, status, data, detail, confirmed=delivery.confirmed)
         self._persist_cognitive_terminal(pending)
+        if self._is_unsettled_descent(pending):
+            current = await self._await_landing(pending, dict(self.state_provider() or {}))
+            if self._stop_requested:
+                return "cancelled"
+            return "done" if self._resolve_interrupted_action(pending, status, current, data) else "blocked"
         if status == "blocked":
             admission_outcome = await self._handle_admission_rejection(
                 pending, data, method_key, s6_admission_baseline=s6_admission_baseline, strategy_selection=strategy,
             )
             if admission_outcome is not None:
                 return admission_outcome
-        if status != "unknown":
-            # ActionResult 是 Bridge 的真实回执；它打断 stale admission 连续计数。
+        if delivery.reported and status != "unknown":
             self._reset_admission_retry_streak(method_key)
-        if self.policy is not None and status in TERMINAL_RECEIPTS - {"dead", "disconnected"}:
+        if (self.policy is not None and status in TERMINAL_RECEIPTS - {"dead", "disconnected"}
+                and (delivery.confirmed or not delivery.exception)):
             return self._settle_policy_action(pending, status, data, detail)
-        if status == "preempted":
+        if status == "partial" and self._record_partial_night_observation(pending, data, dict(self.state_provider() or {})):
+            return "done"
+        if status in {"preempted", "partial"} and delivery.confirmed:
             consumed = self._consume_s6_stronghold_partial(pending, status, data, detail)
             if consumed is not None:
                 return "done" if consumed == "continue" else "blocked"
+        if status == "preempted":
             pending["status"] = "preempted"
             pending["result_data"] = data
             pending["result_detail"] = detail
@@ -5562,49 +4982,60 @@ class GoalRuntime:
         if status in {"dead", "disconnected", "unknown"}:
             pending["action_id"] = action_id
             pending["status"] = status
+            pending["result_data"] = data
             self.state["status"] = status
             self.state["block_reason"] = f"{status}:{step.tool}:{action_id}"
             self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": status})
             self._save(task_status=status)
             return status
-        if status == "partial":
-            if self._record_partial_night_observation(pending, data, dict(self.state_provider() or {})):
-                return "done"
-            consumed = self._consume_s6_stronghold_partial(pending, status, data, detail)
-            if consumed is not None:
-                return "done" if consumed == "continue" else "blocked"
-        if (status in {"failed", "blocked", "cancelled"} or not getattr(outcome, "ok", True)
-                or (status == "partial" and step.verify.get("site") == S4_HORIZONTAL_RETREAT)):
-            if status == "cancelled":
-                pending["status"] = "cancelled"
-                pending["result_data"] = data
-                pending["result_detail"] = detail
-                if self._stop_requested:
-                    self.state["pending_action"] = pending
-                    self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "user_stop"})
-                    self.stop(self._stop_reason)
-                    return "cancelled"
+        if status == "cancelled":
+            pending["status"] = "cancelled"
+            pending["result_data"] = data
+            pending["result_detail"] = detail
+            if self._stop_requested:
                 self.state["pending_action"] = pending
-                self.state["status"] = "active"
-                self.state["block_reason"] = "Bridge 确认动作取消，等待新观察后重评"
-                self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "cancelled"})
-                self._save()
-                return "preempted"
-            self.state["pending_action"] = None
-            if self._effect_class(step.tool, step.effect_class) != "replan":
-                current = dict(self.state_provider() or {})
-                if self._resolve_interrupted_action(pending, status, current, data):
-                    return "done"
-                return "blocked"
-            current = dict(self.state_provider() or {})
-            self._record_known_terminal_failure(pending, status, current, data, detail)
-            self.state["pending_action"] = None
-            self._mark_attempt(method_key, pending=pending)
-            self.state["block_reason"] = f"{step.tool}:{status}:{detail[:180]}"
+                self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "user_stop"})
+                self.stop(self._stop_reason)
+                return "cancelled"
+            self.state["pending_action"] = pending
+            self.state["status"] = "active"
+            self.state["block_reason"] = "Bridge 确认动作取消，等待新观察后重评"
+            self.state.setdefault("recovery", {}).update({"needs_reconcile": True, "reason": "cancelled"})
             self._save()
-            self.store.log_event(self.task_id, "goal_action_failed", {"action_id": action_id, "tool": step.tool, "status": status})
-            return self._retry_or_block_method(method_key, self.state["block_reason"], step)
+            return "preempted"
+        if (status in {"failed", "blocked"} or not delivery.ok
+                or (status == "partial" and step.verify.get("site") == S4_HORIZONTAL_RETREAT)):
+            return self._settle_failed_step(action, delivery)
+        return await self._verify_dispatched_step(action, delivery)
 
+    def _settle_failed_step(self, action: PreparedAction, delivery: ActionDelivery) -> str:
+        pending, step = action.pending, action.step
+        method_key = pending["method_key"]
+        status, data, detail = delivery.status, delivery.data, delivery.detail
+        self.state["pending_action"] = None
+        current = dict(self.state_provider() or {})
+        if pending["effect_class"] != "replan":
+            return "done" if self._resolve_interrupted_action(pending, status, current, data) else "blocked"
+        if delivery.confirmed or not delivery.exception:
+            self._record_known_terminal_failure(pending, status, current, data, detail)
+        else:
+            self._record_s3_ore_outcome(pending, status, current, detail)
+        self._mark_attempt(method_key, pending=pending)
+        reason = detail if delivery.exception else f"{step.tool}:{status}:{detail[:180]}"
+        self.state.update(status="active", pending_action=None, block_reason=reason)
+        self._save()
+        self.store.log_event(self.task_id, "goal_action_failed", {
+            "action_id": pending["action_id"], "tool": step.tool, "status": status, "detail": detail[:240],
+        })
+        return self._retry_or_block_method(method_key, reason, step)
+
+    async def _verify_dispatched_step(self, action: PreparedAction, delivery: ActionDelivery) -> str:
+        step, pending = action.step, action.pending
+        action_id, method_key = pending["action_id"], pending["method_key"]
+        step_index = pending["step_index"]
+        verification_site = step.verify.get("site")
+        cognitive = pending.get("cognitive_recovery") or pending.get("cognitive_probe")
+        status, data, detail = delivery.status, delivery.data, delivery.detail
         if (
             self._method_stage == "S4"
             and status == "succeeded"
@@ -5691,30 +5122,8 @@ class GoalRuntime:
         self._save(action_outcome=("goal_action_finished", finished))
         return "done"
 
-    def _verify_method_condition(
-        self, condition: dict[str, Any], state: dict[str, Any]
-    ) -> tuple[bool, str]:
-        kind = condition.get("type")
-        if kind == "inside_shelter":
-            ok = (state.get("shelter") or {}).get("inside") is True
-            return ok, "角色已进入庇护所" if ok else "角色尚未进入庇护所"
-        if kind == "sealed_camp":
-            shelter = state.get("shelter") or {}
-            ok = shelter.get("sealed") is True and shelter.get("inside") is True
-            return ok, "已在封闭营地内" if ok else "尚未确认角色在封闭营地内"
-        if kind == "outside_shelter":
-            ok = (state.get("shelter") or {}).get("inside") is not True
-            return ok, "角色已离开庇护所" if ok else "角色仍在庇护所内"
-        if self._method_stage == "S4" and kind == "s4_depth_reached":
-            return verify_s4_depth_reached(condition, state)
-        if self.goal.stage == "S2":
-            if kind == "shelter":
-                ok = _shelter_structurally_ready(state)
-                return ok, "庇护所结构已逐格封闭" if ok else "庇护所尚未逐格封闭"
-            if kind == "bed_inside":
-                ok = _bed_inside(state)
-                return ok, "庇护所内床位已观察到" if ok else "庇护所内未观察到床位"
-        return self.verifier.check(condition, state)
+    def _verify_method_condition(self, condition: dict, state: dict) -> tuple[bool, str]:
+        return self._method_verifier.verify(condition, state)
 
     def _count_preempted_action(self) -> None:
         counters = self.state.setdefault("counters", {"actions": 0, "attempts": {}})
