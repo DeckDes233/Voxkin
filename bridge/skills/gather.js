@@ -3222,6 +3222,13 @@ async function stripMine(args, ctx) {
     clearByHand: args.clear_by_hand === true, coveredOnly: args.covered_only === true, keepRoof: args.keep_roof === true,
   });
   const rise = clampInt(args.rise, 0, 0, 8);
+  const shaft = clampInt(args.shaft, 0, 0, 64);
+  const coveredOnly = args.covered_only === true;
+  const fixedDirection = args.fixed_direction === true;
+  if (fixedDirection && (!coveredOnly || !directionFromName(args.direction) || rise > 0 || shaft > 0 ||
+      args.y != null || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension))) {
+    throw new Error('fixed_direction 只用于指定方向的主世界有顶横巷');
+  }
   if (rise > 0) {
     ctx.harvestTask?.require([], rise, 'ascent_levels');
     const heading = directionFromName(args.direction) || directionFromYaw(bot.entity.yaw) || CARDINAL_HEADINGS[0];
@@ -3234,14 +3241,12 @@ async function stripMine(args, ctx) {
   const length = clampInt(args.length, 32, 1, 128);
   const branchCount = clampInt(args.branches, 2, 0, 8);
   const branchLength = clampInt(args.branchLength, 8, 1, 32);
-  const shaft = clampInt(args.shaft, 0, 0, 64);
   ctx.harvestTask?.require([], shaft > 0 && args.length === 0 ? shaft : length,
     shaft > 0 && args.length === 0 ? 'descent_levels' : 'tunnel_steps');
   const torchInterval = clampInt(args.torchInterval, TORCH_INTERVAL, 0, 64);
   const targetY = args.y === undefined || args.y === null ? null : clampInt(args.y, 0, -64, 320);
   const targetName = args.target ? String(args.target) : '';
   const keepRoof = args.keep_roof === true && ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension);
-  const coveredOnly = args.covered_only === true;
   const notes = [];
   const state = { mined: 0, torches: 0, branches: 0, steps: 0 };
   const start = floorPos(bot.entity.position, bot);
@@ -3302,6 +3307,7 @@ async function stripMine(args, ctx) {
     checkHealth(ctx);
     if (keepRoof) checkNearbyHostiles(ctx);
     if (ctx.harvestTask?.blocked(position, heading)) {
+      if (fixedDirection) throw miningEdgeExhausted(`${heading.name}方向巷道仍受阻`);
       if (args.direction && ['the_nether', 'minecraft:the_nether'].includes(bot.game?.dimension)) {
         throw miningEdgeExhausted(`下界巷道沿${heading.name}方向仍受阻`);
       }
@@ -3330,6 +3336,11 @@ async function stripMine(args, ctx) {
       }
       if (result.reason === 'unreachable' || result.reason === 'stopped') {
         throw new Error(`第 ${step} 格挖开后位置未确认，已停止挖矿`);
+      }
+      if (fixedDirection) {
+        const error = new Error(`${heading.name}方向巷道在第 ${step} 格受阻：${result.message || result.reason}`);
+        error.data = {phase: 'safe_stop', reason: result.reason, position: result.position, progress: state.steps};
+        throw error;
       }
       // 走不动就换一个朝向继续。
       const alternative = turnAwayFromMiningFailure(ctx, position, heading, result.reason);
@@ -3966,6 +3977,7 @@ export const skills = {
       { name: 'fill_gaps', type: 'boolean', required: false, default: false, description: '上行时用圆石补齐已观察的干地落脚格或狭窄岩台侧边。' },
       { name: 'keep_roof', type: 'boolean', required: false, default: false, description: '在主世界低顶矿道仅开挖脚和头两格，保留上方顶板。' },
       { name: 'covered_only', type: 'boolean', required: false, default: false, description: '横向矿道保留顶板，只沿实测有遮挡的通道推进。' },
+      { name: 'fixed_direction', type: 'boolean', required: false, default: false, description: '主世界有顶横巷只沿指定方向推进，遇阻即停。' },
       { name: 'clear_by_hand', type: 'boolean', required: false, default: false, description: '缺镐时允许徒手清除上行通道中的普通岩石。' },
       { name: 'y', type: 'number', required: false, default: null, description: '目标 Y 高度，缺省就在当前高度挖。' },
       { name: 'direction', type: 'string', required: false, default: null, description: '主巷道方向：north / south / east / west，缺省按当前朝向。' },

@@ -118,7 +118,13 @@ export function observeOverworldMiningExits(bot) {
   if (!dryMiningFooting(bot, origin) || surfaceSkyLight(bot, origin.offset(0, 2, 0)) !== 0) return null;
   const candidates = CARDINAL_HEADINGS.map(heading => {
     const {message, ...evidence} = inspectOverworldMiningStep(bot, origin, heading, {coveredOnly: true});
-    return evidence;
+    const supportAt = origin.offset(heading.x, -2, heading.z);
+    const support = bot.blockAt(supportAt, false);
+    // 与下探阶梯使用同一格。只有已加载并带完整支撑顶面的干方块才报告实心。
+    const solid = support?.boundingBox === 'block' && !navigationHazard(support) &&
+      support.shapes?.some(([x0, , z0, x1, y1, z1]) => x0 === 0 && z0 === 0 && x1 === 1 && y1 === 1 && z1 === 1);
+    const descentSupport = {position: point(supportAt), loaded: Boolean(support), name: support?.name ?? null, solid: Boolean(solid)};
+    return {...evidence, descent_support: descentSupport};
   });
   return {origin: point(origin), candidates, retreat: findUpwardRetreat(bot, origin)};
 }

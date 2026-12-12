@@ -157,6 +157,58 @@ test('观察省略忙碌时的出口，方块未知时保留未知并拒绝横�
   assert.deepEqual(writes, []);
 });
 
+test('下探支撑只采样相邻方向的脚下两格，区分水、实心、空格与未加载', () => {
+  const {bot, writes, set} = miningWorld();
+  set(50, 49, 237, 'water');
+  set(49, 49, 236, 'gravel');
+  set(50, 49, 235, 'air');
+  set(51, 49, 236, null);
+  const supports = observe(bot).candidates.map(({direction, descent_support}) => [direction, descent_support]);
+  assert.deepEqual(supports, [
+    ['south', {position: {x: 50, y: 49, z: 237}, loaded: true, name: 'water', solid: false}],
+    ['west', {position: {x: 49, y: 49, z: 236}, loaded: true, name: 'gravel', solid: true}],
+    ['north', {position: {x: 50, y: 49, z: 235}, loaded: true, name: 'air', solid: false}],
+    ['east', {position: {x: 51, y: 49, z: 236}, loaded: false, name: null, solid: false}],
+  ]);
+  set(50, 49, 235, 'oak_slab');
+  set(51, 49, 236, 'magma_block');
+  assert.deepEqual(observe(bot).candidates.slice(2).map(({descent_support}) => [descent_support.name, descent_support.solid]),
+    [['oak_slab', false], ['magma_block', false]]);
+  assert.deepEqual(writes, []);
+});
+
+test('指定方向的有顶探路在开挖受阻后停下，复查同一地形时也不会改向', async () => {
+  const {bot, ctx, writes, set} = miningWorld();
+  set(49, 51, 237, 'andesite');
+  set(51, 50, 236, 'andesite');
+  const dig = bot.dig;
+  bot.dig = async block => {
+    writes.push(['attempt', block.position.toString()]);
+    throw new Error('服务器未开挖');
+  };
+  const probe = {direction: 'west', length: 1, branches: 0, torchInterval: 0, covered_only: true, fixed_direction: true};
+  const run = (args = probe) => skills.strip_mine.handler(args, ctx);
+
+  for (const invalid of [{direction: null}, {covered_only: false}, {shaft: 1}, {rise: 1}, {y: origin.y - 1}]) {
+    await assert.rejects(run({...probe, ...invalid}), /fixed_direction/);
+  }
+  assert.deepEqual(writes, []);
+
+  assert.equal(observe(bot).candidates.find(row => row.direction === 'east').feasible, true);
+  await assert.rejects(run(), error => error.data.reason === 'dig' && error.data.progress === 0);
+  assert.deepEqual(writes, [['attempt', key(49, 52, 236)]]);
+  await assert.rejects(run(), error => error.data.reason === 'tunnel_edges_exhausted');
+  assert.deepEqual(writes, [['attempt', key(49, 52, 236)]]);
+
+  set(49, 52, 236, 'air');
+  bot.dig = dig;
+  const result = await run();
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(result.data.observed.position, {x: 49, y: 51, z: 236});
+  assert.equal(result.data.effects.tunnel_steps, 1);
+  assert.deepEqual(writes.filter(([type]) => type === 'dig'), [['dig', key(49, 51, 236)]]);
+});
+
 test('真实横移入口保留向上回程支撑，并使用重新观测到的干燥平路', async () => {
   const {bot, ctx, writes, set} = miningWorld();
   const mine = direction => skills.strip_mine.handler({direction, length: 1, branches: 0, torchInterval: 0, covered_only: true}, ctx);

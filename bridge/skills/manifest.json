@@ -3692,6 +3692,13 @@
           "description": "横向矿道保留顶板，只沿实测有遮挡的通道推进。"
         },
         {
+          "name": "fixed_direction",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "主世界有顶横巷只沿指定方向推进，遇阻即停。"
+        },
+        {
           "name": "clear_by_hand",
           "type": "boolean",
           "required": false,
