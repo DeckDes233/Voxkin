@@ -100,6 +100,67 @@ def test_s5_reconnects_a_single_confirmed_hunt_in_new_ground_after_respawn():
     assert policy._s5_food_contact_before_review(state, monitor) is None
 
 
+def test_s5_one_wider_search_after_confirmed_short_ground_failure():
+    from types import SimpleNamespace
+
+    from voxkin.agent.goal_dispatch import ActionPlan
+    from voxkin.agent.goal_policy import StageGoalPolicy
+    from voxkin.agent.goal_runtime import GoalRuntime
+
+    state = world(dirt=6)
+    state.update(day=7, time=10651, food=12, world_id="world", on_fire=False,
+                 surface_access={"sky_light": 15, "dry_footing": True}, overworld_search_hostiles=[],
+                 overworld_mining_hostiles=[], position={"x": -43.56, "y": 63, "z": 4.67})
+    key = "s5:night_wood:make_shelter:7:-6:7:0"
+    row = {"action_id": "short", "goal_id": "stage:s5", "method_key": key, "tool": "make_shelter",
+           "baseline_position": dict(state["position"]),
+           "revision": 6, "session_id": "old", "baseline_world_id": "world", "status": "blocked",
+           "receipt_confirmed": True, "arguments": {"size": 3, "use_ground": True, "ground_only": True},
+           "expected_condition": {"type": "sealed_camp", "night_wood_day": 7, "cell": [-6, 7, 0], "site": "s5_food_rearm"},
+           "result_detail": "脚下和短干路都没有满足逐格检查的地下庇护所位置",
+           "result_data": {"started": True, "reason": "blocked",
+                           "observation": dict(deepcopy(state), session_id="old", revision=10)}}
+    monitor = {"failed_action_id": "short", "reason": "budget_recovery_exhausted", "last_method": key,
+               "failed_tool": "make_shelter", "dispatches": 81, "hard_deadline_at": time.time() + 300}
+    ledger = {"stage": "S5", "action_history": [row], "autonomy": monitor,
+              "budget": {"hard_actions": 384, "hard_elapsed_s": 21600},
+              "counters": {"actions": 57, "method_failures": {key: 1}}}
+    retry = StageGoalPolicy(GOALS["S5"], ledger)._s5_food_rearm_before_review
+    before = deepcopy(ledger)
+    camp, extended = retry(state, monitor)
+    assert ledger == before and extended != key
+    assert camp.arguments == {**row["arguments"], "wider_search": True}
+    assert camp.verify["type"] == "sealed_camp" and camp.verify["site"] == "s5_food_rearm"
+    plan = ActionPlan(camp, extended, None)
+    for change in ({"session_id": "old", "revision": 9}, {"session_id": ""}, {"revision": 0},
+                   {"day": 8}, {"time": 99}, {"world_id": "other"}, {"health": 13}, {"food": 11},
+                   {"overworld_mining_hostiles": ["creeper"]}, {"on_fire": True}, {"inventory": {}},
+                   {"position": dict(state["position"], x=-42)}, {"executor": {"safety_handoff_pending": True}},
+                   {"surface_access": dict(state["surface_access"], in_water=True)}):
+        frame = dict(state, **change)
+        assert retry(frame, monitor) is None, change
+        runtime = SimpleNamespace(_strategy_selection=None, _stop_requested=False, state=ledger, state_provider=lambda: frame)
+        assert GoalRuntime._admit_step(runtime, plan) == "retry"
+    for change in ({"dispatches": 384}, {"hard_deadline_at": time.time() - 1}, {"failed_action_id": "other"}):
+        earlier = dict(monitor)
+        monitor.update(change)
+        assert retry(state, monitor) is None, change
+        monitor.update(earlier)
+    for change in ({"receipt_confirmed": False}, {"revision": 10}, {"status": "preempted"}, {"result_detail": "附近有怪"},
+                   {"baseline_position": dict(state["position"], x=-43.9)}, {"result_detail": "无法沿干路抵达已选庇护所"},
+                   {"arguments": camp.arguments}, {"result_data": dict(row["result_data"], started=False)}):
+        ledger["action_history"] = [dict(row, **change)]
+        assert retry(state, monitor) is None, change
+    row["result_data"]["reason"] = "shelter_route_failed"
+    ledger["action_history"] = [row]
+    assert retry(state, monitor) is None
+    row["result_data"]["reason"] = "shelter_no_site"
+    row["result_detail"] = "逐格核验后没有可封顶的地下选址"
+    assert retry(state, monitor) == (camp, extended)
+    ledger["counters"]["method_failures"][extended] = 1
+    assert retry(state, monitor) is None
+
+
 @pytest.mark.parametrize("tick", [10001, 10882, 12182, 12999, 13001])
 @pytest.mark.parametrize("blocks", [1, 5, 24])
 def test_s5_hunt_closing_uses_roof_stock_before_exposure(tick, blocks):

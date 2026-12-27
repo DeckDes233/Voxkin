@@ -105,6 +105,7 @@ from voxkin.agent.late_game_methods import (
     late_method_key,
     prepare_late_action,
     s5_rearm_for_food,
+    s5_wider_ground_camp,
 )
 from voxkin.agent.obsidian_return import record_obsidian_trip
 from voxkin.agent.outcome_reconciler import (
@@ -4933,6 +4934,9 @@ class GoalRuntime:
                     "method_key": method_key, "tool": step.tool, "reason": stale,
                 })
             return "retry"
+        if step.tool == "make_shelter" and step.arguments.get("wider_search") is True:
+            if (s5_wider_ground_camp(state_before, self.state) != step or late_method_key("S5", step) != method_key):
+                return "retry"
         if step.verify.get("site") == S5_FOOD_REARM and step.tool == "craft" and step.arguments.get("item") == "wooden_sword":
             # 计划与真正派发之间可能出现敌人、落水或避险接管。
             if (s5_rearm_for_food(state_before, self.state) != step

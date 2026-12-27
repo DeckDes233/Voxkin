@@ -221,10 +221,19 @@ test('make_shelter verifies a ground shelter by reusing dense terrain and placin
   world.ctx.breakBlock = async point => {
     dug.push(point);
     await dig(point);
-    world.bot.entity.position.y = point.y;
+    world.bot.entity.position.y = point.y + 0.89;
+    world.bot.entity.onGround = false;
+  };
+  let ticks = 0;
+  world.ctx.sleep = async () => {
+    if (++ticks % 2 === 0) {
+      world.bot.entity.position.y = Math.floor(world.bot.entity.position.y);
+      world.bot.entity.onGround = true;
+    }
   };
 
   const result = await skills.make_shelter.handler({ size: 3, use_ground: true }, world.ctx);
+  assert.equal(ticks, 6);
 
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(dug.map(point => point.y), [3, 2, 1]);

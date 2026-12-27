@@ -352,6 +352,56 @@ def _surface_camp(state: dict) -> StepSpec:
                     retries=1, timeout_s=180, effect_class="replan")
 
 
+def s5_wider_ground_camp(state: dict, ledger: dict) -> StepSpec | None:
+    # 四格内没有干燥外壳时，只扩大一次选址范围。移动和挖掘仍由桥接逐格检查。
+    feet = state.get("position")
+    day = state.get("day")
+    if (ledger.get("stage") != "S5" or not _position(feet) or type(day) is not int or not state.get("world_id")
+            or not (state.get("is_day") is False or _hunt_closing(state)) or not dry_overworld_surface(state)
+            or not 14 <= (state.get("health") or 0) <= 20 or not 12 <= (state.get("food") or 0) <= 20
+            or (state.get("shelter") or {}).get("inside") or state.get("on_fire") is not False or _danger_now(state)
+            or state.get("overworld_search_hostiles") != [] or state.get("overworld_mining_hostiles") != []
+            or (state.get("executor") or {}).get("active_action_id") or safety_holds_executor(state)
+            or not any(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)):
+        return None
+    row = (ledger.get("action_history") or [{}])[-1]
+    args = {"size": 3, "use_ground": True, "ground_only": True}
+    cell = tuple(math.floor(feet[a] / 8) for a in "xyz")
+    rule = {"type": "sealed_camp", "night_wood_day": day, "cell": cell}
+    local = StepSpec("检查脚下庇护所", "make_shelter", args, rule)
+    key = late_method_key("S5", local)
+    data = row.get("result_data") or {}
+    end = _fresh_terminal_observation(row, data) or {}
+    old = end.get("position")
+    origin = row.get("baseline_position")
+    if (not state.get("session_id") or type(state.get("revision")) is not int or state["revision"] <= 0
+            or type(end.get("revision")) is not int or end.get("ready") is not True or end.get("alive") is not True
+            or (end.get("session_id") == state["session_id"] and state["revision"] < end["revision"])
+            or not _position(old) or not _position(origin) or any(abs(old[a] - origin[a]) > 0.01 for a in "xyz")):
+        return None
+    expected = row.get("expected_condition") or {}
+    # 旧桥接仅记录短选址未完成，要求起止位置相同。新回执区分无选址和有选址但不可达。
+    old_search = data.get("reason") == "blocked" and str(row.get("result_detail") or "").endswith(
+        "脚下和短干路都没有满足逐格检查的地下庇护所位置")
+    if (not row.get("action_id") or row.get("goal_id") != "stage:s5" or row.get("tool") != "make_shelter"
+            or row.get("method_key") != key or row.get("arguments") != args or row.get("status") != "blocked"
+            or row.get("receipt_confirmed") is not True or data.get("started") is not True
+            or (data.get("admission") or {}).get("started") is False
+            or not (old_search or data.get("reason") == "shelter_no_site")
+            or expected.get("type") != "sealed_camp" or expected.get("night_wood_day") != day
+            or tuple(expected.get("cell") or ()) != cell or row.get("baseline_world_id") != state["world_id"]
+            or end.get("world_id") != state["world_id"] or end.get("day") != day
+            or str(end.get("dimension")).removeprefix("minecraft:") != "overworld"
+            or any(math.floor(old[a]) != math.floor(feet[a]) for a in "xyz")):
+        return None
+    if expected.get("site") == S5_FOOD_REARM:
+        rule["site"] = S5_FOOD_REARM
+    wider = StepSpec("沿最多八步干路找能封顶的地下庇护所", "make_shelter", {**args, "wider_search": True},
+                     rule, retries=1, timeout_s=60, effect_class="replan")
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    return wider if failures.get(key) and not failures.get(late_method_key("S5", wider)) else None
+
+
 def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> StepSpec | None:
     shelter = state.get("shelter") or {}
     if shelter.get("inside") is True and shelter.get("sealed") is True:
@@ -396,6 +446,8 @@ def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> Step
                         {"type": "sealed_camp", **night}, retries=1, timeout_s=40, effect_class="replan")
         if not failures.get(late_method_key("S5", camp)):
             return camp
+        if wider := s5_wider_ground_camp(state, ledger):
+            return wider
     if surface.get("connected_land") is True:
         route = StepSpec("沿已连通的短干路离开露天停点", "explore_mining_site",
                           {"min_distance": 8, "avoid_positions": [feet], "connected_route": True,
@@ -1318,6 +1370,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         x, y, z = step.verify["cell"]
         resource = step.arguments.get("item") or step.arguments.get("block")
         tool = f"{step.tool}:{resource}" if resource else step.tool
+        if step.tool == "make_shelter" and step.arguments.get("wider_search") is True:
+            tool += ":wider"
         return f"{prefix}:night_wood:{tool}:{step.verify['night_wood_day']}:{x}:{y}:{z}"
     if step.verify.get("site") == S5_CARRIED_KELP:
         item = step.arguments["item"]

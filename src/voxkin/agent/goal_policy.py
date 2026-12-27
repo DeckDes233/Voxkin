@@ -48,6 +48,7 @@ from voxkin.agent.late_game_methods import (
     s5_furnace_retreat,
     s5_rearm_for_food,
     s5_supply_ascent_detour,
+    s5_wider_ground_camp,
 )
 from voxkin.agent.obsidian_return import restore_obsidian_trip
 from voxkin.agent.plans import S6_STEPS
@@ -1191,11 +1192,18 @@ class StageGoalPolicy:
     def _s5_food_rearm_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         budget = self.state["budget"]
         if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
-                or not (monitor.get("failed_tool") == "hunt_animal"
+                or not (monitor.get("failed_tool") in {"hunt_animal", "make_shelter"}
                         or str(monitor.get("last_method") or "").startswith(f"s5:{S5_FOOD_REARM}:"))
                 or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
                 or time.time() >= absolute_deadline(self.state)):
             return None
+        if monitor.get("failed_tool") == "make_shelter":
+            last = (self.state.get("action_history") or [{}])[-1]
+            if (last.get("action_id") != monitor.get("failed_action_id") or last.get("method_key") != monitor.get("last_method")
+                    or (last.get("expected_condition") or {}).get("site") != S5_FOOD_REARM):
+                return None
+            camp = s5_wider_ground_camp(world, self.state)
+            return (camp, late_method_key("S5", camp)) if camp else None
         step = s5_rearm_for_food(world, self.state)
         if step is None:
             planned = dict(self.state)

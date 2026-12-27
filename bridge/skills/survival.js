@@ -6,7 +6,7 @@ import { shaftFlowBarrier, shallowSurfaceExit, waterLike } from '../water_escape
 import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
 import { isDryPlacementTarget } from '../placement.js';
 import {centerOnDryFooting} from '../station_reposition.js';
-import { besideDrop, dryMiningFooting, followDryGroundCells, reachableDryGround } from '../dry_footing.js';
+import { besideDrop, dryFootCell, dryMiningFooting, followDryGroundCells, reachableDryGround } from '../dry_footing.js';
 import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
 import {hasNavigationCover, navigationStandAt} from '../navigation_risk.js';
 import {navigationPosition} from '../navigation_session.js';
@@ -862,7 +862,7 @@ function groundShelterPlan(ctx, start) {
   return {center, plan, levels};
 }
 
-async function groundShelter(ctx, nearbyOnly = false) {
+async function groundShelter(ctx, nearbyOnly = false, wider = false) {
   const {bot} = ctx;
   let start = botPosition(ctx);
   if (!start || typeof ctx.breakBlock !== 'function' || typeof ctx.placeBlock !== 'function') return null;
@@ -871,26 +871,45 @@ async function groundShelter(ctx, nearbyOnly = false) {
   const check = () => {
     assertNotInterrupted(ctx, '挖掘就地庇护所');
     if (!nearbyOnly) return;
+    if (wider && (ctx.sameWorldSession?.() !== true || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) ||
+        !(bot.health >= 14) || bot.entity.isInWater || bot.entity.isInLava || (bot.entity.metadata?.[0] & 1))) {
+      throw new Error('换址时世界或生存条件变化');
+    }
     const hostiles = ctx.nearbyHostiles?.(COMBAT_SEARCH_HOSTILE_RADIUS);
     if (!Array.isArray(hostiles) || hostiles.length || !(bot.health > 2)) {
       throw new Error('附近威胁或低血量中止就地掩护施工');
     }
   };
+  const requireGround = () => {
+    if (wider && (bot.entity.onGround !== true || Math.abs(bot.entity.position.y - start.y) >= 0.01 ||
+        !dryMiningFooting(bot, bot.entity.position))) throw new Error('扩大选址前未站稳在干地');
+  };
   check();
+  requireGround();
   let site = groundShelterPlan(ctx, start);
   if (!site && nearbyOnly && bot.entity.onGround && bot.setControlState && bot.look) {
     const safeFooting = feet => dryMiningFooting(bot, feet) && !besideDrop(bot, feet);
-    const ground = await reachableDryGround(ctx, 120, 4, false, false, -Infinity, false, null, true,
-      {allowStep: (_, to) => safeFooting(to)});
+    const depth = new Map([[dryFootCell(bot, bot.entity.position).toString(), 0]]);
+    const ground = await reachableDryGround(ctx, 120, wider ? 8 : 4, false, false, -Infinity, false, null, true, {
+      check,
+      allowStep: (from, to) => {
+        const steps = depth.get(from.toString()) + 1;
+        if ((wider && !(steps <= 8)) || !safeFooting(to)) return false;
+        depth.set(to.toString(), steps);
+        return true;
+      },
+    });
     const target = ground.points.sort((a, b) => a.distanceTo(ground.here) - b.distanceTo(ground.here))
       .find(p => groundShelterPlan(ctx, p));
-    if (target && await followDryGroundCells(ctx, ground.parents, target, check, null, (_, to) => {
+    check();
+    if (!target) return {status: 'blocked', reason: 'shelter_no_site', detail: '逐格核验后没有可封顶的地下选址'};
+    if (await followDryGroundCells(ctx, ground.parents, target, check, null, (_, to) => {
       check();
       return safeFooting(to);
-    }) === 'reached') {
-      start = botPosition(ctx);
-      site = groundShelterPlan(ctx, start);
-    }
+    }) !== 'reached') return {status: 'blocked', reason: 'shelter_route_failed', detail: '无法沿干路抵达已选庇护所'};
+    start = botPosition(ctx);
+    site = groundShelterPlan(ctx, start);
+    if (!site) throw new Error('抵达后庇护所外壳已变化');
   }
   if (!site) return null;
   const {center, plan, levels} = site;
@@ -898,27 +917,39 @@ async function groundShelter(ctx, nearbyOnly = false) {
   if (!centered()) {
     const feet = ctx.bot.entity.position;
     await ctx.bot.lookAt(feet.offset(start.x + 0.5 - feet.x, ctx.bot.entity.eyeHeight ?? 1.62, start.z + 0.5 - feet.z), true);
+    check();
+    requireGround();
     ctx.bot.setControlState('sneak', true);
     ctx.bot.setControlState('forward', true);
     try {
       for (let tick = 0; tick < 10 && !centered(); tick++) {
         await waitMs(ctx, 50);
-        assertNotInterrupted(ctx, '在庇护所位置站稳');
+        check();
       }
     } finally {
       ctx.bot.setControlState('forward', false);
       ctx.bot.setControlState('sneak', false);
     }
   }
-  if (!centered()) return null;
+  if (!centered()) {
+    if (nearbyOnly) throw new Error('没有在庇护所位置站稳');
+    return null;
+  }
+  requireGround();
+  if (wider && !groundShelterPlan(ctx, start)) throw new Error('开挖前庇护所外壳已变化');
   for (const y of levels) {
     check();
     await ctx.breakBlock({ x: start.x, y, z: start.z });
-    for (let tick = 0; tick < 12 && botPosition(ctx)?.y > y; tick++) await waitMs(ctx, 50);
-    const actual = botPosition(ctx);
-    if (actual?.x !== start.x || actual.y !== y || actual.z !== start.z) throw new Error('未站稳在就地庇护所的下一层');
+    // 脚刚落入下一格时头部还挡着顶格，必须等真实脚高和落地标记一致。
+    const landed = () => bot.entity.onGround === true && Math.abs(bot.entity.position.y - y) < 0.01 &&
+      botPosition(ctx)?.x === start.x && botPosition(ctx)?.z === start.z;
+    for (let tick = 0; tick < 12 && !landed(); tick++) {
+      check();
+      await waitMs(ctx, 50);
+    }
+    if (!landed()) throw new Error('未站稳在就地庇护所的下一层');
   }
-  assertNotInterrupted(ctx, '封住就地庇护所');
+  check();
   await ctx.placeBlock({ block: roof.name, x: start.x, y: start.y - 1, z: start.z }, {dryTarget: true});
   assertShelterSealed(ctx, plan, center);
   const shelter = {position: center, size: 3};
@@ -1255,6 +1286,8 @@ export const skills = {
       },
       {name: 'ground_only', type: 'boolean', required: false, default: false,
         description: '只在脚下或四格干路内经逐格核验的地形中封闭营地。'},
+      {name: 'wider_search', type: 'boolean', required: false, default: false,
+        description: '自主 S5 的四格选址失败后，沿核验过的干路查找到八步。'},
       {
         name: 'block',
         type: 'string',
@@ -1271,10 +1304,15 @@ export const skills = {
         throw new Error(`庇护所边长只支持 3、4、5，收到 ${args.size}`);
       }
       const size = requestedSize;
+      const wider = args.wider_search === true;
+      if (wider && (size !== 3 || args.use_ground !== true || args.ground_only !== true ||
+          ctx.autonomousGoal !== true || ctx.goalId !== 'stage:s5')) {
+        throw new Error('扩大选址只适用于自主 S5 地下庇护所');
+      }
       if (size === 3 && args.use_ground === true) {
-        const dug = await groundShelter(ctx, args.ground_only === true);
+        const dug = await groundShelter(ctx, args.ground_only === true, wider);
         if (dug) return dug;
-        if (args.ground_only === true) throw new Error('脚下和短干路都没有满足逐格检查的地下庇护所位置');
+        if (args.ground_only === true) throw new Error('未满足地下庇护所选址的前置条件');
       }
       const plan = shelterPlan(size);
       const remembered = ctx.getRememberedShelter?.();

@@ -742,6 +742,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null,
     describeEntity,
     runSkill,
     goalId: actionMessage?.goal_id,
+    autonomousGoal: INDEPENDENT && actionMessage?.origin === 'goal',
     reportProgress(phase, detail, progress, data = {}) {
       if (token) token.progressData = { ...data, phase, progress };
       if (actionMessage) sendProgress(actionMessage, phase, detail, progress, data);

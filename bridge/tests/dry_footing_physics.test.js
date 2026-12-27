@@ -179,10 +179,90 @@ test('地面施工已失败且干地只有一层时，地下备选不能退回�
   ctx.breakBlock = async () => { digs++; };
   ctx.travelTo = async () => { trips++; };
   const args = {size: 3, use_ground: true, ground_only: true};
-  await assert.rejects(survivalSkills.make_shelter.handler(args, ctx), /没有满足逐格检查的地下庇护所位置/);
+  assert.equal((await survivalSkills.make_shelter.handler(args, ctx)).reason, 'shelter_no_site');
   assert.equal(digs, 0);
   assert.equal(trips, 0);
   assert.deepEqual(placed, []);
+});
+
+test('四格内全是沙，只有自主 S5 才能在核验后扩展到八步干地', async () => {
+  for (const distance of [5, 8, 9]) {
+    const {bot, ctx, controls} = stairWorld(p => p.y >= 64 ? 'air' : p.z >= distance ? 'dirt' : 'sand');
+    bot.entity.position = new Vec3(0.5, 64, 0.5);
+    bot.inventory.items = () => [{name: 'dirt', count: 1}];
+    bot.lookAt = async p => {
+      const d = p.minus(bot.entity.position);
+      bot.entity.yaw = Math.atan2(-d.x, -d.z);
+    };
+    let digs = 0;
+    Object.assign(ctx, {goalId: 'stage:s5', autonomousGoal: true, sameWorldSession: () => true, nearbyHostiles: () => [],
+      breakBlock: async p => {
+        assert.equal(p.z, distance);
+        digs++;
+        throw new Error('到达选址');
+      },
+      placeBlock: async () => assert.fail('尚未挖完，不得封顶'),
+    });
+    const run = (extra = {}) => survivalSkills.make_shelter.handler(
+      {size: 3, use_ground: true, ground_only: true, wider_search: true, ...extra}, ctx);
+    assert.equal((await run({wider_search: false})).reason, 'shelter_no_site');
+    ctx.autonomousGoal = false;
+    await assert.rejects(run(), /只适用于自主 S5/);
+    ctx.autonomousGoal = true;
+    bot.entity.metadata = [1];
+    await assert.rejects(run(), /世界或生存条件变化/);
+    bot.entity.metadata = [0];
+    if (distance <= 8) await assert.rejects(run(), /到达选址/);
+    else assert.equal((await run()).reason, 'shelter_no_site');
+    assert.equal(digs, distance <= 8 ? 1 : 0);
+    assert.ok(Object.values(controls).every(v => !v));
+  }
+});
+
+test('脚进入下一格却没有落地时，不再挖下一层或封顶', async () => {
+  const {bot, ctx} = stairWorld(p => p.y < 64 ? 'dirt' : 'air');
+  bot.entity.position = new Vec3(0.5, 64, 0.5);
+  bot.inventory.items = () => [{name: 'dirt', count: 1}];
+  let digs = 0;
+  ctx.nearbyHostiles = () => [];
+  ctx.breakBlock = async () => {
+    digs++;
+    bot.entity.position.y = 63.89;
+    bot.entity.onGround = false;
+  };
+  ctx.sleep = async () => {};
+  ctx.placeBlock = async () => assert.fail('尚未落地');
+  await assert.rejects(survivalSkills.make_shelter.handler({size: 3, use_ground: true, ground_only: true}, ctx),
+    /未站稳/);
+  assert.equal(digs, 1);
+});
+
+test('找到合格选址却走不过去时保留路线失败原因', async () => {
+  const {bot, ctx} = stairWorld(p => p.y >= 64 ? 'air' : p.z >= 3 ? 'dirt' : 'sand');
+  bot.entity.position = new Vec3(0.5, 64, 0.5);
+  bot.inventory.items = () => [{name: 'dirt', count: 1}];
+  Object.assign(ctx, {nearbyHostiles: () => [], sleep: async () => {},
+    breakBlock: async () => assert.fail('还没到达'), placeBlock: async () => assert.fail('还没到达')});
+  const result = await survivalSkills.make_shelter.handler({size: 3, use_ground: true, ground_only: true}, ctx);
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.reason, 'shelter_route_failed');
+});
+
+test('扩大地下选址时不在空中开挖，转向遇险也不前进', async () => {
+  const {bot, ctx} = stairWorld(p => p.y >= 64 ? 'air' : 'dirt');
+  bot.entity.position = new Vec3(0.2, 64.35, 0.2);
+  bot.entity.onGround = false;
+  bot.inventory.items = () => [{name: 'dirt', count: 1}];
+  bot.setControlState = (_, active) => assert.equal(active, false);
+  bot.lookAt = async () => { bot.entity.metadata = [1]; };
+  Object.assign(ctx, {goalId: 'stage:s5', autonomousGoal: true, sameWorldSession: () => true,
+    nearbyHostiles: () => [], breakBlock: async () => assert.fail('未站稳'), placeBlock: async () => assert.fail('未站稳')});
+  const run = () => survivalSkills.make_shelter.handler(
+    {size: 3, use_ground: true, ground_only: true, wider_search: true}, ctx);
+  await assert.rejects(run(), /未站稳在干地/);
+  bot.entity.position.y = 64;
+  bot.entity.onGround = true;
+  await assert.rejects(run(), /世界或生存条件变化/);
 });
 
 function foodEdgeFixture() {
