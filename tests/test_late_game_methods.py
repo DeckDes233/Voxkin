@@ -2262,3 +2262,40 @@ async def test_s6_frames_found_continues_to_end_dragon_and_return(tmp_path):
     assert result["status"] == "done", result
     assert calls == ["activate_end_portal", "fight_dragon", "return_home"]
     store.close()
+
+
+def test_s5_unfed_dusk_hunter_may_only_seek_a_short_ground_camp():
+    from types import SimpleNamespace
+
+    from voxkin.agent.goal_dispatch import ActionPlan
+    from voxkin.agent.goal_runtime import GoalRuntime
+    from voxkin.agent.late_game_methods import s5_hungry_ground_camp
+
+    state = world(wooden_sword=1, dirt=4, oak_log=2, stick=4, crafting_table=1)
+    state.update(session_id="live", revision=75, world_id="paper:camp", day=9, time=11821, food=8, health=20,
+                 on_fire=False, is_day=True, nearby_food_animal=False, shelter_position_inside=False,
+                 surface_access=dict(sky_light=15, dry_footing=True, settled_dry_footing=True),
+                 overworld_search_hostiles=[], overworld_mining_hostiles=[])
+    ledger = dict(stage="S5", s5_rebuilding_field_gear=True, counters={"method_failures": {}})
+    hunt, index = choose_s5_action(state, ledger)
+    camp, _ = prepare_late_action(hunt, index, state, ledger)
+    assert camp == s5_hungry_ground_camp(state, ledger) and camp.tool == "make_shelter"
+    assert camp.arguments == {"size": 3, "ground_only": True, "use_ground": True}
+    assert camp.verify["type"] == "sealed_camp"
+    key = late_method_key("S5", camp)
+    plan = ActionPlan(camp, key, None)
+    assert s5_hungry_ground_camp(dict(state, food=11), ledger) == camp
+    for change in ({"overworld_search_hostiles":["zombie"]}, {"overworld_mining_hostiles":["zombie"]},
+                   {"executor":{"safety_active":True}}, {"health":13}, {"food":0}, {"food":12},
+                   {"inventory":{"dirt":3}}, {"inventory":{"bamboo_planks":4}}, {"inventory":{"granite":4}},
+                   {"inventory":dict(state["inventory"],apple=1)},
+                   {"surface_access":dict(state["surface_access"],in_water=True)}, {"time":9000},
+                   {"is_day":False,"resource_sites":{"sleep_bed":{"x":1}}}, {"on_fire":True},
+                   {"dimension":"the_nether"}, {"shelter_position_inside":True}):
+        fresh = dict(state, **change)
+        assert s5_hungry_ground_camp(fresh, ledger) is None, change
+        runtime = SimpleNamespace(_strategy_selection=None, _stop_requested=False, state=ledger,
+                                  state_provider=lambda: fresh)
+        assert GoalRuntime._admit_step(runtime, plan) == "retry", change
+    ledger["counters"]["method_failures"][key] = 1
+    assert s5_hungry_ground_camp(state, ledger) is None

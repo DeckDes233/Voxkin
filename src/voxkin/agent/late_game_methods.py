@@ -402,6 +402,35 @@ def s5_wider_ground_camp(state: dict, ledger: dict) -> StepSpec | None:
     return wider if failures.get(key) and not failures.get(late_method_key("S5", wider)) else None
 
 
+def s5_hungry_ground_camp(state: dict, ledger: dict) -> StepSpec | None:
+    # 没有口粮时仍可在脚下或附近短干路挖避难点，不解锁夜间远行、扩圈或一般施工。
+    food, health, feet = state.get("food"), state.get("health"), state.get("position")
+    bag, access = state.get("inventory") or {}, state.get("surface_access") or {}
+    if (ledger.get("stage") != "S5" or type(food) not in (int, float) or not 0 < food < 12
+            or type(health) not in (int, float) or not 14 <= health <= 20
+            or not (state.get("is_day") is False or _hunt_closing(state)) or type(state.get("day")) is not int
+            or not state.get("world_id") or not state.get("session_id") or not _position(feet)
+            or (state.get("is_day") is False and (state.get("resource_sites") or {}).get("sleep_bed"))
+            or state.get("alive") is not True or state.get("ready") is not True or state.get("on_fire") is not False
+            or not dry_overworld_surface(state) or access.get("settled_dry_footing") is not True or access.get("in_water")
+            or (state.get("shelter") or {}).get("inside") or state.get("shelter_position_inside") is True
+            or state.get("overworld_search_hostiles") != [] or state.get("overworld_mining_hostiles") != []
+            or safety_holds_executor(state) or _danger_now(state) or (state.get("executor") or {}).get("active_action_id")
+            or any(inventory_count(bag, item) for item in FOOD_ITEMS)):
+        return None
+    # 与桥接的 returnableRoof 取交集，竹板不可作顶盖，花岗岩等仅能作顶盖。
+    roofs = S2_SHELTER_BLOCKS - {"bamboo_planks"}
+    steps = roofs - {"andesite", "granite", "diorite"}
+    if sum(inventory_count(bag, item) for item in roofs) < 4 or max(inventory_count(bag, item) for item in steps) < 3:
+        return None
+    step = StepSpec("无口粮，先就近挖可回升的地下营地", "make_shelter",
+                    {"size": 3, "use_ground": True, "ground_only": True},
+                    {"type": "sealed_camp", "night_wood_day": state["day"], "site": "s5_hungry_camp",
+                     "cell": tuple(math.floor(feet[a] / 8) for a in "xyz")}, retries=1, timeout_s=60, effect_class="replan")
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    return None if failures.get(late_method_key("S5", step)) else step
+
+
 def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> StepSpec | None:
     shelter = state.get("shelter") or {}
     if shelter.get("inside") is True and shelter.get("sealed") is True:
@@ -793,6 +822,8 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             if camped:
                 ledger["late_game_wait_reason"] = "已在封闭庇护所内，天亮后开出口补粮"
                 return None, None
+            if nearby_camp := s5_hungry_ground_camp(state, ledger):
+                return nearby_camp, None
             access = state.get("surface_access") or {}
             stock = sum(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)
             camp = _surface_camp(state)
