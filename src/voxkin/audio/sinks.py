@@ -1,24 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import queue
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
-
-def resample_pcm(pcm: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
-    if source_rate == target_rate or pcm.size == 0:
-        return pcm
-    duration = pcm.size / source_rate
-    target_length = int(round(duration * target_rate))
-    source_positions = np.arange(target_length, dtype=np.float64) * (source_rate / target_rate)
-    result = np.interp(source_positions, np.arange(pcm.size), pcm.astype(np.float32))
-    return result.astype(np.int16)
+from voxkin.audio.resample import resample_pcm
 
 
 class AudioSink(ABC):
@@ -43,6 +35,9 @@ class AudioSink(ABC):
     @abstractmethod
     async def play(self, turn_id: str, pcm: np.ndarray) -> None: ...
 
+    async def play_at_output_rate(self, turn_id: str, pcm: np.ndarray) -> None:
+        await self.play(turn_id, pcm)
+
     @abstractmethod
     async def flush(self) -> None: ...
 
@@ -53,6 +48,10 @@ class AudioSink(ABC):
     def describe(self) -> dict: ...
 
 
+class SpeakerUnavailable(RuntimeError):
+    pass
+
+
 class SpeakerSink(AudioSink):
     """通过 PortAudio 直接播放，端到端延迟最低。"""
 
@@ -61,52 +60,88 @@ class SpeakerSink(AudioSink):
         self.sample_rate = sample_rate
         self.device = device
         self.volume = volume
-        self._queue: queue.Queue[tuple[str, np.ndarray] | None] = queue.Queue()
+        self._queue: deque[tuple[str, np.ndarray]] = deque()
         self._thread: threading.Thread | None = None
         self._started_turns: set[str] = set()
-        self._error: BaseException | None = None
-        self._pending = 0
-        self._pending_lock = threading.Lock()
+        self._error: Exception | None = None
+        self._closed = False
+        self._writing = False
+        self._ready_to_write = threading.Condition()
         self._write_counts = {"first_writes": 0, "first_underflows": 0, "continuing_writes": 0, "continuing_underflows": 0}
 
     def write_counts(self) -> dict[str, int]:
-        with self._pending_lock:
+        with self._ready_to_write:
             return self._write_counts.copy()
 
     def describe(self) -> dict:
         return {"output": "speaker", "sample_rate": self.sample_rate, "device": self.device or "default"}
 
     def is_playing(self) -> bool:
-        with self._pending_lock:
-            return self._pending > 0
+        with self._ready_to_write:
+            return self._writing or bool(self._queue)
 
     async def start(self) -> None:
         import sounddevice as sd
 
-        devices = sd.query_devices()
+        if self._thread is not None:
+            return
+        device_index = None
         if self.device:
-            matches = [d for d in devices if self.device in d["name"]]
-            if not matches:
-                raise RuntimeError(f"找不到音频输出设备: {self.device}")
-        self._thread = threading.Thread(target=self._run, name="voxkin-speaker", daemon=True)
+            try:
+                devices = sd.query_devices()
+            except Exception as error:
+                raise SpeakerUnavailable(str(error)) from error
+            device_index = next((index for index, device in enumerate(devices)
+                                 if device["max_output_channels"] > 0 and self.device in device["name"]), None)
+            if device_index is None:
+                raise SpeakerUnavailable(f"找不到音频输出设备: {self.device}")
+        with self._ready_to_write:
+            self._closed = False
+            self._error = None
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        self._thread = threading.Thread(
+            target=self._run, args=(device_index, loop, ready), name="voxkin-speaker", daemon=True,
+        )
         self._thread.start()
+        try:
+            if error := await asyncio.shield(ready):
+                raise SpeakerUnavailable(str(error)) from error
+        except (SpeakerUnavailable, asyncio.CancelledError):
+            await self.close()
+            raise
 
-    def _run(self) -> None:
+    def _run(self, device_index: int | None, loop: asyncio.AbstractEventLoop, ready: asyncio.Future) -> None:
         import sounddevice as sd
 
-        stream = sd.OutputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=1024,
-        )
-        stream.start()
+        stream = None
+        try:
+            stream = sd.OutputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=1024,
+                device=device_index,
+            )
+            stream.start()
+        except Exception as error:
+            with self._ready_to_write:
+                self._error = error
+            try:
+                if stream is not None:
+                    stream.close()
+            finally:
+                loop.call_soon_threadsafe(ready.set_result, error)
+            return
+        loop.call_soon_threadsafe(ready.set_result, None)
         try:
             while True:
-                item = self._queue.get()
-                if item is None:
-                    break
-                turn_id, pcm = item
+                with self._ready_to_write:
+                    self._ready_to_write.wait_for(lambda: self._closed or self._queue)
+                    if self._closed:
+                        break
+                    turn_id, pcm = self._queue.popleft()
+                    self._writing = True
                 first_write = turn_id not in self._started_turns
                 if first_write:
                     self._started_turns.add(turn_id)
@@ -117,34 +152,51 @@ class SpeakerSink(AudioSink):
                 try:
                     underflow = stream.write(pcm)
                 finally:
-                    with self._pending_lock:
+                    with self._ready_to_write:
                         if underflow is not None:
                             prefix = "first" if first_write else "continuing"
                             self._write_counts[prefix + "_writes"] += 1
                             self._write_counts[prefix + "_underflows"] += int(underflow)
-                        self._pending = max(0, self._pending - 1)
+                        self._writing = False
+        except Exception as error:
+            with self._ready_to_write:
+                self._error = error
+                self._writing = False
+                self._queue.clear()
         finally:
-            stream.stop()
-            stream.close()
+            try:
+                stream.stop()
+            finally:
+                stream.close()
 
     async def play(self, turn_id: str, pcm: np.ndarray) -> None:
-        with self._pending_lock:
-            self._pending += 1
-        self._queue.put((turn_id, resample_pcm(pcm, 32000, self.sample_rate)))
+        # 兼容直接传入 32 kHz PCM 的调用方。
+        await self.play_at_output_rate(turn_id, resample_pcm(pcm, 32000, self.sample_rate))
+
+    async def play_at_output_rate(self, turn_id: str, pcm: np.ndarray) -> None:
+        with self._ready_to_write:
+            if self._closed:
+                raise RuntimeError("扬声器已关闭")
+            if self._error is not None:
+                raise RuntimeError("扬声器无法播放音频") from self._error
+            self._queue.append((turn_id, pcm))
+            self._ready_to_write.notify()
 
     async def flush(self) -> None:
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-        with self._pending_lock:
-            self._pending = 0
+        with self._ready_to_write:
+            self._queue.clear()
 
     async def close(self) -> None:
-        self._queue.put(None)
-        if self._thread is not None:
-            self._thread.join(timeout=5)
+        with self._ready_to_write:
+            self._closed = True
+            self._queue.clear()
+            self._ready_to_write.notify_all()
+        thread = self._thread
+        if thread is not None:
+            await asyncio.to_thread(thread.join, 5)
+            if self._thread is thread and not thread.is_alive():
+                self._thread = None
+                self._started_turns.clear()
 
 
 class WavDirSink(AudioSink):
@@ -155,7 +207,6 @@ class WavDirSink(AudioSink):
         self.directory = Path(directory)
         self.sample_rate = sample_rate
         self._sequence: dict[str, int] = {}
-        self._chunks: dict[str, list[np.ndarray]] = {}
 
     def describe(self) -> dict:
         return {"output": "wav_dir", "directory": str(self.directory), "sample_rate": self.sample_rate}
@@ -164,7 +215,6 @@ class WavDirSink(AudioSink):
         self.directory.mkdir(parents=True, exist_ok=True)
 
     async def play(self, turn_id: str, pcm: np.ndarray) -> None:
-        self._chunks.setdefault(turn_id, []).append(pcm)
         if turn_id not in self._sequence:
             self._sequence[turn_id] = 0
             self._notify_playback_start(turn_id)
@@ -199,6 +249,8 @@ class MinecraftFileSink(AudioSink):
         self.lead_s = lead_s
         self._next_allowed = 0.0
         self._counter = 0
+        self._flushed = asyncio.Event()
+        self._play_lock = asyncio.Lock()
 
     def describe(self) -> dict:
         return {
@@ -213,26 +265,36 @@ class MinecraftFileSink(AudioSink):
     async def play(self, turn_id: str, pcm: np.ndarray) -> None:
         import wave
 
-        now = time.perf_counter()
-        wait = self._next_allowed - now
-        if wait > 0:
-            await asyncio.sleep(wait)
-        self._counter += 1
-        path = self.directory / f"voxkin_{int(time.time() * 1000)}_{self._counter:04d}.wav"
-        with wave.open(str(path), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(self.sample_rate)
-            handle.writeframes(pcm.tobytes())
-        duration = pcm.size / self.sample_rate
-        self._next_allowed = time.perf_counter() + duration - self.lead_s
-        self._notify_playback_start(turn_id)
+        flushed = self._flushed
+        async with self._play_lock:
+            if flushed.is_set():
+                return
+            wait = self._next_allowed - time.perf_counter()
+            if wait > 0:
+                try:
+                    await asyncio.wait_for(flushed.wait(), wait)
+                except asyncio.TimeoutError:
+                    pass
+                if flushed.is_set():
+                    return
+            self._counter += 1
+            path = self.directory / f"voxkin_{int(time.time() * 1000)}_{self._counter:04d}.wav"
+            with wave.open(str(path), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(self.sample_rate)
+                handle.writeframes(pcm.tobytes())
+            duration = pcm.size / self.sample_rate
+            self._next_allowed = time.perf_counter() + duration - self.lead_s
+            self._notify_playback_start(turn_id)
 
     async def flush(self) -> None:
+        self._flushed.set()
+        self._flushed = asyncio.Event()
         self._next_allowed = 0.0
 
     async def close(self) -> None:
-        return None
+        await self.flush()
 
 
 def build_sink(choice: str, **kwargs) -> AudioSink:

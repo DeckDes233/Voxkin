@@ -24,7 +24,6 @@ KNOWN_HALLUCINATIONS = (
     "captionsby",
 )
 
-_CJK = re.compile(r"[\u4e00-\u9fff]")
 _WORD = re.compile(r"[a-z]+|[\u4e00-\u9fff]")
 _SENTENCE = re.compile(r"[。！？!?.]+")
 _PUNCT = re.compile(r"[\s\W_]+", re.UNICODE)
@@ -93,7 +92,7 @@ def drop_reason(
     """返回丢弃原因；空串表示保留。"""
     if not text or not text.strip():
         return "empty"
-    if not _CJK.search(text) and not re.search(r"[a-zA-Z0-9]", text):
+    if not any(character.isalnum() for character in text):
         return "punctuation"
     if is_known_hallucination(text):
         return "known_hallucination"

@@ -51,16 +51,29 @@ class VoiceLoop:
             await self.on_status(kind, payload)
 
     async def run(self, listen_only: bool = False) -> None:
-        await asyncio.to_thread(self.stt.load)
-        await asyncio.to_thread(self.microphone.start)
-        await self._calibrate()
         self._running = True
         try:
-            await self._status("ready", self.status())
-            await self._listen(listen_only)
+            await asyncio.to_thread(self.stt.load)
+            if not self._running:
+                return
+            opening = asyncio.create_task(asyncio.to_thread(self.microphone.start))
+            try:
+                await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                await asyncio.gather(opening, return_exceptions=True)
+                raise
+            if not self._running:
+                return
+            await self._calibrate()
+            if self._running:
+                await self._status("ready", self.status())
+                await self._listen(listen_only)
         finally:
             self._running = False
-            await self._finish_reply("mic_stopped")
+            try:
+                await asyncio.to_thread(self.microphone.close)
+            finally:
+                await self._finish_reply("mic_stopped")
 
     async def _listen(self, listen_only: bool) -> None:
         while self._running:
@@ -138,7 +151,7 @@ class VoiceLoop:
     async def _calibrate(self) -> None:
         samples = []
         border = time.monotonic() + 1.2
-        while time.monotonic() < border:
+        while self._running and time.monotonic() < border:
             chunk = await asyncio.to_thread(self.microphone.read, 0.3)
             if chunk is not None:
                 samples.append(self._rms(self._apply_gain(chunk)))
@@ -163,7 +176,6 @@ class VoiceLoop:
 
     def stop(self) -> None:
         self._running = False
-        self.microphone.close()
 
     def status(self) -> dict[str, Any]:
         return {

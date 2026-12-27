@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from collections import deque
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable
+
+import numpy as np
 
 from voxkin.agent.actions import ActionError
 from voxkin.agent.arbiter import ActionController
@@ -17,6 +18,7 @@ from voxkin.agent.game_interaction import (
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tools import MINECRAFT_TOOLS, TOOL_SYSTEM_HINT
 from voxkin.agent.skills import find_skill
+from voxkin.audio.resample import PCMResampler
 from voxkin.audio.sinks import AudioSink
 from voxkin.audio.websocket import WebSocketAudioSink
 from voxkin.behavior import BehaviorFrame, BehaviorParser, behavior_prompt
@@ -99,6 +101,7 @@ class ConversationPipeline:
         self._turn_seq = 0
         self._active_turn: TurnTimeline | None = None
         self._active_tasks: list[asyncio.Task] = []
+        self._announcement_tasks: set[asyncio.Task] = set()
         self._llm_task: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
         self._sentence_queue: asyncio.Queue[SpeechSegment | None] | None = None
@@ -197,10 +200,25 @@ class ConversationPipeline:
             if self._delivery_turn is turn:
                 await self._broadcast(event)
 
-    async def _play_pcm(self, turn: TurnTimeline, pcm, behavior: BehaviorFrame | None = None) -> None:
+    async def _play_pcm(
+        self, turn: TurnTimeline, pcm: np.ndarray, behavior: BehaviorFrame | None = None,
+    ) -> None:
         if isinstance(self.sink, WebSocketAudioSink):
             turn.meta.setdefault("first_pcm_persona_seq", behavior.seq if behavior else None)
-        await self.sink.play(self._audio_id(turn), pcm)
+        await self.sink.play_at_output_rate(self._audio_id(turn), pcm)
+
+    async def _resample_synthesis(self, pcm_stream: AsyncIterator[np.ndarray]) -> AsyncIterator[np.ndarray]:
+        resampler = None
+        async with aclosing(pcm_stream) as stream:
+            async for pcm in stream:
+                if not pcm.size:
+                    continue
+                if resampler is None:
+                    # 流式适配器读到音频头后，才知道本段的实际采样率。
+                    resampler = PCMResampler(self.tts.sample_rate, self.sink.sample_rate)
+                converted = resampler.feed(pcm)
+                if converted.size:
+                    yield converted
 
     @staticmethod
     def _no_output_reason(turn: TurnTimeline, model_text: str) -> str:
@@ -280,7 +298,7 @@ class ConversationPipeline:
     async def _play_dynamic(self, turn: TurnTimeline, text: str) -> bool:
         """动态合成一路语音并送到输出，返回是否生成了 PCM。"""
         ready = False
-        async with aclosing(self.tts.synthesize(text)) as stream:
+        async with aclosing(self._resample_synthesis(self.tts.synthesize(text))) as stream:
             async for pcm in stream:
                 if self._active_turn is not turn:
                     return False
@@ -298,10 +316,13 @@ class ConversationPipeline:
         if clip is not None:
             turn.mark("t_ack_ready")
             turn.meta["ack_source"] = "cache"
+            resampler = PCMResampler(clip.sample_rate, self.sink.sample_rate)
             for chunk in clip.chunks(self.config.voice_cache.chunk_ms):
                 if self._active_turn is not turn:
                     return False
-                await self._play_pcm(turn, chunk)
+                converted = resampler.feed(chunk)
+                if converted.size:
+                    await self._play_pcm(turn, converted)
             return True
         phrase = phrase_for_skill(plan.skill_id)
         fallback = phrase.fallback if phrase is not None else "好。"
@@ -429,7 +450,7 @@ class ConversationPipeline:
         self._delivery_turn = None
         self._sentence_queue = None
         self._accept_audio = False
-        tasks = list(self._active_tasks)
+        tasks = [*self._active_tasks, *self._announcement_tasks]
         if self._llm_task is not None:
             self._llm_task.cancel()
             self._llm_task = None
@@ -459,7 +480,7 @@ class ConversationPipeline:
             await self.start()
         if self._summarize_task is not None and not self._summarize_task.done():
             self._summarize_task.cancel()
-        if self._active_turn is not None:
+        if self._active_turn is not None or self._announcement_tasks:
             await self._interrupt("superseded")
         self._generation += 1
         generation = self._generation
@@ -475,8 +496,8 @@ class ConversationPipeline:
             turn.mark("t_vad_endpoint", input_timing.vad_endpoint)
         turn.mark("t1_stt_final", input_timing.stt_final)
         turn.mark("t_cmd_final")
-        self._active_turn = turn
         await self.sink.flush()
+        self._active_turn = turn
         self._delivery_turn = turn
         queue: asyncio.Queue[SpeechSegment | None] = asyncio.Queue()
         self._sentence_queue = queue
@@ -614,41 +635,45 @@ class ConversationPipeline:
         cancelled = await self.game.cancel_actions("玩家要求停止") if stopped_at is not None else []
         async with self._turn_handoff:
             turn, generation, queue, tts_task = await self._begin_turn(user_text, request_id, input_timing)
-        turn.meta["game_stop_epoch"] = request_epoch
-        if "turn_id" in turn.meta and self.config.interaction.studio_local_ack:
-            await self._broadcast(self._persona_event(turn, "turn_started", 0, text=user_text, t0_source=input_timing.source))
-        else:
-            await self._broadcast(
-                {"type": "turn_started", "request_id": turn.request_id, "text": user_text,
-                 **({"turn_id": turn.meta["turn_id"]} if "turn_id" in turn.meta else {})}
-            )
-        local_reply, player_action = "", None
-        if stopped_at is not None:
-            turn.mark("t_stop_sent", stopped_at)
-            turn.meta["llm_skipped"] = "game_stop"
-            await self._record_game_stop(turn, cancelled)
-            if self.cache is None:
-                local_reply = "收到，正在停止。"
-        elif self._turn_is_live(turn) and request_epoch == self.game.stop_epoch:
-            command = self.game.exploration_command(user_text)
-            if command is not None:
-                _, local_reply = await self.game.control_exploration(command, turn)
-                turn.meta["llm_skipped"] = "exploration_command"
-            elif self.game.player_turn is not None:
-                local_reply, player_action = await self.game.player_turn(user_text, player)
-        ack_task = (await self._run_fast_path(turn, user_text)
-                    if (stopped_at is not None or not local_reply) and self._turn_is_live(turn) else None)
-        turn.mark("t_intent_done")
-        max_chars = self.config.tts.max_chars_per_request
-        splitter = SentenceSplitter(max_chars=max_chars,
-                                    first_chars=min(16, max_chars) if self.config.interaction.adaptive_segments else None)
-        parser = BehaviorParser(turn.meta["turn_id"]) if "turn_id" in turn.meta else None
-        behavior = None
-        collected: list[str] = []
-        text_chunks = 0
-        tool_calls = 0
-        stream = self._reply_deltas(turn, user_text, local_reply=local_reply, player_action=player_action)
+        parser = None
+        stream = None
         try:
+            turn.meta["game_stop_epoch"] = request_epoch
+            if "turn_id" in turn.meta and self.config.interaction.studio_local_ack:
+                await self._broadcast(self._persona_event(turn, "turn_started", 0, text=user_text, t0_source=input_timing.source))
+            else:
+                await self._broadcast(
+                    {"type": "turn_started", "request_id": turn.request_id, "text": user_text,
+                     **({"turn_id": turn.meta["turn_id"]} if "turn_id" in turn.meta else {})}
+                )
+            local_reply, player_action = "", None
+            if stopped_at is not None:
+                turn.mark("t_stop_sent", stopped_at)
+                turn.meta["llm_skipped"] = "game_stop"
+                await self._record_game_stop(turn, cancelled)
+                if self.cache is None:
+                    local_reply = "收到，正在停止。"
+            elif self._turn_is_live(turn) and request_epoch == self.game.stop_epoch:
+                command = self.game.exploration_command(user_text)
+                if command is not None:
+                    _, local_reply = await self.game.control_exploration(
+                        command, turn, is_live=lambda: self._turn_is_live(turn) and request_epoch == self.game.stop_epoch,
+                    )
+                    turn.meta["llm_skipped"] = "exploration_command"
+                elif self.game.player_turn is not None:
+                    local_reply, player_action = await self.game.player_turn(user_text, player)
+            ack_task = (await self._run_fast_path(turn, user_text)
+                        if (stopped_at is not None or not local_reply) and self._turn_is_live(turn) else None)
+            turn.mark("t_intent_done")
+            max_chars = self.config.tts.max_chars_per_request
+            splitter = SentenceSplitter(max_chars=max_chars,
+                                        first_chars=min(16, max_chars) if self.config.interaction.adaptive_segments else None)
+            parser = BehaviorParser(turn.meta["turn_id"]) if "turn_id" in turn.meta else None
+            behavior = None
+            collected: list[str] = []
+            text_chunks = 0
+            tool_calls = 0
+            stream = self._reply_deltas(turn, user_text, local_reply=local_reply, player_action=player_action)
             while self._active_turn is turn:
                 task = asyncio.create_task(anext(stream), name=f"llm-{turn.request_id}")
                 self._llm_task = task
@@ -757,6 +782,7 @@ class ConversationPipeline:
                 await asyncio.gather(tts_task, return_exceptions=True)
             if generation == self._generation:
                 self._active_turn = None
+                self._sentence_queue = None
                 self._accept_audio = False
                 self._tts_active = False
                 tasks = [task for task in self._active_tasks if not task.done()]
@@ -765,7 +791,8 @@ class ConversationPipeline:
                     task.cancel()
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
-            await stream.aclose()
+            if stream is not None:
+                await stream.aclose()
         turn.meta.setdefault("spoken", "")
         if generation != self._generation:
             if turn.meta.get("reply_status") == "no_output":
@@ -825,15 +852,29 @@ class ConversationPipeline:
         if self._accept_audio and self._sentence_queue is not None:
             self._sentence_queue.put_nowait(SpeechSegment(cleaned))
             return
+        task = asyncio.create_task(self._play_announcement(cleaned, generation), name="speech-announcement")
+        self._announcement_tasks.add(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if generation == self._generation:
+                raise
+        finally:
+            self._announcement_tasks.discard(task)
+
+    async def _play_announcement(self, text: str, generation: int) -> None:
+        if generation != self._generation:
+            return
         token = f"announce-{uuid.uuid4().hex[:8]}"
         try:
-            async for pcm in self.tts.synthesize(cleaned):
-                if generation != self._generation:
-                    return
-                await self.sink.play(token, pcm)
+            async with aclosing(self._resample_synthesis(self.tts.synthesize(text))) as stream:
+                async for pcm in stream:
+                    if generation != self._generation:
+                        return
+                    await self.sink.play_at_output_rate(token, pcm)
         except Exception as error:
             # 播报失败不该把动作结果也拖垮，如实记录后继续。
-            await self._broadcast({"type": "tts_failed", "text": cleaned, "error": str(error)})
+            await self._broadcast({"type": "tts_failed", "text": text, "error": str(error)})
 
     async def _enqueue_sentence(
         self, turn: TurnTimeline, sentence: str, queue: asyncio.Queue[SpeechSegment | None],
@@ -872,7 +913,7 @@ class ConversationPipeline:
                                            and behavior.seq != turn.meta.get("persona_audio_seq"))
                     pcm_stream = (voiced(segment.text, speed=behavior.prosody["speed"])
                                   if behavior is not None and voiced is not None else self.tts.synthesize(segment.text))
-                    async with aclosing(pcm_stream) as stream:
+                    async with aclosing(self._resample_synthesis(pcm_stream)) as stream:
                         async for pcm in stream:
                             if generation != self._generation:
                                 return

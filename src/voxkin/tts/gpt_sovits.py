@@ -104,7 +104,9 @@ async def read_wav_header(stream: aiohttp.StreamReader) -> WavHeader:
     return WavHeader(bytes(buf), info.sample_rate, info.data_size, info.riff_end)
 
 
-async def _read_pcm(stream: aiohttp.StreamReader, info: WavHeader) -> AsyncIterator[np.ndarray]:
+async def _read_pcm(
+    stream: aiohttp.StreamReader, info: WavHeader, *, require_http_eof: bool = False,
+) -> AsyncIterator[np.ndarray]:
     pending = b""
     pcm_bytes = 0
     received = len(info.raw)
@@ -112,14 +114,16 @@ async def _read_pcm(stream: aiohttp.StreamReader, info: WavHeader) -> AsyncItera
         received += len(chunk)
         if info.data_size is not None:
             chunk = chunk[:info.data_size - pcm_bytes]
-        if not chunk:
-            continue
-        pcm_bytes += len(chunk)
-        data = pending + chunk
-        end = len(data) - len(data) % 2
-        pending = data[end:]
-        if end:
-            yield np.frombuffer(data[:end], dtype="<i2")
+        if chunk:
+            pcm_bytes += len(chunk)
+            data = pending + chunk
+            end = len(data) - len(data) % 2
+            pending = data[end:]
+            if end:
+                yield np.frombuffer(data[:end], dtype="<i2")
+        if (not require_http_eof and info.data_size is not None and info.riff_end is not None
+                and received >= info.riff_end):
+            break
     if pending:
         raise TTSError("WAV 结尾缺少半个 16 位采样")
     if info.data_size is not None and pcm_bytes < info.data_size:
@@ -162,7 +166,7 @@ class GPTSoVITSClient:
             "sample_rate": self.sample_rate,
             "capability": self.capability,
             "loaded": self._session is not None and not self._session.closed,
-            "adapter_ready": self._session is not None,
+            "adapter_ready": self._session is not None and not self._session.closed,
         }
 
     def _get_session(self) -> aiohttp.ClientSession:
@@ -178,11 +182,15 @@ class GPTSoVITSClient:
         if not reference.exists():
             raise TTSError(f"参考音频不存在: {reference}")
         try:
-            await self.preconnect()
-        except aiohttp.ClientConnectorError as error:
-            raise TTSError(
-                f"无法连接 GPT-SoVITS 服务 {self.base_url}，请先启动 api_v2.py"
-            ) from error
+            try:
+                await self.preconnect()
+            except aiohttp.ClientConnectorError as error:
+                raise TTSError(
+                    f"无法连接 GPT-SoVITS 服务 {self.base_url}，请先启动 api_v2.py"
+                ) from error
+        except (Exception, asyncio.CancelledError):
+            await self.close()
+            raise
 
     async def preconnect(self) -> None:
         session = self._get_session()
@@ -222,7 +230,10 @@ class GPTSoVITSClient:
                         raise TTSError(f"GPT-SoVITS 合成失败: HTTP {response.status} {body[:300]}")
                     info = await read_wav_header(response.content)
                     self.sample_rate = info.sample_rate
-                    async for samples in _read_pcm(response.content, info):
+                    # HTTP 明确声明长度时，保留 aiohttp 对响应体截断的检查。
+                    async for samples in _read_pcm(
+                        response.content, info, require_http_eof=response.content_length is not None,
+                    ):
                         yield samples
                 finally:
                     self._response = None

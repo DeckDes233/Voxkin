@@ -41,7 +41,7 @@ class Microphone:
         with self._lock:
             if self._stream is not None:
                 return
-            self._stream = sd.InputStream(
+            stream = sd.InputStream(
                 samplerate=self.sample_rate,
                 channels=1,
                 dtype="int16",
@@ -49,11 +49,15 @@ class Microphone:
                 device=self.device or None,
                 callback=self._callback,
             )
-            self._stream.start()
+            try:
+                stream.start()
+            except Exception:
+                stream.close()
+                raise
+            self._stream = stream
 
     def _callback(self, indata, frames, time_info, status) -> None:
-        if status:
-            raise RuntimeError(f"麦克风状态异常: {status}")
+        # PortAudio 用状态标志报告已丢失的采样，当前块仍可用。
         self._queue.put(indata[:, 0].copy())
 
     def read(self, timeout: float = 1.0) -> np.ndarray | None:
@@ -65,6 +69,9 @@ class Microphone:
     def close(self) -> None:
         with self._lock:
             if self._stream is not None:
-                self._stream.stop()
-                self._stream.close()
+                stream = self._stream
                 self._stream = None
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()

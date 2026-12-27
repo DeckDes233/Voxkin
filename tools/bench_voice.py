@@ -13,6 +13,7 @@ import aiohttp
 import numpy as np
 from aiohttp import web
 
+from voxkin.audio.resample import resample_pcm
 from voxkin.audio.sinks import SpeakerSink
 from voxkin.config import load_config
 from voxkin.events import MetricsStore, percentile
@@ -88,17 +89,21 @@ class AuditedSpeaker(SpeakerSink):
         self.loop.call_soon_threadsafe(self.first_write.set)
         super()._notify_playback_start(turn_id)
 
-    async def play(self, turn_id, pcm):
-        record = self.records.setdefault(turn_id, {"samples": 0, "digest": hashlib.sha256()})
+    async def play_at_output_rate(self, turn_id, pcm):
+        queued_at = time.perf_counter()
+        await super().play_at_output_rate(turn_id, pcm)
+        record = self.records.setdefault(turn_id, {
+            "sample_rate": self.sample_rate, "samples": 0, "digest": hashlib.sha256(),
+        })
         record["samples"] += int(pcm.size)
-        record["digest"].update(pcm.astype("<i2").tobytes())
-        record["last_queue_at"] = time.perf_counter()
-        await super().play(turn_id, pcm)
+        record["digest"].update(pcm.astype("<i2", copy=False).tobytes())
+        record["last_queue_at"] = queued_at
 
     def receipt(self, turn_id):
         record = self.records.get(turn_id)
-        return ({"samples": record["samples"], "pcm_sha256": record["digest"].hexdigest(),
-                 "last_queue_at": record["last_queue_at"], "first_write_at": self.wrote_at.get(turn_id)}
+        return ({"sample_rate": record["sample_rate"], "samples": record["samples"],
+                 "pcm_sha256": record["digest"].hexdigest(), "last_queue_at": record["last_queue_at"],
+                 "first_write_at": self.wrote_at.get(turn_id)}
                 if record else {})
 
 
@@ -197,6 +202,19 @@ async def voice(args, cfg, sink):
             "sampling": "外部 16 kHz WAV；以 512 样本/32 ms 实时注入，非 ADC 或声学回环"}
 
 
+def upstream_pcm_evidence(raw_pcm: bytes | bytearray, pcm_rate: int, output_rate: int) -> dict:
+    samples = np.frombuffer(raw_pcm, dtype="<i2")
+    output_pcm = resample_pcm(samples, pcm_rate, output_rate).astype("<i2", copy=False)
+    return {
+        "pcm_bytes": len(raw_pcm),
+        "pcm_sha256": hashlib.sha256(raw_pcm).hexdigest(),
+        "nonzero_samples": int(np.count_nonzero(samples)),
+        "output_pcm_rate": output_rate,
+        "output_pcm_samples": int(output_pcm.size),
+        "output_pcm_sha256": hashlib.sha256(output_pcm.tobytes()).hexdigest(),
+    }
+
+
 async def disconnect(args, cfg, sink):
     if cfg.tts.engine != "gpt_sovits":
         raise ValueError("断流注入要求 gpt_sovits 的 WAV 流接口")
@@ -224,26 +242,23 @@ async def disconnect(args, cfg, sink):
                 await output.prepare(request)
                 header = await read_wav_header(response.content)
                 row["pcm_rate"] = header.sample_rate
-                pcm = hashlib.sha256()
                 if len(requests) == 1:
-                    if header.data_size is not None and header.data_size < args.cut_bytes:
-                        raise ValueError("本轮 WAV 的 PCM 长度小于断流点")
+                    if header.data_size is not None and header.data_size <= args.cut_bytes:
+                        raise ValueError("断流点需要位于本轮 WAV 的 PCM 内部")
                     first = await response.content.readexactly(args.cut_bytes)
-                    row.update(pcm_bytes=len(first), pcm_sha256=hashlib.sha256(first).hexdigest(),
-                               nonzero_samples=int(np.count_nonzero(np.frombuffer(first, dtype="<i2"))))
                     await output.write(header.raw + first)
                     await asyncio.wait_for(sink.first_write.wait(), args.timeout)
                     row["cut_tcp_at"] = time.perf_counter()
                     request.transport.abort()
+                    row.update(upstream_pcm_evidence(first, header.sample_rate, sink.sample_rate))
                     return output
                 await output.write(header.raw)
-                size = 0
+                forwarded_pcm = bytearray()
                 async for chunk in response.content.iter_any():
-                    audio = chunk if header.data_size is None else chunk[:header.data_size - size]
-                    pcm.update(audio)
-                    size += len(audio)
+                    audio = chunk if header.data_size is None else chunk[:header.data_size - len(forwarded_pcm)]
+                    forwarded_pcm.extend(audio)
                     await output.write(chunk)
-                row.update(pcm_bytes=size, pcm_sha256=pcm.hexdigest())
+                row.update(upstream_pcm_evidence(forwarded_pcm, header.sample_rate, sink.sample_rate))
                 await output.write_eof()
                 return output
 
@@ -272,8 +287,11 @@ async def disconnect(args, cfg, sink):
               and all(row.get("first_write_at") is not None for row in observed)
               and requests[0].get("cut_tcp_at") is not None and requests[0].get("nonzero_samples", 0) > 0
               and turns[0]["tts_failed"] and turns[0]["tts_degraded"] and not turns[1]["tts_failed"]
-              and all(row.get("pcm_sha256") == write.get("pcm_sha256") for row, write in zip(requests, observed))
-              and observed[0]["last_queue_at"] < requests[1]["started"] and observed[1]["samples"] > 0)
+              and all(row.get("output_pcm_rate") == write.get("sample_rate")
+                      and row.get("output_pcm_samples") == write.get("samples", 0) > 0
+                      and row.get("output_pcm_sha256") == write.get("pcm_sha256")
+                      for row, write in zip(requests, observed))
+              and observed[0]["last_queue_at"] < requests[1]["started"])
     return {"llm": "fixed_text", "paid_llm_calls": 0, "tts_engine": "gpt_sovits",
             "injection": "真实上游的首个 PCM 段交给声卡后，仅中止回环代理下游 TCP",
             "passed": passed, "requests": requests, "turns": turns, "playback": observed,
@@ -288,7 +306,8 @@ async def main(args):
     sink = AuditedSpeaker(args.output_rate, args.volume)
     result = await (voice(args, cfg, sink) if args.command == "voice" else disconnect(args, cfg, sink))
     report = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "output_device": device,
-              "playback_boundary": "PortAudio OutputStream.write 首次调用入口，非物理录音", **result}
+              "playback_boundary": "PortAudio OutputStream.write 首次调用入口，非物理录音",
+              "queued_pcm_boundary": "输出采样率的入队 PCM，扬声器音量调整前", **result}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(args.output)

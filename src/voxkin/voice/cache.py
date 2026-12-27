@@ -122,17 +122,27 @@ class SpeechCache:
             return None
         return data if isinstance(data, dict) else None
 
+    def _identity_mismatch(self, engine: str, reference_sha256: str) -> str:
+        if self.expected_engine and engine != self.expected_engine:
+            return "engine_mismatch"
+        if self.expected_reference_sha256 and reference_sha256 != self.expected_reference_sha256:
+            return "reference_mismatch"
+        return ""
+
     def _validate(self, audio_path: Path, sidecar: dict[str, Any]) -> str:
         """返回空串表示可用，否则返回不匹配的原因。"""
         if str(sidecar.get("voice_id") or "") != self.voice_id:
             return "voice_mismatch"
-        if self.expected_engine and str(sidecar.get("engine") or "") != self.expected_engine:
-            return "engine_mismatch"
-        if self.expected_reference_sha256 and str(
-            sidecar.get("reference_audio_sha256") or ""
-        ) != self.expected_reference_sha256:
-            return "reference_mismatch"
-        if str(sidecar.get("sha256") or "") != _file_sha256(audio_path):
+        mismatch = self._identity_mismatch(
+            str(sidecar.get("engine") or ""), str(sidecar.get("reference_audio_sha256") or ""),
+        )
+        if mismatch:
+            return mismatch
+        try:
+            digest = _file_sha256(audio_path)
+        except OSError:
+            return "unreadable_audio"
+        if str(sidecar.get("sha256") or "") != digest:
             return "hash_mismatch"
         return ""
 
@@ -142,11 +152,15 @@ class SpeechCache:
             with wave.open(str(audio_path), "rb") as handle:
                 if handle.getsampwidth() != 2 or handle.getnchannels() != 1:
                     return None
-                frames = handle.readframes(handle.getnframes())
+                nframes = handle.getnframes()
+                frames = handle.readframes(nframes)
                 sample_rate = handle.getframerate()
-        except (OSError, wave.Error):
+            lead_silence_ms = int(sidecar.get("lead_silence_ms") or 0)
+        except (OSError, EOFError, wave.Error, ValueError, TypeError, OverflowError):
             return None
-        pcm = np.frombuffer(frames, dtype=np.int16).copy()
+        if not sample_rate or not nframes or len(frames) != nframes * 2:
+            return None
+        pcm = np.frombuffer(frames, dtype="<i2").copy()
         return SpeechClip(
             key=key,
             text=str(sidecar.get("text") or ""),
@@ -154,7 +168,7 @@ class SpeechCache:
             sample_rate=int(sample_rate),
             sha256=str(sidecar.get("sha256") or ""),
             duration_s=round(pcm.size / sample_rate, 3) if sample_rate else 0.0,
-            lead_silence_ms=int(sidecar.get("lead_silence_ms") or 0),
+            lead_silence_ms=lead_silence_ms,
             voice_id=str(sidecar.get("voice_id") or ""),
             engine=str(sidecar.get("engine") or ""),
         )
@@ -201,6 +215,8 @@ class SpeechCache:
         lead_silence_ms: int = 0,
     ) -> SpeechClip:
         """把一次合成结果写进缓存，并立刻可在内存里命中。"""
+        if mismatch := self._identity_mismatch(engine, reference_audio_sha256):
+            raise ValueError(mismatch)
         pieces = [np.asarray(chunk, dtype=np.int16) for chunk in chunks]
         pcm = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.int16)
         if sample_rate is None:
@@ -208,7 +224,9 @@ class SpeechCache:
         trimmed = trim_silence(pcm)
         if trimmed.size:
             pcm = trimmed
-        duration_s = round(pcm.size / sample_rate, 3) if sample_rate else 0.0
+        if pcm.ndim != 1 or not pcm.size or sample_rate <= 0:
+            raise ValueError("缓存语音必须包含有效的单声道 PCM")
+        duration_s = round(pcm.size / sample_rate, 3)
         directory = self.directory
         directory.mkdir(parents=True, exist_ok=True)
         audio_path = directory / f"{key}.wav"

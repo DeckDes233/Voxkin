@@ -54,6 +54,9 @@ class VadSegmenter:
         data = np.concatenate([self._remainder, pcm]) if self._remainder.size else pcm
         utterances: list[np.ndarray] = []
         offset = 0
+        min_speech_samples = self.sample_rate * self.min_speech_ms / 1000
+        min_silence_samples = self.sample_rate * self.min_silence_ms / 1000
+        max_samples = self.sample_rate * self.max_utterance_s
         while offset + self.frame_size <= data.size:
             frame = data[offset : offset + self.frame_size]
             offset += self.frame_size
@@ -63,31 +66,22 @@ class VadSegmenter:
                     self.noise_floor = 0.98 * self.noise_floor + 0.02 * rms
             self._frames += 1
             is_speech = rms > max(self.min_rms, self.noise_floor * self.threshold_ratio)
-            if not self._active:
-                if is_speech:
-                    self._speech_frames += 1
-                    self._buffer.append(frame)
-                    if self._speech_frames * self.frame_size >= self.sample_rate * self.min_speech_ms / 1000:
-                        self._active = True
-                        self._silence_frames = 0
-                else:
-                    self._speech_frames = 0
-                    self._buffer.clear()
+            if not self._active and not is_speech:
+                self._reset()
                 continue
             self._buffer.append(frame)
             if is_speech:
                 self._silence_frames = 0
                 self._speech_frames += 1
+                if self._speech_frames * self.frame_size >= min_speech_samples:
+                    self._active = True
             else:
                 self._silence_frames += 1
-                required = int(self.sample_rate * self.min_silence_ms / 1000 / self.frame_size)
-                if self._silence_frames >= required:
-                    utterance = np.concatenate(self._buffer)
-                    utterances.append(utterance)
-                    self.completed_offsets.append((data.size - offset, self._silence_frames * self.frame_size))
-                    self._reset()
-                    continue
-            if len(self._buffer) * self.frame_size > self.sample_rate * self.max_utterance_s:
+            if not self._active:
+                continue
+            silence_samples = self._silence_frames * self.frame_size
+            if (not is_speech and silence_samples >= min_silence_samples
+                    or len(self._buffer) * self.frame_size >= max_samples):
                 utterance = np.concatenate(self._buffer)
                 utterances.append(utterance)
                 self.completed_offsets.append((data.size - offset, self._silence_frames * self.frame_size))
@@ -102,9 +96,10 @@ class VadSegmenter:
         self._active = False
 
     def flush(self) -> list[np.ndarray]:
-        if not self._active or not self._buffer:
-            self._reset()
-            return []
-        utterance = np.concatenate(self._buffer)
+        utterances = []
+        if self._active and self._buffer:
+            utterances.append(np.concatenate([*self._buffer, self._remainder]))
         self._reset()
-        return [utterance]
+        self._remainder = np.zeros(0, dtype=np.float32)
+        self.completed_offsets.clear()
+        return utterances
