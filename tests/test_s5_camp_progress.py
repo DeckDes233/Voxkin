@@ -1,9 +1,10 @@
 from copy import deepcopy
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from voxkin.agent.goal_dispatch import reserve_action
 from voxkin.agent.goal_runtime import GoalRuntime
 from voxkin.agent.goals import goal_for_stage
 from voxkin.agent.progress_budget import observe_progress, record_action_progress, restore_s5_food_delivery, restore_s5_night_camp
@@ -377,3 +378,83 @@ def test_flooded_camp_rejects_foreign_failures_duplicate_attempts_and_hard_limit
     assert not runtime._verify_method_condition({"type": "outside_shelter"}, dict(wet, shelter_position_inside=False))[0]
     assert not runtime.verifier.check({"type": "result_event", "event": "connected_bank_reached"}, wet,
                                       {"events": ["connected_bank_reached"]})[0]
+
+
+@pytest.mark.asyncio
+async def test_recover_open_column_only_after_matching_failed_exit(camp):
+    runtime, state, world = _flooded_exit(camp)
+    monitor = state["autonomy"]
+    world.update(is_day=True, time=3300, day=9, surface_access={"settled_dry_footing": True})
+    world["shelter"].update(missing_blocks=1)
+    end = dict(deepcopy(world), session_id="prior", revision=72)
+    original = "s5:s5_camp_exit:breach"
+    condition = {"type": "outside_shelter", "site": "s5_camp_exit", "origin": "breach",
+                 "center": deepcopy(world["shelter"]["position"])}
+    row = dict(tool="leave_shelter", goal_id="stage:s5", action_id="first_jump", method_key=original,
+               arguments={"camp_column": True}, expected_condition=condition, status="blocked",
+               baseline_world_id=world["world_id"], session_id="prior", revision=68,
+               receipt_confirmed=True, terminal_saved=True, result_data=dict(started=True, observation=end))
+    state["action_history"].append(row)
+    monitor.update(failed_action_id="first_jump", failed_tool="leave_shelter", last_method=original)
+    before = monitor["dispatches"], monitor["hard_deadline_at"]
+    state["counters"]["method_failures"][original] = 1
+    plan = await runtime._plan_stage_action(world, set(), "", None)
+    assert plan.method_key == original + ":open" and plan.step.verify == condition
+    assert plan.step.arguments == {"camp_column": True, "open_column_only": True}
+    assert (monitor["dispatches"], monitor["hard_deadline_at"]) == before
+    choose = runtime._stage_policy._s5_flooded_camp
+    for change in ({"session_id": "prior", "revision": 70}, {"on_fire": True}, {"is_day": False},
+                   {"overworld_search_hostiles": ["skeleton"]}, {"surface_access": {"in_water": True}},
+                   {"shelter": dict(world["shelter"], missing_blocks=2)}):
+        assert choose(dict(world, **change), monitor) is None
+    for change in ({"receipt_confirmed": False}, {"goal_id": "stage:s6"}, {"terminal_saved": False},
+                   {"arguments": plan.step.arguments}, {"expected_condition": dict(condition, origin="different")},
+                   {"action_id": "later"}, {"revision": 74}):
+        state["action_history"][-1] = dict(row, **change)
+        assert choose(world, monitor) is None
+    state["action_history"][-1] = row
+    world["shelter"]["unsafe_blocks"] = 1
+    assert runtime._admit_step(plan) == "retry"
+    world["shelter"]["unsafe_blocks"] = 0
+    state["counters"]["method_failures"][plan.method_key] = 1
+    assert choose(world, monitor) is None
+    state["counters"]["method_failures"].pop(plan.method_key)
+    unstarted = dict(row, status="rejected_before_start", action_id="reject", method_key=plan.method_key,
+                     session_id="new", revision=world["revision"], arguments=plan.step.arguments,
+                     result_data=dict(started=False, admission=dict(started=False, retryable=True, reason="stale_observation")))
+    state["action_history"].append(unstarted)
+    assert choose(world, monitor) is None
+    world["revision"] += 1
+    assert choose(world, monitor) == (plan.step, plan.method_key)
+    for change in ({"arguments": {"camp_column": True}}, {"receipt_confirmed": False},
+                   {"status": "blocked"}, {"result_data": dict(unstarted["result_data"], started=True)},
+                   {"method_key": original}, {"baseline_world_id": "paper:elsewhere"}):
+        state["action_history"][-1] = dict(unstarted, **change)
+        assert choose(world, monitor) is None
+    state["action_history"][-1] = unstarted
+    state["counters"]["admission_retries"] = {plan.method_key: 3}
+    assert choose(world, monitor) is None
+    state["counters"]["admission_retries"].clear()
+    state["counters"]["admission_rejections_total"] = {plan.method_key: 3}
+    assert choose(world, monitor) is None
+    state["counters"]["admission_rejections_total"].clear()
+    state["action_history"].pop()
+    runtime.store = Mock()
+    runtime.task_id = 6
+    runtime._save = Mock()
+    initial = monitor["local_recoveries"], state["counters"]["actions"], monitor["hard_deadline_at"]
+    for expected in ("retry", "retry", "blocked"):
+        current = await runtime._plan_stage_action(world, set(), "", None)
+        prepared = runtime._admit_step(current)[0]
+        pending = prepared.pending
+        reserve_action(state, prepared)
+        runtime._progress.reserve(state, pending, pending["started_at"])
+        pending["receipt_confirmed"] = True
+        world["revision"] += 1
+        result = await runtime._handle_admission_rejection(
+            pending, dict(unstarted["result_data"], observation=deepcopy(world)), plan.method_key)
+        assert result == expected
+    assert state["block_reason"] == "budget_admission_retries"
+    assert initial == (monitor["local_recoveries"], state["counters"]["actions"], monitor["hard_deadline_at"])
+    state["counters"]["admission_retries"].clear()
+    assert choose(dict(world, session_id="reconnected", revision=1), monitor) is None

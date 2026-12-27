@@ -97,6 +97,7 @@ from voxkin.agent.terrain_policy import (
 )
 from voxkin.bridge.protocol import safety_holds_executor
 
+MAX_ADMISSION_RETRIES = 3
 S2_WOOL_THREAT_WAIT = "等待找羊警戒区清空，再继续原任务"
 S4_FURNACE_RESUME = "s4:resume_open_furnace"
 
@@ -1189,6 +1190,36 @@ class StageGoalPolicy:
             return step, f"s5:food_contact:reacquire:{source}"
         return step, f"s5:food_contact:{source}"
 
+    def _s5_open_column(self, row: dict, world: dict, monitor: dict) -> bool:
+        # 上一动作已在原营地拆顶，脚仍在柱底。只允许一次不再挖掘的独立回升。
+        condition = row.get("expected_condition") or {}
+        center = world["shelter"]["position"]
+        source = condition.get("origin")
+        data = row.get("result_data") or {}
+        end = _fresh_terminal_observation(row, data) or {}
+        if (not source or not row.get("action_id") or row.get("tool") != "leave_shelter"
+                or row.get("goal_id") != self.goal.goal_id or row.get("arguments") != {"camp_column": True}
+                or condition != {"type": "outside_shelter", "site": "s5_camp_exit", "origin": source, "center": center}
+                or row.get("method_key") != f"s5:s5_camp_exit:{source}"
+                or row.get("baseline_world_id") != world["world_id"]
+                or row.get("status") not in {"failed", "blocked", "partial"} or not row.get("terminal_saved")
+                or row.get("receipt_confirmed") is not True or data.get("started") is not True
+                or (data.get("admission") or {}).get("started") is False
+                or monitor.get("failed_action_id") != row["action_id"] or self.state.get("unresolved_action")
+                or (end.get("session_id") == world["session_id"] and end["revision"] > world["revision"])):
+            return False
+        for frame in (end, world):
+            room, access, feet = frame.get("shelter") or {}, frame.get("surface_access") or {}, frame.get("position")
+            if (frame.get("world_id") != world["world_id"] or dimension_id(frame.get("dimension")) != "minecraft:overworld"
+                    or frame.get("alive") is not True or frame.get("ready") is not True or frame.get("on_fire") is not False
+                    or frame.get("shelter_position_inside") is not True or room.get("position") != center
+                    or room.get("sealed") is not False or room.get("size") != 3 or room.get("missing_blocks") != 1
+                    or room.get("unsafe_blocks") != 0 or access.get("in_water") or safety_holds_executor(frame)
+                    or access.get("settled_dry_footing") is not True or not self._finite_position(feet)
+                    or any(math.floor(feet[a]) != center[a] + int(a == "y") for a in "xyz")):
+                return False
+        return True
+
     def _s5_flooded_camp(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
         if self.goal.stage != "S5" or not monitor or not self.state.get("action_history"):
             return None
@@ -1208,7 +1239,16 @@ class StageGoalPolicy:
                 or any(math.floor(feet[a]) != center[a] + int(a == "y") for a in "xyz")):
             return None
         # 原出口的失败回执必须属于同一座营地。独立的游泳超时不能证明房间进水。
-        for row in reversed((self.state.get("action_history") or [])[-16:]):
+        history = self.state["action_history"][-16:]
+        # 上一帧过期或避险抢占时，未开工的同一回升请求不会消耗实体动作资格。
+        rejected = []
+        while (history and history[-1].get("status") == "rejected_before_start"
+               and history[-1].get("tool") == "leave_shelter"):
+            rejected.append(history.pop())
+        if not history:
+            return None
+        opened = self._s5_open_column(history[-1], world, monitor)
+        for row in reversed(history[:-1] if opened else history):
             if row.get("tool") == "swim_out":
                 continue
             if row.get("tool") != "leave_shelter":
@@ -1230,7 +1270,15 @@ class StageGoalPolicy:
         source = row["action_id"]
         if (self.state.get("progress_watchdog") or {}).get("s5_camp_exit_source") == source:
             return None
-        if access.get("in_water") is True and shelter.get("missing_blocks") in (1, 2):
+        if opened:
+            if (history[-1]["expected_condition"]["origin"] != source or world.get("is_day") is not True
+                    or _hunt_closing(world) or world.get("overworld_search_hostiles") != [] or _danger_now(world)):
+                return None
+            step = StepSpec("从已开顶的原营地预瞄后垫脚回升", "leave_shelter",
+                            {"camp_column": True, "open_column_only": True},
+                            {"type": "outside_shelter", "site": "s5_camp_exit", "origin": source, "center": center},
+                            retries=1, timeout_s=60, effect_class="replan")
+        elif access.get("in_water") is True and shelter.get("missing_blocks") in (1, 2):
             step = StepSpec("先封住流入营地的水，复查呼吸和落脚", "swim_out", {"seal_camp": True},
                             {"type": "sealed_camp", "site": "s5_camp_drain", "origin": source, "center": center},
                             retries=1, timeout_s=30, effect_class="replan")
@@ -1244,7 +1292,24 @@ class StageGoalPolicy:
                             retries=1, timeout_s=60, effect_class="replan")
         else:
             return None
-        key = f"s5:{step.verify['site']}:{source}"
+        key = f"s5:{step.verify['site']}:{source}" + (":open" if opened else "")
+        for prior in rejected:
+            response = prior.get("result_data") or {}
+            admission = response.get("admission") or {}
+            trusted = (prior.get("receipt_confirmed") is True and admission.get("source") in (None, "bridge")
+                       or prior.get("receipt_confirmed") is False and admission.get("source") == "core")
+            if (not trusted or not prior.get("action_id") or prior.get("method_key") != key
+                    or prior.get("goal_id") != self.goal.goal_id or prior.get("tool") != step.tool
+                    or prior.get("baseline_world_id") != world["world_id"] or prior.get("arguments") != step.arguments
+                    or prior.get("expected_condition") != step.verify or response.get("started") is True
+                    or admission.get("started") is not False or admission.get("retryable") is not True
+                    or admission.get("reason") not in {"stale_observation", "safety_active"}
+                    or not prior.get("session_id") or type(prior.get("revision")) is not int
+                    or (prior["session_id"] == world["session_id"] and prior["revision"] >= world["revision"])):
+                return None
+        if (self.state["counters"].get("admission_retries", {}).get(key, 0) >= MAX_ADMISSION_RETRIES
+                or opened and self.state["counters"].get("admission_rejections_total", {}).get(key, 0) >= MAX_ADMISSION_RETRIES):
+            return None
         if self.state["counters"].get("method_failures", {}).get(key):
             return None
         return step, key

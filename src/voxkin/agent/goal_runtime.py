@@ -73,6 +73,7 @@ from voxkin.agent.goal_methods import (
     choose_s4_resource_action as choose_s4_resource_action,
 )
 from voxkin.agent.goal_policy import (
+    MAX_ADMISSION_RETRIES,
     S2_WOOL_THREAT_WAIT,
     S4_FURNACE_RESUME,
     S6_STRONGHOLD_MAX_DESCENT_LAYERS,
@@ -195,7 +196,6 @@ StateAge = Callable[[], float]
 MAX_READY_WAIT_S = 30.0
 MAX_ACTION_RECONCILE_S = 30.0
 MAX_PREEMPTIONS = 3
-MAX_ADMISSION_RETRIES = 3
 S6_ADMISSION_OBSERVATION_WAIT_S = 0.5
 RECOVERY_BUDGET_VERSION = 1
 
@@ -1907,6 +1907,12 @@ class GoalRuntime:
         if (pending.get(STATION_CRAFT_RECOVERY)
                 and method_key in (self.state.get("station_craft_attempts") or {})):
             self._block("budget_admission_retries", "工作台回中没有获得启动许可，已保留尝试记录")
+            return "blocked"
+        if (self.goal.stage == "S5" and pending.get("tool") == "leave_shelter"
+                and (pending.get("expected_condition") or {}).get("site") == "s5_camp_exit"
+                and arguments.get("open_column_only") is True
+                and counters["admission_rejections_total"][method_key] >= MAX_ADMISSION_RETRIES):
+            self._block("budget_admission_retries", "原竖井回升多次未获准启动，保留原任务和恢复额度")
             return "blocked"
         if not safety and retry_count >= MAX_ADMISSION_RETRIES:
             if s4_reservation_released:
