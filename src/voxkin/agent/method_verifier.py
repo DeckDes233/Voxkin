@@ -60,6 +60,7 @@ from voxkin.agent.s4_water_layer_recovery import (
 )
 from voxkin.agent.station_craft_recovery import STATION_CRAFT_RECOVERY
 from voxkin.agent.terrain_policy import finite_number, finite_position
+from voxkin.bridge.protocol import safety_holds_executor
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,6 +79,35 @@ class MethodVerifier:
         data: dict[str, Any],
     ) -> tuple[bool, str]:
         kind, site = condition.get("type"), condition.get("site")
+        if site in {"s5_camp_drain", "s5_camp_exit"}:
+            end = _fresh_terminal_observation(pending, data) or {}
+            shelter, access = end.get("shelter") or {}, end.get("surface_access") or {}
+            center = condition.get("center")
+            drain = site == "s5_camp_drain"
+            event = "camp_drained" if drain else "camp_column_landed"
+            if (self.goal_stage != "S5" or pending.get("goal_id") != "stage:s5" or status != "succeeded"
+                    or pending.get("tool") != ("swim_out" if drain else "leave_shelter")
+                    or pending.get("receipt_confirmed") is not True or data.get("started") is not True
+                    or (data.get("admission") or {}).get("started") is False
+                    or not isinstance(data.get("events"), list) or event not in data["events"]
+                    or not pending.get("baseline_world_id") or end.get("world_id") != pending["baseline_world_id"]
+                    or dimension_id(end.get("dimension")) != "minecraft:overworld" or not finite_position(center)
+                    or not finite_position(end.get("position")) or shelter.get("position") != center
+                    or end.get("ready") is not True or end.get("alive") is not True
+                    or safety_holds_executor(end) or access.get("in_water") or access.get("settled_dry_footing") is not True
+                    or not finite_number(end.get("health")) or not (0 if drain else 10) < end["health"] <= 20
+                    or end.get("on_fire") is not False or (not drain and end.get("overworld_search_hostiles") != [])
+                    or (drain and not ((finite_number(data.get("oxygen")) and 19 <= data["oxygen"] <= 20)
+                                       or (data.get("oxygen") is None and type(data.get("dry_ticks")) is int
+                                           and data["dry_ticks"] >= 100)))):
+                return False, "缺少本营地已站稳并脱离水险的新鲜回执"
+            feet = end["position"]
+            height = center["y"] + (1 if drain else 4)
+            if (any(math.floor(feet[a]) != center[a] for a in "xz") or abs(feet["y"] - height) > 0.02
+                    or end.get("shelter_position_inside") is not drain
+                    or kind != ("sealed_camp" if drain else "outside_shelter")):
+                return False, "营地回执未确认对应的室内或地表脚位"
+            return self.verify(condition, end)
         if pending.get(STATION_CRAFT_RECOVERY):
             observation = _fresh_terminal_observation(pending, data)
             if (status != "succeeded" or pending.get("receipt_confirmed") is not True or not observation
@@ -284,6 +314,8 @@ class MethodVerifier:
             ok = shelter.get("sealed") is True and shelter.get("inside") is True
             return ok, "已在封闭营地内" if ok else "尚未确认角色在封闭营地内"
         if kind == "outside_shelter":
+            if (state.get("surface_access") or {}).get("in_water") is True or safety_holds_executor(state):
+                return False, "出营后仍在水中或避险尚未交权"
             # 敞开的庇护所也可以仍在里面。新 Bridge 单独报告脚位与边界的关系。
             shelter = state.get("shelter") or {}
             if "shelter_position_inside" in state:

@@ -505,6 +505,13 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
                 and receipt.get("is_day") is False and revision >= watchdog["revision"]):
             _credit_s5_night_camp(state, receipt, action_id, pending.get("camp_terminal_at"), now)
         supply_site = condition.get("site")
+        # 堵水没有离开营地。沿原竖井回到干地后，以进水前那次失败的动作 ID 去重。
+        if (state["stage"] == "S5" and verified and supply_site == "s5_camp_exit"
+                and pending["tool"] == "leave_shelter" and pending.get("status") == "succeeded"
+                and condition.get("origin") and watchdog.get("s5_camp_exit_source") != condition["origin"]
+                and stage_progress(state, supply_site)):
+            watchdog["s5_camp_exit_source"] = condition["origin"]
+            _extend(state, supply_site, now)
         if state["stage"] == "S4" and verified:
             _record_handle_ascent(state, pending, receipt, data, now)
         if (state["stage"] == "S4" and verified and supply_site in {

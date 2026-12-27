@@ -1189,6 +1189,66 @@ class StageGoalPolicy:
             return step, f"s5:food_contact:reacquire:{source}"
         return step, f"s5:food_contact:{source}"
 
+    def _s5_flooded_camp(self, world: dict, monitor: dict) -> tuple[StepSpec | None, str] | None:
+        if self.goal.stage != "S5" or not monitor or not self.state.get("action_history"):
+            return None
+        budget = self.state["budget"]
+        shelter = world.get("shelter") or {}
+        access, feet = world.get("surface_access") or {}, world.get("position")
+        center = shelter.get("position")
+        if (world.get("shelter_position_inside") is not True
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state) or not world.get("world_id")
+                or not world.get("session_id") or type(world.get("revision")) is not int or world["revision"] <= 0
+                or world.get("ready") is not True or world.get("alive") is not True
+                or dimension_id(world.get("dimension")) != "minecraft:overworld"
+                or (world.get("executor") or {}).get("active_action_id") or safety_holds_executor(world)
+                or shelter.get("size") != 3
+                or not self._finite_position(center) or not self._finite_position(feet)
+                or any(math.floor(feet[a]) != center[a] + int(a == "y") for a in "xyz")):
+            return None
+        # 原出口的失败回执必须属于同一座营地。独立的游泳超时不能证明房间进水。
+        for row in reversed((self.state.get("action_history") or [])[-16:]):
+            if row.get("tool") == "swim_out":
+                continue
+            if row.get("tool") != "leave_shelter":
+                return None
+            break
+        else:
+            return None
+        data = row.get("result_data") or {}
+        observed = _fresh_terminal_observation(row, data) or {}
+        if (row.get("tool") != "leave_shelter" or row.get("goal_id") != self.goal.goal_id
+                or row.get("status") not in {"blocked", "failed", "partial"} or row.get("receipt_confirmed") is not True
+                or data.get("started") is not True or (data.get("admission") or {}).get("started") is False
+                or not row.get("action_id") or row.get("baseline_world_id") != world["world_id"]
+                or observed.get("world_id") != world["world_id"] or observed.get("shelter_position_inside") is not True
+                or (observed.get("shelter") or {}).get("position") != center
+                or (observed.get("surface_access") or {}).get("in_water") is not True
+                or (observed.get("session_id") == world["session_id"] and int(observed["revision"]) > world["revision"])):
+            return None
+        source = row["action_id"]
+        if (self.state.get("progress_watchdog") or {}).get("s5_camp_exit_source") == source:
+            return None
+        if access.get("in_water") is True and shelter.get("missing_blocks") in (1, 2):
+            step = StepSpec("先封住流入营地的水，复查呼吸和落脚", "swim_out", {"seal_camp": True},
+                            {"type": "sealed_camp", "site": "s5_camp_drain", "origin": source, "center": center},
+                            retries=1, timeout_s=30, effect_class="replan")
+        elif (shelter.get("inside") is True and shelter.get("sealed") is True and not access.get("in_water")
+              and access.get("settled_dry_footing") is True):
+            if (world.get("is_day") is not True or _hunt_closing(world)
+                    or world.get("overworld_search_hostiles") != [] or _danger_now(world)):
+                return None, "已在干燥封闭的营地内，等天亮并确认出口安全"
+            step = StepSpec("从修复后的营地沿原竖井回到地面", "leave_shelter", {"camp_column": True},
+                            {"type": "outside_shelter", "site": "s5_camp_exit", "origin": source, "center": center},
+                            retries=1, timeout_s=60, effect_class="replan")
+        else:
+            return None
+        key = f"s5:{step.verify['site']}:{source}"
+        if self.state["counters"].get("method_failures", {}).get(key):
+            return None
+        return step, key
+
     def _s5_food_rearm_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         budget = self.state["budget"]
         if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"

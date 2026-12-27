@@ -283,3 +283,97 @@ def test_live_first_camp_only(camp, cause):
         assert state["progress_watchdog"]["s5_night_camp"]["finished_at"] == now-10
         assert state["deadline_at"] == now+300
         assert m["verified_progress"] == 1
+
+
+def _flooded_exit(camp):
+    state, current, _, now = camp
+    current.update(world_id="paper:w", is_day=False, time=18764, day=8, shelter_position_inside=True,
+                   overworld_search_hostiles=[], overworld_mining_hostiles=[], food=12, inventory={"dirt": 9},
+                   surface_access={"in_water": True, "open_water": True})
+    current["shelter"].update(sealed=False, inside=False, missing_blocks=2)
+    before = dict(deepcopy(current), session_id="old", revision=22)
+    state["action_history"] = [
+        dict(tool="leave_shelter", status="blocked", action_id="breach", receipt_confirmed=True,
+             session_id="old", revision=20, goal_id="stage:s5", baseline_world_id=current["world_id"],
+             result_data=dict(started=True, observation=before)),
+        dict(tool="swim_out", status="failed", action_id="swim", receipt_confirmed=True),
+    ]
+    state["progress_watchdog"]["s5_night_camp"] = {"action_id": "older"}
+    observe_progress(state, current, now)
+    runtime = GoalRuntime(goal_for_stage("S5", budget_mode="adaptive"), None, None, lambda: current)
+    runtime.state = state
+    return runtime, state, current
+
+
+@pytest.mark.asyncio
+async def test_flooded_camp_keeps_the_previous_budget_and_verifies_drain_separately(camp):
+    runtime, state, wet = _flooded_exit(camp)
+    monitor = state["autonomy"]
+    original = deepcopy(monitor)
+    plan = await runtime._plan_stage_action(wet, set(), "", None)
+    assert plan.step.tool == "swim_out" and plan.step.arguments == {"seal_camp": True}
+    assert monitor["hard_deadline_at"] == original["hard_deadline_at"]
+    assert monitor["dispatches"] == original["dispatches"]
+    for change in ({"world_id": "elsewhere"}, {"shelter_position_inside": False},
+                   {"executor": {"safety_handoff_pending": True}}, {"ready": False},
+                   {"session_id": "old", "revision": 20}):
+        assert runtime._stage_policy._s5_flooded_camp(dict(wet, **change), monitor) is None
+    wet["executor"]["safety_active"] = True
+    assert runtime._admit_step(plan) == "retry"
+    wet["executor"]["safety_active"] = False
+    dry = dict(deepcopy(wet), revision=5, surface_access={"settled_dry_footing": True})
+    dry["shelter"].update(sealed=True, inside=True, missing_blocks=0)
+    pending = dict(action_id="seal", tool="swim_out", goal_id="stage:s5", session_id="new", revision=3,
+                   receipt_confirmed=True, status="succeeded", baseline_world_id=wet["world_id"],
+                   expected_condition=plan.step.verify)
+    data = dict(observation=dry, started=True, oxygen=20, events=["camp_drained"])
+    verify = runtime._verify_pending_method_condition
+    assert verify(plan.step.verify, dry, pending, "succeeded", data)[0]
+    assert verify(plan.step.verify, dry, pending, "succeeded", dict(data, oxygen=None, dry_ticks=100))[0]
+    for change in ({"oxygen": 10}, {"events": ["connected_bank_reached"]}, {"started": False},
+                   {"oxygen": None, "dry_ticks": 99}, {"observation": dict(dry, on_fire=True)},
+                   {"observation": dict(dry, health=0)},
+                   {"observation": wet}, {"observation": dict(dry, revision=3)},
+                   {"observation": dict(dry, executor={"safety_active": True})}):
+        assert not verify(plan.step.verify, dry, pending, "succeeded", dict(data, **change))[0]
+    assert runtime._stage_policy._s5_flooded_camp(dry, monitor)[0] is None
+    daytime = dict(dry, time=550, day=9, is_day=True)
+    step, key = runtime._stage_policy._s5_flooded_camp(daytime, monitor)
+    assert step.tool == "leave_shelter" and step.arguments == {"camp_column": True}
+    top = dict(daytime, position=dict(daytime["position"], y=70), revision=7, shelter_position_inside=False)
+    top["shelter"] = dict(daytime["shelter"], sealed=False, inside=False)
+    pending.update(action_id="exit", tool="leave_shelter", revision=5, expected_condition=step.verify, method_key=key)
+    delivered = dict(observation=top, started=True, events=["camp_column_landed"])
+    assert verify(step.verify, top, pending, "succeeded", delivered)[0]
+    assert not verify(step.verify, wet, pending, "succeeded", dict(delivered, observation=wet))[0]
+    record_action_progress(state, pending, delivered, time.time(), verified=True)
+    watchdog = state["progress_watchdog"]
+    assert watchdog["s5_camp_exit_source"] == "breach" and watchdog["s5_night_camp"] == {"action_id": "older"}
+    after = monitor["verified_progress"]
+    record_action_progress(state, pending, delivered, time.time(), verified=True)
+    assert monitor["verified_progress"] == after
+    assert runtime._stage_policy._s5_flooded_camp(daytime, monitor) is None
+    assert monitor["hard_deadline_at"] == original["hard_deadline_at"]
+
+
+def test_flooded_camp_rejects_foreign_failures_duplicate_attempts_and_hard_limits(camp):
+    runtime, state, wet = _flooded_exit(camp)
+    monitor = state["autonomy"]
+    choose = runtime._stage_policy._s5_flooded_camp
+    _, key = choose(wet, monitor)
+    for field, value in (("dispatches", state["budget"]["hard_actions"]), ("hard_deadline_at", time.time() - 1)):
+        old = monitor[field]
+        monitor[field] = value
+        assert choose(wet, monitor) is None
+        monitor[field] = old
+    row = state["action_history"][0]
+    for change in ({"receipt_confirmed": False}, {"goal_id": "stage:s2"}, {"baseline_world_id": "elsewhere"},
+                   {"status": "rejected_before_start"}, {"revision": 22}):
+        state["action_history"][0] = dict(row, **change)
+        assert choose(wet, monitor) is None
+    state["action_history"][0] = row
+    state["counters"]["method_failures"][key] = 1
+    assert choose(wet, monitor) is None
+    assert not runtime._verify_method_condition({"type": "outside_shelter"}, dict(wet, shelter_position_inside=False))[0]
+    assert not runtime.verifier.check({"type": "result_event", "event": "connected_bank_reached"}, wet,
+                                      {"events": ["connected_bank_reached"]})[0]

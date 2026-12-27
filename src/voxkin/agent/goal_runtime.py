@@ -1548,7 +1548,11 @@ class GoalRuntime:
         if s5_exit is not None and s5_exit[0] is None:
             await self._wait_for_repair(s5_exit[1])
             return None
-        stage_repair = stage_policy.next_repair(state, monitor, s5_exit) if monitor is not None else None
+        camp_repair = stage_policy._s5_flooded_camp(state, monitor) if monitor is not None else None
+        if camp_repair is not None and camp_repair[0] is None:
+            await self._wait_for_repair(camp_repair[1])
+            return None
+        stage_repair = camp_repair or (stage_policy.next_repair(state, monitor, s5_exit) if monitor is not None else None)
         local_repair = admission_retry or wood_probe or wool_recovery or furnace_repair or stage_repair
         if (local_repair is None and self.goal.stage == "S2" and monitor is not None
                 and self._progress.can_dispatch(self.state, time.time())):
@@ -4934,6 +4938,9 @@ class GoalRuntime:
                     "method_key": method_key, "tool": step.tool, "reason": stale,
                 })
             return "retry"
+        if step.verify.get("site") in {"s5_camp_drain", "s5_camp_exit"}:
+            if self._stage_policy._s5_flooded_camp(state_before, self.state.get("autonomy")) != (step, method_key):
+                return "retry"
         if step.tool == "make_shelter" and step.arguments.get("wider_search") is True:
             if (s5_wider_ground_camp(state_before, self.state) != step or late_method_key("S5", step) != method_key):
                 return "retry"

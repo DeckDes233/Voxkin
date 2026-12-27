@@ -71,6 +71,9 @@ class Verifier:
             return equipped or carried, f"装备槽 {slot} 为 {worn}，背包含目标护甲 {carried}"
         if kind == "result_event":
             event = str(rule.get("event") or "")
+            if event in {"connected_bank_reached", "dry_bank_reached"} and (
+                    (state.get("surface_access") or {}).get("in_water") is True or safety_holds_executor(state)):
+                return False, "靠岸回执与当前水险或避险交接冲突"
             events = (result_data or {}).get("events") or []
             matched = bool(event) and isinstance(events, list) and event in events
             return matched, f"结果事件{'包含' if matched else '缺少'} {event}"
