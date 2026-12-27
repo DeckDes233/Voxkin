@@ -208,3 +208,93 @@ def test_shelter_restore_reads_the_new_site_from_a_confirmed_build_receipt(tmp_p
         store.save_goal_state(task.id, {"last_observation": world, "action_history": [row]})
         assert store.latest_shelter_hint() == {**expected, "dimension": "overworld"}
     store.close()
+
+
+def flooded_shelter_history() -> tuple[dict, dict]:
+    anchor = {"position": {"x": -45, "y": 59, "z": 8}, "size": 3, "dimension": "overworld"}
+    session, world_id = "run12-session", "paper:0123456789abcdef0123456789abcdef"
+    feet = {"x": -44.7, "y": 60.2, "z": 8.5}
+    latest = {"position": feet, "revision": 192, "world_id": world_id, "session_id": session,
+              "dimension": "overworld", "alive": True, "shelter": {**anchor, "sealed": False, "inside": False}}
+    actions = [
+        {"tool": tool, "status": status, "goal_id": "stage:s5", "session_id": session, "revision": revision,
+         "baseline_world_id": world_id, "dimension": "overworld", "baseline_position": feet,
+         "receipt_confirmed": True,
+         "result_data": {"started": status != "rejected_before_start",
+                         "observation": {**latest, "revision": end, "surface_access": {"in_water": True}}}}
+        for tool, status, revision, end in (
+            ("leave_shelter", "blocked", 140, 145),
+            ("swim_out", "rejected_before_start", 145, 154),
+            ("swim_out", "failed", 192, 203),
+        )
+    ]
+    return anchor, {"goal_id": "stage:s5", "status": "paused_by_user", "last_observation": latest,
+                    "pending_action": None, "action_history": actions, "budget": {"actions_used": 114}}
+
+
+@pytest.mark.parametrize(("task_status", "goal_status"), [("cancelled", "paused_by_user"), ("active", "waiting")])
+def test_flooded_shelter_hint_survives_same_world_interruption_without_changing_budget(
+    tmp_path: Path, task_status: str, goal_status: str
+) -> None:
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    try:
+        task = store.create_task("建立下界入口", stage="S5")
+        anchor, state = flooded_shelter_history()
+        state["status"] = goal_status
+        store.save_goal_state(task.id, state, task_status=task_status)
+        assert store.latest_shelter_hint() == {**anchor, "flood_world_id": state["last_observation"]["world_id"]}
+        assert store.load_goal_state(task.id) == state
+        assert store.get_task(task.id).status == task_status
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unconfirmed", "never_started", "left_successfully", "left_dry", "recovered_afterwards", "resealed",
+     "moved_afterwards", "other_session", "other_world", "different_dimension", "fallback_world",
+     "unverified_position", "completed", "ordinary_pause", "unrelated_stage", "historical_task"],
+)
+def test_flooded_shelter_hint_does_not_authorize_unproven_or_historical_recovery(tmp_path: Path, case: str) -> None:
+    store = TaskStore(tmp_path / "tasks.db")
+    store.initialize()
+    try:
+        task = store.create_task("建立下界入口", stage="S4" if case == "unrelated_stage" else "S5")
+        anchor, state = flooded_shelter_history()
+        exit_action, *later = state["action_history"]
+        final = later[-1]["result_data"]["observation"]
+        if case == "unconfirmed":
+            exit_action["receipt_confirmed"] = False
+        elif case == "never_started":
+            exit_action["result_data"]["started"] = False
+        elif case == "left_successfully":
+            exit_action["status"] = "succeeded"
+        elif case == "left_dry":
+            exit_action["result_data"]["observation"]["surface_access"] = {"dry_footing": True}
+        elif case == "recovered_afterwards":
+            final["surface_access"] = {"dry_footing": True}
+        elif case == "resealed":
+            final["shelter"] = {**final["shelter"], "sealed": True}
+        elif case == "moved_afterwards":
+            final["position"] = {"x": -42, "y": 63, "z": 8}
+        elif case == "other_session":
+            final["session_id"] = "retired-session"
+        elif case == "other_world":
+            final["world_id"] = "paper:somewhere-else"
+        elif case == "different_dimension":
+            final["dimension"] = "the_nether"
+        elif case == "fallback_world":
+            state["last_observation"]["world_id"] = state["last_observation"]["session_id"]
+        elif case == "unverified_position":
+            state["last_observation"]["position"] = {"x": -45, "y": 62.9, "z": 8}
+        elif case == "completed":
+            state["status"] = "done"
+        elif case == "ordinary_pause":
+            state["action_history"] = []
+        elif case == "historical_task":
+            store.create_task("新的求生任务", stage="S5")
+        store.save_goal_state(task.id, state, task_status="done" if case == "completed" else "cancelled")
+        assert store.latest_shelter_hint() == anchor
+    finally:
+        store.close()

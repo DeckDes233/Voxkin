@@ -18,6 +18,86 @@ def _cognitive_label(value: object) -> str | None:
     return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_:.@/-]{1,128}", value) else None
 
 
+def at_buried_camp_floor(position: Any, shelter_position: dict[str, int]) -> bool:
+    if not isinstance(position, dict):
+        return False
+    for axis in "xyz":
+        value = position.get(axis)
+        expected = shelter_position[axis] + (1 if axis == "y" else 0)
+        if (type(value) not in {int, float} or (type(value) is float and not math.isfinite(value))
+                or math.floor(value) != expected):
+            return False
+    return True
+
+
+def _flooded_shelter_world(
+    row: sqlite3.Row, payload: dict[str, Any], latest: dict[str, Any], hint: dict[str, Any]
+) -> str | None:
+    if (not row["latest_task"] or row["stage"] != "S5" or payload.get("goal_id") != "stage:s5"
+            or hint["size"] != 3 or hint["dimension"] != "overworld"
+            or payload.get("pending_action") is not None):
+        return None
+    status = payload.get("status")
+    stopping = row["status"] == "cancelled" and status == "paused_by_user"
+    if not stopping and (row["status"] not in {"active", "blocked", "disconnected", "waiting"}
+                         or status not in {"active", "blocked", "disconnected", "waiting", "recovering"}):
+        return None
+    if payload.get("block_reason") == "direction_change":
+        return None
+
+    world, session = latest.get("world_id"), latest.get("session_id")
+    if (not isinstance(world, str) or not world.strip() or not isinstance(session, str) or not session
+            or world == session or type(latest.get("revision")) is not int):
+        return None
+
+    def matches(observation: Any) -> bool:
+        if not isinstance(observation, dict):
+            return False
+        shelter = observation.get("shelter")
+        return (
+            observation.get("world_id") == world and observation.get("session_id") == session
+            and observation.get("dimension") in ("overworld", "minecraft:overworld")
+            and observation.get("alive") is True and at_buried_camp_floor(observation.get("position"), hint["position"])
+            and isinstance(shelter, dict) and shelter.get("position") == hint["position"] and shelter.get("size") == 3
+            and shelter.get("sealed") is False
+        )
+
+    access = latest.get("surface_access")
+    if not matches(latest) or (isinstance(access, dict) and access.get("in_water") is not True):
+        return None
+    history = payload.get("action_history") or []
+    exit_index = next(
+        (i for i in range(len(history) - 1, -1, -1) if history[i].get("tool") == "leave_shelter"), None
+    )
+    if exit_index is None:
+        return None
+    previous_revision = -1
+    # 关闭时的观察可能精简了水况，沿同一会话的已确认动作回执核对水从何处进入、是否已脱离。
+    for i, action in enumerate(history[exit_index:]):
+        exiting = i == 0
+        result = action.get("result_data") or {}
+        end = result.get("observation")
+        revision = action.get("revision")
+        if (action.get("receipt_confirmed") is not True or action.get("goal_id") != "stage:s5"
+                or action.get("session_id") != session or action.get("baseline_world_id") != world
+                or action.get("dimension") not in ("overworld", "minecraft:overworld")
+                or type(revision) is not int or revision < previous_revision
+                or not at_buried_camp_floor(action.get("baseline_position"), hint["position"])
+                or not matches(end) or type(end.get("revision")) is not int or end["revision"] <= revision
+                or not isinstance(end.get("surface_access"), dict) or end["surface_access"].get("in_water") is not True):
+            return None
+        action_status = action.get("status")
+        if exiting:
+            if (action_status not in {"failed", "blocked"} or result.get("started") is not True
+                    or latest["revision"] < end["revision"]):
+                return None
+        elif (action.get("tool") != "swim_out"
+              or action_status not in {"failed", "blocked", "rejected_before_start"}):
+            return None
+        previous_revision = end["revision"]
+    return world
+
+
 @dataclass(frozen=True)
 class Task:
     id: int
@@ -386,7 +466,10 @@ class TaskStore:
     def latest_shelter_hint(self) -> dict[str, Any] | None:
         """从最近的目标观察中找可校验的庇护所坐标提示。"""
         rows = self._connection.execute(
-            "select payload from goal_states order by updated_at desc, task_id desc"
+            "select goal_states.payload, tasks.stage, tasks.status, "
+            "goal_states.task_id = (select max(id) from tasks) as latest_task "
+            "from goal_states left join tasks on tasks.id = goal_states.task_id "
+            "order by goal_states.updated_at desc, goal_states.task_id desc"
         ).fetchall()
         dimensions = {
             "overworld": "overworld",
@@ -403,6 +486,7 @@ class TaskStore:
             observation = payload.get("last_observation")
             if not isinstance(observation, dict):
                 continue
+            latest = observation
             # 建棚回执可能在下一次规划观察之前触发暂停。恢复时采用同一会话中更新的实测棚址。
             for action in reversed(payload.get("action_history") or []):
                 if action.get("tool") != "make_shelter" or action.get("receipt_confirmed") is not True:
@@ -456,7 +540,11 @@ class TaskStore:
             size = int(numeric_size)
             if size not in {3, 4, 5}:
                 continue
-            return {"position": coordinates, "size": size, "dimension": dimension}
+            hint = {"position": coordinates, "size": size, "dimension": dimension}
+            flood_world = _flooded_shelter_world(row, payload, latest, hint)
+            if flood_world is not None:
+                hint["flood_world_id"] = flood_world
+            return hint
         return None
 
     def set_status(self, task_id: int, status: str, stage: str | None = None) -> None:

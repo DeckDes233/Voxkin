@@ -10,7 +10,8 @@ from typing import Any, Callable
 from aiohttp import WSMsgType, web
 
 from voxkin.agent.actions import ActionError
-from voxkin.bridge.protocol import ActionProgress, ActionResult, ActionStatusResult, parse_chat
+from voxkin.agent.tasks import at_buried_camp_floor
+from voxkin.bridge.protocol import ActionProgress, ActionResult, ActionStatusResult, parse_chat, safety_holds_executor
 from voxkin.runtime import Runtime
 from voxkin.studio_dashboard import action_data, navigation_data
 
@@ -72,6 +73,35 @@ def _shelter_context(shelter: Any) -> dict[str, Any] | None:
     if anchor is None or not isinstance(shelter.get("sealed"), bool) or not isinstance(shelter.get("inside"), bool):
         return None
     return anchor
+
+
+def _camp_recovery_binding(hint: dict[str, Any], state: dict[str, Any]) -> dict[str, str] | None:
+    world, session = hint.get("flood_world_id"), state.get("session_id")
+    existing = _shelter_anchor(state.get("shelter"))
+    if (not isinstance(world, str) or not world or world != state.get("world_id")
+            or not isinstance(session, str) or not session or session == world
+            or hint.get("size") != 3 or hint.get("dimension") != "overworld"
+            or _dimension_family(state.get("dimension")) != "overworld" or state.get("alive") is not True
+            or not at_buried_camp_floor(state.get("position"), hint["position"])
+            or (existing is not None and existing != {"position": hint["position"], "size": hint["size"]})):
+        return None
+    return {"world_id": world, "session_id": session, "goal_id": "stage:s5"}
+
+
+def _cold_water_occupied(state: dict[str, Any]) -> bool:
+    access = state.get("surface_access")
+    return (state.get("ready") is False and isinstance(access, dict) and access.get("in_water") is True
+            and safety_holds_executor(state))
+
+
+def _outside_camp_world(hint: dict[str, Any], state: dict[str, Any]) -> bool:
+    known_camp_world = hint.get("flood_world_id")
+    dimension = _dimension_family(state.get("dimension"))
+    world = state.get("world_id")
+    return bool(known_camp_world and dimension and (
+        dimension != hint["dimension"]
+        or (isinstance(world, str) and world.strip() and world != state.get("session_id") and world != known_camp_world)
+    ))
 
 
 class BridgeEndpoint:
@@ -153,31 +183,37 @@ class BridgeEndpoint:
             "awaiting_state": False,
             "session_id": "",
             "revision": None,
+            "camp_world_id": None,
             "requests_sent": 0,
             "retry_limit_warned": False,
         }
         retired_sessions: set[str] = set()
 
-        async def request_shelter_restore(session_id: str, revision: int) -> bool:
+        async def request_shelter_restore(session_id: str, revision: int, frame: dict[str, Any]) -> bool:
             hint = shelter_restore["hint"]
             if hint is None or shelter_restore["requests_sent"] >= MAX_SHELTER_RESTORE_REQUESTS:
+                return False
+            binding = _camp_recovery_binding(hint, frame)
+            if shelter_restore["camp_world_id"] and binding is None:
                 return False
             shelter_restore.update(
                 {
                     "awaiting_state": True,
                     "session_id": session_id,
                     "revision": revision,
+                    "camp_world_id": binding["world_id"] if binding else None,
                     "requests_sent": shelter_restore["requests_sent"] + 1,
                 }
             )
             self.runtime.dispatcher.set_readiness_hold(True)
             self.runtime.dispatcher.invalidate_state({"ready": False})
-            await send(
-                {
-                    "type": "state_request",
-                    "shelter": {"position": dict(hint["position"]), "size": int(hint["size"])},
-                }
-            )
+            request = {
+                "type": "state_request",
+                "shelter": {"position": dict(hint["position"]), "size": int(hint["size"])},
+            }
+            if binding:
+                request["camp_recovery"] = binding
+            await send(request)
             return True
 
         try:
@@ -356,45 +392,74 @@ class BridgeEndpoint:
                     on_state_update = getattr(manager, "on_state_update", None)
                     allow_resume = True
                     hint = shelter_restore["hint"]
+                    cold_camp = (
+                        hint is not None and _cold_water_occupied(incoming_state)
+                        and _camp_recovery_binding(hint, incoming_state) is not None
+                    )
                     if shelter_restore["awaiting_state"]:
                         try:
                             revision = int(incoming_state.get("revision"))
                         except (TypeError, ValueError):
                             revision = None
                         incoming_dimension = _dimension_family(incoming_state.get("dimension"))
+                        camp_world = shelter_restore["camp_world_id"]
+                        geometry = _shelter_context(incoming_state.get("shelter"))
                         fresh_context = (
                             accepted
                             and incoming_state.get("ready") is True
                             and bool(incoming_dimension)
                             and revision is not None
-                            and _shelter_context(incoming_state.get("shelter")) is not None
+                            and geometry is not None
+                            and (camp_world is None or (
+                                incoming_state.get("world_id") == camp_world
+                                and incoming_state.get("alive") is True and incoming_dimension == hint["dimension"]
+                                and geometry == {"position": hint["position"], "size": hint["size"]}
+                            ))
                         )
                         same_session = incoming_session == shelter_restore["session_id"]
                         fresh_revision = (
                             revision is not None
                             and revision > int(shelter_restore["revision"])
                         )
-                        if same_session and fresh_revision and fresh_context:
+                        executor = incoming_state.get("executor")
+                        if (camp_world is not None and accepted and _outside_camp_world(hint, incoming_state)
+                                and incoming_state.get("ready") is True and incoming_state.get("alive") is True
+                                and isinstance(executor, dict) and executor.get("safety_active") is False
+                                and not safety_holds_executor(incoming_state) and not executor.get("active_action_id")):
+                            # 新世界可以接普通指令，原世界的恢复仍要由同源观察验收。
+                            shelter_restore.update(
+                                awaiting_state=False, attempted=False, camp_world_id=None, session_id="", revision=None,
+                            )
+                            self.runtime.dispatcher.set_readiness_hold(False)
+                            state = self.runtime.dispatcher.state_snapshot()
+                            allow_resume = False
+                        elif same_session and fresh_revision and fresh_context:
                             shelter_restore["awaiting_state"] = False
                             self.runtime.dispatcher.set_readiness_hold(False)
                             state = self.runtime.dispatcher.state_snapshot()
-                        elif not same_session and incoming_session and accepted and incoming_state.get("ready") is True:
+                        elif (not same_session and incoming_session and accepted
+                              and (incoming_state.get("ready") is True or cold_camp)):
                             retired_sessions.add(shelter_restore["session_id"])
-                            if fresh_context or (incoming_dimension and incoming_dimension != hint["dimension"]):
+                            if camp_world is None and (
+                                fresh_context or (incoming_dimension and incoming_dimension != hint["dimension"])
+                            ):
                                 shelter_restore["awaiting_state"] = False
                                 self.runtime.dispatcher.set_readiness_hold(False)
                                 state = self.runtime.dispatcher.state_snapshot()
-                            elif revision is not None and await request_shelter_restore(incoming_session, revision):
+                            elif revision is not None and await request_shelter_restore(incoming_session, revision, incoming_state):
                                 state = {**dict(incoming_state), "ready": False}
                                 allow_resume = False
                             else:
-                                shelter_restore["session_id"] = incoming_session
-                                shelter_restore["revision"] = revision
+                                if camp_world is None:
+                                    shelter_restore["session_id"] = incoming_session
+                                    shelter_restore["revision"] = revision
                                 self.runtime.dispatcher.set_readiness_hold(True)
                                 self.runtime.dispatcher.invalidate_state({"ready": False})
                                 state = {**dict(incoming_state), "ready": False}
                                 allow_resume = False
-                                if not shelter_restore["retry_limit_warned"]:
+                                if (not shelter_restore["retry_limit_warned"] and (
+                                    camp_world is None or shelter_restore["requests_sent"] >= MAX_SHELTER_RESTORE_REQUESTS
+                                )):
                                     logger.warning(
                                         "庇护所上下文请求达到连接重试上限；等待当前 Bridge session 的新鲜几何状态",
                                         extra={"session_id": incoming_session},
@@ -407,6 +472,7 @@ class BridgeEndpoint:
                             and fresh_revision
                             and incoming_dimension
                             and incoming_dimension != hint["dimension"]
+                            and camp_world is None
                         ):
                             shelter_restore["awaiting_state"] = False
                             self.runtime.dispatcher.set_readiness_hold(False)
@@ -418,7 +484,7 @@ class BridgeEndpoint:
                             and fresh_revision
                             and incoming_dimension == hint["dimension"]
                             and shelter_restore["requests_sent"] < MAX_SHELTER_RESTORE_REQUESTS
-                            and await request_shelter_restore(incoming_session, revision)
+                            and await request_shelter_restore(incoming_session, revision, incoming_state)
                         ):
                             state = {**dict(incoming_state), "ready": False}
                             allow_resume = False
@@ -448,7 +514,11 @@ class BridgeEndpoint:
                         hint is not None
                         and not shelter_restore["attempted"]
                         and accepted
-                        and state.get("ready") is True
+                        and (state.get("ready") is True or cold_camp)
+                        and (not hint.get("flood_world_id") or (
+                            state.get("world_id") == hint["flood_world_id"]
+                            and _dimension_family(state.get("dimension")) == hint["dimension"]
+                        ))
                     ):
                         shelter_restore["attempted"] = True
                         current_context = _shelter_anchor(state.get("shelter"))
@@ -459,15 +529,18 @@ class BridgeEndpoint:
                         session_id = str(state.get("session_id") or "")
                         same_dimension = _dimension_family(state.get("dimension")) == hint["dimension"]
                         if (
-                            current_context is None
+                            (current_context is None or cold_camp)
                             and same_dimension
-                            and state.get("ready") is True
                             and session_id
                             and revision is not None
-                            and await request_shelter_restore(session_id, revision)
+                            and await request_shelter_restore(session_id, revision, incoming_state)
                         ):
                             state = {**dict(state), "ready": False}
                             allow_resume = False
+                    if (allow_resume and hint is not None and _outside_camp_world(hint, state)
+                            and callable(hint_provider) and hint_provider() == hint):
+                        # 这个活动目标仍属于旧世界。后续异址状态只发布到界面，不能触发自动恢复。
+                        allow_resume = False
                     if allow_resume and callable(on_state_update):
                         on_state_update(state)
                     await send_survival_activity()
