@@ -8,7 +8,7 @@
 //
 
 import {stopPathfinderAndClearGoal} from '../pathfinder_control.js';
-import {coordinateArrival, navigationPosition, shortestViewTurn, turnView} from '../navigation_session.js';
+import {coordinateArrival, navigationDimension, navigationPosition, shortestViewTurn, turnView} from '../navigation_session.js';
 import {inspectNavigationEdge, navigationStandAt} from '../navigation_risk.js';
 
 // ------------------------------------------------------------------ 常量
@@ -318,13 +318,12 @@ function applyMovementSettings(ctx, overrides) {
     saved[key] = movements[key];
     movements[key] = value;
   }
-  return saved;
+  return {movements, saved};
 }
 
-function restoreMovementSettings(ctx, saved) {
-  if (!saved) return;
-  const movements = ctx && ctx.bot && ctx.bot.pathfinder && ctx.bot.pathfinder.movements;
-  if (!movements) return;
+function restoreMovementSettings(settings) {
+  if (!settings) return;
+  const {movements, saved} = settings;
   for (const [key, value] of Object.entries(saved)) {
     if (key in movements) movements[key] = value;
   }
@@ -686,7 +685,7 @@ export const skills = {
           }
         }
       } finally {
-        restoreMovementSettings(ctx, settings);
+        restoreMovementSettings(settings);
       }
 
       const nowY = Math.floor(bot.entity.position.y);
@@ -770,6 +769,9 @@ export const skills = {
       const deadline = Date.now() + clampNumber(args.timeout_s, 60, 5, 300) * 1000;
 
       const start = navigationPosition(bot);
+      const {entity, world} = bot;
+      const sameWorld = () => bot.entity === entity && bot.world === world && navigationDimension(bot) === start.dimension &&
+        (ctx.sameWorldSession?.() ?? true);
       const distance = Math.hypot(target.x - start.x, target.y - start.y, target.z - start.z);
       if (distance > maxDistance) {
         throw new Error(`目标距离 ${distance.toFixed(0)} 格，超过了限距 ${maxDistance} 格，没有走`);
@@ -783,16 +785,16 @@ export const skills = {
       });
       let reason = 'arrival_unverified';
       let lastEdge = null;
-      const arrived = () => Math.abs(bot.entity.position.y - target.y) <= 0.95 &&
-        coordinateArrival(bot.entity.position, target, radius);
+      const arrived = () => sameWorld() && entity.onGround === true && !entity.isInWater && !entity.isInLava &&
+        Math.abs(entity.position.y - target.y) <= 0.95 && coordinateArrival(entity.position, target, radius);
       try {
         // 仅按最新脚位确定接下来要走的段。中间路点指定水平进度，终点必须通过三维验收。
         let failedFrom = null;
         let advanced = 0;
         while (!arrived() && Date.now() < deadline && advanced <= Math.ceil(maxDistance / 3) + 2) {
           if (ctx.interrupted) { reason = 'navigation_cancelled'; break; }
+          if (!sameWorld()) { reason = 'navigation_world_changed'; break; }
           const from = navigationPosition(bot);
-          if (from.dimension !== start.dimension) { reason = 'navigation_world_changed'; break; }
           const horizontal = Math.hypot(target.x - from.x, target.z - from.z);
           const final = horizontal <= TRAVEL_SEGMENT;
           const bearing = Math.atan2(target.z - from.z, target.x - from.x);
@@ -809,9 +811,9 @@ export const skills = {
           const horizontalOnly = waypoint !== target;
           lastEdge = {from, to: waypoint};
           const outcome = await travelSegment(ctx, waypoint, horizontalOnly ? 1 : radius, deadline, horizontalOnly);
-          const actual = navigationPosition(bot);
           if (outcome.kind === 'cancelled' || ctx.interrupted) { reason = 'navigation_cancelled'; break; }
-          if (actual.dimension !== start.dimension) { reason = 'navigation_world_changed'; break; }
+          if (!sameWorld() || outcome.kind === 'navigation_world_changed') { reason = 'navigation_world_changed'; break; }
+          const actual = navigationPosition(bot);
           if (arrived()) break;
           const verified = outcome.ok && horizontalOnly && coordinateArrival(actual,
             {...waypoint, x: waypoint.x + 0.5, z: waypoint.z + 0.5}, 1.55, true);
@@ -825,13 +827,17 @@ export const skills = {
           failedFrom = actual;
         }
       } finally {
-        restoreMovementSettings(ctx, settings);
+        restoreMovementSettings(settings);
+      }
+      if (!sameWorld() || reason === 'navigation_world_changed') {
+        return {status: 'unknown', reason: 'navigation_world_changed',
+          detail: '移动期间世界或角色发生变化，需要重新确认位置', observed: {target}};
       }
       const position = navigationPosition(bot);
       const remaining = Math.hypot(target.x - position.x, target.y - position.y, target.z - position.z);
-      const moved = position.dimension === start.dimension && Math.hypot(start.x - position.x, start.y - position.y, start.z - position.z) > 0.5;
+      const moved = Math.hypot(start.x - position.x, start.y - position.y, start.z - position.z) > 0.5;
       const status = ctx.interrupted || reason === 'navigation_cancelled' ? 'cancelled'
-        : position.dimension === start.dimension && arrived() ? 'succeeded' : moved ? 'partial' : 'blocked';
+        : arrived() ? 'succeeded' : moved ? 'partial' : 'blocked';
       if (['partial', 'blocked'].includes(status) && Date.now() >= deadline) reason = 'navigation_timeout';
       return {status, reason: status === 'succeeded' ? 'arrival_verified' : reason,
         detail: `实际位于 (${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)})，离目标 ${remaining.toFixed(1)} 格`,
@@ -888,7 +894,7 @@ export const skills = {
           events.push(`第${index + 1}步${result.jump ? '跳过去' : '走过去'}`);
         }
       } finally {
-        restoreMovementSettings(ctx, settings);
+        restoreMovementSettings(settings);
       }
 
       const position = bot.entity.position;

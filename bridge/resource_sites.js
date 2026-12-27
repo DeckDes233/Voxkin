@@ -30,15 +30,20 @@ function observeNetherFood(bot, origin, sessionId) {
   const previous = netherFoodSites.get(bot);
   const now = performance.now();
   if (previous && previous.sessionId === sessionId && previous.world === bot.world && now - previous.at < 12000 &&
-      previous.origin.distanceTo(origin) < 5) return previous.sites;
+      previous.origin.distanceTo(origin) < 5 && Object.entries(previous.positions).every(([name, position]) =>
+        bot.blockAt?.(position, false)?.name === name)) return previous.sites;
+  const positions = {};
   const sites = {};
   for (const name of ['red_mushroom', 'brown_mushroom', 'crimson_stem', 'warped_stem']) {
     const entry = bot.registry?.blocksByName?.[name];
     if (!entry) continue;
     const [position] = findObservedBlocks(bot, [entry], 64, 1);
-    if (position) sites[name] = {x: position.x, y: position.y, z: position.z};
+    if (position) {
+      positions[name] = position;
+      sites[name] = {x: position.x, y: position.y, z: position.z};
+    }
   }
-  netherFoodSites.set(bot, {world: bot.world, origin: origin.clone(), sessionId, at: now, sites});
+  netherFoodSites.set(bot, {world: bot.world, origin: origin.clone(), sessionId, at: now, positions, sites});
   return sites;
 }
 

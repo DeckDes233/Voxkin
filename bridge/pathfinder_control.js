@@ -98,6 +98,32 @@ class FollowGoal {
 const shortestTurn = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
 const limitTurn = (turn, maximum) => Math.max(-maximum, Math.min(maximum, turn));
 
+function followSprintOverride(bot, goal, enabled) {
+  const {pathfinder} = bot;
+  const {movements} = pathfinder;
+  if (!movements) return null;
+  const descriptor = Object.getOwnPropertyDescriptor(movements, 'allowSprinting');
+  if (!descriptor?.configurable || !descriptor.writable) return null;
+
+  let base = descriptor.value;
+  let following = enabled;
+  // 只有本跟随目标读取临时值，其他动作的赋值始终写入共用配置。
+  const get = () => pathfinder.goal === goal && pathfinder.movements === movements ? following : base;
+  const release = () => {
+    bot.removeListener('goal_updated', onGoal);
+    const current = Object.getOwnPropertyDescriptor(movements, 'allowSprinting');
+    if (current?.get === get && current.configurable) {
+      Object.defineProperty(movements, 'allowSprinting', {...descriptor, value: base});
+    }
+  };
+  const onGoal = active => { if (active !== goal) release(); };
+  Object.defineProperty(movements, 'allowSprinting', {
+    configurable: true, enumerable: descriptor.enumerable, get, set(value) { base = value; },
+  });
+  bot.on('goal_updated', onGoal);
+  return {update(value) { following = value; }, release};
+}
+
 // 由独占的跟随任务持有。走路让 Pathfinder 控制；停下来才追踪玩家视角。
 export class FollowMotion {
   constructor(bot, distance, {token} = {}) {
@@ -110,27 +136,26 @@ export class FollowMotion {
     this.lastAimAt = null;
     this.onBlockUpdate = (previous, current) => {
       if (!this.goal || bot.pathfinder.goal !== this.goal || bot.pathfinder.isMoving() || !previous || !current ||
-          previous.type === current.type || current.position.distanceTo(bot.entity.position) > 6) return;
+          (previous.stateId ?? previous.type) === (current.stateId ?? current.type) ||
+          current.position.distanceTo(bot.entity.position) > 6) return;
       this.goal.terrainChanged = true;
     };
   }
 
   stop(abrupt = true) {
     const pathfinder = this.bot.pathfinder;
+    const goal = this.goal;
     this.bot.removeListener('blockUpdate', this.onBlockUpdate);
-    if (this.goal && pathfinder.goal === this.goal) {
-      if (abrupt) stopPathfinderAndClearGoal(pathfinder);
-      else pathfinder.setGoal(null);
-    }
-    if (this.sprintSetting && !pathfinder.goal) {
-      const {movements, allowSprinting} = this.sprintSetting;
-      movements.allowSprinting = allowSprinting;
-    }
+    this.sprintSetting?.release();
     this.goal = null;
     this.release?.();
     this.release = null;
     this.sprintSetting = null;
     this.lastAimAt = null;
+    if (goal && pathfinder.goal === goal) {
+      if (abrupt) stopPathfinderAndClearGoal(pathfinder);
+      else pathfinder.setGoal(null);
+    }
   }
 
   async update(target, now = performance.now()) {
@@ -144,24 +169,23 @@ export class FollowMotion {
     const position = bot.entity.position;
     const gap = position.distanceTo(target.position);
     if (this.goal && gap <= this.distance + 0.35) this.stop(false);
-    if (this.goal && this.sprintSetting) {
-      const {movements} = this.sprintSetting;
-      if (gap > this.distance + 8) movements.allowSprinting = true;
-      if (gap < this.distance + 4) movements.allowSprinting = false;
+    if (this.goal && (gap > this.distance + 8 || gap < this.distance + 4)) {
+      this.sprintSetting?.update(gap > this.distance + 8);
     }
     if (this.goal) return;
     // 在停止和重新开走之间留出约半格，避免跟随目标的细小移动打断站位。
     if (gap > this.distance + 0.75) {
-      const movements = pathfinder.movements;
-      if (movements) {
-        this.sprintSetting = {movements, allowSprinting: movements.allowSprinting};
-        movements.allowSprinting = gap > this.distance + 8;
-      }
       this.goal = new FollowGoal(bot, target, this.distance);
+      this.sprintSetting = followSprintOverride(bot, this.goal, gap > this.distance + 8);
       this.release = assignNavigationIntent(bot, this.goal, this.token, 'cruise');
       this.lastAimAt = null;
       bot.on('blockUpdate', this.onBlockUpdate);
-      pathfinder.setGoal(this.goal, true);
+      try {
+        pathfinder.setGoal(this.goal, true);
+      } catch (error) {
+        try { this.stop(); }
+        finally { throw error; }
+      }
       return;
     }
 

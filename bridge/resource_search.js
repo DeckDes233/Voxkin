@@ -4,6 +4,14 @@ function searchState() {
   return { steps: 0, heading: Math.random() * Math.PI * 2, scanned: false, excluded: new Set(), visited: new Set() };
 }
 
+function checkSearch(ctx) {
+  const token = ctx.actionToken;
+  if (ctx.interrupted || token?.cancelled || token?.signal?.aborted || token?.isCurrent?.() === false) {
+    throw new Error('资源搜索被取消：收到新的指令或动作超时');
+  }
+  if (!ctx.bot.entity) throw new Error('与 Minecraft 的连接已断开，资源搜索中止');
+}
+
 export async function findBlocksWithExploration(ctx, ids, range, count, scanOverride = null, state = searchState(), localOnly = null) {
   const bot = ctx.bot;
   const wait = ctx.actionToken?.wait ?? (ms => ctx.sleep(ms));
@@ -13,10 +21,7 @@ export async function findBlocksWithExploration(ctx, ids, range, count, scanOver
       : bot.findBlocks({ matching: ids, maxDistance: range, count: count + state.excluded.size });
     return positions.filter((p) => !state.excluded.has(`${p.x},${p.y},${p.z}`));
   };
-  const check = () => {
-    if (ctx.interrupted) throw new Error('资源搜索被取消：收到新的指令或动作超时');
-    if (!bot.entity) throw new Error('与 Minecraft 的连接已断开，资源搜索中止');
-  };
+  const check = () => checkSearch(ctx);
   const attempts = state.scanned ? 1 : 4;
   state.scanned = true;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -81,6 +86,7 @@ export async function* resourceCandidates(ctx, ids, range, count, scanOverride =
     if (!positions.length) return;
     if (selectPosition) {
       const position = await selectPosition(positions);
+      checkSearch(ctx);
       const key = `${position.x},${position.y},${position.z}`;
       if (state.excluded.size >= 512) return;
       state.excluded.add(key);
@@ -88,6 +94,7 @@ export async function* resourceCandidates(ctx, ids, range, count, scanOverride =
       continue;
     }
     for (const position of positions) {
+      checkSearch(ctx);
       const key = `${position.x},${position.y},${position.z}`;
       if (state.excluded.has(key)) continue;
       if (state.excluded.size >= 512) return;

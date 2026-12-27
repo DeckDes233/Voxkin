@@ -1,4 +1,5 @@
 import {managedNavigationBot, turnView} from './navigation_session.js';
+import {navigationHazard} from './navigation_risk.js';
 
 // 水中呼吸避险只使用已加载区块和有界局部路线。
 export function waterLike(block) {
@@ -200,8 +201,8 @@ function dryStandingSpot(bot, x, y, z, origin) {
   const ground = at(-1), feet = at(0), head = at(1);
   return Boolean(ground && ground.boundingBox === 'block' && !waterLike(ground)
     && !/leaves|lava|fire|cactus|magma|campfire|powder_snow|sweet_berry_bush/.test(ground.name)
-    && feet && feet.boundingBox === 'empty' && !waterLike(feet)
-    && head && head.boundingBox === 'empty' && !waterLike(head));
+    && feet?.boundingBox === 'empty' && !navigationHazard(feet)
+    && head?.boundingBox === 'empty' && !navigationHazard(head));
 }
 
 function localWaterSurface(bot, position) {
@@ -631,15 +632,16 @@ export function surfaceSkyLight(bot, position) {
   const top = col.minY + col.worldHeight, y0 = Math.floor(position.y);
   if (y0 < col.minY || y0 >= top) return reported;
   const local = {x: Math.floor(position.x) & 15, y: 0, z: Math.floor(position.z) & 15};
-  const air = bot.registry?.blocksByName?.air?.defaultState;
-  if (!Number.isInteger(air)) return reported;
+  const states = bot.registry?.blocksByName;
+  if (!Number.isInteger(states?.air?.defaultState)) return reported;
+  const air = new Set([states.air.defaultState, states.cave_air?.defaultState, states.void_air?.defaultState].filter(Number.isInteger));
   for (let y = y0; y < top;) {
     const section = col.sections[(y - col.minY) >> 4];
     const end = Math.min(top, (Math.floor(y / 16) + 1) * 16);
     if (section && section.solidBlockCount !== 0) {
       for (let h = y; h < end; h++) {
         local.y = h & 15;
-        if (section.get(local) !== air) return reported;
+        if (!air.has(section.get(local))) return reported;
       }
     }
     y = end;

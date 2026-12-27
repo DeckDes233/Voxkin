@@ -1,8 +1,9 @@
 export function inspectPositionTerrain(position, getBlock) {
+  const floorAxis = value => Number.isFinite(value) ? Math.floor(value) : NaN;
   const floor = {
-    x: Math.floor(Number(position?.x)),
-    y: Math.floor(Number(position?.y)),
-    z: Math.floor(Number(position?.z)),
+    x: floorAxis(position?.x),
+    y: floorAxis(position?.y),
+    z: floorAxis(position?.z),
   };
   if (!Object.values(floor).every(Number.isFinite) || typeof getBlock !== 'function') {
     return { floor, readable: false, blocks: {} };

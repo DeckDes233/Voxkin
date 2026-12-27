@@ -33,14 +33,18 @@ const overlaps = (a0, a1, b0, b1) => a0 < b1 - EPSILON && b0 < a1 - EPSILON;
 
 function clearance(bot, foot, policy) {
   const {x0, z0, x1, z1} = footprint(foot);
+  const bottom = Math.floor(foot.y + EPSILON);
   let water = false;
   for (let x = Math.floor(x0); x <= Math.floor(x1 - EPSILON); x++) {
     for (let z = Math.floor(z0); z <= Math.floor(z1 - EPSILON); z++) {
-      for (let y = Math.floor(foot.y + EPSILON); y <= Math.floor(foot.y + BODY_HEIGHT - EPSILON); y++) {
+      // 围栏和墙的碰撞箱会从脚下那一格延伸进身体。
+      for (let y = bottom - 1; y <= Math.floor(foot.y + BODY_HEIGHT - EPSILON); y++) {
         const block = at(bot, x, y, z);
-        const hazard = navigationHazard(block);
-        if (hazard === 'water') water = true;
-        if (hazard && (hazard !== 'water' || policy !== 'swimming')) return {reason: hazard};
+        if (y >= bottom) {
+          const hazard = navigationHazard(block);
+          if (hazard === 'water') water = true;
+          if (hazard && (hazard !== 'water' || policy !== 'swimming')) return {reason: hazard};
+        }
         if (shapes(block).some(([sx, sy, sz, ex, ey, ez]) =>
           overlaps(x0, x1, x + sx, x + ex) && overlaps(foot.y, foot.y + BODY_HEIGHT, y + sy, y + ey) &&
           overlaps(z0, z1, z + sz, z + ez))) return {reason: 'body_collision'};

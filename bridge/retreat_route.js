@@ -85,13 +85,15 @@ export function createRetreatTrail({ maxPoints = DEFAULT_MAX_POINTS, minDistance
 // 仅返回当前点之后的历史路点，最新到最旧；调用者可逐点做地形与威胁检查。
 export function retreatWaypoints(trail, currentPosition, { minDistance = 1.5, maxWaypoints = 12 } = {}) {
   const current = pointOf(currentPosition);
-  if (!current || !Array.isArray(trail) || trail.length < 2) return [];
+  if (!current || !Array.isArray(trail)) return [];
   const threshold = Math.max(0, Number(minDistance) || 0);
   const maximum = Math.max(1, Math.floor(Number(maxWaypoints) || 12));
   const candidates = [];
-  for (let index = trail.length - 2; index >= 0 && candidates.length < maximum; index -= 1) {
+  for (let index = trail.length - 1; index >= 0 && candidates.length < maximum; index -= 1) {
     const point = pointOf(trail[index]);
-    if (!point || distance(current, point) < threshold) continue;
+    if (!point) continue;
+    const gap = distance(current, point);
+    if (gap <= 0.001 || gap < threshold) continue;
     if (candidates.length && distance(candidates[candidates.length - 1], point) < threshold) continue;
     candidates.push(point);
   }
@@ -128,6 +130,8 @@ export async function retreatAlongTrail({
       if (typeof gotoWaypoint === 'function') await gotoWaypoint(goal, timeoutMs);
       else await pathfinder.goto(goal);
     } catch (error) {
+      if (['AbortError', 'GoalChanged', 'PathStopped'].includes(error?.name) ||
+          ['STALE_ACTION_OWNER', 'navigation_cancelled', 'navigation_world_changed'].includes(error?.code)) return false;
       const current = pointOf(typeof currentPosition === 'function' ? currentPosition() : currentPosition);
       if (isRetreatPathFailure(error) && current && from && cell(current) === cell(from)) failures?.remember(from, waypoint, scope);
       continue;

@@ -85,11 +85,15 @@ export function supportedInwardDescent(bot, from, to) {
 
 export function dryFootCell(bot, position) {
   const feet = position.floored();
-  // Java 的灵魂沙只有 14/16 格高，脚的实际高度仍落在支撑方块的整数格内。
-  if (Math.abs(position.y - feet.y - 0.875) < 0.01 && bot.blockAt(feet, false)?.name === 'soul_sand') {
-    return feet.offset(0, 1, 0);
-  }
-  return feet;
+  const height = position.y - feet.y;
+  if (height <= 0.01) return feet;
+  // 泥巴、灵魂沙等方块的完整支撑面低于一格。真实脚位在支撑格内，通行格在它上方。
+  const support = bot.blockAt(feet, false);
+  if (navigationHazard(support)) return feet;
+  const partialTop = support.shapes?.some(([x0, , z0, x1, top, z1]) =>
+    x0 === 0 && z0 === 0 && x1 === 1 && z1 === 1 && top < 1 && Math.abs(height - top) < 0.01);
+  const knownSoulSand = !support.shapes && support.name === 'soul_sand' && Math.abs(height - 0.875) < 0.01;
+  return partialTop || knownSoulSand ? feet.offset(0, 1, 0) : feet;
 }
 
 export function dryMiningFooting(bot, position) {

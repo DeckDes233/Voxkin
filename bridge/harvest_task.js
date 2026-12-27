@@ -276,14 +276,15 @@ export async function executeHarvest(ctx, kind, work) {
       continuation: { ...evidence.continuation, ...continuation, ...data?.continuation },
     } };
   } catch (error) {
-    // 无候选且没有观察到副作用时，保留已有的资源搜索回执。
     const sameSession = task.identityCurrent();
-    if (!sameSession || task.numProcessed || task.localFailures.size || task.stepCount) {
-      error.data = sameSession ? { ...task.receipt(error.data?.reason ?? 'harvest_interrupted'), ...error.data }
-        : task.receipt('harvest_session_changed');
+    const evidence = task.receipt(sameSession ? error.data?.reason ?? 'harvest_interrupted' : 'harvest_session_changed');
+    const counts = Object.values(evidence.effects.inventory_net);
+    // 路上可先拾取物品，再因资源耗尽或受阻停止。
+    if (!sameSession || task.numProcessed || task.localFailures.size || task.stepCount || counts.some(count => count !== 0)) {
+      error.data = sameSession ? {...evidence, ...error.data} : evidence;
       if (!sameSession) error.status = 'unknown';
       if (!ctx.interrupted && !ctx.actionToken?.cancelled && !error.code && !error.status &&
-          (task.stepCount || Object.values(error.data.effects?.inventory_net ?? {}).some(count => count > 0))) {
+          (task.stepCount || counts.some(count => count > 0))) {
         error.status = 'partial';
       }
     }
