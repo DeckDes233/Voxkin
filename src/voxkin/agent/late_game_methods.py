@@ -24,6 +24,7 @@ def _flint_search_without_reachable_gravel(row: dict) -> bool:
 
 
 _S5_GRAVEL_RECOVERY = "s5_gravel_recovery"
+_SURFACE_CAMP_BLOCKS = 25  # 3×3 的屋顶，加两层各八格的外墙。
 
 
 _S5_FLINT_SURFACE = "s5_flint_surface"
@@ -268,7 +269,7 @@ def _late_material_night_camp(state: dict, ledger: dict) -> StepSpec | None:
     surface = state.get("surface_access") or {}
     shelter = state.get("shelter") or {}
     stock = sum(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)
-    if (shelter.get("inside") and shelter.get("sealed")) or stock < 25 or _danger_now(state):
+    if (shelter.get("inside") and shelter.get("sealed")) or stock < _SURFACE_CAMP_BLOCKS or _danger_now(state):
         return None
     if (surface.get("connected_land") is not True or (surface.get("sky_light") or 0) < 12
             or state.get("overworld_mining_hostiles") != []):
@@ -388,8 +389,8 @@ def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> Step
     stock = sum(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)
     if stock:
         args = {"size": 3, "use_ground": True}
-        if failures.get(late_method_key("S5", _surface_camp(state))):
-            # 地下外壳不合格时不得再回退到当日已失败的地面施工。
+        if stock < _SURFACE_CAMP_BLOCKS or failures.get(late_method_key("S5", _surface_camp(state))):
+            # 缺料或当日地面施工已经失败时，不让桥接走到另一处再尝试地面搭建。
             args["ground_only"] = True
         camp = StepSpec("检查脚下是否能封出小庇护所", "make_shelter", args,
                         {"type": "sealed_camp", **night}, retries=1, timeout_s=40, effect_class="replan")
@@ -744,14 +745,15 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
             stock = sum(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)
             camp = _surface_camp(state)
             camp_failed = failures.get(late_method_key(ledger.get("stage", ""), camp))
-            if not camp_failed and stock >= 25 and access.get("connected_land") is True and not access.get("in_water"):
+            if not camp_failed and stock >= _SURFACE_CAMP_BLOCKS and access.get("connected_land") is True and not access.get("in_water"):
                 return camp, None
-            # 当日地面施工失败后，趁仍有天光检查附近的干地避难点。
+            # 天黑前已有封顶材料，就检查附近的地下避难点，不等地面搭建先失败。
             if (ledger.get("stage") == "S5" and dry_overworld_surface(state)
-                    and (state.get("is_day") is False or camp_failed)):
+                    and (state.get("is_day") is False or camp_failed or 0 < stock < _SURFACE_CAMP_BLOCKS)):
                 work = None
                 inventory = state.get("inventory") or {}
-                if (ledger.get("s5_rebuilding_field_gear") and (state.get("food") or 0) >= 18
+                if (state.get("is_day") is False and ledger.get("s5_rebuilding_field_gear")
+                        and (state.get("food") or 0) >= 18
                         and not any(inventory_count(inventory, item) for item in S3_MINING_PICKAXES)):
                     # 饱食充足时先就地恢复工具，额外储备等安全时再补。
                     work = _s5_pick_replacement(inventory, _nearby_crafting_table(state))
@@ -1013,7 +1015,10 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
         ledger["late_game_wait_reason"] = "等待可上行的出口或可处理砂砾的新位置"
         return None, None
     if step.tool == "hunt_animal" and (state.get("is_day") is False or _hunt_closing(state)):
-        ledger["late_game_wait_reason"] = "等天亮后再寻找食物，保留狩猎预算"
+        ledger["late_game_wait_reason"] = (
+            "尚未确认进入封闭庇护所，复查脚位与周围威胁"
+            if ledger.get("stage") == "S5" and overworld else "等天亮后再寻找食物，保留狩猎预算"
+        )
         return None, None
     if (ledger.get("stage") == "S5" and step.tool == "hunt_animal" and overworld
             and step.verify.get("site") != "s5_meal_stock"):

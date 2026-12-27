@@ -100,6 +100,40 @@ def test_s5_reconnects_a_single_confirmed_hunt_in_new_ground_after_respawn():
     assert policy._s5_food_contact_before_review(state, monitor) is None
 
 
+@pytest.mark.parametrize("tick", [10001, 10882, 12182, 12999, 13001])
+@pytest.mark.parametrize("blocks", [1, 5, 24])
+def test_s5_hunt_closing_uses_roof_stock_before_exposure(tick, blocks):
+    from voxkin.agent.goal_policy import StageGoalPolicy
+
+    state = world(oak_planks=blocks, stick=2, wooden_pickaxe=1, crafting_table=1)
+    state.update(day=6, time=tick, is_day=tick < 13000, health=20, food=17, on_fire=False,
+                 position={"x": 8.69, "y": 77, "z": 90.52},
+                 surface_access={"sky_light": 15, "connected_land": True, "dry_footing": True},
+                 overworld_mining_hostiles=[], overworld_search_hostiles=[])
+    ledger = {"stage": "S5", "s5_rebuilding_field_gear": True, "counters": {"method_failures": {}}}
+    policy = StageGoalPolicy(GOALS["S5"], ledger)
+    decision = policy.choose(state, set())
+    assert decision.step and decision.step.tool == "make_shelter"
+    assert decision.step.arguments == {"size": 3, "use_ground": True, "ground_only": True}
+    assert decision.step.verify["type"] == "sealed_camp"
+    assert not decision.wait_reason
+    for change in ({"overworld_search_hostiles": [{"name": "zombie"}]}, {"overworld_mining_hostiles": None},
+                   {"on_fire": True}, {"executor": {"safety_active": True}},
+                   {"executor": {"active_action_id": "unresolved"}},
+                   {"surface_access": {"dry_footing": False, "sky_light": 15, "in_water": True}}):
+        action = policy.choose({**state, **change}, set())
+        assert not action.step or action.step.tool != "make_shelter"
+        assert "等天亮" not in (action.wait_reason or "")
+    ledger["counters"]["method_failures"][decision.method_key] = 1
+    route = policy.choose(state, set())
+    assert route.step and route.step.tool == "explore_mining_site" and route.step.arguments["connected_route"]
+    state["shelter"] = {"inside": True, "sealed": True}
+    rest = policy.choose(state, set())
+    assert not rest.step and "封闭庇护所" in rest.wait_reason
+    state.update(day=7, is_day=True, time=123)
+    assert policy.choose(state, set()).step.tool == "leave_shelter"
+
+
 def test_s5_failed_surface_camp_uses_a_distinct_dry_shelter_before_night():
     state = world(cobblestone=211)
     state.update(day=5, time=10196, position={"x": 53.48, "y": 65, "z": 139.48},
