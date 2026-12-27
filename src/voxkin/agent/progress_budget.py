@@ -6,7 +6,7 @@ from voxkin.agent.blaze_progress import combat_milestone
 from voxkin.agent.fortress_progress import fortress_bank_milestone
 from voxkin.agent.goal_methods import (
     FOOD_ITEMS, S2_SHELTER_BLOCKS, S2_WOOD_BLOCKS, S4_TARGET_Y,
-    _bed_inside, _fresh_terminal_observation, _shelter_structurally_ready,
+    _bed_inside, _fresh_terminal_observation, _s4_stable_world_id, _s4_stop_cell, _shelter_structurally_ready,
 )
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 from voxkin.agent.late_game_methods import (
@@ -273,6 +273,31 @@ def observe_progress(state: dict, observation: dict, now: float) -> None:
             _extend(state, "region:" + region, now)
 
 
+def _record_handle_ascent(state: dict, pending: dict, receipt: dict, data: dict, now: float) -> None:
+    rule, args = pending.get("expected_condition") or {}, pending.get("arguments") or {}
+    origin, end = _s4_stop_cell(pending.get("baseline_position")), _s4_stop_cell(receipt.get("position"))
+    shelter = _s4_stop_cell((receipt.get("shelter") or {}).get("position"))
+    bag, access = receipt.get("inventory") or {}, receipt.get("surface_access") or {}
+    rise, world_id = args.get("rise"), _s4_stable_world_id(receipt)
+    if (pending.get("goal_id") != "stage:s4" or pending.get("tool") != "strip_mine"
+            or not str(pending.get("method_key") or "").startswith("s4:surface_route:shelter_anchor:ascent:")
+            or pending.get("status") != "succeeded" or data.get("started") is not True
+            or not world_id or world_id != pending.get("baseline_world_id")
+            or dimension_id(receipt.get("dimension")) != "minecraft:overworld"
+            or not origin or not end or not shelter or type(rise) is not int or not 1 <= rise <= 6
+            or rule.get("type") != "min_height" or origin[1] + rise != rule.get("y")
+            or end[1] != rule["y"] or end[1] > shelter[1] or access.get("in_water") is True
+            or access.get("settled_dry_footing") is not True or safety_holds_executor(receipt)
+            or inventory_count(bag, "diamond") < 3 or inventory_count(bag, "stick") >= 2
+            or inventory_count(bag, "diamond_pickaxe")):
+        return
+    # 仅证明返程上升到了新高度，不计作取得木料或完成钻石镐。
+    peaks = state["progress_watchdog"].setdefault("s4_supply_heights", {})
+    if end[1] > peaks.get(world_id, origin[1]) and stage_progress(state, "s4_supply_ascent"):
+        peaks[world_id] = end[1]
+        _extend(state, "s4_supply_ascent", now)
+
+
 def record_action_progress(state: dict, pending: dict, data: dict, now: float, *, verified: bool = False) -> None:
     watchdog = state.get("progress_watchdog")
     if not watchdog or (state.get("budget") or {}).get("mode") != "adaptive" or pending.get("receipt_confirmed") is not True:
@@ -309,6 +334,8 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
         if state["stage"] == "S2":
             _record_wool_search_progress(state, pending, receipt, data, now)
         supply_site = condition.get("site")
+        if state["stage"] == "S4" and verified:
+            _record_handle_ascent(state, pending, receipt, data, now)
         if (state["stage"] == "S4" and verified and supply_site in {
                 S4_SURFACE_SUPPLY_EXIT, S4_SURFACE_SUPPLY_ASCENT, S4_SURFACE_WOOD_RELOCATION, "s4_pickaxe_rebuilt_at_portable_table"}
                 and stage_progress(state, "s4_surface_supply")):

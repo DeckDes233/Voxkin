@@ -13,7 +13,7 @@ from voxkin.agent.recovery_evidence import _fresh_terminal_observation
 from voxkin.agent.resource_policy import choose_supply_opportunity
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.s4_horizontal_recovery import S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT
-from voxkin.agent.s4_ore_recovery import ore_routes
+from voxkin.agent.s4_ore_recovery import missing_handle_recovery, ore_routes
 from voxkin.agent.strategy_choices import safe_to_deliberate
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -531,6 +531,12 @@ def review(state: dict, world: dict, now: float, *,
     eligible = ((due and not monitor["incident_open"] and monitor["local_recoveries"] < budget["max_local_recoveries"])
                 or (not due and monitor["phase"] == "RECOVERING"))
     recovery_tool = monitor["failed_tool"] or monitor.get("last_search_tool")
+    if (local is None and eligible and state.get("stage") == "S4" and due == "REPEATED_FAILURE"
+            and recovery_tool == "craft"):
+        alternative = missing_handle_recovery(world, state)
+        if alternative:
+            local, local_method = alternative
+            monitor["handle_recovery_incident"] = monitor["failed_action_id"]
     if (local is None and state.get("stage") == "S4" and recovery_tool == "mine_collect"
             and state.get("cognitive_signal") in {None, "STAGNATION"}):
         incident = monitor.get("failed_action_id")

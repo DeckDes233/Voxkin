@@ -1577,7 +1577,14 @@ def choose_s4_preflight_action(
         return wait("附近仍有敌怪，先由本地安全控制撤离，再进食回血")
 
     if goal_state.get("s4_threat_position") and is_overworld and health > S4_MIN_HEALTH:
-        return True, None
+        if needs_diamond_mining:
+            return True, None
+        # 采完钻石后的旧敌情不能跳过工作台和镐柄检查。当前仍有威胁时先让出执行器。
+        if (_danger_now(state) or state.get("overworld_mining_hostiles") != []
+                or state.get("overworld_search_hostiles") != [] or state.get("on_fire") is not False):
+            return wait("先由安全控制处理矿道威胁，安全后重新检查合成材料")
+        if health < 14 and food < 18 and food_stock and inventory_count(inventory, "stick") < 2:
+            return False, eat_for_safety(18, "受伤后先补足饥饿值，再沿矿道返程补木")
     if needs_diamond_mining and not isinstance(shelter.get("inside"), bool):
         return wait("等待 Bridge 明确观察角色位于庇护所内还是室外")
 

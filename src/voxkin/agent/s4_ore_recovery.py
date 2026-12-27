@@ -3,6 +3,7 @@ from __future__ import annotations
 from voxkin.agent.goal_methods import (
     S4_DIAMOND_SEARCH_TOP_Y, S4_DIAMOND_TARGET, S4_MAX_DESCENT_SEGMENTS, S4_ORE_APPROACH, S4_TARGET_Y,
     _fresh_terminal_state, _s4_known_unsupported_landings, _s4_stable_world_id,
+    choose_s4_preflight_action, s4_method_key,
 )
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.s4_horizontal_recovery import _cell
@@ -70,6 +71,34 @@ def ore_routes(world: dict, state: dict, *, planned_revision: int | None = None)
             f"{description}，优先 {direction}，逐格核验净空与支撑", "strip_mine", args, rule,
             retries=0, timeout_s=150, effect_class="non_replayable")
     return options
+
+
+def missing_handle_recovery(world: dict, state: dict) -> tuple[StepSpec, str] | None:
+    monitor = state["autonomy"]
+    action = (state.get("action_history") or [{}])[-1]
+    data = action.get("result_data") or {}
+    world_id, feet = _s4_stable_world_id(world), _cell(world.get("position"))
+    incident = action.get("action_id")
+    if (not world_id or not feet or not incident or incident != monitor.get("failed_action_id")
+            or incident not in monitor["receipt_ids"] or monitor.get("handle_recovery_incident") == incident
+            or action.get("goal_id") != "stage:s4" or action.get("tool") != "craft"
+            or action.get("status") != "blocked" or (action.get("arguments") or {}).get("item") != "diamond_pickaxe"
+            or not _settled_receipt(action, data, world, feet, world_id)
+            or world.get("overworld_search_hostiles") != [] or world.get("on_fire") is not False
+            or state.get("cognitive_signal") or world.get("container_window_open") is True):
+        return None
+    for snapshot in (data["observation"], world):
+        bag = snapshot.get("inventory") or {}
+        if (inventory_count(bag, "diamond") < S4_DIAMOND_TARGET or inventory_count(bag, "diamond_pickaxe")
+                or inventory_count(bag, "stick") >= 2):
+            return None
+    # 只选择正常前置检查明确要求的补给动作，不重发失效的合成请求。
+    ready, step = choose_s4_preflight_action(world, state)
+    if ready or step is None or step.tool not in {"eat_if_hungry", "goto", "craft", "mine_collect"}:
+        return None
+    if step.tool == "craft" and step.arguments.get("item") == "diamond_pickaxe":
+        return None
+    return step, s4_method_key(step, world, state)
 
 
 def ore_dispatch_eligible(rule: dict, world: dict) -> bool:
