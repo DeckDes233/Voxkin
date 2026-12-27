@@ -58,6 +58,7 @@ import {
   combatEquipment,
   COMBAT_SEARCH_HOSTILE_RADIUS,
   creeperBehindRock,
+  creeperIsFusing,
   currentZombifiedPiglinAttacker,
   witherSkeletonBehindRock,
   HOSTILE_MOBS,
@@ -2522,8 +2523,8 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
   let movedAway = false;
   const movements = bot.pathfinder.movements;
   let previous;
+  const ctx = buildSkillContext(null, executor.active?.token);
   try {
-    const ctx = buildSkillContext(null, executor.active?.token);
     const equipment = combatEquipment(bot);
     const readThreats = () => {
       const position = bot.entity.position;
@@ -2619,6 +2620,7 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
     }
     const trailed = await retreatAlongTrail({
       trail: retreatTrail.snapshot(bot.game?.dimension),
+      interruptOnFuse: INDEPENDENT && executor.safetyActive && ctx.actionToken != null,
       currentPosition: () => bot?.entity?.position,
       makeGoal: (point) => new goals.GoalNear(point.x, point.y, point.z, 1),
       gotoWaypoint: (goal, timeout) => gotoWithDeadline(goal, timeout, '沿来路撤退超时', 'retreat'),
@@ -2676,6 +2678,7 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
     try {
       await gotoWithDeadline(goal, 4000, '后撤超时', 'retreat');
     } catch (error) {
+      if (error?.code === 'fusing_creeper') throw error;
       if (isRetreatPathFailure(error) && bot.entity.position.floored().equals(from.floored())) {
         retreatFailures.remember(from, waypoint, failureScope);
         if (await tryCoveredExit()) return true;
@@ -2691,6 +2694,22 @@ async function retreatFrom(target, {spiderPursuit = false, deadline} = {}) {
       safetyAfter > safetyBefore + 0.5 && (!archer || !exposedOverworldArcher(bot))
     );
   } catch (error) {
+    if (error?.code === 'fusing_creeper' && INDEPENDENT && executor.safetyActive &&
+        !ctx.interrupted && ctx.sameWorldSession() && bot.entity && bot.health > 0 &&
+        ctx.actionToken?.isCurrent?.() !== false) {
+      stopPathfinding();
+      // 不能沿旧路继续逼近引爆源。按当前实体、视线和落脚重新决定防护。
+      const threat = bot.nearestEntity(e => e.name === 'creeper' && e.isValid !== false && e.position &&
+        bot.entity.position.distanceTo(e.position) <= 7 && creeperIsFusing(e, bot.registry) &&
+        creeperHasLineOfSight(bot, e));
+      if (threat) {
+        if (await shieldFromCreeper(ctx, threat)) return false;
+        if (!ctx.interrupted && ctx.sameWorldSession() && threat.isValid !== false) {
+          return await takeCreeperDistance(ctx, threat);
+        }
+      }
+      return false;
+    }
     log('后撤失败', error.message);
   } finally {
     // stop() 单独调用会把 stopPathing 留给下一个 setGoal/resetPath；同步清目标，避免下一条 goto 被 path_stop 打断。

@@ -62,6 +62,87 @@ test('已经装备副手盾时，原地反击会先举盾再出剑，并在结�
   assert.deepEqual(steps, ['raise', 'lower', 'attack', 'raise', 'lower']);
 });
 
+function shieldAlertScene(distance = 6.791369) {
+  const steps = [];
+  const bot = {
+    health: 19, game: {dimension: 'overworld'},
+    entity: {position: new Vec3(58.508, 64, 143.612), onGround: true},
+    inventory: {slots: {45: {name: 'shield'}}, items: () => []},
+    blockAt: p => p.y === 63 ? {name: 'grass_block', boundingBox: 'block'} : {name: 'air', boundingBox: 'empty'},
+    async lookAt(p) { steps.push(['look', p.x]); },
+    activateItem(offhand) { assert.equal(offhand, true); this.usingHeldItem = true; steps.push('raise'); },
+    deactivateItem() { this.usingHeldItem = false; steps.push('lower'); },
+  };
+  const threat = {id: 1275, name: 'creeper', position: bot.entity.position.offset(distance, 0, 0), isValid: true};
+  const ctx = {bot, INDEPENDENT: true, log() {}, async sleep(ms) { steps.push(ms); }};
+  return {bot, steps, threat, ctx};
+}
+
+test('独立模式在 6.79 格警戒时面向来敌，起爆跨过旧超时仍持盾', async () => {
+  const {bot, steps, threat, ctx} = shieldAlertScene();
+  let rounds = 0;
+  const sleep = ctx.sleep;
+  ctx.sleep = async ms => {
+    await sleep(ms);
+    if (ms !== 100) return;
+    assert.equal(bot.usingHeldItem, true);
+    if (++rounds === 24) {
+      threat.position = bot.entity.position.offset(2.75, 0, 0);
+      threat.swellDirection = 1;
+    }
+    if (rounds === 32) threat.isValid = false;
+  };
+  assert.equal(await shieldFromCreeper(ctx, threat), true);
+  assert.deepEqual(steps.slice(0, 3), [['look', bot.entity.position.x + 6.791369], 'raise', 250]);
+  assert.equal(rounds, 32);
+  assert.equal(steps.filter(s => s === 'lower').length, 1);
+  assert.equal(bot.usingHeldItem, false);
+});
+
+test('独立模式远端警戒只在已持盾、有干地且目标仍有效时接管', async () => {
+  for (const change of ['far', 'invalid', 'missing', 'wet', 'not-grounded', 'interactive']) {
+    const {bot, steps, threat, ctx} = shieldAlertScene(change === 'far' ? 7.05 : 6.791369);
+    if (change === 'missing') delete bot.inventory.slots[45];
+    if (change === 'invalid') threat.isValid = false;
+    if (change === 'wet') bot.entity.isInWater = true;
+    if (change === 'not-grounded') bot.entity.onGround = false;
+    if (change === 'interactive') ctx.INDEPENDENT = false;
+    assert.equal(await shieldFromCreeper(ctx, threat), false);
+    assert.deepEqual(steps, []);
+  }
+});
+
+test('七格警戒转身过程中状态改变必须在激活盾牌之前重新核对', async () => {
+  for (const issue of ['wet', 'air', 'far', 'invalid', 'lost', 'ground']) {
+    const {bot, threat, ctx, steps} = shieldAlertScene();
+    bot.lookAt = async () => {
+      if (issue === 'wet') bot.entity.isInWater = true;
+      if (issue === 'air') bot.entity.onGround = false;
+      if (issue === 'far') threat.position = bot.entity.position.offset(7.2, 0, 0);
+      if (issue === 'invalid') threat.isValid = false;
+      if (issue === 'lost') delete bot.inventory.slots[45];
+      if (issue === 'ground') bot.blockAt = () => null;
+    };
+    assert.equal(await shieldFromCreeper(ctx, threat), false);
+    assert.deepEqual(steps, []);
+  }
+});
+
+test('独立模式防爆时取消要收盾，失盾或敌人不动不会误报脱险', async () => {
+  for (const issue of ['cancelled', 'broken', 'stationary']) {
+    const {bot, threat, ctx, steps} = shieldAlertScene();
+    ctx.sleep = async ms => {
+      if (ms !== 100) return;
+      if (issue === 'cancelled') ctx.interrupted = true;
+      if (issue === 'broken') delete bot.inventory.slots[45];
+    };
+    if (issue === 'cancelled') await assert.rejects(shieldFromCreeper(ctx, threat), /打断/);
+    else assert.equal(await shieldFromCreeper(ctx, threat), false);
+    assert.equal(steps.filter(s => s === 'lower').length, 1);
+    assert.ok(steps.length < 60);
+  }
+});
+
 test('苦力怕消失前保持面向来袭方向并持续举盾', async () => {
   const bot = {entity: {position: new Vec3(0.5, 64, 0.5)},
     inventory: {slots: {45: {name: 'shield'}}},

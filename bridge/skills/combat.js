@@ -1,6 +1,6 @@
 // 战斗技能模块：狩猎被动生物、与烈焰人交战、猎取末影人、破坏末地水晶、举盾格挡。
 import {
-  assessCombatEncounter, bestMeleeWeapon, blazeBehindCover, blazeRangedAim, combatEquipment, COMBAT_SEARCH_HOSTILE_RADIUS, confirmedBlazeDeath,
+  assessCombatEncounter, bestMeleeWeapon, blazeBehindCover, blazeRangedAim, combatEquipment, COMBAT_SEARCH_HOSTILE_RADIUS, confirmedBlazeDeath, creeperIsFusing,
   rememberBlazeDeath, RANGED_THREATS as rangedEncounterThreats, retreatSafetyScore, witherSkeletonBehindRock,
 } from '../combat_encounter.js';
 import { CombatSession, meleeAim } from '../combat_session.js';
@@ -1348,21 +1348,45 @@ export async function retreatFromBlaze(ctx, target) {
 }
 
 export async function shieldFromCreeper(ctx, target) {
-  const bot = ctx.bot;
-  if (!target?.position || bot.entity.position.distanceTo(target.position) > 6 || !await equipShield(ctx) ||
-      bot.inventory.slots[45]?.name !== 'shield') return false;
+  const {bot} = ctx;
+  const {entity, world} = bot;
+  const check = () => {
+    throwIfInterrupted(ctx, '举盾挡苦力怕');
+    if (ctx.sameWorldSession?.() === false || bot.entity !== entity || bot.world !== world ||
+        ctx.actionToken?.isCurrent?.() === false) throw new Error('举盾时世界或动作已切换');
+  };
+  check();
+  if (!target?.position || target.isValid === false) return false;
+  const equipped = () => bot.inventory?.slots?.[45]?.name === 'shield';
+  // 独立模式在七格内警戒。扩展的一格只在副手已有盾且站稳干地时接管。
+  const canGuard = () => {
+    if (!target?.position || target.isValid === false || bot.health <= 0 || entity.isInWater || entity.isInLava) return false;
+    const distance = entity.position.distanceTo(target.position);
+    return distance <= 6 || (distance <= 7 && ctx.INDEPENDENT && equipped() && entity.onGround === true &&
+      ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) && dryMiningFooting(bot, entity.position));
+  };
+  if (!canGuard() || !await equipShield(ctx)) return false;
+  check();
+  if (!equipped() || !canGuard()) return false;
   await bot.lookAt(target.position.offset(0, 0.85, 0), true);
-  if (!await raiseShield(ctx)) return false;
+  check();
+  if (!equipped() || !canGuard()) return false;
   try {
-    for (let tick = 0; tick < 28; tick++) {
-      throwIfInterrupted(ctx, '举盾挡苦力怕');
-      if (target.isValid === false || bot.entity.position.distanceTo(target.position) > 6) return true;
+    if (!await raiseShield(ctx)) return false;
+    // 刚到通常的等待上限时若正在引爆，仍面向它，最多再留两秒复查。
+    for (let tick = 0; tick <= 48; tick++) {
+      check();
+      if (target.isValid === false) return true;
+      if (!target.position || !equipped() || entity.isInWater || entity.isInLava || bot.health <= 0) return false;
+      if (entity.position.distanceTo(target.position) > (ctx.INDEPENDENT ? 7 : 6)) return true;
+      if (!canGuard()) return false;
+      if (tick >= 28 && !creeperIsFusing(target, bot.registry)) return false;
+      if (tick === 48) throw new Error('苦力怕仍在引爆，交还安全控制重新观察');
       await bot.lookAt(target.position.offset(0, 0.85, 0), true);
       await ctx.sleep(100);
     }
-    return false;
   } finally {
-    await lowerShield(ctx);
+    if (bot.entity === entity && bot.world === world && ctx.sameWorldSession?.() !== false) await lowerShield(ctx);
   }
 }
 

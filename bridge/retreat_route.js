@@ -114,6 +114,7 @@ export async function retreatAlongTrail({
   scope,
   minDistance = 1.5,
   maxWaypoints = 12,
+  interruptOnFuse = false,
   timeoutMs = 5000,
 }) {
   if ((!pathfinder || typeof pathfinder.goto !== 'function') && typeof gotoWaypoint !== 'function') return false;
@@ -130,6 +131,11 @@ export async function retreatAlongTrail({
       if (typeof gotoWaypoint === 'function') await gotoWaypoint(goal, timeoutMs);
       else await pathfinder.goto(goal);
     } catch (error) {
+      // 引爆威胁会随时间变化，不能当作静态障碍连续换路点。
+      if (error?.code === 'fusing_creeper') {
+        if (interruptOnFuse) throw error;
+        continue;
+      }
       if (['AbortError', 'GoalChanged', 'PathStopped'].includes(error?.name) ||
           ['STALE_ACTION_OWNER', 'navigation_cancelled', 'navigation_world_changed'].includes(error?.code)) return false;
       const current = pointOf(typeof currentPosition === 'function' ? currentPosition() : currentPosition);

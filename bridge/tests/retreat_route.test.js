@@ -51,6 +51,36 @@ test('retreat skips unsafe or failed recent waypoint and succeeds at a safe earl
   assert.equal(position.x, 0);
 });
 
+test('旧退路会靠近引爆中的苦力怕时立即中断，交给现场防护', async () => {
+  let count = 0;
+  const error = Object.assign(new Error('不可接近'), {name: 'NoPath', code: 'fusing_creeper'});
+  await assert.rejects(retreatAlongTrail({
+    trail: [0, 3, 6, 9].map(x => ({x, y: 64, z: 0})),
+    currentPosition: {x: 9, y: 64, z: 0},
+    makeGoal: p => p,
+    interruptOnFuse: true,
+    async gotoWaypoint() { count++; throw error; },
+  }), e => e === error);
+  assert.equal(count, 1);
+});
+
+test('没有独立防护交接时，起爆拒绝不记作地形失败，继续检查下一条退路', async () => {
+  let feet = {x: 9, y: 64, z: 0};
+  const tried = [];
+  const result = await retreatAlongTrail({
+    trail: [0, 3, 6, 9].map(x => ({x, y: 64, z: 0})),
+    currentPosition: () => feet, makeGoal: p => p,
+    failures: {has: () => false, remember: () => assert.fail('不能写入静态路点失败')},
+    async gotoWaypoint(p) {
+      tried.push(p.x);
+      if (p.x === 6) throw Object.assign(new Error('引爆'), {name: 'NoPath', code: 'fusing_creeper'});
+      feet = p;
+    },
+  });
+  assert.equal(result, true);
+  assert.deepEqual(tried, [6, 3]);
+});
+
 test('retreat requires real movement and improved safety when a score is supplied', async () => {
   const result = await retreatAlongTrail({
     trail: [{ x: 0, y: 64, z: 0 }, { x: 5, y: 64, z: 0 }],
