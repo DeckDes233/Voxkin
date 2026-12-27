@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
@@ -12,7 +13,8 @@ from voxkin.agent.decision_brain import DecisionBrain
 from voxkin.agent.player_idle import PlayerIdle
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.tasks import TaskStore
-from voxkin.audio.sinks import AudioSink, build_sink
+from voxkin.audio.sinks import AudioSink, SpeakerUnavailable, build_sink
+from voxkin.audio.unavailable import UnavailableSpeaker
 from voxkin.audio.capture import Microphone
 from voxkin.config import VoxkinConfig
 from voxkin.events import EventHub, MetricsStore
@@ -301,16 +303,25 @@ class Runtime:
 
     async def start(self) -> None:
         try:
-            await self.pipeline.start()
-        except TTSError as error:
-            # 语音合成挂掉不应该让整个 Core 起不来：自主任务与桥接动作都不依赖语音。
-            logger.warning("TTS 不可用，语音输出降级为日志: %s", error)
-            silent = SilentTTS(reason=str(error))
-            self.pipeline.tts = silent
-            self.tts = silent
+            try:
+                await self.pipeline.start()
+            except TTSError as error:
+                await self._disable_synthesis(str(error))
+                await self.pipeline.start()
+        except SpeakerUnavailable as error:
+            # 仅在打开设备失败时降级。无声卡的主机仍然需要 Studio 和自主任务。
+            logger.warning("扬声器不可用，已关闭语音输出 %s", error)
+            await self.sink.close()
+            self.sink = self.pipeline.sink = UnavailableSpeaker(str(error))
+            self.pipeline.cache = None
+            await self._disable_synthesis(f"扬声器不可用 {error}")
             await self.pipeline.start()
         if self.player_idle is not None and self.player_idle_task is None:
             self.player_idle_task = asyncio.create_task(self.player_idle.run(), name="player-idle")
+
+    async def _disable_synthesis(self, reason: str) -> None:
+        await self.tts.close()
+        self.tts = self.pipeline.tts = SilentTTS(reason=reason)
 
     def status(self, *, studio: bool = False) -> dict[str, Any]:
         cache = self.pipeline.cache
@@ -346,15 +357,19 @@ class Runtime:
         }
 
     async def close(self) -> None:
-        try:
-            await self.stop_mic()
-            if self.player_idle_task is not None:
-                self.player_idle_task.cancel()
-                await asyncio.gather(self.player_idle_task, return_exceptions=True)
-            if self.run_manager is not None:
-                await self.run_manager.close()
-            await self.pipeline.close()
-        finally:
-            await self.supervisor.close()
+        # 按原顺序关停。单个组件失败时，其余所有者仍要释放各自资源。
+        async with AsyncExitStack() as cleanup:
             if self.memory is not None:
-                self.memory.close()
+                cleanup.callback(self.memory.close)
+            cleanup.push_async_callback(self.supervisor.close)
+            cleanup.push_async_callback(self.pipeline.close)
+            if self.run_manager is not None:
+                cleanup.push_async_callback(self.run_manager.close)
+            cleanup.push_async_callback(self._stop_idle)
+            await self.stop_mic()
+
+    async def _stop_idle(self) -> None:
+        if self.player_idle_task is not None:
+            self.player_idle_task.cancel()
+            await asyncio.gather(self.player_idle_task, return_exceptions=True)
+            self.player_idle_task = None

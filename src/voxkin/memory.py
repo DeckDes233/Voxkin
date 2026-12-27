@@ -18,7 +18,7 @@ STOP_CHARS = set("的了呢吧啊呀是不我你他她它们这那个有在就�
 def estimate_tokens(text: str) -> int:
     if not text:
         return 0
-    cjk = len(CJK_PATTERN.findall(text))
+    cjk = sum(map(len, CJK_PATTERN.findall(text)))
     latin = len(LATIN_PATTERN.findall(text))
     other = max(0, len(text) - cjk - latin * 2)
     return int(cjk * 0.9 + latin * 1.5 + other * 0.3) + 1
@@ -140,9 +140,30 @@ class MemoryStore:
         placeholders = ",".join("?" for _ in ids)
         with self._lock:
             self._conn().execute(
-                f"UPDATE turns SET summarized = 1 WHERE id IN ({placeholders})", ids
+                f"UPDATE turns SET summarized = 1 WHERE session_id = ? AND id IN ({placeholders})",
+                (self.session_id, *ids),
             )
             self._conn().commit()
+
+    def commit_summaries(self, ids: list[int], summaries: list[str]) -> bool:
+        if not ids or not summaries:
+            return False
+        marks = ",".join("?" for _ in ids)
+        params = (self.session_id, *ids)
+        eligible = f"session_id = ? AND summarized = 0 AND id IN ({marks})"
+        with self._lock:
+            connection = self._conn()
+            with connection:
+                # 等待模型期间其他进程可能已经写入同一批。加写锁后重新核对整批。
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute(f"SELECT COUNT(*) FROM turns WHERE {eligible}", params).fetchone()[0] != len(ids):
+                    return False
+                connection.executemany(
+                    "INSERT INTO memories (session_id, kind, content, keywords, created_at) VALUES (?, 'summary', ?, ?, ?)",
+                    [(self.session_id, text, " ".join(extract_keywords(text)), time.time()) for text in summaries],
+                )
+                connection.execute(f"UPDATE turns SET summarized = 1 WHERE {eligible}", params)
+        return True
 
     def add_memory(self, kind: str, content: str, keywords: str | None = None) -> int:
         keyword_text = keywords if keywords is not None else " ".join(extract_keywords(content))
@@ -218,22 +239,41 @@ class MemoryWriter:
         turns = self.store.unsummarized_turns(limit=self.config.summarize_threshold)
         if len(turns) < self.config.summarize_threshold:
             return None
-        transcript = "\n".join(f"{turn['role']}: {turn['content']}" for turn in turns)
-        messages = [
-            {"role": "system", "content": SUMMARY_INSTRUCTION},
-            {"role": "user", "content": transcript[:4000]},
-        ]
-        parts: list[str] = []
-        async for delta in self.llm.stream_chat(messages):
-            if delta.kind == "text":
-                parts.append(delta.text)
-        summary = "".join(parts).strip()
-        if not summary:
-            return None
-        summary = summary[: self.config.summary_max_chars]
-        self.store.add_memory("summary", summary)
-        self.store.mark_summarized(turn["id"] for turn in turns)
-        return summary
+        summaries = []
+        for transcript in _transcripts(turns):
+            messages = [
+                {"role": "system", "content": SUMMARY_INSTRUCTION},
+                {"role": "user", "content": transcript},
+            ]
+            parts = [d.text async for d in self.llm.stream_chat(messages) if d.kind == "text"]
+            summary = "".join(parts).strip()[:self.config.summary_max_chars]
+            if not summary:
+                return None
+            summaries.append(summary)
+        if self.store.commit_summaries([t["id"] for t in turns], summaries):
+            return "\n".join(summaries)
+        return None
+
+
+def _transcripts(turns: list[dict], limit: int = 4000) -> Iterable[str]:
+    # 普通对话尽量不拆开。单次输入超长时，下一段仍保留说话人的身份。
+    batch = ""
+    for turn in turns:
+        prefix = f"{turn['role']}: "
+        if len(prefix) >= limit:
+            raise ValueError("发言人标识超过摘要输入上限")
+        content = turn["content"]
+        if batch and len(batch) + 1 + len(prefix) + len(content) > limit:
+            yield batch
+            batch = ""
+        width = limit - len(prefix)
+        for start in range(0, max(len(content), 1), width):
+            if start:
+                yield batch
+                batch = ""
+            batch += ("\n" if batch else "") + prefix + content[start:start + width]
+    if batch:
+        yield batch
 
 
 class ContextBuilder:
@@ -245,16 +285,28 @@ class ContextBuilder:
         self.system_prompt = system_prompt
 
     def build(self, user_text: str) -> list[dict[str, str]]:
-        system_parts = [self.system_prompt] if self.system_prompt else []
-        memories = self.store.search(user_text, limit=self.config.retrieve_limit)
-        if memories:
-            lines = "\n".join(f"- {record.content}" for record in memories)
-            system_parts.append(f"关于过去的可靠记忆（只在相关时使用）：\n{lines}")
-        messages: list[dict[str, str]] = []
-        if system_parts:
-            messages.append({"role": "system", "content": "\n\n".join(system_parts)})
+        # 记忆和历史共享可选上下文预算，保留人格和本次玩家指令。
         budget = self.config.context_token_budget
+        system = self.system_prompt
+        # 给最近完整的问答留位置，避免摘要挤掉指代所需的近因。
         recent = self.store.recent_turns(limit=self.config.recent_turns)
+        reserved = 0
+        if recent and recent[-1]["role"] == "assistant":
+            for index in range(len(recent) - 2, -1, -1):
+                if recent[index]["role"] == "user":
+                    cost = sum(estimate_tokens(t["content"]) for t in recent[index:])
+                    if cost <= budget:
+                        reserved = cost
+                    break
+        recall = ""
+        for record in self.store.search(user_text, limit=self.config.retrieve_limit):
+            candidate = (recall or "关于过去的可靠记忆（只在相关时使用）") + f"\n- {record.content}"
+            if estimate_tokens(candidate) <= budget - reserved:
+                recall = candidate
+        if recall:
+            budget -= estimate_tokens(recall)
+            system = "\n\n".join(filter(None, (system, recall)))
+        messages = [{"role": "system", "content": system}] if system else []
         kept: list[dict[str, str]] = []
         for turn in reversed(recent):
             cost = estimate_tokens(turn["content"])
@@ -262,6 +314,8 @@ class ContextBuilder:
                 break
             budget -= cost
             kept.append({"role": turn["role"], "content": turn["content"]})
+        while kept and kept[-1]["role"] == "assistant":
+            kept.pop()
         messages.extend(reversed(kept))
         messages.append({"role": "user", "content": user_text})
         return messages

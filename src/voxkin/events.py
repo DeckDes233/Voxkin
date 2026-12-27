@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -133,7 +134,7 @@ class TurnTimeline:
             "action_done_ms": self.latency("t_cmd_final", "t8_action_done"),
             "marks": {k: round(v, 4) for k, v in self.marks.items()},
             "error": self.error,
-            "meta": self.meta,
+            "meta": deepcopy(self.meta),
         }
 
 
@@ -172,7 +173,9 @@ class MetricsStore:
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
-            return list(reversed(list(self._turns.values())[-limit:]))
+            if limit <= 0:
+                return []
+            return deepcopy(list(reversed(list(self._turns.values())[-limit:])))
 
     def aggregate(self) -> dict[str, Any]:
         with self._lock:
@@ -231,4 +234,5 @@ class EventHub:
         for queue in list(self._subscribers):
             if queue.full():
                 queue.get_nowait()
+                queue.task_done()
             queue.put_nowait(payload)

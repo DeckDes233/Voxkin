@@ -4,10 +4,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import time
-from typing import Any
 
 from aiohttp import web
+
+DELAY_MS_KEY = web.AppKey("delay_ms", int)
+REPLY_KEY = web.AppKey("reply", str)
 
 REPLY = (
     "我在呢。刚才把矿洞出口的火把重新插好了，顺路把掉在岩浆边的铁矿捡了回来。"
@@ -17,8 +18,8 @@ REPLY = (
 
 def build_app(delay_ms: int = 25, reply: str = REPLY) -> web.Application:
     app = web.Application()
-    app["delay_ms"] = delay_ms
-    app["reply"] = reply
+    app[DELAY_MS_KEY] = delay_ms
+    app[REPLY_KEY] = reply
     app.router.add_post("/v1/chat/completions", completions)
     app.router.add_get("/health", health)
     return app
@@ -35,7 +36,7 @@ async def completions(request: web.Request) -> web.StreamResponse:
             {
                 "choices": [
                     {
-                        "message": {"role": "assistant", "content": request.app["reply"]},
+                        "message": {"role": "assistant", "content": request.app[REPLY_KEY]},
                         "finish_reason": "stop",
                     }
                 ]
@@ -45,8 +46,8 @@ async def completions(request: web.Request) -> web.StreamResponse:
         headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"}
     )
     await response.prepare(request)
-    delay = request.app["delay_ms"] / 1000.0
-    text = request.app["reply"]
+    delay = request.app[DELAY_MS_KEY] / 1000.0
+    text = request.app[REPLY_KEY]
     messages = body.get("messages") or []
     last_user = str(messages[-1].get("content", "")) if messages else ""
     wants_action = "ACTION" in last_user

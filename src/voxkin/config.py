@@ -177,12 +177,29 @@ class VoxkinConfig:
     interaction: InteractionConfig = field(default_factory=InteractionConfig)
 
     def validate(self) -> None:
-        if type(self.llm.reuse_connections) is not bool:
-            raise ValueError("llm.reuse_connections 必须是布尔值")
-        for name in ("vkil_enabled", "studio_local_ack", "adaptive_segments", "tts_preconnect", "deepseek_non_thinking",
-                     "player_idle_enabled"):
-            if type(getattr(self.interaction, name)) is not bool:
-                raise ValueError(f"interaction.{name} 必须是布尔值")
+        for section in fields(self):
+            config = getattr(self, section.name)
+            for setting in fields(config):
+                if type(setting.default) is bool and type(getattr(config, setting.name)) is not bool:
+                    raise ValueError(f"{section.name}.{setting.name} 必须是布尔值")
+        command = self.tts.start_command
+        if not isinstance(command, list) or not all(isinstance(arg, str) for arg in command):
+            raise ValueError("tts.start_command 必须是字符串列表")
+        if self.tts.manage_service and (not command or not command[0].strip()):
+            raise ValueError("tts.manage_service 开启时必须配置 tts.start_command")
+        for section, config in (("stt", self.stt), ("tts", self.tts)):
+            if type(config.sample_rate) is not int or config.sample_rate <= 0:
+                raise ValueError(f"{section}.sample_rate 必须是正整数")
+        if self.stt.sample_rate != 16000:
+            raise ValueError("stt.sample_rate 必须为 16000，Whisper 只接受 16 kHz 语音")
+        for name in ("recent_turns", "retrieve_limit", "context_token_budget",
+                     "summarize_threshold", "summary_max_chars"):
+            value = getattr(self.memory, name)
+            minimum = 1 if name in {"summarize_threshold", "summary_max_chars"} else 0
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"memory.{name} 必须是大于等于 {minimum} 的整数")
+        if type(self.tts.max_chars_per_request) is not int or self.tts.max_chars_per_request < 1:
+            raise ValueError("tts.max_chars_per_request 必须是正整数")
         if self.llm.provider not in {"openai_compat", "scripted"}:
             raise ValueError(f"未知的 LLM provider: {self.llm.provider}")
         if self.tts.parallel_infer is not None and type(self.tts.parallel_infer) is not bool:
@@ -193,18 +210,16 @@ class VoxkinConfig:
             raise ValueError(f"未知的音频输出: {self.audio.output}")
         if self.audio.output == "minecraft_file" and not self.audio.minecraft_audio_dir:
             raise ValueError("minecraft_file 输出必须配置 minecraft_audio_dir")
-        if self.tts.manage_service and not self.tts.start_command:
-            raise ValueError("tts.manage_service 开启时必须配置 tts.start_command")
         if self.memory.enabled and not self.memory.db_path:
             raise ValueError("memory.enabled 开启时必须配置 memory.db_path")
         if self.voice_cache.enabled and not self.voice_cache.root:
             raise ValueError("voice_cache.enabled 开启时必须配置 voice_cache.root")
         if self.voice_cache.ack_deadline_ms <= 0:
             raise ValueError("voice_cache.ack_deadline_ms 必须为正数")
-        if self.fast_path.min_confidence <= 0 or self.fast_path.action_min_confidence <= 0:
-            raise ValueError("fast_path 的置信度阈值必须为正数")
-        if any(type(v) is not bool for v in (self.brain.enabled, self.brain.interrupts_enabled, self.brain.fast_json)):
-            raise ValueError("brain.enabled、brain.interrupts_enabled 和 brain.fast_json 必须是布尔值")
+        for name in ("min_confidence", "action_min_confidence"):
+            confidence = getattr(self.fast_path, name)
+            if type(confidence) not in (int, float) or not 0 < confidence <= 1:
+                raise ValueError(f"fast_path.{name} 必须在 (0, 1] 范围内")
         for name in ("timeout_s", "result_ttl_s"):
             value = getattr(self.brain, name)
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -223,11 +238,13 @@ class VoxkinConfig:
                 raise ValueError(f"brain.{name} 必须为有限非负数")
 
 
-def _build(cls: type, data: Any) -> Any:
+def _build(cls: type, data: Any, section: str = "配置") -> Any:
     if data is None:
         return cls()
     if not is_dataclass(cls):
         return data
+    if not isinstance(data, dict):
+        raise ValueError(f"{section} 必须是 YAML 映射")
     hints = get_type_hints(cls)
     kwargs = {}
     for item in fields(cls):
@@ -235,7 +252,7 @@ def _build(cls: type, data: Any) -> Any:
             value = data[item.name]
             item_type = hints.get(item.name, item.type)
             if is_dataclass(item_type):
-                kwargs[item.name] = _build(item_type, value)
+                kwargs[item.name] = _build(item_type, value, item.name)
             else:
                 kwargs[item.name] = value
     return cls(**kwargs)
@@ -251,15 +268,24 @@ def _merge(base: dict, override: dict) -> dict:
     return result
 
 
+def _read_yaml(path: Path) -> dict:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} 顶层必须是 YAML 映射")
+    return data
+
+
 def load_config(path: Path | str | None = None, with_local: bool = True) -> VoxkinConfig:
     target = Path(path) if path else DEFAULT_CONFIG_PATH
     data: dict = {}
     if target.exists():
-        data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+        data = _read_yaml(target)
     elif path is not None:
         raise FileNotFoundError(f"配置文件不存在: {target}")
     if with_local and LOCAL_CONFIG_PATH.exists():
-        local = yaml.safe_load(LOCAL_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+        local = _read_yaml(LOCAL_CONFIG_PATH)
         data = _merge(data, local)
     config = _build(VoxkinConfig, data)
     config.validate()
@@ -291,7 +317,7 @@ def update_config_file(path: Path, changes: dict) -> list[str]:
     # 只更新所选主文件的普通字段，保留原文件已有的字段，机器覆盖仍由 load_config 读取。
     if not isinstance(changes, dict):
         raise ValueError("配置须按段落提交")
-    stored = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    stored = _read_yaml(path)
     current = _build(VoxkinConfig, stored)
     changed = []
     for section, values in changes.items():

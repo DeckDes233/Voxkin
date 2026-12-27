@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import json
+import math
 import sys
 import time
 from typing import Any, AsyncIterator, Iterable, Iterator, Sequence
@@ -11,6 +11,37 @@ import aiohttp
 
 from voxkin.config import LLMConfig
 from voxkin.llm.base import LLMDelta, LLMError
+
+
+def _finite_arguments(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(_finite_arguments(item) for item in value.values())
+    if isinstance(value, list):
+        return all(_finite_arguments(item) for item in value)
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def _check_message(message: Any) -> None:
+    if not isinstance(message, dict) or message.get("error") is not None:
+        raise LLMError("LLM 返回错误事件或无效响应")
+
+
+async def _event_data(stream: AsyncIterator[bytes]) -> AsyncIterator[str]:
+    # SSE 的空行表示事件结束，多条 data 字段在事件内用换行连接。
+    lines = []
+    async for raw in stream:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith("data:"):
+            lines.append(line[5:].removeprefix(" "))
+        elif not line and lines:
+            payload = "\n".join(lines).strip()
+            lines.clear()
+            if payload:
+                yield payload
+    if lines:
+        payload = "\n".join(lines).strip()
+        if payload:
+            yield payload
 
 
 class OpenAICompatLLM:
@@ -121,10 +152,13 @@ class OpenAICompatLLM:
             if observe_decision:
                 yield LLMDelta(kind="metadata", metadata={"http_status": response.status, "streaming": self.config.stream})
             if response.status != 200:
-                body = await response.text()
-                raise LLMError(f"LLM 请求失败 status={response.status} body={body[:500]}")
+                # 上游可能原样回显鉴权头和提示词。只把响应状态交给日志。
+                raise LLMError(f"LLM 请求失败 status={response.status}")
             if not self.config.stream:
                 data = await response.json()
+                _check_message(data)
+                if not data.get("choices"):
+                    raise LLMError("LLM 响应缺少候选")
                 if observe_decision and isinstance(data.get("model"), str):
                     yield LLMDelta(kind="metadata", metadata={"model": data["model"]})
                 if isinstance(data.get("usage"), dict):
@@ -135,6 +169,8 @@ class OpenAICompatLLM:
                 if text:
                     yield LLMDelta(kind="text", text=text)
                 tool_calls = [entry.get("function") or {} for entry in message.get("tool_calls") or []]
+                if tool_calls and choices[0].get("finish_reason") not in (None, "stop", "tool_calls"):
+                    raise LLMError("LLM 工具调用未完整结束")
                 for delta in self._tool_deltas(tool_calls):
                     yield delta
                 yield LLMDelta(kind="done")
@@ -145,14 +181,16 @@ class OpenAICompatLLM:
     async def _iter_sse(self, response: aiohttp.ClientResponse, *, observe_decision: bool = False) -> AsyncIterator[LLMDelta]:
         tool_calls: dict[int, dict[str, Any]] = {}
         model_reported = False
-        async for raw_line in response.content:
-            line = raw_line.decode("utf-8").strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
+        complete, finish = False, None
+        async for data in _event_data(response.content):
             if data == "[DONE]":
+                complete = True
                 break
-            chunk = json.loads(data)
+            try:
+                chunk = json.loads(data)
+            except (ValueError, RecursionError) as error:
+                raise LLMError("LLM 流式事件不是合法 JSON") from error
+            _check_message(chunk)
             if observe_decision and not model_reported and isinstance(chunk.get("model"), str) and chunk["model"]:
                 model_reported = True
                 yield LLMDelta(kind="metadata", metadata={"model": chunk["model"]})
@@ -161,35 +199,51 @@ class OpenAICompatLLM:
             choices = chunk.get("choices") or []
             if not choices:
                 continue
+            finish = choices[0].get("finish_reason") or finish
             delta = choices[0].get("delta") or {}
             content = delta.get("content")
             if content:
                 yield LLMDelta(kind="text", text=content)
             for entry in delta.get("tool_calls") or []:
                 index = entry.get("index", 0)
+                if type(index) is not int or index < 0:
+                    raise LLMError("工具调用序号无效")
                 slot = tool_calls.setdefault(index, {"name": "", "arguments": ""})
                 function = entry.get("function") or {}
-                if function.get("name"):
-                    slot["name"] = function["name"]
-                if function.get("arguments"):
-                    slot["arguments"] += function["arguments"]
+                for key, value in (("name", function.get("name")), ("id", entry.get("id"))):
+                    if value:
+                        if not isinstance(value, str) or (slot.get(key) and slot[key] != value):
+                            raise LLMError("同一序号的工具调用身份冲突")
+                        slot[key] = value
+                fragment = function.get("arguments")
+                if fragment is not None:
+                    if not isinstance(fragment, str):
+                        raise LLMError("工具调用参数片段无效")
+                    slot["arguments"] += fragment
+        if tool_calls and (finish not in (None, "tool_calls", "stop") or not (complete or finish)):
+            raise LLMError("LLM 工具调用未完整结束")
         for delta in self._tool_deltas(tool_calls[index] for index in sorted(tool_calls)):
             yield delta
         yield LLMDelta(kind="done")
 
     @staticmethod
     def _tool_deltas(calls: Iterable[dict[str, Any]]) -> Iterator[LLMDelta]:
+        # 整批解码成功才允许第一个有副作用的调用离开适配器。
+        prepared = []
         for slot in calls:
             raw = slot.get("arguments") or "{}"
             try:
                 arguments = json.loads(raw)
-            except json.JSONDecodeError as error:
-                raise LLMError(f"工具调用参数不是合法 JSON: {raw[:200]}") from error
+            except (TypeError, ValueError, RecursionError) as error:
+                raise LLMError("工具调用参数不是合法 JSON") from error
+            if not _finite_arguments(arguments):
+                raise LLMError("工具调用参数包含非有限数")
             if not isinstance(arguments, dict) or not isinstance(slot.get("name"), str) or not slot["name"]:
                 raise LLMError("工具调用缺少名称或参数不是 JSON 对象")
-            yield LLMDelta(
+            prepared.append(LLMDelta(
                 kind="tool_call", tool_call={"name": slot["name"], "arguments": arguments}
-            )
+            ))
+        yield from prepared
 
 
 class TimedLLMProbe:

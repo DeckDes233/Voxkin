@@ -137,9 +137,12 @@ class SentenceSplitter:
     """按标点切分增量文本，保证首句尽快可用。"""
 
     def __init__(self, max_chars: int = 36, min_chars: int = 2, *, first_chars: int | None = None) -> None:
+        if max_chars < 1 or min_chars < 1 or (first_chars is not None and first_chars < 1):
+            raise ValueError("分句长度必须为正数")
         self.max_chars = max_chars
         self.min_chars = min_chars
-        self._first_chars = first_chars
+        self._first_chars = min(max_chars, first_chars) if first_chars is not None else None
+        self._continued = False
         self._adaptive = first_chars is not None
         self._buffer = ""
         self._filter = SpokenTextFilter()
@@ -161,41 +164,30 @@ class SentenceSplitter:
         sentences = self._extract(final=True)
         remainder = self._buffer.strip()
         self._buffer = ""
-        if remainder and self._is_speakable(remainder):
+        if remainder and (self._is_speakable(remainder) or self._continued and any(c.isalnum() for c in remainder)):
             sentences.append(remainder)
             self._first_chars = None
+        self._continued = False
         return sentences
 
     def _extract(self, final: bool) -> list[str]:
         sentences: list[str] = []
-        while True:
-            cut = self._find_terminator(self._buffer)
-            if self._adaptive:
-                limit = self._first_chars or self.max_chars
-                if (cut is None or cut > limit) and len(self._buffer) > limit:
-                    cut = self._find_soft_break(self._buffer, limit)
-                if not cut:
-                    break
-            if cut is None:
+        while self._buffer:
+            limit = self._first_chars or self.max_chars
+            cut = self._find_terminator(self._buffer[:self.max_chars + 1])
+            hard_split = len(self._buffer) > limit and (cut is None or cut > limit)
+            if hard_split:
+                cut = self._find_soft_break(self._buffer, limit)
+            elif not final and not self._adaptive and cut == len(self._buffer):
                 break
-            if not final and not self._adaptive and cut >= len(self._buffer):
-                break
-            chunk = self._buffer[:cut]
-            self._buffer = self._buffer[cut:]
-            chunk = chunk.strip()
-            if self._is_speakable(chunk):
-                sentences.append(chunk)
-                self._first_chars = None
-        while len(self._buffer) > (limit := self._first_chars or self.max_chars):
-            cut = self._find_soft_break(self._buffer, limit)
             if not cut:
                 break
-            chunk = self._buffer[:cut]
+            chunk = self._buffer[:cut].strip()
             self._buffer = self._buffer[cut:]
-            chunk = chunk.strip()
-            if self._is_speakable(chunk):
+            if self._is_speakable(chunk) or (hard_split or self._continued) and any(c.isalnum() for c in chunk):
                 sentences.append(chunk)
                 self._first_chars = None
+            self._continued = hard_split
         return sentences
 
     def _find_terminator(self, text: str) -> int | None:
@@ -213,9 +205,11 @@ class SentenceSplitter:
             if char == ".":
                 previous = text[index - 1] if index > 0 else ""
                 following = text[index + 1] if index + 1 < length else ""
-                if not previous.isdigit() and not following.isdigit():
-                    if following == "" or following.isspace() or following in CLOSERS:
-                        return index + 1
+                if not following and previous.isdigit():
+                    # 下一帧可能是小数部分。
+                    return None
+                if not following or following.isspace() or following in CLOSERS:
+                    return index + 1
             if char == "\n":
                 return index + 1
             index += 1
