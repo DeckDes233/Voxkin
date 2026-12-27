@@ -248,6 +248,17 @@ def observe_progress(state: dict, observation: dict, now: float) -> None:
         }
         return
     watchdog.update(session_id=session, revision=revision)
+    # S5 初次复活后若确实空包，从这次库存记录重建进展，不因死亡本身增加预算。
+    death = state.get("last_death_at_action")
+    respawn = state.get("pending_respawn") or {}
+    if (state["stage"] == "S5" and type(death) is int and 0 <= death <= state["counters"]["actions"]
+            and respawn.get("session_id") and type(respawn.get("revision")) is int
+            and (session != respawn["session_id"] or revision > respawn["revision"])
+            and not watchdog.get("s5_respawn_baseline") and not watchdog.get("s5_rebuild_peaks")
+            and dimension == "minecraft:overworld" and observation.get("inventory") == {}
+            and _s4_stable_world_id(observation) and not state.get("pending_action")):
+        watchdog["s5_respawn_baseline"] = {"death_at_action": death}
+        observe_s5_rebuild_baseline(state, observation)
     peaks = watchdog["milestone_peaks"]
     gained = [item for item, count in milestones.items() if count > peaks.get(item, 0)]
     peaks.update({item: milestones[item] for item in gained})
@@ -281,6 +292,83 @@ def _inside_safe_camp(observation: dict) -> bool:
             and shelter.get("sealed") is True and shelter.get("inside") is True
             and shelter.get("missing_blocks", 0) == 0 and shelter.get("unsafe_blocks", 0) == 0
             and _s4_stop_cell(shelter.get("position")) is not None)
+
+
+_HUNT_FOOD = ("beef", "porkchop", "mutton", "chicken", "rabbit")
+
+
+def s5_saved_food_delivery(state: dict, events: list[dict], now: float) -> tuple[str, float] | None:
+    # 旧存档在复活清包后仍按上条命的库存峰值判断。只补认最新一次已验收的空包寻食。
+    monitor, watch = state.get("autonomy") or {}, state.get("progress_watchdog") or {}
+    budget, prior = state.get("budget") or {}, state.get("last_observation") or {}
+    receipts = monitor.get("receipt_ids") or []
+    history = state.get("action_history") or []
+    death = state.get("last_death_at_action")
+    if (state.get("stage") != "S5" or state.get("goal_id") != GOALS["S5"].goal_id
+            or budget.get("mode") != "adaptive" or not watch or not receipts or not history
+            or watch.get("s5_respawn_baseline") or watch.get("s5_rebuild_peaks") or not state.get("s5_rebuilding_field_gear")
+            or type(death) is not int or not 0 <= death < state["counters"]["actions"]
+            or monitor.get("reason") != "budget_recovery_exhausted" or monitor.get("objective")
+            or monitor.get("review_reason") != "RETRY_EXHAUSTED" or monitor.get("failed_tool") != "hunt_animal"
+            or state.get("pending_action") or state.get("unresolved_action") or state.get("cognitive_signal")
+            or max(state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]):
+        return None
+    aid, failed = receipts[-1], history[-1]
+    original = failed.get("action_id")
+    initial = _fresh_terminal_observation(failed, {}) or {}
+    wid = _s4_stable_world_id(prior)
+    if (not aid or not original or original != monitor.get("failed_action_id") or original not in receipts[:-1]
+            or failed.get("tool") != "hunt_animal" or failed.get("goal_id") != state["goal_id"]
+            or failed.get("receipt_confirmed") is not True or failed.get("status") != "partial"
+            or initial.get("inventory") != {} or not wid
+            or any(_s4_stable_world_id(o) != wid or o.get("alive") is not True or o.get("ready") is not True
+                   or dimension_id(o.get("dimension")) != "minecraft:overworld" for o in (initial, prior))
+            or not prior.get("session_id") or type(prior.get("revision")) is not int
+            or not any(inventory_count(prior.get("inventory") or {}, name) > 0 for name in _HUNT_FOOD)):
+        return None
+    matching = [e for e in events if (e.get("payload") or {}).get("action_id") == aid
+                and e.get("kind") != "goal_action_progress"]
+    if [e.get("kind") for e in matching] != ["goal_action_started", "goal_action_finished"]:
+        return None
+    start, end = (e["payload"] for e in matching)
+    began, finished = (e.get("created_at") for e in matching)
+    if (start.get("method_key") not in {f"s5:food_contact:{original}", f"s5:food_contact:reacquire:{original}"}
+            or start.get("goal_id") != state["goal_id"] or start.get("session_id") != prior["session_id"]
+            or type(start.get("revision")) is not int or start["revision"] >= prior["revision"]
+            or any(p.get("tool") != "hunt_animal" or p.get("world_id", wid) != wid for p in (start, end))
+            or end.get("goal_id", state["goal_id"]) != state["goal_id"]
+            or end.get("session_id", prior["session_id"]) != prior["session_id"]
+            or end.get("status") != "succeeded" or end.get("condition") != "背包满足"
+            or end.get("started", True) is not True or end.get("verified", True) is not True
+            or end.get("receipt_confirmed", True) is not True or (end.get("admission") or {}).get("started") is False
+            or not all(type(t) in (float, int) and math.isfinite(t) for t in (began, finished))
+            or not state["created_at"] <= began <= finished <= now < min(monitor["hard_deadline_at"], finished + budget["max_elapsed_s"])):
+        return None
+    return aid, finished
+
+
+def restore_s5_food_delivery(state: dict, world: dict, events: list[dict], now: float) -> bool:
+    receipt = s5_saved_food_delivery(state, events, now)
+    if not receipt:
+        return False
+    prior = state["last_observation"]
+    if (not world.get("session_id") or _s4_stable_world_id(world) != _s4_stable_world_id(prior)
+            or world.get("alive") is not True or world.get("ready") is not True
+            or dimension_id(world.get("dimension")) != "minecraft:overworld"
+            or type(world.get("revision")) is not int or world["revision"] <= 0
+            or (world["session_id"] == prior["session_id"] and world["revision"] <= prior["revision"])
+            or not any(all(inventory_count(o.get("inventory") or {}, name) > 0 for o in (prior, world))
+                       for name in _HUNT_FOOD)):
+        return False
+    aid, finished = receipt
+    if not stage_progress(state, "food_stock"):
+        return False
+    state["progress_watchdog"]["s5_respawn_baseline"] = {
+        "death_at_action": state["last_death_at_action"], "action_id": aid, "finished_at": finished,
+    }
+    observe_s5_rebuild_baseline(state, world)
+    _extend(state, "rebuild:food_stock", finished)
+    return True
 
 
 def _credit_s5_night_camp(state: dict, observation: dict, action_id: str, finished: float, now: float) -> bool:

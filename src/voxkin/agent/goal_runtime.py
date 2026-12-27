@@ -116,6 +116,8 @@ from voxkin.agent.progress_budget import (
     SURVIVAL_SHELTER_READY,
     _extend,
     observe_s5_rebuild_baseline,
+    restore_s5_food_delivery,
+    s5_saved_food_delivery,
     restore_s5_night_camp,
 )
 from voxkin.agent.progress_monitor import (
@@ -1269,6 +1271,12 @@ class GoalRuntime:
                 if has_pending_action
                 else None
             )
+            if (resume and self.goal.stage == "S5" and not has_pending_action
+                    and (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted"
+                    and s5_saved_food_delivery(self.state, self.store.events(task_id, limit=128), time.time())):
+                # 避免把重连缓存当成新世界观察。沿用有界等待，收到新帧后重新核验回执和时限。
+                prior = self.state["last_observation"]
+                reconciliation_baseline = (prior["session_id"], prior["revision"])
             state = await self._wait_for_usable_state(after=reconciliation_baseline)
             if state is None:
                 status = str(self.state.get("status") or "blocked")
@@ -1299,7 +1307,9 @@ class GoalRuntime:
             if resume and self.goal.stage == "S5" and not has_pending_action:
                 self._restore_s5_after_lost_worksite(state)
                 if (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted":
-                    restore_s5_night_camp(self.state, state, self.store.events(task_id, limit=128), time.time())
+                    events = self.store.events(task_id, limit=128)
+                    if not restore_s5_food_delivery(self.state, state, events, time.time()):
+                        restore_s5_night_camp(self.state, state, events, time.time())
             if (resume and self.goal.stage == "S5" and self.state.get("s5_rebuilding_field_gear")
                     and not self.state.get("s5_food_wood_worksite")):
                 self._restore_s5_food_wood_worksite(task_id)

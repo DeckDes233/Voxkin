@@ -1,11 +1,12 @@
 from copy import deepcopy
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
 from voxkin.agent.goal_runtime import GoalRuntime
 from voxkin.agent.goals import goal_for_stage
-from voxkin.agent.progress_budget import record_action_progress, restore_s5_night_camp
+from voxkin.agent.progress_budget import observe_progress, record_action_progress, restore_s5_food_delivery, restore_s5_night_camp
 from voxkin.agent.progress_monitor import review
 from voxkin.agent.tasks import TaskStore
 
@@ -44,6 +45,137 @@ def camp(tmp_path):
         yield state, current, rows, now
     finally:
         store.close()
+
+
+def test_respawn_empty_inventory_starts_one_baseline_without_credit_for_dying(camp):
+    state, current, _, now = camp
+    state.update(last_death_at_action=10, s5_rebuilding_field_gear=True,
+                 pending_respawn=dict(session_id="old", revision=41))
+    current["inventory"] = {}
+    watch = state["progress_watchdog"]
+    watch["milestone_peaks"]["food_stock"] = 3
+    monitor = state["autonomy"]
+    previous, deadline = monitor["verified_progress"], state["deadline_at"]
+    observe_progress(state, current, now)
+    assert watch["s5_rebuild_peaks"]["food_stock"] == 0
+    assert monitor["verified_progress"] == previous and state["deadline_at"] == deadline
+    observe_progress(state, dict(current, inventory={"beef": 1}, revision=4), now+10)
+    assert monitor["verified_progress"] == previous+1 and watch["last_progress"] == "rebuild:food_stock"
+    assert watch["milestone_peaks"]["food_stock"] == 3
+    observe_progress(state, dict(current, revision=5), now+15)
+    observe_progress(state, dict(current, inventory={"beef": 1}, revision=6), now+20)
+    assert monitor["verified_progress"] == previous+1 and watch["s5_rebuild_peaks"]["food_stock"] == 1
+
+
+def test_old_death_and_later_empty_meals_do_not_reopen_rebuild(camp):
+    state, current, _, now = camp
+    state.update(last_death_at_action=1, s5_rebuilding_field_gear=False)
+    state["last_observation"]["inventory"] = {"beef": 1}
+    watch = state["progress_watchdog"]
+    watch["milestone_peaks"]["food_stock"] = 3
+    before = state["autonomy"]["verified_progress"], state["deadline_at"]
+    observe_progress(state, dict(current, inventory={}), now)
+    observe_progress(state, dict(current, inventory={"beef": 1}, revision=4), now+10)
+    assert "s5_respawn_baseline" not in watch and "s5_rebuild_peaks" not in watch
+    assert before == (state["autonomy"]["verified_progress"], state["deadline_at"])
+
+
+@pytest.mark.asyncio
+async def test_meal_resume_waits_for_a_new_frame_before_accounting(camp, tmp_path):
+    state, _, rows, _ = camp
+    _prepare_meal(camp)
+    old = state["last_observation"]
+    state.update(status="recovering", recovery={"reason": "explicit_resume", "needs_reconcile": False})
+    frames = iter([old, old, dict(old, revision=41)])
+    store = TaskStore(tmp_path / "resume.db")
+    store.initialize()
+    try:
+        task_id = store.create_task("S5", "S5").id
+        store.save_goal_state(task_id, state)
+        for row in rows:
+            store.log_event(task_id, row["kind"], row["payload"])
+
+        def read():
+            frame = next(frames, None)
+            if frame is None:
+                runtime.stop("验证首帧处理后停止")
+                return dict(old, revision=42)
+            return frame
+
+        runtime = GoalRuntime(goal_for_stage("S5", budget_mode="adaptive"), store, None, read)
+        runtime._wait_for_observation = AsyncMock()
+        await runtime.run(task_id, resume=True)
+        assert runtime._wait_for_observation.await_count == 2
+        assert runtime.state["progress_watchdog"]["s5_respawn_baseline"]["action_id"] == "follow"
+        assert runtime.state["autonomy"]["dispatches"] == state["autonomy"]["dispatches"]
+        assert runtime.state["autonomy"]["hard_deadline_at"] == state["autonomy"]["hard_deadline_at"]
+    finally:
+        store.close()
+
+
+def _prepare_meal(camp):
+    state, current, rows, _ = camp
+    state.update(last_death_at_action=10, s5_rebuilding_field_gear=True, cognitive_signal=None)
+    old = state["last_observation"]
+    old["inventory"] = current["inventory"] = {"beef": 1, "leather": 1}
+    monitor = state["autonomy"]
+    monitor.update(review_reason="RETRY_EXHAUSTED", failed_tool="hunt_animal", failed_action_id="search",
+                   receipt_ids=["search", "follow"])
+    search = dict(goal_id="stage:s5", action_id="search", tool="hunt_animal", session_id="search", revision=5,
+                  receipt_confirmed=True, status="partial",
+                  result_data={"observation": dict(old, session_id="search", revision=7, inventory={})})
+    state["action_history"] = [search]
+    rows[0]["payload"].update(action_id="follow", tool="hunt_animal", method_key="s5:food_contact:search")
+    rows[1]["payload"].update(action_id="follow", tool="hunt_animal", condition="背包满足")
+
+
+@pytest.mark.parametrize("issue", ["ok", "wrong_world", "not_started", "missing_receipt", "expired", "stale",
+                                   "no_meat", "wrong_source", "hard_count", "pending", "duplicate", "no_death",
+                                   "wrong_goal", "wrong_session"])
+def test_post_death_delivery_restores_only_from_confirmed_receipt(camp, issue):
+    _prepare_meal(camp)
+    state, current, rows, now = camp
+    old, monitor = state["last_observation"], state["autonomy"]
+    if issue == "wrong_world":
+        current["world_id"] = "paper:foreign"
+    elif issue == "not_started":
+        rows[1]["payload"]["started"] = False
+    elif issue == "missing_receipt":
+        rows.pop()
+    elif issue == "expired":
+        now += 3000
+    elif issue == "stale":
+        current.update(session_id=old["session_id"], revision=old["revision"])
+    elif issue == "no_meat":
+        current["inventory"] = {"leather": 1}
+    elif issue == "wrong_source":
+        rows[0]["payload"]["method_key"] = "s5:food_contact:other"
+    elif issue == "hard_count":
+        monitor["dispatches"] = state["budget"]["hard_actions"]
+    elif issue == "pending":
+        state["pending_action"] = {"action_id": "another"}
+    elif issue == "duplicate":
+        rows.append(deepcopy(rows[-1]))
+    elif issue == "wrong_goal":
+        rows[1]["payload"]["goal_id"] = "stage:s4"
+    elif issue == "wrong_session":
+        rows[1]["payload"]["session_id"] = "other"
+    elif issue == "no_death":
+        del state["last_death_at_action"]
+    before = deepcopy(state)
+    assert restore_s5_food_delivery(state, current, rows, now) == (issue == "ok")
+    if issue != "ok":
+        assert before == state
+        return
+    assert review(state, current, now) == ("", None)
+    assert state["deadline_at"] == rows[-1]["created_at"] + state["budget"]["max_elapsed_s"]
+    assert state["progress_watchdog"]["s5_rebuild_peaks"]["food_stock"] == 1
+    assert monitor["verified_progress"] == before["autonomy"]["verified_progress"] + 1
+    for key in ("hard_deadline_at", "dispatches", "local_recoveries", "escalations", "ineffective_actions"):
+        assert monitor[key] == before["autonomy"][key]
+    assert state["counters"] == before["counters"]
+    monitor["reason"] = "budget_recovery_exhausted"
+    assert not restore_s5_food_delivery(state, current, rows, now+1)
 
 
 def test_camp_restores_one_window_from_completion_not_restart(camp):
