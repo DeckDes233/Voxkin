@@ -11,7 +11,7 @@ from voxkin.agent.goal_methods import (
 )
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.plans import S5_STEPS, S6_STEPS
-from voxkin.agent.recovery_evidence import _fresh_terminal_observation, _position, dry_overworld_surface
+from voxkin.agent.recovery_evidence import MAX_ADMISSION_RETRIES, _fresh_terminal_observation, _position, dry_overworld_surface
 from voxkin.agent.runner import StepSpec
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -1485,6 +1485,48 @@ def _s5_pick_replacement(inventory: dict[str, Any], table_available: bool = Fals
 _S5_FIELD_SWORDS = ("netherite_sword", "diamond_sword", "iron_sword")
 
 
+def _hunts_before_unstarted_sword(state: dict, ledger: dict, history: list) -> list:
+    # 工作台还未收到合成操作，过期拒绝不能代替最后两次真实的空手狩猎。
+    key = f"s5:{S5_FOOD_REARM}:wooden_sword"
+    counters = ledger.get("counters") or {}
+    rejected = max(counters.get("admission_rejections_total", {}).get(key, 0),
+                   counters.get("admission_retries", {}).get(key, 0))
+    seen = set()
+    while history and history[-1].get("status") == "rejected_before_start":
+        row = history[-1]
+        data = row.get("result_data")
+        if not isinstance(data, dict) or not isinstance(data.get("admission"), dict):
+            return []
+        admission = data["admission"]
+        end = _fresh_terminal_observation(row, data) or {}
+        aid = row.get("action_id")
+        revision = row.get("revision")
+        if (not isinstance(aid, str) or not aid or aid in seen or row.get("goal_id") != "stage:s5"
+                or row.get("tool") != "craft" or row.get("method_key") != key
+                or row.get("arguments") != {"item": "wooden_sword", "count": 1}
+                or row.get("expected_condition") != {"type": "inventory", "items": {"wooden_sword": 1}, "site": S5_FOOD_REARM}
+                or not state.get("world_id") or row.get("baseline_world_id") != state["world_id"]
+                or row.get("receipt_confirmed") is not True or row.get("terminal_saved") is not True
+                or admission.get("source") not in (None, "bridge") or admission.get("reason") != "stale_observation"
+                or data.get("action_id", aid) != aid or data.get("tool", "craft") != "craft"
+                or data.get("world_id", state["world_id"]) != state["world_id"]
+                or admission.get("started") is not False or data.get("started") is not False or admission.get("retryable") is not True
+                or type(revision) is not int or not row.get("session_id") or row["session_id"] != state.get("session_id")
+                or data.get("session_id") != row["session_id"] or data.get("goal_id") != row["goal_id"]
+                or end.get("world_id") != state["world_id"] or end.get("session_id") != state["session_id"]
+                or end.get("day") != state.get("day") or end.get("alive") is not True
+                or str(end.get("dimension")).removeprefix("minecraft:") != "overworld"
+                or data.get("requested_revision") != revision or type(data.get("expected_revision")) is not int
+                or type(end.get("revision")) is not int or type(state.get("revision")) is not int
+                or not revision < data["expected_revision"] <= end["revision"] <= state["revision"]):
+            return []
+        seen.add(aid)
+        if max(len(seen), rejected) >= MAX_ADMISSION_RETRIES:
+            return []
+        history = history[:-1]
+    return history
+
+
 def _empty_hunt_pair(state: dict, history: list) -> bool:
     # 续跑可以换会话。两次狩猎各自都要有同世界、同一天的最新回执，不能重复使用一次失败。
     if not state.get("world_id") or type(state.get("day")) is not int or len(history) < 2:
@@ -1543,7 +1585,8 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
         # 满血时只用手边已有的材料做剑，不为此绕路采木，也不抢走眼前的猎物。
         if (step.tool != "craft" or step.arguments.get("item") != "wooden_sword"
                 or not (_nearby_crafting_table(state) or inventory_count(bag, "crafting_table"))
-                or state.get("nearby_food_animal") is not False or not _empty_hunt_pair(state, history)):
+                or state.get("nearby_food_animal") is not False
+                or not _empty_hunt_pair(state, _hunts_before_unstarted_sword(state, ledger, history))):
             return None
     failures = (ledger.get("counters") or {}).get("method_failures") or {}
     step = replace(step, verify={**step.verify, "site": S5_FOOD_REARM}, retries=1)

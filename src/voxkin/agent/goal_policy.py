@@ -59,6 +59,7 @@ from voxkin.agent.progress_budget import (
 )
 from voxkin.agent.progress_monitor import absolute_deadline
 from voxkin.agent.recovery_evidence import (
+    MAX_ADMISSION_RETRIES,
     S4_SURFACE_SUPPLY_ASCENT,
     S4_SURFACE_SUPPLY_EXIT,
     S4_SURFACE_WOOD_RELOCATION,
@@ -97,7 +98,6 @@ from voxkin.agent.terrain_policy import (
 )
 from voxkin.bridge.protocol import safety_holds_executor
 
-MAX_ADMISSION_RETRIES = 3
 S2_WOOL_THREAT_WAIT = "等待找羊警戒区清空，再继续原任务"
 S4_FURNACE_RESUME = "s4:resume_open_furnace"
 

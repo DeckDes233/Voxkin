@@ -6,6 +6,8 @@ from typing import Any
 
 from voxkin.agent.goals import GOALS, dimension_id, inventory_count
 
+MAX_ADMISSION_RETRIES = 3
+
 
 def _fresh_terminal_observation(pending: dict[str, Any], data: dict[str, Any]) -> dict[str, Any] | None:
     result_data = pending.get("result_data") or {}

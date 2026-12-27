@@ -1470,6 +1470,52 @@ def test_s5_healthy_hunter_uses_carried_materials_only_after_two_real_empty_hunt
     assert s5_rearm_for_food(state, ledger) is None
 
 
+def test_s5_empty_hunt_history_survives_only_a_matching_unstarted_wooden_sword():
+    from voxkin.agent.late_game_methods import s5_rearm_for_food
+
+    state = world(oak_planks=2, stick=5, crafting_table=1, wooden_pickaxe=1)
+    state.update(world_id="paper:w", session_id="live", revision=62, day=9, time=6241, food=10,
+                 on_fire=False, nearby_food_animal=False, overworld_search_hostiles=[], overworld_mining_hostiles=[],
+                 surface_access={"sky_light": 15, "dry_footing": True, "settled_dry_footing": True})
+    hunts = [dict(tool="hunt_animal", action_id=name, goal_id="stage:s5", status="failed",
+                  receipt_confirmed=True, session_id="live", revision=rev, baseline_world_id="paper:w",
+                  result_data=dict(started=True, observation=dict(deepcopy(state), revision=rev+1)))
+             for name, rev in [("hunt1", 44), ("hunt2", 53)]]
+    ledger = dict(stage="S5", s5_rebuilding_field_gear=True, action_history=hunts)
+    sword = s5_rearm_for_food(state, ledger)
+    key = late_method_key("S5", sword, state["position"])
+    admission = dict(started=False, retryable=True, reason="stale_observation")
+    data = dict(admission=admission, started=False, requested_revision=60, expected_revision=61,
+                goal_id="stage:s5", session_id="live", observation=deepcopy(state))
+    reject = dict(action_id="craft1", goal_id="stage:s5", tool="craft", method_key=key,
+                  expected_condition=sword.verify, arguments=sword.arguments, receipt_confirmed=True, terminal_saved=True,
+                  session_id="live", revision=60, status="rejected_before_start", result_data=data,
+                  baseline_world_id="paper:w")
+    def choose(row, **delta):
+        return s5_rearm_for_food(dict(state, **delta), dict(ledger, action_history=hunts+[row]))
+
+    assert choose(reject) == sword
+    assert choose(reject, revision=60) is None
+    assert choose(reject, revision=61) is None
+    for change in ({"world_id":"paper:q"}, {"session_id":"other"}, {"revision":59}, {"day":8},
+                   {"dimension":"the_nether"}, {"alive":False}):
+        assert choose(dict(reject, result_data=dict(data, observation=dict(state, **change)))) is None
+    for change in ({"session_id": "different"}, {"world_id": "paper:q"}, {"on_fire": True},
+                   {"executor":{"safety_active":True}}, {"day": 10}, {"nearby_food_animal": True},
+                   {"inventory":dict(state["inventory"], porkchop=1)}):
+        assert choose(reject, **change) is None
+    for change in ({"terminal_saved": False}, {"receipt_confirmed": False}, {"status":"failed"},
+                   {"tool":"hunt_animal"}, {"method_key":"another"}, {"baseline_world_id":"paper:q"},
+                   {"expected_condition":{}}, {"arguments":{"item":"stick","count":1}}):
+        assert choose(dict(reject, **change)) is None
+    for change in ({"started": True}, {"requested_revision": 54}, {"session_id":"other"},
+                   {"admission":dict(admission, retryable=False)}, {"admission":dict(admission, started=True)},
+                   {"admission":dict(admission, source="core")}, {"admission":dict(admission, reason="safety_active")}):
+        assert choose(dict(reject, result_data=dict(data, **change))) is None
+    ledger["counters"] = {"admission_rejections_total": {key: 3}}
+    assert choose(reject) is None
+
+
 def test_s5_changes_from_repeated_empty_hunts_to_building_a_hunting_weapon():
     state = world(dirt=23)
     state.update(is_day=True, time=4832, health=11.3333, food=15, on_fire=False, nearby_food_animal=False,
