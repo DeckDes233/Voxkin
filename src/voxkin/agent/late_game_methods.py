@@ -1431,6 +1431,36 @@ def _s5_pick_replacement(inventory: dict[str, Any], table_available: bool = Fals
 _S5_FIELD_SWORDS = ("netherite_sword", "diamond_sword", "iron_sword")
 
 
+def _empty_hunt_pair(state: dict, history: list) -> bool:
+    # 续跑可以换会话。两次狩猎各自都要有同世界、同一天的最新回执，不能重复使用一次失败。
+    if not state.get("world_id") or type(state.get("day")) is not int or len(history) < 2:
+        return False
+    first, last = history[-2:]
+    if first.get("action_id") == last.get("action_id"):
+        return False
+    for row in (first, last):
+        data = row.get("result_data") or {}
+        if not isinstance(data, dict):
+            return False
+        admission, effects = data.get("admission", {}), data.get("effects", {})
+        if not isinstance(admission, dict) or not isinstance(effects, dict) or admission.get("started", True) is not True:
+            return False
+        gained = effects.get("inventory_gained", {})
+        if not isinstance(gained, dict) or any(inventory_count(gained, item) for item in FOOD_ITEMS):
+            return False
+        end = _fresh_terminal_observation(row, data) or {}
+        if (not row.get("action_id") or row.get("goal_id") != "stage:s5" or row.get("tool") != "hunt_animal"
+                or row.get("status") not in {"failed", "blocked", "partial"}
+                or row.get("receipt_confirmed") is not True or data.get("started") is not True
+                or row.get("baseline_world_id") != state["world_id"] or end.get("world_id") != state["world_id"]
+                or str(end.get("dimension")).removeprefix("minecraft:") != "overworld"
+                or end.get("day") != state["day"] or end.get("alive") is not True or end.get("ready") is not True
+                or end.get("nearby_food_animal") is not False or not isinstance(end.get("inventory"), dict)
+                or any(inventory_count(end["inventory"], item) for item in FOOD_ITEMS)):
+            return False
+    return True
+
+
 def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
     bag = state.get("inventory") or {}
     feet = state.get("position")
@@ -1443,7 +1473,7 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
             or not (state.get("ready") is True and state.get("alive") is True)
             or str(state.get("dimension")).removeprefix("minecraft:") != "overworld"
             or state.get("is_day") is not True or _hunt_closing(state)
-            or not 10 < (state.get("health") or 0) <= 16 or not 0 < food < 18
+            or not 10 < (state.get("health") or 0) <= 20 or not 0 < food < 18
             or state.get("on_fire") is not False or _danger_now(state)
             or state.get("overworld_search_hostiles") != [] or state.get("overworld_mining_hostiles") != []
             or (state.get("executor") or {}).get("active_action_id") or safety_holds_executor(state)
@@ -1455,6 +1485,12 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
     if misses < 2:
         return None
     step = early_craft(bag, "wooden_sword", _nearby_crafting_table(state))
+    if state["health"] > 16:
+        # 满血时只用手边已有的材料做剑，不为此绕路采木，也不抢走眼前的猎物。
+        if (step.tool != "craft" or step.arguments.get("item") != "wooden_sword"
+                or not (_nearby_crafting_table(state) or inventory_count(bag, "crafting_table"))
+                or state.get("nearby_food_animal") is not False or not _empty_hunt_pair(state, history)):
+            return None
     failures = (ledger.get("counters") or {}).get("method_failures") or {}
     step = replace(step, verify={**step.verify, "site": S5_FOOD_REARM}, retries=1)
     if step.tool == "mine_collect":

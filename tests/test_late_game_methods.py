@@ -1359,6 +1359,56 @@ def test_s5_wounded_after_eating_seals_cover_before_foraging_or_work():
     assert "庇护所内" in ledger["late_game_wait_reason"]
 
 
+def test_s5_healthy_hunter_uses_carried_materials_only_after_two_real_empty_hunts():
+    from voxkin.agent.late_game_methods import s5_rearm_for_food
+
+    state = world(oak_planks=2, stick=5, crafting_table=1, wooden_pickaxe=1)
+    state.update(world_id="same-world", day=7, time=9222, food=12, on_fire=False, nearby_food_animal=False,
+                 surface_access={"sky_light": 15, "dry_footing": True, "settled_dry_footing": True},
+                 overworld_search_hostiles=[], overworld_mining_hostiles=[])
+    ledger = {"stage": "S5", "s5_rebuilding_field_gear": True, "action_history": [
+        {"tool": "hunt_animal", "action_id": aid, "goal_id": "stage:s5", "status": "failed",
+         "receipt_confirmed": True, "session_id": "previous", "revision": rev, "baseline_world_id": "same-world",
+         "result_data": {"started": True, "observation": dict(deepcopy(state), revision=rev + 1, session_id="previous")}}
+        for aid, rev in [("first", 431), ("last", 448)]
+    ]}
+    sword = s5_rearm_for_food(state, ledger)
+    assert sword.tool == "craft" and sword.arguments == {"item": "wooden_sword", "count": 1}
+    assert sword.verify["site"] == "s5_food_rearm" and sword.retries == 1
+    for change in ({"time": 10001}, {"day": 8}, {"nearby_food_animal": True}, {"food": 18}, {"on_fire": True},
+                   {"overworld_search_hostiles": ["skeleton"]}, {"executor": {"safety_active": True}},
+                   {"inventory": {"oak_log": 1, "stick": 5}}, {"inventory": dict(state["inventory"], wooden_sword=1)},
+                   {"inventory": dict(state["inventory"], apple=1)}, {"inventory": dict(state["inventory"], stick=0)}):
+        assert s5_rearm_for_food(dict(state, **change), ledger) is None, change
+    for change in ({"action_id": "last"}, {"receipt_confirmed": False}, {"status": "rejected_before_start"},
+                   {"revision": 432}, {"session_id": "other"}, {"baseline_world_id": "elsewhere"}, {"goal_id": "stage:s4"}):
+        bad = deepcopy(ledger)
+        bad["action_history"][0].update(change)
+        assert s5_rearm_for_food(state, bad) is None, change
+    for change in ({"world_id": "other"}, {"inventory": {"beef": 1}}, {"nearby_food_animal": True}, {"day": 6}):
+        bad = deepcopy(ledger)
+        bad["action_history"][-1]["result_data"]["observation"].update(change)
+        assert s5_rearm_for_food(state, bad) is None, change
+    from types import SimpleNamespace
+
+    from voxkin.agent.goal_dispatch import ActionPlan
+    from voxkin.agent.goal_runtime import GoalRuntime
+
+    plan = ActionPlan(sword, late_method_key("S5", sword, state["position"]), None)
+    for change in ({"overworld_search_hostiles": [{"name": "skeleton", "distance": 11}]}, {"on_fire": True},
+                   {"surface_access": dict(state["surface_access"], in_water=True)},
+                   {"executor": {"safety_handoff_pending": True}}, {"nearby_food_animal": True}, {"time": 10200}):
+        runtime = SimpleNamespace(_strategy_selection=None, _stop_requested=False, state=ledger,
+                                  state_provider=lambda: dict(state, revision=3, **change))
+        assert GoalRuntime._admit_step(runtime, plan) == "retry", change
+    for change in ({"admission": {"started": False}}, {"effects": {"inventory_gained": {"beef": 1}}}):
+        bad = deepcopy(ledger)
+        bad["action_history"][-1]["result_data"].update(change)
+        assert s5_rearm_for_food(state, bad) is None, change
+    ledger["action_history"][-1]["result_data"]["started"] = False
+    assert s5_rearm_for_food(state, ledger) is None
+
+
 def test_s5_changes_from_repeated_empty_hunts_to_building_a_hunting_weapon():
     state = world(dirt=23)
     state.update(is_day=True, time=4832, health=11.3333, food=15, on_fire=False, nearby_food_animal=False,
