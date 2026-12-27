@@ -28,10 +28,15 @@ class ManagedService:
     log_path: Path | None = None
     started_at: float | None = None
     last_return_code: int | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     @property
     def running(self) -> bool:
         return self.process is not None and self.process.returncode is None
+
+    def record_exit(self) -> None:
+        if self.process is not None and self.process.returncode is not None:
+            self.last_return_code = self.process.returncode
 
 
 class ServiceSupervisor:
@@ -59,19 +64,24 @@ class ServiceSupervisor:
 
     async def start(self, name: str) -> dict:
         service = self.get(name)
+        async with service.lock:
+            return await self._start(name, service)
+
+    async def _start(self, name: str, service: ManagedService) -> dict:
         if service.running:
             raise ServiceError(f"服务 {name} 已在运行")
+        service.record_exit()
         log_path = self.log_dir / f"{name}.log"
-        log_file = log_path.open("ab")
         try:
-            process = await asyncio.create_subprocess_exec(
-                *service.spec.command,
-                cwd=service.spec.cwd,
-                stdout=log_file,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-        finally:
-            log_file.close()
+            with log_path.open("ab") as log_file:
+                process = await asyncio.create_subprocess_exec(
+                    *service.spec.command,
+                    cwd=service.spec.cwd,
+                    stdout=log_file,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+        except OSError as error:
+            raise ServiceError(f"无法启动服务 {name}: {error}") from error
         service.process = process
         service.log_path = log_path
         service.started_at = time.time()
@@ -79,6 +89,10 @@ class ServiceSupervisor:
 
     async def stop(self, name: str, timeout_s: float = 8.0) -> dict:
         service = self.get(name)
+        async with service.lock:
+            return await self._stop(name, service, timeout_s)
+
+    async def _stop(self, name: str, service: ManagedService, timeout_s: float) -> dict:
         process = service.process
         if process is None or process.returncode is not None:
             raise ServiceError(f"服务 {name} 未在运行")
@@ -94,9 +108,10 @@ class ServiceSupervisor:
 
     async def restart(self, name: str) -> dict:
         service = self.get(name)
-        if service.running:
-            await self.stop(name)
-        return await self.start(name)
+        async with service.lock:
+            if service.running:
+                await self._stop(name, service, timeout_s=8.0)
+            return await self._start(name, service)
 
     async def health(self, name: str) -> dict:
         service = self.get(name)
@@ -116,6 +131,7 @@ class ServiceSupervisor:
     async def status(self) -> dict[str, dict]:
         result: dict[str, dict] = {}
         for name, service in self._services.items():
+            service.record_exit()
             result[name] = {
                 "running": service.running,
                 "pid": service.process.pid if service.running else None,
@@ -127,6 +143,13 @@ class ServiceSupervisor:
         return result
 
     async def close(self) -> None:
+        first_error = None
         for name, service in self._services.items():
             if service.running:
-                await self.stop(name)
+                try:
+                    await self.stop(name)
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+        if first_error is not None:
+            raise first_error

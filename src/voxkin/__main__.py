@@ -61,27 +61,30 @@ async def run_serve(config, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
 
     logger = setup_logging()
     runtime = await Runtime.create(config)
-    await runtime.start()
-    studio = StudioServer(runtime, config_path=config_path)
-    app = studio.build()
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, config.server.host, config.server.port)
-    await site.start()
-    logger.info("Voxkin Studio 已启动: http://%s:%s", config.server.host, config.server.port)
+    runner = None
     try:
+        await runtime.start()
+        studio = StudioServer(runtime, config_path=config_path)
+        runner = web.AppRunner(studio.build())
+        await runner.setup()
+        site = web.TCPSite(runner, config.server.host, config.server.port)
+        await site.start()
+        logger.info("Voxkin Studio 已启动: http://%s:%s", config.server.host, config.server.port)
         await asyncio.Event().wait()
     finally:
-        await runtime.close()
-        await runner.cleanup()
+        try:
+            await runtime.close()
+        finally:
+            if runner is not None:
+                await runner.cleanup()
 
 
 async def run_say(config, text: str) -> None:
     from voxkin.runtime import Runtime
 
     runtime = await Runtime.create(config)
-    await runtime.start()
     try:
+        await runtime.start()
         summary = await runtime.pipeline.respond(text)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     finally:
@@ -93,17 +96,21 @@ async def run_tts(config, text: str, out: Path) -> None:
 
     tts = build_tts(config.tts)
     started = time.perf_counter()
-    await tts.initialize()
-    load_done = time.perf_counter()
-    chunks = []
-    first_audio: float | None = None
-    async for pcm in tts.synthesize(text):
-        if first_audio is None:
-            first_audio = time.perf_counter()
-        chunks.append(pcm)
-    finished = time.perf_counter()
+    try:
+        await tts.initialize()
+        load_done = time.perf_counter()
+        chunks = []
+        first_audio: float | None = None
+        async for pcm in tts.synthesize(text):
+            if first_audio is None:
+                first_audio = time.perf_counter()
+            chunks.append(pcm)
+        finished = time.perf_counter()
+        sample_rate = tts.sample_rate
+    finally:
+        await tts.close()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(arrays_to_wav_bytes(chunks, tts.sample_rate))
+    out.write_bytes(arrays_to_wav_bytes(chunks, sample_rate))
     print(
         json.dumps(
             {
@@ -133,8 +140,6 @@ async def run_mic(config, seconds: float, listen_only: bool, output: str | None,
         config.stt.input_device = device
     if gain is not None:
         config.stt.input_gain = gain
-    runtime = await Runtime.create(config)
-    await runtime.start()
 
     async def on_status(kind: str, payload: dict) -> None:
         if kind == "ready":
@@ -154,32 +159,37 @@ async def run_mic(config, seconds: float, listen_only: bool, output: str | None,
                 flush=True,
             )
 
-    loop = VoiceLoop(
-        pipeline=runtime.pipeline,
-        stt=runtime.stt,
-        vad=VadSegmenter.from_config(config.stt),
-        microphone=Microphone(sample_rate=config.stt.sample_rate, device=config.stt.input_device),
-        emit=runtime.hub.publish,
-        barge_in=barge_in,
-        gain=config.stt.input_gain,
-        playback_cooldown_s=config.stt.playback_cooldown_s,
-        on_status=on_status,
-    )
-    task = asyncio.create_task(loop.run(listen_only=listen_only))
+    runtime = await Runtime.create(config)
     try:
-        if seconds <= 0:
-            await task
-        else:
-            await asyncio.sleep(seconds)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        print("\n停止麦克风", flush=True)
-    finally:
-        loop.stop()
-        task.cancel()
+        await runtime.start()
+        loop = VoiceLoop(
+            pipeline=runtime.pipeline,
+            stt=runtime.stt,
+            vad=VadSegmenter.from_config(config.stt),
+            microphone=Microphone(sample_rate=config.stt.sample_rate, device=config.stt.input_device),
+            emit=runtime.hub.publish,
+            barge_in=barge_in,
+            gain=config.stt.input_gain,
+            playback_cooldown_s=config.stt.playback_cooldown_s,
+            on_status=on_status,
+        )
+        task = asyncio.create_task(loop.run(listen_only=listen_only))
         try:
-            await task
-        except asyncio.CancelledError:
-            pass
+            if seconds <= 0:
+                await task
+            else:
+                done, _ = await asyncio.wait((task,), timeout=seconds)
+                if done:
+                    task.result()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            print("\n停止麦克风", flush=True)
+        finally:
+            try:
+                loop.stop()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
         await runtime.close()
 
 
@@ -195,8 +205,8 @@ async def run_talk(config, path: Path, realtime: bool) -> None:
     if rate != config.stt.sample_rate:
         audio = resample_poly(audio, config.stt.sample_rate, rate).astype("float32")
     runtime = await Runtime.create(config)
-    await runtime.start()
     try:
+        await runtime.start()
         await asyncio.to_thread(runtime.stt.load)
         vad = VadSegmenter.from_config(config.stt)
         block = 512
@@ -227,9 +237,9 @@ async def run_bench(config, turns: int, text: str, out: Path | None) -> None:
     from voxkin.runtime import Runtime
 
     runtime = await Runtime.create(config)
-    await runtime.start()
     results = []
     try:
+        await runtime.start()
         for index in range(turns):
             summary = await runtime.pipeline.respond(f"{text}（第 {index + 1} 轮）")
             results.append(summary)
@@ -264,11 +274,9 @@ async def run_bench(config, turns: int, text: str, out: Path | None) -> None:
         out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def run_doctor(config) -> None:
-    from voxkin.runtime import Runtime
-
+def run_doctor(config, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     report = {
-        "config_path": str(DEFAULT_CONFIG_PATH),
+        "config_path": str(config_path),
         "llm": {
             "base_url": config.llm.base_url,
             "model": config.llm.model,
@@ -314,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "bench":
         asyncio.run(run_bench(config, args.turns, args.text, args.json))
     elif args.command == "doctor":
-        run_doctor(config)
+        run_doctor(config, args.config)
     else:
         raise SystemExit(f"未知命令: {args.command}")
     return 0

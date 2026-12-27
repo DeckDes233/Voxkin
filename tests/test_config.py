@@ -123,7 +123,8 @@ def test_serve_edits_the_configuration_selected_on_the_command_line(tmp_path, mo
 
     path = write_yaml(tmp_path / "custom.yaml", {"interaction": {"vkil_enabled": True}})
     monkeypatch.setattr("voxkin.config.LOCAL_CONFIG_PATH", tmp_path / "local.yaml")
-    monkeypatch.setattr("voxkin.runtime.Runtime.create", AsyncMock(return_value=SimpleNamespace(start=AsyncMock())))
+    runtime = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr("voxkin.runtime.Runtime.create", AsyncMock(return_value=runtime))
     monkeypatch.setattr(cli, "setup_logging", lambda: None)
     stopped = RuntimeError("stop after checking the configured server")
     def check_path(server):
@@ -133,3 +134,4 @@ def test_serve_edits_the_configuration_selected_on_the_command_line(tmp_path, mo
     with pytest.raises(RuntimeError) as exc:
         cli.main(["--config", str(path), "serve"])
     assert exc.value is stopped
+    runtime.close.assert_awaited_once()

@@ -26,6 +26,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from contextlib import contextmanager
+from contextvars import ContextVar
+from statistics import median
 from urllib.parse import urlsplit
 
 import yaml
@@ -49,6 +51,7 @@ BRIDGE_RESTART_BASE_BACKOFF_S = 0.5
 BRIDGE_RESTART_MAX_BACKOFF_S = 5.0
 NATURAL_CLAIM = "natural_stage_run"
 STAGE_FINISH_GRACE_S = 30.0
+STAGE_STOP_TIMEOUT_S = 15.0
 SURVIVAL_STATUS_PATH = "/api/run/status?view=survival"
 SURVIVAL_STAGES = tuple(f"S{i}" for i in range(7))
 EXPLORE_FIXTURE_STAGE = "G2-Explore"
@@ -57,6 +60,12 @@ EXPLORE_DIRECTIONS = {
     "north": {"x": 0, "z": -1}, "south": {"x": 0, "z": 1},
 }
 EXPLORE_CANCEL_WATCH_S = 6.0
+_bridge_poll_deadline: ContextVar[float] = ContextVar("bridge_poll_deadline", default=math.inf)
+
+
+def _bridge_poll_remaining() -> float:
+    deadline = _bridge_poll_deadline.get()
+    return deadline if deadline == math.inf else deadline - time.monotonic()
 
 
 def rcon(host: str, port: int, password: str, command: str, timeout: float = 10.0) -> str:
@@ -67,18 +76,21 @@ def rcon(host: str, port: int, password: str, command: str, timeout: float = 10.
             payload = struct.pack("<ii", request_id, kind) + body.encode("utf-8") + b"\x00\x00"
             sock.sendall(struct.pack("<i", len(payload)) + payload)
 
-        def read() -> tuple[int, int, str]:
-            header = sock.recv(4)
-            if len(header) < 4:
-                return 0, 0, ""
-            length = struct.unpack("<i", header)[0]
-            data = b""
-            while len(data) < length:
-                chunk = sock.recv(length - len(data))
+        def read_exact(size: int) -> bytearray:
+            data = bytearray()
+            while len(data) < size:
+                chunk = sock.recv(size - len(data))
                 if not chunk:
-                    break
-                data += chunk
-            request_id, kind = struct.unpack("<ii", data[:8])
+                    raise OSError("RCON 响应未传完就关闭了连接")
+                data.extend(chunk)
+            return data
+
+        def read() -> tuple[int, int, str]:
+            length = struct.unpack("<i", read_exact(4))[0]
+            if length < 10:
+                raise OSError("RCON 响应长度无效")
+            data = read_exact(length)
+            request_id, kind = struct.unpack_from("<ii", data)
             return request_id, kind, data[8:-2].decode("utf-8", errors="replace")
 
         send(1, 3, password)
@@ -102,16 +114,28 @@ def http_json(url: str, payload: dict | None = None, timeout: float = 10.0) -> d
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=headers)
-    last_error: Exception | None = None
-    for _ in range(3):
+    deadline = time.monotonic() + timeout
+    last_error: Exception = TimeoutError("Studio 请求达到时限")
+    # 写请求的响应丢失时，服务端可能已接收动作。只重试读取。
+    attempts = 3 if payload is None else 1
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with urllib.request.urlopen(request, timeout=remaining) as response:
                 raw = response.read().decode("utf-8")
+            if time.monotonic() > deadline:
+                raise TimeoutError("Studio 响应超过请求时限")
             return json.loads(raw) if raw else {}
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as error:
+        except (OSError, json.JSONDecodeError) as error:
             last_error = error
-            time.sleep(1.0)
-    raise last_error if last_error else RuntimeError("请求失败")
+            if attempt + 1 < attempts:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
+    raise last_error
 
 
 def log_dir(args: argparse.Namespace | None = None) -> Path:
@@ -706,17 +730,21 @@ def _launch_bridge(args: argparse.Namespace) -> subprocess.Popen[bytes]:
         studio_host, studio_port = studio_endpoint(args.studio)
         env["VOXKIN_WS"] = f"ws://{studio_host}:{studio_port}/ws/bridge"
     logs = log_dir(args)
-    out = (logs / "bridge.out.log").open("ab")
-    err = (logs / "bridge.err.log").open("ab")
-    node = getattr(args, "node", DEFAULT_NODE)
-    print(f"bridge 运行时: {node} ({node_version(node)})", flush=True)
-    process = subprocess.Popen(
-        bridge_command(args),
-        cwd=str(ROOT),
-        stdout=out,
-        stderr=err,
-        env=env,
-    )
+    # 自有进程已经校验过相同的 Node，重启时无需另起版本探针。
+    if getattr(args, "_bridge_process", None) is None:
+        node = getattr(args, "node", DEFAULT_NODE)
+        print(f"bridge 运行时: {node} ({node_version(node)})", flush=True)
+    command = bridge_command(args)
+    with (logs / "bridge.out.log").open("ab") as out, (logs / "bridge.err.log").open("ab") as err:
+        if _bridge_poll_remaining() <= 0:
+            raise TimeoutError("阶段剩余时间不足，跳过 Bridge 重启")
+        process = subprocess.Popen(
+            command,
+            cwd=str(ROOT),
+            stdout=out,
+            stderr=err,
+            env=env,
+        )
     if getattr(args, "isolated_mode", False):
         _owned_bridge_processes(args).append(process)
         args._bridge_process = process
@@ -775,7 +803,7 @@ def restart_exited_owned_bridge(
     bridge_info: dict | None = None,
 ) -> bool:
     """只重启本运行器拥有且异常退出的隔离 Bridge。"""
-    if not getattr(args, "isolated_mode", False):
+    if not getattr(args, "isolated_mode", False) or _bridge_poll_remaining() <= 0:
         return False
     process = getattr(args, "_bridge_process", None)
     owned = _owned_bridge_processes(args)
@@ -868,21 +896,31 @@ def restart_exited_owned_bridge(
                     BRIDGE_RESTART_MAX_BACKOFF_S,
                 )
                 event["backoff_s"] = delay
-                event["decision"] = "restart_scheduled"
-                event["restart_attempt"] = attempt
-                args._bridge_restarts_used = attempt
-                time.sleep(delay)
-                event["restart_attempt_time"] = time.time()
-                try:
-                    replacement = _launch_bridge(args)
-                except OSError as error:
-                    event["decision"] = "restart_launch_failed"
-                    event["error"] = str(error)
-                    args._bridge_restart_blocked = event
+                can_wait = delay < _bridge_poll_remaining()
+                if can_wait:
+                    time.sleep(delay)
+                if not can_wait or _bridge_poll_remaining() <= 0:
+                    event["decision"] = "stage_deadline_before_restart"
                 else:
-                    event["restarted"] = True
-                    event["restart_time"] = time.time()
-                    event["replacement_pid"] = getattr(replacement, "pid", None)
+                    event["decision"] = "restart_scheduled"
+                    attempted_at = time.time()
+                    try:
+                        replacement = _launch_bridge(args)
+                    except OSError as error:
+                        if isinstance(error, TimeoutError) and _bridge_poll_remaining() <= 0:
+                            event["decision"] = "stage_deadline_before_restart"
+                        else:
+                            event["decision"] = "restart_launch_failed"
+                            event["error"] = str(error)
+                            args._bridge_restart_blocked = event
+                    else:
+                        event["restarted"] = True
+                        event["restart_time"] = time.time()
+                        event["replacement_pid"] = getattr(replacement, "pid", None)
+                    if event["decision"] != "stage_deadline_before_restart":
+                        args._bridge_restarts_used = attempt
+                        event["restart_attempt"] = attempt
+                        event["restart_attempt_time"] = attempted_at
     history.append(event)
     print(json.dumps({"bridge_restart": event}, ensure_ascii=False), flush=True)
     return bool(event["restarted"])
@@ -1006,6 +1044,7 @@ def ensure_bridge(args: argparse.Namespace) -> subprocess.Popen[bytes] | None:
 
 
 def stop_server(args: argparse.Namespace) -> None:
+    process = None
     if getattr(args, "isolated_mode", False):
         server_dir = Path(args.server_dir).resolve()
         mc_root = (ROOT / "work/mc").resolve()
@@ -1024,11 +1063,17 @@ def stop_server(args: argparse.Namespace) -> None:
             rcon(args.host, args.rcon_port, args.rcon_password, "stop")
         except OSError as error:
             print(f"[warn] RCON 停止失败: {error}")
-    deadline = time.time() + args.server_timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + args.server_timeout
+    while (remaining := deadline - time.monotonic()) > 0:
         if not port_open(args.host, args.port):
+            if process is not None:
+                # Paper 会先关闭游戏端口，退出前仍可能继续保存世界。
+                try:
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    break
             return
-        time.sleep(1.0)
+        time.sleep(min(1.0, remaining))
     raise SystemExit("评测服务器没有在超时内停止")
 
 
@@ -1233,8 +1278,11 @@ def release_natural_claim(args: argparse.Namespace, claim: dict) -> None:
 
 
 def bridge_state(studio: str) -> dict:
+    timeout = min(5.0, _bridge_poll_remaining())
+    if timeout <= 0:
+        return {}
     try:
-        return http_json(f"{studio}/api/bridge/state", timeout=5.0)
+        return http_json(f"{studio}/api/bridge/state", timeout=timeout)
     except (urllib.error.URLError, OSError, json.JSONDecodeError):
         return {}
 
@@ -1330,15 +1378,24 @@ def _request_stage_stop_once(args: argparse.Namespace) -> None:
     args._run_stop_sent = True
     args._stage_stop_requested = True
     try:
-        http_json(f"{args.studio}/api/run/stop", {}, timeout=15.0)
+        # 轮询耗尽后仍给这一次停止请求独立的时限。
+        http_json(f"{args.studio}/api/run/stop", {}, timeout=STAGE_STOP_TIMEOUT_S)
     except (urllib.error.URLError, OSError, json.JSONDecodeError):
         pass
 
 
 def wait_for_stage_result(args: argparse.Namespace, stage: str, timeout_s: float) -> tuple[dict, list[dict], dict]:
     """等待 GoalSupervisor 的可恢复状态，并保留每次状态变化记录。"""
-    status_url = f"{args.studio}/api/run/status"
     deadline = time.monotonic() + max(0.0, float(timeout_s))
+    token = _bridge_poll_deadline.set(deadline)
+    try:
+        return _poll_stage_result(args, stage, deadline)
+    finally:
+        _bridge_poll_deadline.reset(token)
+
+
+def _poll_stage_result(args: argparse.Namespace, stage: str, deadline: float) -> tuple[dict, list[dict], dict]:
+    status_url = f"{args.studio}/api/run/status"
     poll_interval = max(0.0, float(getattr(args, "poll_interval_s", 2.0)))
     recovery_history: list[dict] = []
     last_signature: tuple | None = None
@@ -1355,8 +1412,12 @@ def wait_for_stage_result(args: argparse.Namespace, stage: str, timeout_s: float
         was_recovering = False
         last_signature = None
 
-    while time.monotonic() < deadline:
-        status = http_json(status_url, timeout=15.0)
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status = http_json(status_url, timeout=min(15.0, remaining))
+        except (OSError, json.JSONDecodeError):
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            continue
         last_status = status
         restart_exited_owned_bridge(args, status, "stage_poll")
 
@@ -2252,12 +2313,11 @@ def run_configured_stages(args: argparse.Namespace) -> int:
         configure_isolated_run(args)
 
     studio_process = None
-    bridge_process = None
     records: list[dict] = []
     cleanup_errors: list[dict[str, str]] = []
     try:
         studio_process = ensure_studio(args)
-        bridge_process = ensure_bridge(args)
+        ensure_bridge(args)
         for index in range(1, args.runs + 1):
             records.append(run_once(args, index))
     finally:
@@ -2266,8 +2326,6 @@ def run_configured_stages(args: argparse.Namespace) -> int:
             if getattr(args, "_isolated_server_process", None) is not None:
                 try:
                     stop_server(args)
-                    if getattr(args, "_natural_run_token", None):
-                        args._isolated_server_process.wait(timeout=20)
                 except BaseException as error:
                     cleanup_errors.append(_cleanup_error_record("Paper server", error))
             try:
@@ -2332,7 +2390,7 @@ def run_configured_stages(args: argparse.Namespace) -> int:
         "runs": len(records),
         "passed": len(passed),
         "success_rate": round(len(passed) / len(records), 3) if records else 0.0,
-        "p50_s": durations[len(durations) // 2] if durations else None,
+        "p50_s": median(durations) if durations else None,
         "min_s": durations[0] if durations else None,
         "max_s": durations[-1] if durations else None,
         "records": records,

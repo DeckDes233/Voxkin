@@ -307,15 +307,18 @@ def summarize_event_trial(kind, report_path, entries):
         samples = [
             row for row in entries
             if row["event"] == "goal" and row.get("stage") == stage and row.get("task") == task_id
+            and row["t"] <= entry["t"]
         ]
         seconds = round(entry["t"] - samples[0]["t"], 3) if samples else None
         created = goal.get("created_at")
         if launch is not None:
             started_at = max(launch, created) if isinstance(created, (int, float)) else launch
+            finished_at = launch + entry["t"]
             boundary = "launch_and_task"
         else:
             # 旧报告只有最后一次工作协程的起点；跨次恢复的早期动作可能缺失。
             started_at = status.get("started_at")
+            finished_at = math.inf
             boundary = "worker_start_only"
         checkpoints.append({
             "stage": stage, "task_id": task_id, "done": status.get("stage_complete") is True,
@@ -325,7 +328,7 @@ def summarize_event_trial(kind, report_path, entries):
             "stage_time_basis": "first_observation_to_terminal",
             "accounting_from": boundary,
             "navigation_cells": route_revisits(samples, samples[0]["t"]) if samples else None,
-            **stage_accounting(database, task_id, started_at, seconds, goal.get("autonomy")),
+            **stage_accounting(database, task_id, started_at, seconds, goal.get("autonomy"), finished_at),
         })
     return {
         "trial": report_path.parent.name, "cohort": kind, "source": report_path.as_posix(),
@@ -410,6 +413,11 @@ def summarize_stage_runs(kind, report_path, summary):
     name = launch.get("trial") or (report_path.parent.name if report_path.name == "stage_summary.json" else report_path.stem)
     errors = summary.get("cleanup_errors")
     isolated = summary.get("world_start") == "natural" or summary.get("isolated") is True or bool(launch.get("target"))
+    evidence = summary.get("evidence") or {}
+    java_exit = evidence.get("paper_exit_code")
+    clean_shutdown = not errors if isolated and isinstance(errors, list) else None
+    if type(java_exit) is int and (java_exit != 0 or evidence.get("paper_saved_all_dimensions") is False):
+        clean_shutdown = False
     for index, record in enumerate(records, 1):
         checkpoints = []
         rows = record.get("stages") or []
@@ -448,7 +456,6 @@ def summarize_stage_runs(kind, report_path, summary):
                 **stage_accounting(database, task_id, start, seconds, goal.get("autonomy"),
                                    finish if isinstance(finish, (int, float)) else math.inf),
             })
-        evidence = summary.get("evidence") or {}
         planned = evidence.get("planned_stages") or [stage for stage in STAGE_IDS if stage in str(summary.get("stage") or "").split("→")]
         reached = {row["stage"] for row in checkpoints}
         yield {
@@ -464,8 +471,8 @@ def summarize_stage_runs(kind, report_path, summary):
             "natural_chain_evidence": natural_chain_evidence(summary, record, checkpoints, evidence, planned),
             "report_format": "stage_summary", "elapsed_basis": None,
             "gameplay_elapsed_s": duration if rows else None,
-            "elapsed_s": None, "clean_shutdown": not errors if isolated and isinstance(errors, list) else None,
-            "last_observed_s": None, "java_exit": None,
+            "elapsed_s": None, "clean_shutdown": clean_shutdown,
+            "last_observed_s": None, "java_exit": java_exit,
             "paper_started": True if rows or flat_record else record.get("paper_started"),
             "harness_error": True if record.get("status") == "bridge_unavailable" else None,
             "runner_detail": record.get("detail"),
