@@ -273,6 +273,83 @@ def observe_progress(state: dict, observation: dict, now: float) -> None:
             _extend(state, "region:" + region, now)
 
 
+def _inside_safe_camp(observation: dict) -> bool:
+    shelter = observation.get("shelter") or {}
+    return (observation.get("ready") is True and observation.get("alive") is True
+            and dimension_id(observation.get("dimension")) == "minecraft:overworld"
+            and not observation.get("on_fire") and not safety_holds_executor(observation)
+            and shelter.get("sealed") is True and shelter.get("inside") is True
+            and shelter.get("missing_blocks", 0) == 0 and shelter.get("unsafe_blocks", 0) == 0
+            and _s4_stop_cell(shelter.get("position")) is not None)
+
+
+def _credit_s5_night_camp(state: dict, observation: dict, action_id: str, finished: float, now: float) -> bool:
+    monitor, budget = state.get("autonomy") or {}, state.get("budget") or {}
+    watchdog = state.get("progress_watchdog") or {}
+    # 只给本阶段首次验收的夜间营地记一次安全进展。用原回执时间，重连不能续期。
+    if (state.get("stage") != "S5" or state.get("goal_id") != GOALS["S5"].goal_id or not action_id
+            or not monitor or not watchdog or budget.get("mode") != "adaptive" or watchdog.get("s5_night_camp")
+            or type(finished) not in (int, float) or not math.isfinite(finished)
+            or not _inside_safe_camp(observation)
+            or not _s4_stable_world_id(observation) or monitor.get("objective")
+            or monitor.get("review_reason") not in (None, "", "STAGNATION", "RECOVERY_FAILED")
+            or state.get("cognitive_signal") not in (None, "", "STAGNATION", "RECOVERY_FAILED")
+            or max(state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+            or not state["created_at"] <= finished <= now < min(monitor["hard_deadline_at"], finished + budget["max_elapsed_s"])):
+        return False
+    if not stage_progress(state, "s5_night_camp"):
+        return False
+    watchdog["s5_night_camp"] = {"action_id": action_id, "finished_at": finished}
+    state.pop("cognitive_signal", None)
+    _extend(state, "s5_night_camp", finished)
+    return True
+
+
+def restore_s5_night_camp(state: dict, world: dict, events: list[dict], now: float) -> bool:
+    monitor = state.get("autonomy") or {}
+    prior = state.get("last_observation") or {}
+    receipts = monitor.get("receipt_ids") or []
+    if (monitor.get("reason") != "budget_recovery_exhausted" or not receipts or state.get("pending_action")
+            or state.get("unresolved_action") or not _inside_safe_camp(world)
+            or not _s4_stable_world_id(world) or _s4_stable_world_id(world) != _s4_stable_world_id(prior)
+            or (world.get("shelter") or {}).get("position") != (prior.get("shelter") or {}).get("position")
+            or not world.get("session_id") or type(world.get("revision")) is not int
+            or type(prior.get("revision")) is not int or not prior.get("session_id")
+            or (world["session_id"] == prior["session_id"] and world["revision"] <= prior["revision"])):
+        return False
+    aid = receipts[-1]
+    matching = [e for e in events if (e.get("payload") or {}).get("action_id") == aid
+                and e.get("kind") != "goal_action_progress"]
+    if len(matching) != 2 or [e["kind"] for e in matching] != ["goal_action_started", "goal_action_finished"]:
+        return False
+    start, end = (e["payload"] for e in matching)
+    began, finished = (e.get("created_at") for e in matching)
+    # 天亮自动恢复会覆盖最后一帧的昼夜状态。旧档还要有同任务营地方法和已经历夜晚的记录。
+    if (start.get("tool") != "make_shelter" or end.get("tool") != "make_shelter"
+            or not str(start.get("method_key") or "").startswith("s5:make_shelter:day:")
+            or start.get("goal_id") != state.get("goal_id") or start.get("session_id") != prior["session_id"]
+            or type(start.get("revision")) is not int or start["revision"] >= prior["revision"]
+            or not all(type(t) in (int, float) and math.isfinite(t) for t in (began, finished))
+            or not state["created_at"] <= began <= finished or end.get("status") != "succeeded"
+            or end.get("verified", True) is not True or end.get("receipt_confirmed", True) is not True
+            or end.get("started", True) is not True or (end.get("admission") or {}).get("started") is False
+            or any(p.get("world_id", prior["world_id"]) != prior["world_id"] for p in (start, end))
+            or end.get("session_id", prior["session_id"]) != prior["session_id"]
+            or end.get("goal_id", state.get("goal_id")) != state.get("goal_id")):
+        return False
+    if prior.get("is_day") is not False:
+        # 若最后一帧已是白天，用派发同一帧的真实夜间观察印证，不能只凭昨晚的标志。
+        if state.get("night_required") is not True or not any(
+            row.get("receipt_confirmed") is True and row.get("method_key") == start["method_key"]
+            and (obs := _fresh_terminal_observation(row, row.get("result_data") or {}))
+            and obs.get("world_id") == prior["world_id"] and obs.get("session_id") == start["session_id"]
+            and obs.get("revision") == start["revision"] and obs.get("is_day") is False
+            for row in state.get("action_history") or []
+        ):
+            return False
+    return _credit_s5_night_camp(state, prior, aid, finished, now)
+
+
 def _record_handle_ascent(state: dict, pending: dict, receipt: dict, data: dict, now: float) -> None:
     rule, args = pending.get("expected_condition") or {}, pending.get("arguments") or {}
     origin, end = _s4_stop_cell(pending.get("baseline_position")), _s4_stop_cell(receipt.get("position"))
@@ -333,6 +410,12 @@ def record_action_progress(state: dict, pending: dict, data: dict, now: float, *
     if monitor and action_id and action_id not in monitor["receipt_ids"]:
         if state["stage"] == "S2":
             _record_wool_search_progress(state, pending, receipt, data, now)
+        if (state["stage"] == "S5" and verified and pending.get("goal_id") == GOALS["S5"].goal_id
+                and pending["tool"] == "make_shelter" and condition.get("type") == "sealed_camp"
+                and pending.get("status") == "succeeded" and data.get("started") is True
+                and pending.get("baseline_world_id") == _s4_stable_world_id(receipt)
+                and receipt.get("is_day") is False and revision >= watchdog["revision"]):
+            _credit_s5_night_camp(state, receipt, action_id, pending.get("camp_terminal_at"), now)
         supply_site = condition.get("site")
         if state["stage"] == "S4" and verified:
             _record_handle_ascent(state, pending, receipt, data, now)

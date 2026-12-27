@@ -116,6 +116,7 @@ from voxkin.agent.progress_budget import (
     SURVIVAL_SHELTER_READY,
     _extend,
     observe_s5_rebuild_baseline,
+    restore_s5_night_camp,
 )
 from voxkin.agent.progress_monitor import (
     _open_recovery_window,
@@ -1297,6 +1298,8 @@ class GoalRuntime:
                 self._restore_s4_furnace_progress(state)
             if resume and self.goal.stage == "S5" and not has_pending_action:
                 self._restore_s5_after_lost_worksite(state)
+                if (self.state.get("autonomy") or {}).get("reason") == "budget_recovery_exhausted":
+                    restore_s5_night_camp(self.state, state, self.store.events(task_id, limit=128), time.time())
             if (resume and self.goal.stage == "S5" and self.state.get("s5_rebuilding_field_gear")
                     and not self.state.get("s5_food_wood_worksite")):
                 self._restore_s5_food_wood_worksite(task_id)
@@ -4984,6 +4987,9 @@ class GoalRuntime:
         if status in ACTIVE_RECEIPTS:
             self._defer_active_receipt(pending, status)
             return "waiting"
+        if (self.goal.stage == "S5" and step.tool == "make_shelter" and delivery.confirmed and status == "succeeded"):
+            # 随原回执落盘，恢复对账和查询旧终态时不能用重连时间代替。
+            pending.setdefault("camp_terminal_at", time.time())
         self._store_terminal_receipt(pending, status, data, detail, confirmed=delivery.confirmed)
         self._persist_cognitive_terminal(pending)
         if self._is_unsettled_descent(pending):
