@@ -186,7 +186,7 @@ export class WindowTransaction {
     unknown.data = {
       ...error?.data,
       ...unknown.data,
-      observed: { ...error?.data?.observed, pending_click: this.pending },
+      observed: { ...error?.data?.observed, ...unknown.data.observed, pending_click: this.pending },
       effects: { ...error?.data?.effects, confirmed_transfers: this.confirmed },
       continuation: { reconcile: 'inventory_and_container' },
     };
@@ -204,6 +204,7 @@ export class WindowTransaction {
     this.assert();
     const { window } = this;
     let moved = 0;
+    const targetSlots = slotsIn(target);
     try {
       while (moved < count) {
         if (window.selectedItem) throw unknownWindowState(window, '窗口光标已有物品');
@@ -214,15 +215,19 @@ export class WindowTransaction {
           const right = window.slots[b].count;
           return Number(left > remaining) - Number(right > remaining) || right - left;
         });
-        const from = available[0];
+        let candidates;
+        const from = available.find(slot => {
+          const item = window.slots[slot];
+          candidates = targetSlots.filter(targetSlot => {
+            const stack = window.slots[targetSlot];
+            return !stack || compatible(item, stack) && stack.count < (stack.stackSize || item.stackSize || 64);
+          });
+          return candidates.length > 0;
+        });
         if (from === undefined) break;
+        candidates.sort((a, b) => Number(!window.slots[a]) - Number(!window.slots[b]));
         const item = window.slots[from];
         const stackCount = item.count;
-        const candidates = slotsIn(target).filter(slot => {
-          const stack = window.slots[slot];
-          return !stack || compatible(item, stack) && stack.count < (stack.stackSize || item.stackSize || 64);
-        }).sort((a, b) => Number(!window.slots[a]) - Number(!window.slots[b]));
-        if (!candidates.length) break;
         const beforeSource = readWindowRange(window, source)[name] || 0;
         const beforeTarget = readWindowRange(window, target)[name] || 0;
         const consumption = observeConsumption?.();

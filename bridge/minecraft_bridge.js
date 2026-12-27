@@ -28,7 +28,7 @@ import {walkObservedMiningRetreat} from './overworld_mining_retreat.js';
 import {CombatSession, runCombatSession} from './combat_session.js';
 import { ExecutionController } from './execution_controller.js';
 import { SPIDER_PURSUIT_RANGE, CloseThreatWatch, LocalReflexScheduler, canRunLocalSafety, consumeOutsideArcherFire, continuingSafeRetreat, creeperHasLineOfSight, digEmergencyPit, evadeOverworldPursuit, exposedOverworldArcher, holdShieldAgainstSpider, isOverworldSpiderThreat, listenForMiningArrowHits, retreatFromMiningArrow, shouldInterruptForHunger, takeArcherCover, takeCreeperDistance, takeSpiderDistance } from './local_reflex.js';
-import { buildActionResult, mergeActionErrorData, validateActionState, TERMINAL_ACTION_STATUSES as FINAL_ACTION_STATUSES } from './action_response.js';
+import { actionOutcomeEvidence, buildActionResult, mergeActionErrorData, validateActionState, TERMINAL_ACTION_STATUSES as FINAL_ACTION_STATUSES } from './action_response.js';
 import { createObservation, shelterScreensExternalThreat } from './world_observation.js';
 import { installNavigationTelemetry, navigationActive, navigationSnapshot } from './navigation_telemetry.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
@@ -600,7 +600,7 @@ function enqueueActionTask(message) {
       outcome.status === 'succeeded',
       outcome.detail || '',
       outcome.status,
-      {...outcome.data, ...outcomeEvidence(outcome), started:outcome.started},
+      {...outcome.data, ...actionOutcomeEvidence(outcome), started:outcome.started},
     ),
   });
   if (result.duplicate) {
@@ -716,6 +716,7 @@ function buildSkillContext(runSkill, token = null, actionMessage = null,
     attackEntity,
     combatLookAt: (point, check) => aimView(bot, point, {source:'combat_aim', check}),
     hostileBehindCover,
+    isSpiderThreat: spiderThreat,
     defendAgainst,
     findRangedWeapon,
     aimPoint,
@@ -927,7 +928,7 @@ async function runAction(message, token) {
         outcomeData = outcome && outcome.data && typeof outcome.data === 'object'
           ? outcome.data
           : {};
-        outcomeData = { ...(token.progressData || {}), ...outcomeData, ...outcomeEvidence(outcome) };
+        outcomeData = { ...(token.progressData || {}), ...outcomeData, ...actionOutcomeEvidence(outcome) };
         if (outcomeData.shelter) rememberRequestedShelter(outcomeData.shelter);
         outcomeStatus = FINAL_ACTION_STATUSES.has(reportedStatus)
           ? reportedStatus
@@ -937,7 +938,7 @@ async function runAction(message, token) {
     }
     if (detail && typeof detail === 'object' && detail.status) {
       outcomeStatus = FINAL_ACTION_STATUSES.has(detail.status) ? detail.status : 'unknown';
-      outcomeData = {...outcomeData, ...detail.data, ...outcomeEvidence(detail)};
+      outcomeData = {...outcomeData, ...detail.data, ...actionOutcomeEvidence(detail)};
       detail = detail.detail || '';
     }
     outcomeDetail = detail;
@@ -968,11 +969,6 @@ function finishRespawnIfIdle() {
 }
 
 // 把异常映射成结构化状态：取消、部分完成、被环境阻塞、失败。
-function outcomeEvidence(outcome) {
-  return Object.fromEntries(['reason', 'observed', 'effects', 'continuation']
-    .filter(key => outcome?.[key] !== undefined).map(key => [key, outcome[key]]));
-}
-
 function statusForError(error) {
   if (FINAL_ACTION_STATUSES.has(error?.status)) return error.status;
   if (error?.data?.reason === 'resources_required') return 'blocked';

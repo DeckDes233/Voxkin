@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { runWithOwner, stopOwnedWrites, releaseOwnedHand, withWindowCleanup } from './action_ownership.js';
-import { TERMINAL_ACTION_STATUSES as TERMINAL_STATUSES } from './action_response.js';
+import { actionOutcomeEvidence, TERMINAL_ACTION_STATUSES as TERMINAL_STATUSES } from './action_response.js';
 
 
 export class ExecutionController {
@@ -145,7 +145,9 @@ export class ExecutionController {
     const task = this.active;
     if (!task) return false;
     const token = task.token;
-    if (!token.cancelled || status === 'cancelled' || status === 'dead' || status === 'disconnected') {
+    const lifecycleCancellation = status === 'dead' || status === 'disconnected';
+    const lifecycleAlreadyCancelled = token.cancelStatus === 'dead' || token.cancelStatus === 'disconnected';
+    if (!token.cancelled || lifecycleCancellation || (status === 'cancelled' && !lifecycleAlreadyCancelled)) {
       token.cancelled = true;
       token.cancelledAt ??= Date.now();
       token.cancelReason = String(reason || status);
@@ -266,11 +268,7 @@ export class ExecutionController {
         result = {...result, status, started:true};
         this._remember(task.id, status, task, result);
         this._emit('finished');
-        try {
-          if (typeof task.onResult === 'function') await task.onResult(result, task);
-        } catch {
-          // 结果投递失败不改变已完成的游戏动作，也不占用执行权。
-        }
+        this._notifyResult(task, result);
       }
     } finally {
       this.pumping = false;
@@ -280,16 +278,23 @@ export class ExecutionController {
 
   _finishQueued(task, status, detail) {
     this._remember(task.id, status, task, { status, detail });
+    this._notifyResult(task, { status, ok: false, detail, started:false });
+  }
+
+  _notifyResult(task, result) {
     try {
       if (typeof task.onResult === 'function') {
-        void Promise.resolve(task.onResult({ status, ok: false, detail, started:false }, task)).catch(() => {});
+        void Promise.resolve(task.onResult(result, task)).catch(() => {});
       }
     } catch {
-      // 已取消的排队任务不持有执行权。
+      // 结果投递不占用执行权。
     }
   }
 
   _remember(id, status, task, result = {}) {
+    const evidence = actionOutcomeEvidence(result);
+    const data = result.data && typeof result.data === 'object'
+      ? { ...result.data, ...evidence } : Object.keys(evidence).length ? evidence : undefined;
     const record = {
       action_id: id,
       status,
@@ -297,7 +302,7 @@ export class ExecutionController {
       started: Boolean(task?.token || result.started),
       session_id: task?.sessionId || '',
       detail: String(result.detail || ''),
-      data: result.data && typeof result.data === 'object' ? structuredCloneSafe(result.data) : undefined,
+      data: data ? structuredCloneSafe(data) : undefined,
       updated_at: Date.now(),
     };
     this.records.delete(id);

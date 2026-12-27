@@ -443,22 +443,6 @@ function isBlockItem(ctx, name) {
   return Boolean(registry && registry.blocksByName && registry.blocksByName[name]);
 }
 
-// 单叠上限：注册表优先，再从窗口里的物品实例读，最后按 64 兜底。
-function maxStackOf(ctx, window, name) {
-  const registry = ctx.registry;
-  const entry = registry && registry.itemsByName ? registry.itemsByName[name] : null;
-  if (entry && Number.isFinite(entry.maxStack) && entry.maxStack > 0) return entry.maxStack;
-  for (const item of allWindowItems(window)) {
-    if (item && item.name === name && Number.isFinite(item.stackSize) && item.stackSize > 0) return item.stackSize;
-  }
-  return DEFAULT_MAX_STACK;
-}
-
-function allWindowItems(window) {
-  if (!window || !Array.isArray(window.slots)) return [];
-  return window.slots.filter(Boolean);
-}
-
 // 背包里某物品的数量：优先 ctx.countItem，再退回 bot.inventory。
 function countItem(ctx, name) {
   if (typeof ctx.countItem === 'function') return toCount(ctx.countItem(name));
@@ -580,15 +564,6 @@ async function syncInventory(ctx) {
   }
 }
 
-function freeSlots(window, range) {
-  const slots = (window && window.slots) || [];
-  let free = 0;
-  for (let slot = range.start; slot < range.end; slot += 1) {
-    if (!slots[slot]) free += 1;
-  }
-  return free;
-}
-
 // 箱子内容的读取路径说明：能走容器 API 就走 API，否则读窗口槽位。
 function describeReadPath(ctx, window) {
   if (window && typeof window.containerItems === 'function') return 'window.containerItems';
@@ -598,15 +573,16 @@ function describeReadPath(ctx, window) {
   return '窗口槽位';
 }
 
-async function runMoves(transaction, moves) {
+async function runMoves(transaction, moves, defaultDirection) {
   const results = [];
   for (const move of moves) {
-    const moved = await transaction.transferExact(move.item, move.count, move.direction);
+    const direction = move.direction ?? defaultDirection;
+    const moved = await transaction.transferExact(move.item, move.count, direction);
     results.push({
       item: move.item,
       requested: Number.isFinite(move.requested) ? move.requested : move.count,
       moved,
-      direction: move.direction,
+      direction,
     });
   }
   return results;
@@ -633,19 +609,6 @@ function collectWanted(args) {
     return [{ item, count: Math.max(0, Math.floor(Number(args.count) || 0)) }];
   }
   return [];
-}
-
-// 把每项的搬运量对上计划：计划里没有的说明目标侧放不下，requested 仍按上层的期望记。
-function alignPlan(wanted, plan, direction) {
-  return wanted.map((entry) => {
-    const planned = plan.moves.find((candidate) => candidate.item === entry.item);
-    return {
-      item: entry.item,
-      count: planned ? planned.count : 0,
-      requested: entry.count,
-      direction,
-    };
-  });
 }
 
 // ---------- 技能实现 ----------
@@ -682,19 +645,13 @@ async function storeItems(args, ctx) {
   const { window } = transaction;
   try {
     await transaction.sync();
-    const chestCounts = readRange(window, containerRange(window));
     const invCounts = readRange(window, inventoryRange(window));
     // count 为 0 表示背包里有多少存多少。
     const effective = wanted.map((entry) => ({
       item: entry.item,
       count: entry.count > 0 ? entry.count : toCount(invCounts[entry.item]),
     }));
-    const plan = planTransfer(effective, invCounts, {
-      freeSlots: freeSlots(window, containerRange(window)),
-      maxStack: (item) => maxStackOf(ctx, window, item),
-      existing: chestCounts,
-    });
-    const results = await runMoves(transaction, alignPlan(effective, plan, 'deposit'));
+    const results = await runMoves(transaction, effective, 'deposit');
     const finalChest = readRange(window, containerRange(window));
     const finalInv = readRange(window, inventoryRange(window));
     const parts = results.map((result) => {
@@ -754,12 +711,7 @@ async function withdrawItems(args, ctx) {
       const names = wanted.map((entry) => labelOf(ctx, entry.item)).join('、');
       throw new Error(`箱子里没有${names}`);
     }
-    const plan = planTransfer(needs, chestCounts, {
-      freeSlots: freeSlots(window, inventoryRange(window)),
-      maxStack: (item) => maxStackOf(ctx, window, item),
-      existing: invCounts,
-    });
-    const results = await runMoves(transaction, alignPlan(needs, plan, 'withdraw'));
+    const results = await runMoves(transaction, needs, 'withdraw');
     const finalChest = readRange(window, containerRange(window));
     const finalInv = readRange(window, inventoryRange(window));
     const parts = results.map((result) => {
@@ -784,6 +736,7 @@ async function checkpointStock(args, ctx) {
   if (!wanted.length) throw new Error('没有给出物资清单');
   const range = clampRange(args.range);
   const mode = String(args.mode || 'store');
+  if (!['store', 'withdraw', 'report'].includes(mode)) throw new Error(`无法识别检查点模式 ${mode}`);
   const chest = await ensureChest(ctx, range, false);
   await travelToChest(ctx, chest);
   const transaction = await openChest(ctx, chest);
@@ -826,10 +779,11 @@ async function checkpointStock(args, ctx) {
       const inChest = toCount(finalChest[entry.item]);
       const inBag = toCount(finalInv[entry.item]);
       let gap = 0;
-      if (mode === 'store') gap = Math.max(0, entry.count - inChest);
-      else if (mode === 'withdraw') gap = Math.max(0, entry.count - inBag);
-      if (gap > 0) missing.push({ item: entry.item, gap });
-      const tail = gap > 0 ? `，还差 ${gap} 个` : '';
+      if (mode === 'store') gap = entry.count - inChest;
+      else if (mode === 'withdraw') gap = entry.count - inBag;
+      const difference = gap > 0 ? `还差 ${gap} 个` : gap < 0 ? `多出 ${-gap} 个` : '';
+      if (difference) missing.push(`${label}${difference}`);
+      const tail = difference ? `，${difference}` : '';
       return `${label}：箱子里 ${inChest} 个、背包里 ${inBag} 个${tail}`;
     });
     const detail = `检查点（${mode}）：${report.join('；')}。箱子内容用 ${describeReadPath(ctx, window)} 读。`;
@@ -838,8 +792,7 @@ async function checkpointStock(args, ctx) {
       const reasons = short
         .map((result) => `${labelOf(ctx, result.item)}只${result.direction === 'deposit' ? '放进' : '拿到'} ${result.moved} 个`)
         .join('；');
-      const gaps = missing.map((entry) => `${labelOf(ctx, entry.item)}还差 ${entry.gap} 个`).join('；');
-      return transferReceipt(`${detail} ${reasons || gaps}；${gaps}`, results, finalInv, finalChest, false);
+      return transferReceipt(`${detail} ${[reasons, ...missing].filter(Boolean).join('；')}`, results, finalInv, finalChest, false);
     }
     return transferReceipt(detail, results, finalInv, finalChest, true);
   } finally {

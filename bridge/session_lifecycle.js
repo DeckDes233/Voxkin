@@ -27,16 +27,22 @@ export function installBridgeSessionLifecycle({
     return identity;
   };
 
-  bot.once('spawn', () => advance('initial_spawn'));
-  bot.on('death', () => advance('death'));
-  bot.on('end', () => advance('disconnect'));
-
   const handleRespawnPacket = (packet) => {
     const deathRespawn = Boolean(isDeathPending());
     const identity = transitionIdentity(getIdentity(), 'respawn_packet');
     setIdentity(identity);
     onRespawn({ packet, deathRespawn, identity });
   };
+  const handleSpawn = () => advance('initial_spawn');
+  const handleDeath = () => advance('death');
+  bot.once('spawn', handleSpawn);
+  bot.on('death', handleDeath);
+  bot.once('end', () => {
+    bot.removeListener('spawn', handleSpawn);
+    bot.removeListener('death', handleDeath);
+    client.removeListener('respawn', handleRespawnPacket);
+    advance('disconnect');
+  });
   client.on('respawn', handleRespawnPacket);
 
   return { handleRespawnPacket, advance };

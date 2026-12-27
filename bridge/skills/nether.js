@@ -790,6 +790,7 @@ async function findPortalNearRecordedAnchor(ctx, radius, dimension, restoredHint
       const position = botOf(ctx).entity.position;
       const distance = Math.hypot(
         anchor.position.x - position.x,
+        anchor.position.y - position.y,
         anchor.position.z - position.z,
       );
       if (distance > 3) {
@@ -978,8 +979,8 @@ async function netherTravel(args, ctx) {
     return {
       detail:
         `当前在${dimensionLabel(dimension)} (${here.x}, ${here.y}, ${here.z})：` +
-        `主世界 (${targetX}, ${targetY}, ${targetZ}) 对应下界 (${targetNether.x}, ${targetZ}, ${targetNether.z})，` +
-        `下界 (${targetNether.x}, ${targetZ}, ${targetNether.z}) 反算回主世界是 (${targetOverworld.x}, ${targetZ}, ${targetOverworld.z})` +
+        `主世界 (${targetX}, ${targetY}, ${targetZ}) 对应下界 (${targetNether.x}, ${targetY}, ${targetNether.z})，` +
+        `下界 (${targetX}, ${targetY}, ${targetZ}) 反算回主世界是 (${targetOverworld.x}, ${targetY}, ${targetOverworld.z})` +
         `；当前位置换算下界是 (${toNether.x}, ${toNether.z})，换回主世界是 (${toOverworld.x}, ${toOverworld.z})`,
       status: 'succeeded',
       checkpoint: checkpointInfo(position, dimension),

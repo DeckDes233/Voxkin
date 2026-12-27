@@ -101,7 +101,7 @@ export function rayIntersection(a, b) {
   };
 }
 
-// 从多次投掷里挑夹角最大的一对射线估算要塞中心。
+// 从多次投掷里挑最接近垂直的一对射线，降低方向误差对交点的影响。
 export function estimateStronghold(throws) {
   const list = (Array.isArray(throws) ? throws : [])
     .filter((item) => item && normalizeVector(item.dx, item.dz))
@@ -111,7 +111,7 @@ export function estimateStronghold(throws) {
     for (let j = i + 1; j < list.length; j += 1) {
       const hit = rayIntersection(list[i], list[j]);
       if (!hit) continue;
-      if (!best || hit.angle > best.angle) best = hit;
+      if (!best || Math.abs(hit.angle - Math.PI / 2) < Math.abs(best.angle - Math.PI / 2)) best = hit;
     }
   }
   if (!best) return null;

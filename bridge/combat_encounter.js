@@ -6,12 +6,12 @@ export const HOSTILE_MOBS = new Set([
   'magma_cube', 'pillager', 'vindicator', 'drowned', 'husk', 'stray',
   'phantom', 'blaze', 'ghast', 'zoglin', 'hoglin', 'piglin_brute', 'warden',
   'guardian', 'elder_guardian', 'shulker', 'silverfish', 'endermite', 'vex',
-  'ravager', 'evoker', 'illusioner', 'wither_skeleton', 'wither',
+  'ravager', 'evoker', 'illusioner', 'wither_skeleton', 'wither', 'bogged', 'breeze',
 ]);
 
 export const RANGED_THREATS = new Set([
   'blaze', 'ghast', 'wither', 'pillager', 'skeleton', 'stray',
-  'crossbow_illager', 'evoker', 'witch', 'guardian', 'elder_guardian',
+  'crossbow_illager', 'evoker', 'witch', 'guardian', 'elder_guardian', 'bogged', 'breeze',
 ]);
 const HEAVY_THREATS = new Set(['warden', 'ravager', 'wither', 'wither_skeleton', 'elder_guardian', 'piglin_brute']);
 const CREEPER_ALERT_RANGE = 12;

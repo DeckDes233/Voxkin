@@ -20,16 +20,17 @@ export function validateActionState(message, current) {
       },
     };
   }
+  const hasRevision = requestedRevision !== undefined && requestedRevision !== null;
+  const validRevision = Number.isSafeInteger(requestedRevision) && requestedRevision >= 0;
   const readLatest = current.readLatest && message.session_id && message.session_id === current.sessionId
-    && Number.isSafeInteger(Number(requestedRevision)) && Number(requestedRevision) >= 0
-    && Number(requestedRevision) <= Number(current.revision);
-  if (requestedRevision !== undefined && requestedRevision !== null && Number(requestedRevision) !== Number(current.revision) && !readLatest) {
+    && validRevision && requestedRevision <= current.revision;
+  if (hasRevision && (!validRevision || (requestedRevision !== current.revision && !readLatest))) {
     return {
       status: 'blocked',
       detail: '动作基于过期的 Bridge state revision，动作未启动；请基于新观察重新准入',
       data: {
         expected_revision: current.revision,
-        requested_revision: Number(requestedRevision),
+        requested_revision: validRevision ? requestedRevision : null,
         admission: {
           started: false,
           retryable: true,
@@ -57,6 +58,11 @@ export function validateActionState(message, current) {
 export const TERMINAL_ACTION_STATUSES = new Set([
   'succeeded', 'partial', 'failed', 'cancelled', 'disconnected', 'blocked', 'dead', 'preempted', 'unknown',
 ]);
+
+export function actionOutcomeEvidence(outcome) {
+  return Object.fromEntries(['reason', 'observed', 'effects', 'continuation']
+    .filter(key => outcome?.[key] !== undefined).map(key => [key, outcome[key]]));
+}
 
 export function buildActionResult(message, outcome, observation = null) {
   const {ok, detail, status, data = {}} = outcome;

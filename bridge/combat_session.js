@@ -268,7 +268,7 @@ export async function runCombatSession(ctx, target, {
   const encounterFacts = () => ({
     entities: bot.entities, origin: bot.entity.position, registry: bot.registry, health: bot.health,
     requestedTarget: target, currentTarget: session.target, radius: encounterRadius, equipment: combatEquipment(bot),
-    behindFloor: entity => ctx.hostileBehindCover?.(entity, emergencyHunt),
+    behindFloor: entity => ctx.isSpiderThreat?.(entity) === false || ctx.hostileBehindCover?.(entity, emergencyHunt),
     allowTargetSwitch: allowTargetSwitch && session.now() >= Math.max(session.selectedAt + TARGET_HOLD_MS,
       session.lastAttributedHitAt + Math.min(meleeCooldownMs(bot), 1250)),
     retreat: threat => session.current ? ctx.retreatFrom?.(threat) : false,
@@ -313,7 +313,8 @@ export async function runCombatSession(ctx, target, {
       if (!aim && contactOnly) return finish('contact_lost', `超过${label(current)}的近战距离，或视线受阻`);
       const distance = bot.entity.position.distanceTo(current.position);
       const airborne = current.name === 'phantom' || current.position.y - bot.entity.position.y > 2.5;
-      if (!contactOnly && !aim && current.name !== 'enderman' && distance > (airborne ? 3.5 : 6) && ctx.findRangedWeapon?.()) {
+      if (!contactOnly && !aim && !['enderman', 'breeze'].includes(current.name) &&
+          distance > (airborne ? 3.5 : 6) && ctx.findRangedWeapon?.()) {
         if (await session.ranged()) continue;
         const afterShot = terminal();
         if (afterShot) return afterShot;

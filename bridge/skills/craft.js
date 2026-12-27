@@ -820,17 +820,22 @@ export const skills = {
       const furnace = recoverOwned ? await ctx.prepareFurnace(check, true) : await ctx.prepareFurnace(check);
       const receipts = [];
       const details = [];
-      for (const size of rounds) {
-        check?.();
-        const before = countOf(ctx, output);
-        const recipe = {item: name, count: size, fuel, output};
-        if (recoverOwned) recipe.recover_owned = true;
-        const {detail, ...receipt} = await ctx.smeltItem(recipe, furnace, check);
-        if (countOf(ctx, output) - before < size && typeof ctx.syncInventory === 'function') await ctx.syncInventory();
-        const gained = countOf(ctx, output) - before;
-        if (gained < size) throw new Error(`熔炼 ${labelOf(ctx, name)} 后只取到 ${gained}/${size} 个${labelOf(ctx, output)}`);
-        receipts.push(receipt);
-        details.push(detail);
+      try {
+        for (const size of rounds) {
+          check?.();
+          const before = countOf(ctx, output);
+          const recipe = {item: name, count: size, fuel, output};
+          if (recoverOwned) recipe.recover_owned = true;
+          const {detail, ...receipt} = await ctx.smeltItem(recipe, furnace, check);
+          if (countOf(ctx, output) - before < size && typeof ctx.syncInventory === 'function') await ctx.syncInventory();
+          const gained = countOf(ctx, output) - before;
+          if (gained < size) throw new Error(`熔炼 ${labelOf(ctx, name)} 后只取到 ${gained}/${size} 个${labelOf(ctx, output)}`);
+          receipts.push(receipt);
+          details.push(detail);
+        }
+      } catch (error) {
+        if (receipts.length) error.data = {...error.data, furnace_batches: receipts};
+        throw error;
       }
       return {
         detail: `熔炼后背包共 ${countOf(ctx, output)} 个${labelOf(ctx, output)}。 ${details.join('，')}`,
