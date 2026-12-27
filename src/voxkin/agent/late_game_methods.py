@@ -1590,6 +1590,28 @@ def _empty_hunt_pair(state: dict, history: list) -> bool:
     return True
 
 
+def _same_hunt_footing(before: dict | None, after: dict) -> bool:
+    # 重新登录允许坐标细微抖动，但脚位不能跨格。
+    return _position(before) and all(math.floor(before[k]) == math.floor(after[k])
+                                     and abs(before[k] - after[k]) <= 0.03 for k in "xyz")
+
+
+def _stationary_food_survey(row: dict, data: dict, relocation: dict) -> bool:
+    if (data.get("reason") != "blocked" or relocation.get("attempted_positions") != []
+            or relocation.get("destination") is not None or data.get("food_bridge") is not None
+            or relocation.get("min_distance") != 8 or type(relocation.get("dry_ground_extent")) not in (int, float)
+            or not 0 < relocation["dry_ground_extent"] < math.inf):
+        return False
+    if "bridge_scans" not in relocation:
+        # 旧桥接没有结构化的选路记录，只有这一条终态是在筛选阶段结束。
+        return row.get("result_detail") == "动作 explore_mining_site 执行失败: 眼前没有材料足够、能连到新岸的浅水干路"
+    scans = relocation["bridge_scans"]
+    return (isinstance(scans, list) and 1 <= len(scans) <= 2
+            and all(isinstance(scan, dict) and scan.get("settled") is True and "approach" not in scan
+                    and type(scan.get("available")) is int and 0 < scan["available"] <= 8
+                    and type(scan.get("dry")) is int and scan["dry"] > 0 for scan in scans))
+
+
 def _s5_food_bridge(state: dict, ledger: dict) -> StepSpec | None:
     # 两次同一猎场的空猎只能触发一次找新岸。桥接在现场独立确认整条路，不提供地图坐标。
     bag = state.get("inventory") or {}
@@ -1606,6 +1628,8 @@ def _s5_food_bridge(state: dict, ledger: dict) -> StepSpec | None:
     checkpoint = (ledger.get("late_material_relocation_after") or {}).get("food")
     misses = []
     prepared_for = None
+    surveyed_for = None
+    last_hunt = None
     avoid = [dict(state["position"])]
     for prior in reversed(ledger.get("action_history") or []):
         if (prior.get("tool") != "explore_mining_site" or prior.get("baseline_world_id") != world
@@ -1642,12 +1666,45 @@ def _s5_food_bridge(state: dict, ledger: dict) -> StepSpec | None:
                 or not dry_overworld_surface(observed) or observed.get("day") != state.get("day")):
             return None
         revisions[session] = row["revision"]
+        admission = data.get("admission") or {}
         if (row.get("status") == "rejected_before_start" and data.get("started") is False
-                and (data.get("admission") or {}).get("started", False) is False
-                and rule.get("food_bridge") is True and rule.get("site") == S5_FOOD_REARM):
-            continue
+                and admission.get("started", False) is False):
+            if rule.get("food_bridge") is True and rule.get("site") == S5_FOOD_REARM:
+                continue
+            # 同一脚位在开工前被版本检查挡回的狩猎不算空猎，也不能抹去真实的前一次搜索。
+            if (last_hunt and not surveyed_for and admission.get("started") is False
+                    and admission.get("reason") == "stale_observation" and admission.get("retryable") is True
+                    and data.get("reason") == "stale_observation" and type(data.get("requested_revision")) is int
+                    and type(data.get("expected_revision")) is int
+                    and data["requested_revision"] == row["revision"] < data["expected_revision"] <= observed["revision"]
+                    and row.get("tool") == "hunt_animal" and row.get("method_key") == last_hunt.get("method_key")
+                    and isinstance(row.get("arguments"), dict) and row["arguments"] == last_hunt.get("arguments")
+                    and rule.get("type") == "inventory_any" and rule == last_hunt.get("expected_condition")
+                    and row.get("session_id") == last_hunt.get("session_id")
+                    and _position(row.get("baseline_position"))
+                    and row["baseline_position"] == observed.get("position") == last_hunt.get("baseline_position")
+                    and observed.get("inventory") == bag and observed.get("nearby_food_animal") is False):
+                continue
+            return None
         if data.get("started") is not True or (data.get("admission") or {}).get("started", True) is not True:
             return None
+        # 上次仅在原地查看地形，确实没有出发或放块。后续空猎走到不同地点后才可用新视野再看一次。
+        if row.get("tool") == "explore_mining_site":
+            relocation = data.get("relocation") or {}
+            anchor = row.get("baseline_position")
+            if (not last_hunt or surveyed_for or row.get("status") != "blocked"
+                    or not rule.get("origin") or rule.get("site") != S5_FOOD_REARM or rule.get("food_bridge") is not True
+                    or rule.get("item") != "food" or rule.get("type") != "late_material_relocation"
+                    or row.get("method_key") != f"s5:{S5_FOOD_REARM}:bridge:explore_mining_site:{rule['origin']}"
+                    or (row.get("arguments") or {}).get("food_bridge") is not True
+                    or not _stationary_food_survey(row, data, relocation) or not _position(anchor)
+                    or not anchor == relocation.get("origin") == observed.get("position") == last_hunt.get("baseline_position")
+                    or observed.get("inventory") != bag or observed.get("nearby_food_animal") is not False
+                    or not _same_hunt_footing(last_hunt["result_data"]["observation"].get("position"), state["position"])
+                    or last_hunt["result_data"]["observation"].get("inventory") != bag):
+                return None
+            surveyed_for = rule["origin"]
+            continue
         # 正常合成直接验收入包；中断后对账可能把成功制板也保存到历史。
         item = (row.get("arguments") or {}).get("item")
         required = (rule.get("items") or {}).get(item) if isinstance(rule.get("items"), dict) else None
@@ -1666,11 +1723,12 @@ def _s5_food_bridge(state: dict, ledger: dict) -> StepSpec | None:
                 or any(inventory_count(observed["inventory"], name) for name in FOOD_ITEMS)):
             return None
         misses.append(row["action_id"])
+        last_hunt = row
         if len(misses) == 2:
             if len(set(misses)) != 2:
                 return None
             break
-    if len(misses) != 2 or prepared_for and prepared_for != misses[0]:
+    if len(misses) != 2 or prepared_for and prepared_for != misses[0] or surveyed_for and surveyed_for != misses[1]:
         return None
     rule = {"site": S5_FOOD_REARM, "food_bridge": True, "origin": misses[0]}
     stocks = [inventory_count(bag, name) for name in ("dirt", "cobblestone", *S3_WOOD_PLANKS)

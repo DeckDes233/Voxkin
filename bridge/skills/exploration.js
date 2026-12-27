@@ -5,7 +5,7 @@ import {
 import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
 import { surfaceSkyLight, waterLike } from '../water_escape.js';
 import { besideOpenWater, crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
-import { checkFoodBridge, findFoodBridge, walkFoodBridge } from '../food_bridge.js';
+import { checkFoodBridge, foodBridgeGround, surveyFoodBridge, walkFoodBridge } from '../food_bridge.js';
 import { gatherRouteOres, leaveCoveredMiningSite } from './gather.js';
 import { setImmediate as yieldToGame } from 'node:timers/promises';
 import { exploreSegment, runGatheringSegment } from '../directional_exploration.js';
@@ -99,7 +99,9 @@ async function exploreMiningSite(args, ctx) {
   const oreWork = {mined: 0};
   const oreReceipt = () => oreWork.orePickup ? {ore_pickup: oreWork.orePickup} : {};
   let extent, dryDrop;
+  const scans = [];
   const relocation = () => ({origin: point(origin), min_distance: minimum, attempted_positions: attempted,
+    ...(scans.length ? {bridge_scans: scans} : {}),
     ...(Number.isFinite(extent) ? {dry_ground_extent: extent} : {}), ...(dryDrop ? {dry_drop: dryDrop} : {})});
   const arrival = actual => ({...relocation(), destination: point(actual),
     ...(preferRiverbank ? {riverbank: besideOpenWater(bot, actual.floored())} : {})});
@@ -164,13 +166,13 @@ async function exploreMiningSite(args, ctx) {
     if (checkOres) await checkOres();
     let candidates, parents;
     if (connectedRoute) {
-      const radius = foodBridge ? 72 : Math.min(72, minimum + 32);
+      const radius = Math.min(72, minimum + 32);
       if (foodBridge && movements) {
         previous.allowSprinting = movements.allowSprinting;
         movements.allowSprinting = false;
       }
-      const ground = await reachableDryGround(ctx, 4000, radius,
-        String(bot.game?.dimension).endsWith('the_nether'), surfaceRoute);
+      const ground = foodBridge ? await foodBridgeGround(ctx, () => checkFoodBridge(ctx)) :
+        await reachableDryGround(ctx, 4000, radius, String(bot.game?.dimension).endsWith('the_nether'), surfaceRoute);
       parents = ground.parents;
       extent = ground.points.reduce((d, p) => Math.max(d, horizontal(origin, p.offset(0.5, 0, 0.5))), 0);
       const isNewSite = p => {
@@ -179,13 +181,13 @@ async function exploreMiningSite(args, ctx) {
       };
       candidates = ground.points.filter(isNewSite);
       if (foodBridge) {
-        const route = await findFoodBridge(ctx, ground, isNewSite);
+        const {ground: surveyed, route} = await surveyFoodBridge(ctx, ground, isNewSite, check, scans);
         if (!route) fail('眼前没有材料足够、能连到新岸的浅水干路');
         attempted.push(point(route.end));
         const crossing = {departure: point(route.start), bank: point(route.end), blocks: route.tiles.length};
         ctx.reportProgress?.('relocating', '沿干地到浅水岸，逐格确认支撑后过桥寻食', 0,
           {relocation: relocation(), food_bridge: crossing});
-        if (await walkFoodBridge(ctx, ground, route, check)) {
+        if (await walkFoodBridge(ctx, surveyed, route, check)) {
           const actual = bot.entity.position;
           if (horizontal(origin,actual) >= minimum && awayFromSites(actual,8) && verifiedDryFooting(actual)) {
             return {status:'succeeded', detail:'已铺好浅水干路并在对岸站稳，继续寻找口粮',

@@ -116,3 +116,64 @@ def test_cannot_reuse_same_island_after_failed_route_or_repeat_earlier_frame():
     assert s5_rearm_for_food(w, ledger) is None
     other = dict(w, position=dict(x=10.5, y=64, z=2))
     assert bank in s5_rearm_for_food(other, ledger).arguments["avoid_positions"]
+
+
+def unstarted_crossing_then_new_hunt():
+    w, ledger = island()
+    w["inventory"] = {"wooden_sword": 1, "dirt": 4, "oak_planks": 8}
+    plan = s5_rearm_for_food(w, ledger)
+    start = dict(w["position"])
+    survey = dict(tool=plan.tool, status="blocked", goal_id="stage:s5", session_id="current", action_id="look",
+                  expected_condition=plan.verify, method_key=late_method_key("S5", plan), arguments=plan.arguments,
+                  receipt_confirmed=True, terminal_saved=True, revision=4, baseline_world_id="world", baseline_position=start,
+                  result_detail="动作 explore_mining_site 执行失败: 眼前没有材料足够、能连到新岸的浅水干路",
+                  result_data=dict(started=True, reason="blocked", observation=dict(w, revision=5),
+                                   relocation=dict(origin=start, min_distance=8, dry_ground_extent=42, attempted_positions=[])))
+    hunt = dict(ledger["action_history"][-1], session_id="current", revision=7, baseline_position=start, action_id="3",
+                arguments=dict(radius=64), expected_condition=dict(type="inventory_any", items=["beef"], count=1))
+    stale = dict(hunt, revision=5, action_id="stale", status="rejected_before_start",
+                 result_data=dict(started=False, requested_revision=5, expected_revision=6, reason="stale_observation",
+                                  admission=dict(started=False, retryable=True, reason="stale_observation"),
+                                  observation=dict(w, revision=7)))
+    w = dict(w, position=dict(x=23.5, y=65, z=11.5))
+    hunt["result_data"] = dict(started=True, observation=dict(w, revision=10))
+    ledger["action_history"].extend([survey, stale, hunt])
+    ledger["autonomy"]["failed_action_id"] = "3"
+    return w, ledger
+
+
+def test_look_again_only_after_real_empty_hunt_reaches_another_vantage():
+    w, ledger = unstarted_crossing_then_new_hunt()
+    policy = StageGoalPolicy(GOALS["S5"], ledger)
+    step, key = policy._s5_food_rearm_before_review(dict(w, session_id="next", revision=2), ledger["autonomy"])
+    assert step.arguments["food_bridge"] and key.endswith(":explore_mining_site:3")
+    nearby = s5_rearm_for_food(dict(w, position=dict(w["position"], x=23.501)), ledger)
+    assert nearby and nearby.verify == step.verify
+    assert s5_rearm_for_food(dict(w, position=dict(x=21, y=66, z=9)), ledger) is None
+    ledger["counters"]["method_failures"] = {key: 1}
+    assert s5_rearm_for_food(w, ledger) is None
+
+
+@pytest.mark.parametrize("change", (
+    lambda survey, stale, hunt: survey["result_data"]["relocation"].update(attempted_positions=[dict(x=2,y=64,z=9)]),
+    lambda survey, stale, hunt: survey["result_data"].update(food_bridge={"blocks": 2}),
+    lambda survey, stale, hunt: survey["result_data"].update(reason="resources_required"),
+    lambda survey, stale, hunt: survey.update(result_detail="unknown"),
+    lambda survey, stale, hunt: survey["result_data"]["relocation"].update(bridge_scans=[{"approach": {}}]),
+    lambda survey, stale, hunt: survey["result_data"]["observation"].update(inventory={"dirt": 3}),
+    lambda survey, stale, hunt: survey["expected_condition"].update(origin="other"),
+    lambda survey, stale, hunt: survey.update(receipt_confirmed=False),
+    lambda survey, stale, hunt: survey.update(status="succeeded"),
+    lambda survey, stale, hunt: stale["result_data"]["admission"].update(started=True),
+    lambda survey, stale, hunt: stale.update(method_key="s5:hunt_animal:other"),
+    lambda survey, stale, hunt: stale.update(arguments=dict(radius=1)),
+    lambda survey, stale, hunt: stale.update(expected_condition=dict(type="inventory_any", items=["diamond"], count=9)),
+    lambda survey, stale, hunt: stale["result_data"].update(expected_revision=8),
+    lambda survey, stale, hunt: stale["result_data"].update(requested_revision=6),
+    lambda survey, stale, hunt: hunt.update(baseline_position=dict(x=20,y=64,z=2)),
+    lambda survey, stale, hunt: hunt["result_data"]["observation"].update(nearby_food_animal=True),
+))
+def test_survey_cannot_consume_old_or_conflicting_evidence(change):
+    w, ledger = unstarted_crossing_then_new_hunt()
+    change(*ledger["action_history"][-3:])
+    assert s5_rearm_for_food(w, ledger) is None

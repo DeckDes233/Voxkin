@@ -111,3 +111,77 @@ test('混合库存先留四块同料再铺，缺少同料储备时拒绝',async(
   await assert.rejects(noReserve.run(),/浅水干路/);
   assert.equal(noReserve.blocks.size,0);
 });
+
+test('只在已知干岸观察，区块补齐后重新验证所有桥格',async()=>{
+  const {ctx,run,bot,blocks}=channel();
+  let loaded = false, waits = 0;
+  const read = bot.blockAt, sleep = ctx.sleep;
+  bot.blockAt = p => !loaded && p.x >= 6 ? null : read(p);
+  ctx.sleep = async ms => {
+    if (ms === 1200) { waits++; assert.equal(blocks.size,0); loaded = true; }
+    await sleep(ms);
+  };
+  const {data,status} = await run();
+  assert.equal(status,'succeeded');
+  const scans = data.relocation.bridge_scans;
+  assert.equal(waits,1);
+  assert.equal(scans.length,2);
+  assert.ok(scans[0].unknown > 0);
+  assert.equal(scans[0].inland,0);
+  assert.equal(scans[1].reserve,'dirt');
+  assert.ok(scans[1].inland >= 64 && scans[1].span >= 10);
+  assert.equal(blocks.size,7);
+});
+
+test('数据不全最多靠近一次已知岸，未过桥时报告搜索证据，不放块也不报到达',async()=>{
+  const {ctx,run,bot,blocks}=channel();
+  const read=bot.blockAt, sleep=ctx.sleep;
+  let waits=0;
+  bot.entity.position = new Vec3(-3.5,64,.5);
+  bot.blockAt = p => p.x >= 6 ? null : read(p.x < -1 ? new Vec3(-1,p.y,p.z) : p);
+  ctx.sleep=async ms=>{ if (ms === 1200) waits++; await sleep(ms); };
+  await assert.rejects(run(),e=>{
+    const result=e.data.relocation;
+    assert.deepEqual(result.attempted_positions,[]);
+    assert.equal(result.destination,undefined);
+    assert.ok(result.bridge_scans.every(s=>s.unknown > 0 && s.available===8));
+    assert.equal(result.bridge_scans.length,3);
+    assert.ok(result.bridge_scans[1].approach);
+    return true;
+  });
+  assert.equal(waits,2);
+  assert.equal(blocks.size,0);
+  assert.ok(bot.entity.position.x<2);
+});
+
+test('补图期间换会话、受伤、被打断或出现敌怪都禁止继续', async()=>{
+  for (const change of [ctx=>ctx.sameWorldSession=()=>false, ctx=>ctx.bot.health=18,
+    ctx=>ctx.interrupted=true, ctx=>ctx.nearbyHostiles=()=>[{}]]) {
+    const {ctx,run,bot,blocks}=channel();
+    const read=bot.blockAt;
+    bot.blockAt=p=>p.x>=6 ? null:read(p);
+    ctx.sleep=async()=>{bot.blockAt=read;change(ctx);};
+    await assert.rejects(run());
+    assert.equal(blocks.size,0);
+    assert.ok(bot.entity.position.equals(new Vec3(.5,64,.5)));
+  }
+});
+
+test('选好路线之后干岸途中变暗或失去光照，靠近岸边和实际过桥都要在出发前停下',async()=>{
+  for (const missing of [true,false]) for (const skyLight of [0,undefined]) {
+    const {ctx,run,bot,blocks}=channel();
+    const read=bot.blockAt;
+    let changed=false;
+    bot.entity.position = new Vec3(-3.5,64,.5);
+    bot.blockAt=p=>{
+      if (missing && p.x>=6) return null;
+      const b=read(p.x < -1 ? new Vec3(-1,p.y,p.z) : p);
+      return b && changed ? {...b,skyLight} : b;
+    };
+    ctx.reportProgress=()=>{ changed=true; };
+    await assert.rejects(run());
+    assert.equal(changed,true);
+    assert.equal(blocks.size,0);
+    assert.equal(bot.entity.position.x,-3.5);
+  }
+});
