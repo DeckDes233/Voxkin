@@ -186,7 +186,7 @@ export function hasCampReturn(bot, position) {
     [0,1,2].every(h => solid(block(bot, origin.offset(x,h,z)))));
 }
 
-export async function leaveBuriedCamp(ctx) {
+export async function leaveBuriedCamp(ctx, openOnly = false) {
   const bot = ctx.bot, actor = bot.entity, origin = campOrigin(ctx);
   if (!origin || actor.position.y < origin.y || actor.position.y >= origin.y + 3) return null;
   // 地面棚有通往室外的平路。地下营地不能把实心地层当作一面薄墙。
@@ -210,6 +210,7 @@ export async function leaveBuriedCamp(ctx) {
   if (!material || !standing(base)) throw new Error('竖井回升缺少垫脚材料或稳定支撑');
   const lid = block(bot,roof);
   if (!air(lid)) {
+    if (openOnly) throw new Error('原开口已经改变，停止竖井回升');
     if (!solid(lid) || !ROOFS.test(lid.name)) throw new Error('屋顶材质不适合安全开挖');
     // 工具切换之后再做一次现场检查，不在非预期位置挖掘。
     await ctx.equipToolFor?.(lid);
@@ -227,7 +228,15 @@ export async function leaveBuriedCamp(ctx) {
         ![0,1,2,3].every(h => air(block(bot,target.offset(0,h,0))))) {
       throw new Error('没有确认上升空间或落脚点');
     }
-    // 提前装备，等脚完全离开目标格再放置。回执与身体实际落稳都要逐层确认。
+    // 拆顶后视线还朝上。站稳时先转向脚下支撑面，避免空中转身耗尽能放置的几刻。
+    const support = block(bot, target.offset(0,-1,0));
+    const aim = await bot.lookAt(target.offset(0.5, 0, 0.5), true);
+    check();
+    if (aim === false || !standing(target) || bot.heldItem?.name !== material.name ||
+        block(bot,target.offset(0,-1,0))?.name !== support.name ||
+        ![0,1,2,3].every(h => air(block(bot,target.offset(0,h,0))))) {
+      throw new Error('竖井起跳前未确认支撑面、视线或净空');
+    }
     bot.setControlState('jump', true);
     try {
       for (let i = 0; i < 12 && actor.position.y < y + 1.05; i++) {
@@ -238,10 +247,9 @@ export async function leaveBuriedCamp(ctx) {
       if (bot.entity === actor) bot.setControlState('jump', false);
     }
     check();
-    if (actor.onGround || actor.position.y < y + 1.05 ||
-        !await placeAboveVisibleSupport(bot, target, check) || block(bot,target)?.name !== material.name) {
-      throw new Error('没有确认竖井垫脚方块');
-    }
+    if (actor.onGround || actor.position.y < y + 1.05) throw new Error('未跳到可放置竖井垫脚方块的高度');
+    if (!await placeAboveVisibleSupport(bot, target, check)) throw new Error('竖井垫脚支撑面不可见或放置时机已过');
+    if (block(bot,target)?.name !== material.name) throw new Error('未收到竖井垫脚方块落地确认');
     const next = target.offset(0,1,0);
     for (let i = 0; i < 14 && !standing(next); i++) {
       await ctx.sleep(50);

@@ -1637,6 +1637,7 @@ export const skills = {
       '从封闭庇护所里挖出一格宽、两格高的出口：先找一面外侧是空地的墙，挖掉脚下与头顶两格，再走到墙外并确认已经离开。',
     parameters: [
       {name: 'camp_column', type: 'boolean', required: false, default: false, description: '仅沿已核验的原竖井离开地下庇护所。'},
+      {name: 'open_column_only', type: 'boolean', required: false, default: false, description: '只从已开顶的原竖井继续回升，禁止再挖。'},
       {
         name: 'range',
         type: 'number',
@@ -1651,11 +1652,12 @@ export const skills = {
       const base = botPosition(ctx);
       if (!base) throw new Error('读不到 bot 的位置');
       if (ctx.autonomousGoal && ctx.goalId === 'stage:s5') {
-        const climbed = await leaveBuriedCamp(ctx);
+        if (args.open_column_only === true && args.camp_column !== true) throw new Error('需要原竖井离营任务');
+        const climbed = await leaveBuriedCamp(ctx, args.open_column_only === true);
         if (climbed === true) return {status: 'succeeded', detail: '已沿原竖井回到地表并落稳',
           data: {events: ['camp_column_landed']}};
         if (climbed === false || args.camp_column === true) throw new Error('未确认沿原竖井回到干地');
-      } else if (args.camp_column === true) throw new Error('竖井回升仅供自主 S5 地下营地使用');
+      } else if (args.camp_column === true || args.open_column_only === true) throw new Error('竖井回升仅供自主 S5 地下营地使用');
       const checkDoor = exit => !ctx.autonomousGoal || ctx.goalId !== 'stage:s5' || clearCampDoor(ctx, exit);
       const maxDistance = clampNumber(args.range, 3, 1, 3);
       const dirs = [

@@ -8,6 +8,7 @@ import WorldSync from 'prismarine-world/src/worldsync.js';
 import {Vec3} from 'vec3';
 import {bindFloodedCamp, leaveBuriedCamp, matchesFloodedCamp, repairFloodedCamp, returnableRoof} from '../camp_recovery.js';
 import {playerOverlapsBlock} from '../placement.js';
+import {navigationPathfinderPlugin} from '../navigation_session.js';
 import {onConnectedBank, sameWaterStall, touchesWater, waterEscapeSite, waterRecoveryCanRelease} from '../water_escape.js';
 
 const version = '1.21.1';
@@ -387,4 +388,49 @@ test('无氧气包且装备与瞄准各等待两刻时，在水流中维持眼�
   assert.ok(room.placements.every(p => p.feet.y > 60.18));
   assert.equal(room.controls.jump, false);
   assert.equal(room.bot.entity.onGround, true);
+});
+
+test('已开顶的营地从朝上开始，使用生产转向限速，在地面完成大角度转身后再逐层起跳', async () => {
+  const {ctx, bot, setBlock, digs, placements, ticks} = campScene({dry:true, dirtCount:7});
+  setBlock(roof, 'air');
+  bot.entity.pitch = 1.34;
+  bot.entity.yaw = 4.804;
+  let now = 0;
+  bot.look = (yaw, pitch) => {
+    bot.entity.yaw = yaw;
+    bot.entity.pitch = pitch;
+  };
+  navigationPathfinderPlugin(actor => {
+    actor.pathfinder = {goal:null, setGoal() {}, movements:{exclusionAreasStep:[]}};
+  }, {now: () => (now += 25)})(bot);
+  const sleep = ctx.sleep;
+  const jumps = [];
+  ctx.sleep = async ms => {
+    if (bot.getControlState('jump') && bot.entity.onGround) jumps.push(bot.entity.pitch);
+    await sleep(ms);
+  };
+  assert.equal(await leaveBuriedCamp(ctx, true), true);
+  assert.deepEqual(digs, []);
+  assert.equal(jumps.length, 3);
+  assert.ok(jumps.every(angle => angle < -1.35));
+  assert.equal(placements.length, 3);
+  assert.equal(ctx.countItem('dirt'), 4);
+  assert.equal(bot.entity.position.y, 63);
+  assert.equal(bot.entity.onGround, true);
+  assert.ok(ticks.some(t => t.feet.y > 63));
+});
+
+test('仅续接已开竖井时不破坏新顶盖，预瞄期间取消或转向失败都不能起跳', async () => {
+  for (const reason of ['lid','cancel','turn','block']) {
+    const room = campScene({dry:true, dirtCount:7});
+    if (reason !== 'lid') room.setBlock(roof, 'air');
+    if (reason === 'cancel') room.stimulus.look = () => { room.ctx.interrupted = true; };
+    if (reason === 'turn') room.bot.lookAt = async () => false;
+    if (reason === 'block') room.stimulus.look = () => room.setBlock(roof, 'gravel');
+    await assert.rejects(leaveBuriedCamp(room.ctx, true));
+    assert.equal(room.controls.jump, false);
+    assert.equal(room.ticks.length, 0);
+    assert.deepEqual(room.digs, []);
+    assert.deepEqual(room.placements, []);
+  }
 });
