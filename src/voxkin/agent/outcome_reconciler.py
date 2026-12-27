@@ -84,12 +84,14 @@ class OutcomeReconciler:
             "terminal_observation": data.get("observation"),
         }
 
-    async def _query(self, pending: dict) -> ActionStatusResult:
+    async def _query(self, pending: dict, timeout: float) -> ActionStatusResult | None:
         action_id = pending["action_id"]
         if self.query is None:
             return ActionStatusResult(action_id, "unknown", "Core 没有 Bridge 对账接口")
         try:
-            result = await self.query(action_id)
+            result = await asyncio.wait_for(self.query(action_id), timeout)
+        except asyncio.TimeoutError:
+            return None
         except Exception as error:
             return ActionStatusResult(action_id, "unknown", f"action_status 查询失败：{error}")
         if not self.receipt_matches(pending, result.action_id, result.data):
@@ -101,20 +103,30 @@ class OutcomeReconciler:
         saved_result: ActionStatusResult | None = None, refresh_legacy: bool = False,
     ) -> ActionStatusResult:
         deadline = time.monotonic() + timeout
+        # 零只关闭轮询，仍允许一次有界的初始查询。
+        first_timeout = timeout if timeout > 0 else 2.0
         if saved_result is None:
-            result = await self._query(pending)
+            result = await self._query(pending, first_timeout)
+            if result is None:
+                return ActionStatusResult(pending["action_id"], "unknown", "action_status 查询超时")
         else:
             result = saved_result
             if refresh_legacy and self.query is not None:
                 # 旧回执缺少会话与观察时允许补查，Bridge 忘记结果也仍保留已确认的终态。
-                fresh = await self._query(pending)
-                if fresh.status == saved_result.status and self.receipt_matches(
+                fresh = await self._query(pending, first_timeout)
+                if fresh is not None and fresh.status == saved_result.status and self.receipt_matches(
                     pending, fresh.action_id, fresh.data, check_observation=True,
                 ):
                     result = fresh
         while result.status in ACTIVE_RECEIPTS and time.monotonic() < deadline and not stopped():
             await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
-            if stopped():
+            remaining = deadline - time.monotonic()
+            if stopped() or remaining <= 0:
                 break
-            result = await self._query(pending)
+            fresh = await self._query(pending, remaining)
+            if fresh is None:
+                break
+            # 暂时查不到回执不能覆盖此前确认的在途状态。
+            if fresh.status != "unknown":
+                result = fresh
         return result

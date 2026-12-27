@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from voxkin.agent.goal_methods import _s4_stable_world_id
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.obsidian_return import next_obsidian_waypoint
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation, failure_reason
@@ -90,7 +91,12 @@ def inspect_obsidian_site(
                 )
         detail = str(entry.get("result_detail") or "")
         if entry.get("status") in {"blocked", "failed", "partial"} and any(reason in detail for reason in local_failures):
-            site = (entry.get("terminal_observation") or (entry.get("result_data") or {}).get("observation") or {}).get("position")
+            terminal = entry.get("terminal_observation") or (entry.get("result_data") or {}).get("observation") or {}
+            old_world = _s4_stable_world_id(terminal)
+            current_world = _s4_stable_world_id(state)
+            if old_world and current_world and old_world != current_world:
+                continue
+            site = terminal.get("position")
             water_unreachable = any(reason in detail for reason in water_failures)
             if finite_position(site):
                 if "静止岩浆源耗尽" in detail:

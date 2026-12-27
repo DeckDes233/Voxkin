@@ -573,10 +573,12 @@ def review(state: dict, world: dict, now: float, *,
         if due:
             monitor["reason"] = due
         return "budget_recovery_exhausted", None
+    if not can_escalate and not paid:
+        if due:
+            monitor["reason"] = due
+        return "budget_recovery_exhausted", None
     if due:
         _open_recovery_window(state, monitor, budget, watchdog, due, used, now)
-    if not can_escalate and not paid:
-        return "budget_recovery_exhausted", None
     if not paid:
         monitor["escalations"] += 1
     monitor.update(phase="ESCALATING", incident_open=True, failed_streak=0)

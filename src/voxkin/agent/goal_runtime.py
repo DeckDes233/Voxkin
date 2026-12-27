@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from typing import Any, Awaitable, Callable
 
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
+from voxkin.agent.actions import MIN_TIMEOUT_S
 from voxkin.agent.blaze_progress import restore_combat_method_retries
 from voxkin.agent.cognitive_recovery import (
     COGNITIVE_OBSERVATION,
@@ -3149,6 +3150,14 @@ class GoalRuntime:
             pending["cognitive_terminal_saved"] = True
             self._save()
 
+    def _defer_active_receipt(self, pending: dict, status: str) -> None:
+        pending["status"] = status
+        self.state["status"] = "waiting"
+        self.state["block_reason"] = f"Bridge action_id {pending['action_id']} 仍为 {status}；保留原 action_id 等待 terminal receipt"
+        self.state.setdefault("recovery", {}).update(needs_reconcile=True, reason="bridge_action_still_active")
+        self._save()
+        self._mark_reconciliation_active()
+
     async def _reconcile_pending(self, state: dict[str, Any]) -> bool:
         pending = self.state.get("pending_action")
         recovery = self.state.setdefault("recovery", {})
@@ -3186,12 +3195,7 @@ class GoalRuntime:
             self._settle_stopped_receipt(result.action_id, result.status, result.data, result.detail)
             return False
         if result.status in ACTIVE_RECEIPTS:
-            pending["status"] = result.status
-            self.state["status"] = "waiting"
-            self.state["block_reason"] = f"Bridge action_id {action_id} 仍为 {result.status}；保留原 action_id 等待 terminal receipt"
-            recovery.update({"needs_reconcile": True, "reason": "bridge_action_still_active"})
-            self._save()
-            self._mark_reconciliation_active()
+            self._defer_active_receipt(pending, result.status)
             return False
         if result.status in TERMINAL_RECEIPTS:
             if self._outcomes.receipt_matches(pending, result.action_id, result.data, check_observation=True):
@@ -3349,6 +3353,9 @@ class GoalRuntime:
                 return self._resolve_interrupted_action(pending, result.status, current, result.data)
             tool = str(pending.get("tool") or "")
             self.state["pending_action"] = None
+            if result.status == "succeeded":
+                pending["verification_error"] = reason
+                self._progress.settle_subtask(self.state, pending, result.data)
             record_original_attempt(self.store, self.task_id, self.state, pending, result.data)
             if self._effect_class(tool, str(pending.get("effect_class") or "")) == "replan":
                 self._record_s4_action_outcomes(pending, result.status, current, result.data)
@@ -4887,20 +4894,19 @@ class GoalRuntime:
             monitor = self.state.get("autonomy")
             if not monitor or self._s4_interrupted_relocation_before_review(state_before, monitor) != (step, method_key):
                 return "retry"
-        verification_site = step.verify.get("site")
         counters = self.state.get("counters") or {}
         if int(counters.get("recovery_budget_version", 0) or 0) < RECOVERY_BUDGET_VERSION:
             self._initialize_recovery_budgets()
-        if not self._progress.can_dispatch(self.state, time.time()):
+        now = time.time()
+        remaining = absolute_deadline(self.state) - now
+        if remaining < MIN_TIMEOUT_S:
+            self._block_elapsed()
+            return "blocked"
+        if not self._progress.can_dispatch(self.state, now):
             if self.state.get("autonomy"):
-                self._block("budget_hard_limit", "已到达动作总数上限或剩余时间不足以准入 Bridge 动作")
-            elif time.time() >= absolute_deadline(self.state):
-                self._block_elapsed()
+                self._block("budget_hard_limit", "已到达动作总数上限")
             else:
                 self._block("budget_actions", "目标动作预算耗尽")
-            return "blocked"
-        if verification_site in S4_WATER_LAYER_STEPS and absolute_deadline(self.state) - time.time() < 5:
-            self._block_elapsed()
             return "blocked"
         if self._transport_recovery_budget_exhausted():
             self._block_transport_recovery_budget(method_key=method_key)
@@ -4933,8 +4939,7 @@ class GoalRuntime:
                 return "dead"
         action = prepare_action(
             self.goal, self._method_stage, plan, self.state, state_before,
-            action_id=uuid.uuid4().hex[:12], now=time.time(), strategy=strategy,
-            limit_to_deadline=self.policy is not None,
+            action_id=uuid.uuid4().hex[:12], now=now, strategy=strategy,
         )
         if action is None:
             return "retry"
@@ -4947,6 +4952,9 @@ class GoalRuntime:
         step, pending = action.step, action.pending
         status, data, detail = delivery.status, delivery.data, delivery.detail
         action_id, method_key = pending["action_id"], pending["method_key"]
+        if status in ACTIVE_RECEIPTS:
+            self._defer_active_receipt(pending, status)
+            return "waiting"
         self._store_terminal_receipt(pending, status, data, detail, confirmed=delivery.confirmed)
         self._persist_cognitive_terminal(pending)
         if self._is_unsettled_descent(pending):
@@ -5072,6 +5080,8 @@ class GoalRuntime:
             if verification_site in S4_WATER_LAYER_STEPS:
                 return "done" if self._resolve_interrupted_action(pending, status, latest, data) else "blocked"
             self.state["pending_action"] = None
+            if status == "succeeded":
+                pending["verification_error"] = reason
             record_original_attempt(self.store, self.task_id, self.state, pending, data)
             self._progress.record(self.state, pending, data, time.time())
             if step.verify.get("site") in {_S5_FLINT_SURFACE, S5_FURNACE_RETREAT} and pending.get("receipt_confirmed") is True:

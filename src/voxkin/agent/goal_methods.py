@@ -251,8 +251,7 @@ def _hunt_closing(state: dict) -> bool:
 
 
 def _danger_now(state: dict[str, Any]) -> bool:
-    executor = state.get("executor") or {}
-    if executor.get("safety_active") is True:
+    if safety_holds_executor(state):
         return True
     if state.get("danger") is True or state.get("hostile_nearby") is True:
         return True
@@ -296,7 +295,7 @@ def early_craft(inventory: dict[str, Any], item: str, table_available: bool = Fa
         wood = early_planks(inventory, planks, item)
         if wood:
             return wood
-    if inventory_count(inventory, "cobblestone") < cobble:
+    if _s4_stone_material_count(inventory) < cobble:
         if not any(inventory_count(inventory, pick) for pick in S3_ANY_PICKAXES):
             return early_craft(inventory, "wooden_pickaxe", table_available)
         return _s3_action("补齐圆石", "mine_collect", {"block": "stone", "count": cobble, "range": 48},

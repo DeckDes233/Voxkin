@@ -106,6 +106,9 @@ class GoalObservation:
             session_id = str(state.get("session_id") or "")
             if not session_id:
                 return False, "缺少 Bridge session_id"
+            last_version = _version(self.last_observation)
+            if last_version is not None and session_id == last_version[0] and revision < last_version[1]:
+                return False, "观察早于已使用的同会话 revision"
             death_revision = maybe_int(self.pending_respawn.get("revision"))
             if (state.get("session_id") == self.pending_respawn.get("session_id")
                     and death_revision is not None and revision <= death_revision):
@@ -173,6 +176,12 @@ class GoalObservation:
         if not isinstance(terminal_executor, dict) or "active_action_id" not in terminal_executor:
             return TerminalObservation(False, "终态 observation 缺少 executor.active_action_id")
         terminal_session = str(terminal.get("session_id") or "")
+        dispatch_baseline = self.dispatch_action_baseline(pending)
+        if (dispatch_baseline is not None and terminal_session != dispatch_baseline[0]
+                and status not in {"dead", "disconnected"}):
+            if current.get("session_id") == dispatch_baseline[0]:
+                return TerminalObservation(False, "当前 observation 仍是原动作 session；终态 receipt observation 属于其他 session")
+            return TerminalObservation(False, "当前 session 与终态 receipt 不一致，且 receipt 不属于原动作 session")
         terminal_version = _version(terminal)
         if str(terminal_executor.get("active_action_id") or "") == str(pending.get("action_id") or ""):
             return self._fresh_terminal_receipt_without_observation(

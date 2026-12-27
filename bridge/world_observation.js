@@ -146,9 +146,12 @@ function observePortalBank(bot, makeVec) {
 }
 
 function inspectShelterDetails(bot, remembered, makeVec = (x, y, z) => ({ x, y, z })) {
-  if (!remembered?.position || ![3, 4, 5].includes(Number(remembered.size))) {
+  if (!remembered?.position || ![3, 4, 5].includes(Number(remembered.size))
+      || ![remembered.position.x, remembered.position.y, remembered.position.z].every(Number.isFinite)
+      || (remembered.dimension && remembered.dimension !== bot?.game?.dimension)) {
     return {
       observation: { position: null, size: null, sealed: false, inside: false },
+      positionInside: null,
       nearbyBeds: [],
     };
   }
@@ -211,11 +214,18 @@ function inspectShelterDetails(bot, remembered, makeVec = (x, y, z) => ({ x, y, 
   const relativeX = botPosition ? Math.floor(botPosition.x) - position.x : Number.NaN;
   const relativeY = botPosition ? Math.floor(botPosition.y) - position.y : Number.NaN;
   const relativeZ = botPosition ? Math.floor(botPosition.z) - position.z : Number.NaN;
-  const currentCell = botPosition
+  const knownPosition = [relativeX, relativeY, relativeZ].every(Number.isFinite);
+  const interior = knownPosition && relativeX > min && relativeX < max && relativeZ > min && relativeZ < max
+    && relativeY >= 1 && relativeY <= 2;
+  const exterior = knownPosition && (relativeX < min || relativeX > max || relativeZ < min || relativeZ > max
+    || relativeY < 0 || relativeY > 3);
+  // 墙格（含开口）、地板和屋顶都不能证明已经越过庇护所边界。
+  const positionInside = interior ? true : exterior ? false : null;
+  const currentCell = knownPosition
     ? bot?.blockAt?.(makeVec(Math.floor(botPosition.x), Math.floor(botPosition.y), Math.floor(botPosition.z)))
     : null;
   const clearCurrentCell = Boolean(currentCell && (currentCell.boundingBox === 'empty' || /_bed$/.test(String(currentCell.name || ''))));
-  const inside = sealed && clearCurrentCell && relativeX > min && relativeX < max && relativeZ > min && relativeZ < max && relativeY >= 1 && relativeY <= 2;
+  const inside = sealed && clearCurrentCell && interior;
   const observation = {
     position: { x: position.x, y: position.y, z: position.z },
     size,
@@ -230,7 +240,7 @@ function inspectShelterDetails(bot, remembered, makeVec = (x, y, z) => ({ x, y, 
     observation.missing_blocks = missingBlocks;
     observation.unsafe_blocks = unsafeBlocks;
   }
-  return { observation, nearbyBeds: [...nearbyBeds.values()] };
+  return { observation, positionInside, nearbyBeds: [...nearbyBeds.values()] };
 }
 
 export function inspectShelter(bot, remembered, makeVec = (x, y, z) => ({ x, y, z })) {
@@ -314,6 +324,7 @@ export function createObservation(bot, options) {
     .sort((left, right) => left.distance - right.distance)
     .slice(0, 8);
   const shelterDetails = inspectShelterDetails(bot, shelter, makeVec);
+  const time = bot?.time;
   return {
     session_id: sessionId,
     world_id: options.worldId || sessionId,
@@ -330,9 +341,9 @@ export function createObservation(bot, options) {
     health: Number.isFinite(health) ? health : null,
     food: Number.isFinite(Number(bot?.food)) ? Number(bot.food) : null,
     dimension: String(bot?.game?.dimension || ''),
-    time: Number(bot?.time?.timeOfDay ?? -1),
-    day: Number(bot?.time?.day ?? -1),
-    is_day: Boolean(bot?.time?.isDay),
+    time: Number.isFinite(time?.timeOfDay) && time.timeOfDay >= 0 ? time.timeOfDay : null,
+    day: Number(time?.day ?? -1),
+    is_day: typeof time?.isDay === 'boolean' ? time.isDay : null,
     weather: bot?.thunderState > 0 ? 'thunder' : bot?.rainState > 0 ? 'rain' : 'clear',
     players,
     inventory,
@@ -363,6 +374,7 @@ export function createObservation(bot, options) {
     collection_within_reach: true,
     held: bot?.heldItem ? bot.heldItem.name : '',
     shelter: shelterDetails.observation,
+    shelter_position_inside: ready === true ? shelterDetails.positionInside : null,
     nearby_beds: shelterDetails.nearbyBeds,
   };
 }

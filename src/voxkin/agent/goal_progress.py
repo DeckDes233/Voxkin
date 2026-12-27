@@ -55,6 +55,7 @@ class ProgressTracker:
         subtask.update(action_id=pending["action_id"], status="running", receipt_confirmed=False)
         subtask.pop("reason", None)
         subtask.pop("needs_reconcile", None)
+        subtask.pop("verification_error", None)
         subtasks[subtask_id] = subtask
         while len(subtasks) > MAX_SAVED_SUBTASKS:
             del subtasks[next(iter(subtasks))]
@@ -75,7 +76,13 @@ class ProgressTracker:
         if not isinstance(subtask, dict) or not action_id or subtask.get("action_id") != action_id or not status:
             return False
         updated = {**subtask, "status": status, "receipt_confirmed": pending.get("receipt_confirmed") is True}
-        reason = data.get("reason")
+        # 保留 Bridge 终态，同时让目标索引反映独立验收的结果。
+        verification_error = pending.get("verification_error") or subtask.get("verification_error")
+        if status in {"succeeded", "failed"} and verification_error:
+            updated.update(status="failed", verification_error=verification_error)
+            reason = "method_condition_missing"
+        else:
+            reason = data.get("reason")
         if isinstance(reason, str) and reason:
             updated["reason"] = reason
         else:

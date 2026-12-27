@@ -126,7 +126,7 @@ def _baselines(goal: GoalSpec, method_stage: str, plan: ActionPlan, world: dict,
 
 def prepare_action(
     goal: GoalSpec, method_stage: str, plan: ActionPlan, checkpoint: dict, world: dict, *,
-    action_id: str, now: float, strategy: StrategySelection | None = None, limit_to_deadline: bool = False,
+    action_id: str, now: float, strategy: StrategySelection | None = None,
 ) -> PreparedAction | None:
     # 只生成候选记录。世界、进度和预算在所有检查通过前保持原样。
     step, method_key, step_index = plan.step, plan.method_key, plan.step_index
@@ -184,12 +184,11 @@ def prepare_action(
         }
     monitor = checkpoint.get("autonomy")
     _baselines(goal, method_stage, plan, world, pending, bool(monitor))
-    if monitor or limit_to_deadline or plan.station_craft or step.verify.get("site") in S4_WATER_LAYER_STEPS:
-        remaining = (monitor["hard_deadline_at"] if monitor else absolute_deadline(checkpoint)) - now
-        if remaining <= 0:
-            return None
-        step = replace(step, timeout_s=min(step.timeout_s, remaining))
-        pending["timeout_s"] = step.timeout_s
+    remaining = absolute_deadline(checkpoint) - now
+    if remaining <= 0:
+        return None
+    step = replace(step, timeout_s=min(step.timeout_s, remaining))
+    pending["timeout_s"] = step.timeout_s
     if plan.continuation:
         pending["s4_interrupted_relocation_reservation"] = plan.continuation
     if plan.station_craft:

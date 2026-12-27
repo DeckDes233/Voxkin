@@ -13,8 +13,8 @@ from voxkin.agent.cognitive_recovery import (
 from voxkin.agent.goal_methods import (
     _bed_inside,
     _fresh_terminal_state,
+    _shelter_bounds,
     _shelter_structurally_ready,
-    canonical_s5_portal_dimension,
     verify_s4_depth_reached,
 )
 from voxkin.agent.goal_observation import GoalObservation, s4_fresh_terminal_observation
@@ -176,16 +176,16 @@ class MethodVerifier:
             return False, "改道缺少新鲜位置回执"
         distance = math.hypot(end["x"] - origin["x"], end["z"] - origin["z"])
         kind, site = condition.get("type"), condition.get("site")
-        if kind in {"s5_nether_portal_detour", "s5_nether_short_retreat"} and canonical_s5_portal_dimension(observation.get("dimension")) != "minecraft:the_nether":
-            return False, "返门改道后未观察到角色仍在下界"
-        if kind == "s5_nether_short_retreat":
-            arrived = observation.get("nether_footing")
-            if (not isinstance(arrived, dict) or any(type(arrived.get(a)) is not int for a in "xyz")
-                    or any(arrived[a] != math.floor(end[a]) for a in "xz")
-                    or arrived["y"] not in {math.floor(end["y"]), math.ceil(end["y"])}):
-                return False, "未确认短撤后已踩到安全干地"
-            moved = any(arrived[a] != math.floor(origin[a]) for a in "xz")
-            return status == "succeeded" and moved, "已短撤到新的干地" if moved else "短撤后仍在原格"
+        if kind in {"s5_nether_portal_detour", "s5_nether_short_retreat"}:
+            if (observation.get("alive") is not True or observation.get("ready") is not True
+                    or nether_site(observation) is None
+                    or observation["nether_footing"]["y"] not in {math.floor(end["y"]), math.ceil(end["y"])}):
+                return False, "未确认返门改道后踩到下界安全干地"
+            if condition.get("threat_free") and observation.get("nether_mining_hostiles") != []:
+                return False, "返门改道后未确认附近没有敌怪"
+            if kind == "s5_nether_short_retreat":
+                moved = any(math.floor(end[a]) != math.floor(origin[a]) for a in "xz")
+                return status == "succeeded" and moved, "已短撤到新的干地" if moved else "短撤后仍在原格"
         if self.method_stage == "S4":
             hazard = condition.get("hazard") or {}
             if (not finite_position(hazard) or math.hypot(end["x"] - hazard["x"], end["z"] - hazard["z"]) < 7
@@ -279,8 +279,22 @@ class MethodVerifier:
             ok = shelter.get("sealed") is True and shelter.get("inside") is True
             return ok, "已在封闭营地内" if ok else "尚未确认角色在封闭营地内"
         if kind == "outside_shelter":
-            ok = (state.get("shelter") or {}).get("inside") is not True
-            return ok, "角色已离开庇护所" if ok else "角色仍在庇护所内"
+            # 敞开的庇护所也可以仍在里面。新 Bridge 单独报告脚位与边界的关系。
+            shelter = state.get("shelter") or {}
+            if "shelter_position_inside" in state:
+                ok = state["shelter_position_inside"] is False
+            elif "position" in shelter or "bounds" in shelter:
+                bounds = _shelter_bounds(shelter)
+                feet = state.get("position")
+                ok = bool(bounds and finite_position(feet) and all(
+                    finite_position(bounds[edge]) for edge in ("min", "max")
+                ) and all(bounds["min"][axis] < bounds["max"][axis] for axis in "xyz") and any(
+                    not bounds["min"][axis] <= math.floor(float(feet[axis])) <= bounds["max"][axis]
+                    for axis in "xyz"
+                ))
+            else:
+                ok = shelter.get("inside") is False
+            return ok, "角色已离开庇护所" if ok else "尚未确认角色已离开庇护所"
         if self.method_stage == "S4" and kind == "s4_depth_reached":
             return verify_s4_depth_reached(condition, state)
         if self.goal_stage == "S2":

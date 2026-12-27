@@ -312,7 +312,9 @@ def evaluate_condition(
         if not _has_bed_inside(state):
             reasons.append("庇护所内没有可见床")
         is_day = _is_day(state)
-        if is_day is False:
+        if is_day is None:
+            reasons.append("当前昼夜状态未知")
+        elif is_day is False:
             context["night_required"] = True
         if context.get("night_required") and (
             is_day is not True
