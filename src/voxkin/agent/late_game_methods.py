@@ -345,6 +345,12 @@ def _s5_low_health_dusk(step: StepSpec, state: dict, ledger: dict) -> StepSpec |
     return None
 
 
+def _surface_camp(state: dict) -> StepSpec:
+    return StepSpec("天黑前用现有方块搭就地庇护所", "make_shelter", {"size": 3},
+                    {"type": "sealed_camp", "camp_day": state.get("day")},
+                    retries=1, timeout_s=180, effect_class="replan")
+
+
 def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> StepSpec | None:
     shelter = state.get("shelter") or {}
     if shelter.get("inside") is True and shelter.get("sealed") is True:
@@ -381,7 +387,11 @@ def _s5_night_exposure(work: StepSpec | None, state: dict, ledger: dict) -> Step
         return local
     stock = sum(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)
     if stock:
-        camp = StepSpec("检查脚下是否能封出小庇护所", "make_shelter", {"size": 3, "use_ground": True},
+        args = {"size": 3, "use_ground": True}
+        if failures.get(late_method_key("S5", _surface_camp(state))):
+            # 地下外壳不合格时不得再回退到当日已失败的地面施工。
+            args["ground_only"] = True
+        camp = StepSpec("检查脚下是否能封出小庇护所", "make_shelter", args,
                         {"type": "sealed_camp", **night}, retries=1, timeout_s=40, effect_class="replan")
         if not failures.get(late_method_key("S5", camp)):
             return camp
@@ -732,13 +742,13 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
                 return None, None
             access = state.get("surface_access") or {}
             stock = sum(inventory_count(state.get("inventory") or {}, item) for item in S2_SHELTER_BLOCKS)
-            if stock >= 25 and access.get("connected_land") is True and not access.get("in_water"):
-                camp = StepSpec("天黑前用现有方块搭就地庇护所", "make_shelter", {"size": 3},
-                                {"type": "sealed_camp", "camp_day": state.get("day")},
-                                retries=1, timeout_s=180, effect_class="replan")
-                if not failures.get(late_method_key(ledger.get("stage", ""), camp)):
-                    return camp, None
-            if ledger.get("stage") == "S5" and state.get("is_day") is False and dry_overworld_surface(state):
+            camp = _surface_camp(state)
+            camp_failed = failures.get(late_method_key(ledger.get("stage", ""), camp))
+            if not camp_failed and stock >= 25 and access.get("connected_land") is True and not access.get("in_water"):
+                return camp, None
+            # 当日地面施工失败后，趁仍有天光检查附近的干地避难点。
+            if (ledger.get("stage") == "S5" and dry_overworld_surface(state)
+                    and (state.get("is_day") is False or camp_failed)):
                 work = None
                 inventory = state.get("inventory") or {}
                 if (ledger.get("s5_rebuilding_field_gear") and (state.get("food") or 0) >= 18

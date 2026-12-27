@@ -45,7 +45,10 @@ function stairWorld(blockAt) {
 
 function campCornerScene(change) {
   const blocks = new Map();
-  const {ctx, bot, controls} = stairWorld(p => blocks.get(p.toString()) ?? (p.y <= 64 ? 'grass_block' : 'air'));
+  const {ctx, bot, controls} = stairWorld(p => {
+    if (change === 'shallow' && p.y < 64) return 'air';
+    return blocks.get(p.toString()) ?? (p.y <= 64 ? 'grass_block' : 'air');
+  });
   // 582 的站位和施工位置。到达室内格时寻路已经交权，但身体仍压着西北角。
   bot.entity.position = new Vec3(52.68, 65, 138.29);
   bot.entity.width = 0.6;
@@ -101,6 +104,19 @@ for (const change of ['interrupt', 'hostile', 'water', 'world', 'damage', 'obstr
     assert.ok(Object.values(controls).every(value => !value));
   });
 }
+
+test('地面施工已失败且干地只有一层时，地下备选不能退回同一处搭墙', async () => {
+  const {ctx, bot, placed} = campCornerScene('shallow');
+  assert.equal(bot.blockAt(new Vec3(53, 63, 139)).name, 'air');
+  let digs = 0, trips = 0;
+  ctx.breakBlock = async () => { digs++; };
+  ctx.travelTo = async () => { trips++; };
+  const args = {size: 3, use_ground: true, ground_only: true};
+  await assert.rejects(survivalSkills.make_shelter.handler(args, ctx), /没有满足逐格检查的地下庇护所位置/);
+  assert.equal(digs, 0);
+  assert.equal(trips, 0);
+  assert.deepEqual(placed, []);
+});
 
 function surfaceDropFixture({end = 23, ordinary = false} = {}) {
   const fixture = stairWorld(p => {

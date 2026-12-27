@@ -14,6 +14,36 @@ from voxkin.agent.runner import StepSpec, Verifier
 from voxkin.agent.tasks import TaskStore
 
 
+def test_s5_failed_surface_camp_uses_a_distinct_dry_shelter_before_night():
+    state = world(cobblestone=211)
+    state.update(day=5, time=10196, position={"x": 53.48, "y": 65, "z": 139.48},
+                 overworld_mining_hostiles=[], overworld_search_hostiles=[], on_fire=False,
+                 shelter={"inside": False, "sealed": False},
+                 surface_access={"sky_light": 15, "dry_footing": True, "connected_land": True, "in_water": False})
+    hunt = StepSpec("寻找食物", "hunt_animal", {}, {"type": "inventory"})
+    failed = {}
+    ledger = {"stage": "S5", "counters": {"method_failures": failed}}
+    first, _ = prepare_late_action(hunt, 2, state, ledger)
+    assert first.tool == "make_shelter" and first.arguments == {"size": 3}
+    failed[late_method_key("S5", first)] = 1
+
+    second, index = prepare_late_action(hunt, 2, state, ledger)
+    assert second and second.tool == "make_shelter" and index is None
+    assert second.arguments == {"size": 3, "use_ground": True, "ground_only": True}
+    depleted = {**state, "is_day": False, "inventory": {"cobblestone": 1}}
+    assert prepare_late_action(hunt, 2, depleted, ledger)[0].arguments == second.arguments
+    assert late_method_key("S5", second) not in failed
+    assert "late_game_wait_reason" not in ledger
+    for unsafe in ({"overworld_search_hostiles": [{"name": "phantom"}]}, {"on_fire": True},
+                   {"executor": {"safety_active": True}}, {"shelter": {"inside": True, "sealed": True}}):
+        assert prepare_late_action(hunt, 2, {**state, **unsafe}, ledger)[0] is None
+
+    failed[late_method_key("S5", second)] = 1
+    third, _ = prepare_late_action(hunt, 2, state, ledger)
+    assert third and third.tool == "explore_mining_site" and third.arguments["connected_route"]
+    assert prepare_late_action(hunt, 2, {**state, "day": 6}, ledger)[0].verify["camp_day"] == 6
+
+
 def test_s5_burning_delays_combat_until_a_fresh_world_observation_clears_it():
     world = {"dimension": "the_nether", "health": 16.53, "food": 20, "on_fire": True}
     ledger = {"stage": "S5"}
