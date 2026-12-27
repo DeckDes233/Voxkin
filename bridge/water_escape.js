@@ -625,7 +625,8 @@ export function allowedDuringWaterEscape(tool) {
 }
 // 客户端的光照 section 缺失时 prismarine-chunk 返回 0。仅在整列到天顶都是空气时补判直射天光。
 export function surfaceSkyLight(bot, position) {
-  const reported = bot.blockAt(position, false)?.skyLight;
+  const foot = bot.blockAt(position, false);
+  const reported = foot?.skyLight;
   if (reported !== 0 || !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) return reported;
   const col = bot.world?.getColumnAt?.(position);
   if (!col?.sections || !Number.isInteger(col.minY) || !Number.isInteger(col.worldHeight)) return reported;
@@ -635,13 +636,18 @@ export function surfaceSkyLight(bot, position) {
   const states = bot.registry?.blocksByName;
   if (!Number.isInteger(states?.air?.defaultState)) return reported;
   const air = new Set([states.air.defaultState, states.cave_air?.defaultState, states.void_air?.defaultState].filter(Number.isInteger));
+  // 1.21.1 的矮草占据脚格却不减弱垂直天光。只在脚下状态和注册表相符时接受，头顶仍须整列为空气。
+  const grass = states.short_grass;
+  const clearGrass = foot.name === 'short_grass' && grass?.transparent === true && grass.filterLight === 0
+    && grass.boundingBox === 'empty' && Number.isInteger(grass.defaultState) && foot.stateId === grass.defaultState;
   for (let y = y0; y < top;) {
     const section = col.sections[(y - col.minY) >> 4];
     const end = Math.min(top, (Math.floor(y / 16) + 1) * 16);
     if (section && section.solidBlockCount !== 0) {
       for (let h = y; h < end; h++) {
         local.y = h & 15;
-        if (!air.has(section.get(local))) return reported;
+        const state = section.get(local);
+        if (!air.has(state) && !(h === y0 && clearGrass && state === foot.stateId)) return reported;
       }
     }
     y = end;

@@ -7,6 +7,33 @@ import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, 
 const block = (name, box = 'empty', props = {}) => ({ name, boundingBox: box, getProperties: () => props });
 const water = block('water'), air = block('air'), stone = block('iron_ore', 'block');
 
+test('脚格矮草仅在同一已加载列整列露天且不滤光时补判直射天光',()=>{
+  const pos=new Vec3(-15,63,68);
+  const section={solidBlockCount:1, get:p=>p.y===15 ? 2 : 0};
+  const column={minY:-64,worldHeight:384,sections:[]};
+  column.sections[7]=section;
+  const foot={name:'short_grass',stateId:2,skyLight:0};
+  const grass={defaultState:2,transparent:true,filterLight:0,boundingBox:'empty'};
+  const bot={blockAt:()=>foot,game:{dimension:'overworld'},world:{getColumnAt:()=>column},
+    registry:{blocksByName:{air:{defaultState:0},short_grass:grass}}};
+  assert.equal(surfaceSkyLight(bot,pos),15);
+  for (const state of [2,3,4]) {
+    column.sections[8]={solidBlockCount:1,get:p=>p.y===0 ? state : 0};
+    assert.equal(surfaceSkyLight(bot,pos),0);
+  }
+  delete column.sections[8];
+  grass.filterLight=1;
+  assert.equal(surfaceSkyLight(bot,pos),0);
+  grass.filterLight=0;
+  foot.skyLight=8;
+  assert.equal(surfaceSkyLight(bot,pos),8);
+  foot.skyLight=0;
+  foot.stateId=4;
+  assert.equal(surfaceSkyLight(bot,pos),0);
+  bot.world.getColumnAt=()=>null;
+  assert.equal(surfaceSkyLight(bot,pos),0);
+});
+
 test('主世界已加载的露天空气列有直射天光，隔着顶板或未加载时保留原值', () => {
   const pos = new Vec3(-15, 63, 68);
   const column = {minY: -64, worldHeight: 384, sections: []};
