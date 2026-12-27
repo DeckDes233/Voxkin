@@ -5,6 +5,7 @@
 import { shaftFlowBarrier, shallowSurfaceExit, waterLike } from '../water_escape.js';
 import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
 import { isDryPlacementTarget } from '../placement.js';
+import {centerOnDryFooting} from '../station_reposition.js';
 import { besideDrop, dryMiningFooting, followDryGroundCells, reachableDryGround } from '../dry_footing.js';
 import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
 import {hasNavigationCover, navigationStandAt} from '../navigation_risk.js';
@@ -545,10 +546,22 @@ async function moveClearOfShelterCell(ctx, plan, center, x, y, z, { force = fals
       continue;
     }
     if (!entityIntersectsBlock(bot.entity, x, y, z)) return true;
+    // GoalNear 到达室内格就交权，格边的玩家仍可能压住相邻墙角。
+    const foot = bot.entity.position.floored?.();
+    if (foot && foot.x === spot.x && foot.y === spot.y && foot.z === spot.z &&
+        ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension)) {
+      const available = () => ctx.nearbyHostiles?.(COMBAT_SEARCH_HOSTILE_RADIUS)?.length === 0 &&
+        isDryPlacementTarget(blockAt(bot, x, y, z));
+      const centered = await centerOnDryFooting(ctx, foot, available);
+      assertNotInterrupted(ctx, '搭建庇护所');
+      if (!centered) throw new Error(`无法安全回中，停止在 (${x}, ${y}, ${z}) 施工`);
+      if (!entityIntersectsBlock(bot.entity, x, y, z)) return true;
+    }
     failures.push(`移动后仍与 (${x}, ${y}, ${z}) 相交`);
   }
 
-  const location = `(${current.x.toFixed(2)}, ${current.y.toFixed(2)}, ${current.z.toFixed(2)})`;
+  const actual = bot.entity.position;
+  const location = `(${actual.x.toFixed(2)}, ${actual.y.toFixed(2)}, ${actual.z.toFixed(2)})`;
   const reason = failures.length ? `；${failures.join('；')}` : '；没有可用的室内站位';
   throw new Error(`无法离开庇护所目标 (${x}, ${y}, ${z}) 的放置区域，当前位置 ${location}${reason}`);
 }

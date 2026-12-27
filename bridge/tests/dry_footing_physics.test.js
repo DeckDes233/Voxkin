@@ -12,6 +12,7 @@ import { dryMiningFooting, findNetherGroundRoute, followDryGround, followDryGrou
 import {ironApproaches} from '../iron_approach.js';
 import {blockInReach} from '../pathfinder_control.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
+import {skills as survivalSkills} from '../skills/survival.js';
 import { skills as explorationSkills } from '../skills/exploration.js';
 import { skills as combatSkills } from '../skills/combat.js';
 import { skills as netherSkills } from '../skills/nether.js';
@@ -40,6 +41,65 @@ function stairWorld(blockAt) {
   const physics = physicsModule.Physics(data, world);
   const ctx = {bot, sleep: async () => physics.simulatePlayer(new physicsModule.PlayerState(bot, controls), world).apply(bot)};
   return {ctx, bot, controls};
+}
+
+function campCornerScene(change) {
+  const blocks = new Map();
+  const {ctx, bot, controls} = stairWorld(p => blocks.get(p.toString()) ?? (p.y <= 64 ? 'grass_block' : 'air'));
+  // 582 的站位和施工位置。到达室内格时寻路已经交权，但身体仍压着西北角。
+  bot.entity.position = new Vec3(52.68, 65, 138.29);
+  bot.entity.width = 0.6;
+  bot.findBlocks = () => [new Vec3(53, 64, 139)];
+  bot.inventory.items = () => [{name: 'cobblestone', count: 64}];
+  bot.world = {};
+  let danger = false;
+  ctx.nearbyHostiles = () => danger ? [{name: 'skeleton'}] : [];
+  ctx.travelTo = async (_x, _y, _z, radius) => {
+    // 先在实心地面经历一帧重力，带入已站稳时的竖直速度。
+    await tick();
+    if (radius === 0) bot.entity.position = new Vec3(53.258997, 65, 139.272326);
+  };
+  const tick = ctx.sleep;
+  ctx.sleep = async () => {
+    await tick();
+    if (change === 'interrupt') ctx.interrupted = true;
+    if (change === 'hostile') danger = true;
+    if (change === 'water') blocks.set(new Vec3(53, 65, 139).toString(), 'water');
+    if (change === 'world') bot.world = {};
+    if (change === 'damage') bot.health -= 1;
+    if (change === 'obstruction') blocks.set(new Vec3(52, 65, 138).toString(), 'stone');
+  };
+  const placed = [];
+  ctx.placeBlock = async ({x, y, z, block}) => {
+    const p = bot.entity.position;
+    if (Math.abs(p.x - x - 0.5) < 0.8 && Math.abs(p.z - z - 0.5) < 0.8 && y < p.y + 1.8 && y + 1 > p.y) {
+      assert.fail('身体还挡住施工位置');
+    }
+    placed.push([x, y, z]);
+    blocks.set(new Vec3(x, y, z).toString(), block);
+  };
+  return {ctx, bot, controls, placed};
+}
+
+test('庇护所走进室内格但仍挡角时，按 1.21.1 物理回中后再施工', async () => {
+  const {ctx, bot, controls, placed} = campCornerScene();
+  const {status, data} = await survivalSkills.make_shelter.handler({size: 3}, ctx);
+  assert.equal(status, 'succeeded');
+  assert.equal(data.sealed, true);
+  assert.equal(data.placed, 25);
+  assert.deepEqual(placed[0], [52, 65, 138]);
+  assert.ok(bot.entity.position.distanceTo(new Vec3(53.5, 65, 139.5)) <= 0.185);
+  assert.ok(Object.values(controls).every(value => !value));
+});
+
+for (const change of ['interrupt', 'hostile', 'water', 'world', 'damage', 'obstruction']) {
+  test(`庇护所回中期间发生 ${change} 就停步，不放置`, async () => {
+    const {ctx, controls, placed} = campCornerScene(change);
+    await assert.rejects(survivalSkills.make_shelter.handler({size: 3}, ctx),
+      change === 'interrupt' ? /打断/ : /回中/);
+    assert.deepEqual(placed, []);
+    assert.ok(Object.values(controls).every(value => !value));
+  });
 }
 
 function surfaceDropFixture({end = 23, ordinary = false} = {}) {
