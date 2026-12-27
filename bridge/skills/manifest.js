@@ -1621,6 +1621,13 @@ module.exports = {
           description: "多处材料搜索失败后，可沿完整可见的水面前往未搜索的干岸。",
         },
         {
+          name: 'food_bridge',
+          type: 'boolean',
+          required: false,
+          default: false,
+          description: "自主补粮时只用现有实心方块在已观察的浅水上铺设短干路，不下水。",
+        },
+        {
           name: 'prefer_riverbank',
           type: 'boolean',
           required: false,

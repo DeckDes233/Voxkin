@@ -1429,6 +1429,8 @@ def late_method_key(stage: str, step: StepSpec, position: dict | None = None) ->
         method = {S5_FURNACE_RETREAT: "furnace_retreat", S5_DRY_SURFACE_RETREAT: "dry_surface_retreat"}.get(
             step.verify.get("site"), "leave_threat")
         return f"{prefix}:{method}:{math.floor(hazard['x'] / 8)}:{math.floor(hazard['y'] / 4)}:{math.floor(hazard['z'] / 8)}"
+    if step.verify.get("site") == S5_FOOD_REARM and step.verify.get("food_bridge"):
+        return f"{prefix}:{S5_FOOD_REARM}:bridge:{step.tool}:{step.verify['origin']}"
     if step.verify.get("type") == "late_material_relocation":
         if (worksite := step.verify.get("wood_worksite")):
             return f"{prefix}:{S5_FOOD_REARM}:approach:{worksite}"
@@ -1588,6 +1590,111 @@ def _empty_hunt_pair(state: dict, history: list) -> bool:
     return True
 
 
+def _s5_food_bridge(state: dict, ledger: dict) -> StepSpec | None:
+    # 两次同一猎场的空猎只能触发一次找新岸。桥接在现场独立确认整条路，不提供地图坐标。
+    bag = state.get("inventory") or {}
+    access = state.get("surface_access") or {}
+    world = state.get("world_id")
+    if (not world or not state.get("session_id") or type(state.get("revision")) is not int or state["revision"] < 1
+            or type(state.get("day")) is not int or type(state.get("time")) is not int or not 0 <= state["time"] < 9000
+            or type(state.get("food")) not in (int, float) or not 0 < state["food"] < 10
+            or type(state.get("health")) not in (int, float) or not 16 <= state["health"] <= 20
+            or state.get("nearby_food_animal") is not False or not dry_overworld_surface(state)
+            or access.get("settled_dry_footing") is not True or (state.get("shelter") or {}).get("inside")
+            or state.get("shelter_position_inside") is True):
+        return None
+    checkpoint = (ledger.get("late_material_relocation_after") or {}).get("food")
+    misses = []
+    prepared_for = None
+    avoid = [dict(state["position"])]
+    for prior in reversed(ledger.get("action_history") or []):
+        if (prior.get("tool") != "explore_mining_site" or prior.get("baseline_world_id") != world
+                or (prior.get("arguments") or {}).get("food_bridge") is not True
+                or prior.get("status") == "rejected_before_start"):
+            continue
+        outcome = prior.get("result_data") or {}
+        # 换一个狩猎动作编号不代表同一岸边就可以再铺一次。
+        anchor = prior.get("baseline_position")
+        if _position(anchor) and math.hypot(anchor["x"] - avoid[0]["x"], anchor["z"] - avoid[0]["z"]) < 8:
+            return None
+        bank = (outcome.get("food_bridge") or {}).get("bank")
+        points = (outcome.get("relocation") or {}).get("attempted_positions") or []
+        for site in [bank, *points]:
+            if _position(site) and site not in avoid:
+                avoid.append(dict(site))
+        if len(avoid) > 12:
+            return None
+    revisions = {state["session_id"]: state["revision"]}
+    for row in reversed((ledger.get("action_history") or [])[-6:]):
+        data = row.get("result_data") or {}
+        if checkpoint == row.get("action_id"):
+            break
+        rule = row.get("expected_condition") or {}
+        observed = _fresh_terminal_observation(row, data) or {}
+        session = row.get("session_id")
+        if (not row.get("action_id") or row.get("goal_id") != "stage:s5" or row.get("receipt_confirmed") is not True
+                or not isinstance(session, str) or not session or row.get("terminal_saved") is not True
+                or row.get("baseline_world_id") != world or observed.get("world_id") != world
+                or any(data.get(k, row.get(k)) != row.get(k) for k in ("action_id", "tool", "goal_id", "session_id"))
+                or type(row.get("revision")) is not int or type(observed.get("revision")) is not int
+                or data.get("state_revision", row["revision"]) != row["revision"]
+                or observed["revision"] > revisions.get(session, observed["revision"])
+                or not dry_overworld_surface(observed) or observed.get("day") != state.get("day")):
+            return None
+        revisions[session] = row["revision"]
+        if (row.get("status") == "rejected_before_start" and data.get("started") is False
+                and (data.get("admission") or {}).get("started", False) is False
+                and rule.get("food_bridge") is True and rule.get("site") == S5_FOOD_REARM):
+            continue
+        if data.get("started") is not True or (data.get("admission") or {}).get("started", True) is not True:
+            return None
+        # 正常合成直接验收入包；中断后对账可能把成功制板也保存到历史。
+        item = (row.get("arguments") or {}).get("item")
+        required = (rule.get("items") or {}).get(item) if isinstance(rule.get("items"), dict) else None
+        if (not misses and not prepared_for and row.get("tool") == "craft" and row.get("status") == "succeeded"
+                and rule.get("food_bridge") is True and rule.get("site") == S5_FOOD_REARM and rule.get("origin")
+                and row.get("method_key") == f"s5:{S5_FOOD_REARM}:bridge:craft:{rule['origin']}"
+                and item in S3_WOOD_PLANKS and type(required) is int and 0 < required <= 8
+                and inventory_count(observed.get("inventory") or {}, item) >= required and inventory_count(bag, item) >= required):
+            prepared_for = rule["origin"]
+            continue
+        gained = (data.get("effects") or {}).get("inventory_gained") or {}
+        if (row.get("tool") != "hunt_animal" or row.get("status") not in {"failed", "partial"}
+                or not str(row.get("method_key") or "").startswith("s5:hunt_animal:")
+                or observed.get("nearby_food_animal") is not False or not dry_overworld_surface(observed)
+                or not isinstance(observed.get("inventory"), dict) or any(name in gained for name in FOOD_ITEMS)
+                or any(inventory_count(observed["inventory"], name) for name in FOOD_ITEMS)):
+            return None
+        misses.append(row["action_id"])
+        if len(misses) == 2:
+            if len(set(misses)) != 2:
+                return None
+            break
+    if len(misses) != 2 or prepared_for and prepared_for != misses[0]:
+        return None
+    rule = {"site": S5_FOOD_REARM, "food_bridge": True, "origin": misses[0]}
+    stocks = [inventory_count(bag, name) for name in ("dirt", "cobblestone", *S3_WOOD_PLANKS)
+              if name in S2_SHELTER_BLOCKS]
+    stock = sum(stocks)
+    # 两根原木能做八块木板。预留四块给夜间避难和天亮回升，砂砾不能充当悬空支撑。
+    if stock < 12 and any(inventory_count(bag, log) for _, log in S3_WOOD_SOURCES):
+        step = early_planks(bag, 8, "浅水干路")
+        if step and step.tool == "craft":
+            prep = replace(step, verify={**step.verify, **rule}, retries=1)
+            failures = (ledger.get("counters") or {}).get("method_failures") or {}
+            return None if failures.get(late_method_key("S5", prep)) else prep
+    if stock <= 4 or max(stocks) < 4:
+        return None
+    step = StepSpec("陆路多次找不到食物，检查能否铺短干路到新岸",
+                    "explore_mining_site", {"min_distance": 8, "connected_route": True, "surface_route": True,
+                                            "search_surface_bank": False, "food_bridge": True,
+                                            "avoid_positions": avoid},
+                    {"type": "late_material_relocation", "min_distance": 8, "item": "food", **rule},
+                    retries=1, timeout_s=110, effect_class="replan")
+    failures = (ledger.get("counters") or {}).get("method_failures") or {}
+    return None if failures.get(late_method_key("S5", step)) else step
+
+
 def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
     bag = state.get("inventory") or {}
     feet = state.get("position")
@@ -1604,8 +1711,10 @@ def s5_rearm_for_food(state: dict, ledger: dict) -> StepSpec | None:
             or state.get("on_fire") is not False or _danger_now(state)
             or state.get("overworld_search_hostiles") != [] or state.get("overworld_mining_hostiles") != []
             or (state.get("executor") or {}).get("active_action_id") or safety_holds_executor(state)
-            or any(inventory_count(bag, item) for item in (*_S5_FIELD_SWORDS, "stone_sword", "wooden_sword", "golden_sword", *FOOD_ITEMS))):
+            or any(inventory_count(bag, item) for item in FOOD_ITEMS)):
         return None
+    if any(inventory_count(bag, item) for item in (*_S5_FIELD_SWORDS, "stone_sword", "wooden_sword", "golden_sword")):
+        return _s5_food_bridge(state, ledger)
     history = (ledger.get("action_history") or [])[-16:]
     misses = sum(row.get("tool") == "hunt_animal" and row.get("receipt_confirmed") is True
                  and row.get("status") in {"failed", "blocked", "partial"} for row in history)

@@ -5,6 +5,7 @@ import {
 import { COMBAT_SEARCH_HOSTILE_RADIUS } from '../combat_encounter.js';
 import { surfaceSkyLight, waterLike } from '../water_escape.js';
 import { besideOpenWater, crossSurfaceWater, findSurfaceCrossing } from '../surface_crossing.js';
+import { checkFoodBridge, findFoodBridge, walkFoodBridge } from '../food_bridge.js';
 import { gatherRouteOres, leaveCoveredMiningSite } from './gather.js';
 import { setImmediate as yieldToGame } from 'node:timers/promises';
 import { exploreSegment, runGatheringSegment } from '../directional_exploration.js';
@@ -85,6 +86,12 @@ async function exploreMiningSite(args, ctx) {
   const connectedRoute = woolRecovery || preferRiverbank || args.connected_route === true;
   const surfaceRoute = woolRecovery || preferRiverbank || args.surface_route === true;
   const coveredEscape = woolRecovery || furnaceRecovery || args.covered_escape === true;
+  const foodBridge = args.food_bridge === true;
+  if (foodBridge && (dimension !== 'overworld' || !connectedRoute || !surfaceRoute || coveredEscape
+      || preferRiverbank || toward || args.search_surface_bank !== false || !ctx.INDEPENDENT
+      || ctx.autonomousGoal !== true || ctx.goalId !== 'stage:s5')) {
+    throw new Error('仅在自主地表寻食换区时允许铺设干路');
+  }
   const threatRadius = woolRecovery || furnaceRecovery ? COMBAT_SEARCH_HOSTILE_RADIUS : 10;
   const allowSupportedDrop = args.allow_supported_drop === true && connectedRoute && surfaceRoute && !preferRiverbank
     && dimension === 'overworld';
@@ -110,7 +117,12 @@ async function exploreMiningSite(args, ctx) {
     if (awayFromSites(at, 8)) await gatherRouteOres(ctx, oreWork);
   } : null;
   // 近处敌人曾连续耗尽换区次数。先沿已验证的安全退路脱离，再检查能否开始探路。
+  if (foodBridge) {
+    checkFoodBridge(ctx);
+    if (bot.entity.onGround !== true || !dryMiningFooting(bot, bot.entity.position)) fail('未在干地站稳，放弃铺路');
+  }
   const threat = ctx.findHostile?.(threatRadius);
+  if (foodBridge && threat) fail('附近有威胁，停止铺路');
   if (threat && bot.health > 10 && !ctx.interrupted &&
       !waterLike(bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0)))) {
     if (coveredEscape) {
@@ -128,6 +140,7 @@ async function exploreMiningSite(args, ctx) {
   }
   check();
   if (waterLike(bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0)))) {
+    if (foodBridge) fail('角色入水，停止铺路');
     if (typeof ctx.swimToShore !== 'function' || !await ctx.swimToShore('换矿区前恢复呼吸', 25000, 8)) fail('换矿区前尚未恢复呼吸');
   }
   check();
@@ -151,7 +164,11 @@ async function exploreMiningSite(args, ctx) {
     if (checkOres) await checkOres();
     let candidates, parents;
     if (connectedRoute) {
-      const radius = Math.min(72, minimum + 32);
+      const radius = foodBridge ? 72 : Math.min(72, minimum + 32);
+      if (foodBridge && movements) {
+        previous.allowSprinting = movements.allowSprinting;
+        movements.allowSprinting = false;
+      }
       const ground = await reachableDryGround(ctx, 4000, radius,
         String(bot.game?.dimension).endsWith('the_nether'), surfaceRoute);
       parents = ground.parents;
@@ -161,6 +178,22 @@ async function exploreMiningSite(args, ctx) {
         return horizontal(origin, center) >= minimum + 1 && awayFromSites(center, 9);
       };
       candidates = ground.points.filter(isNewSite);
+      if (foodBridge) {
+        const route = await findFoodBridge(ctx, ground, isNewSite);
+        if (!route) fail('眼前没有材料足够、能连到新岸的浅水干路');
+        attempted.push(point(route.end));
+        const crossing = {departure: point(route.start), bank: point(route.end), blocks: route.tiles.length};
+        ctx.reportProgress?.('relocating', '沿干地到浅水岸，逐格确认支撑后过桥寻食', 0,
+          {relocation: relocation(), food_bridge: crossing});
+        if (await walkFoodBridge(ctx, ground, route, check)) {
+          const actual = bot.entity.position;
+          if (horizontal(origin,actual) >= minimum && awayFromSites(actual,8) && verifiedDryFooting(actual)) {
+            return {status:'succeeded', detail:'已铺好浅水干路并在对岸站稳，继续寻找口粮',
+              data:{relocation:arrival(actual), food_bridge:crossing}};
+          }
+        }
+        fail('未确认已沿干路到达对岸，保留补给目标', {food_bridge:crossing});
+      }
       if (!candidates.length && allowSupportedDrop && bot.entity.onGround === true && dryMiningFooting(bot, bot.entity.position)
           && surfaceSkyLight(bot, bot.entity.position) >= 12) {
         const route = await findDrySurfaceDropRoute(ctx, ground, radius, isNewSite, check);
@@ -324,6 +357,7 @@ export const skills = {
       {name: 'allow_supported_drop', type: 'boolean', required: false, default: false, description: '主世界连通地表换区时，没有普通干路才可向已验实的相邻干地下降两格。'},
       {name: 'surface_route', type: 'boolean', required: false, default: false, description: '沿连通的露天干地换区，优先寻找远离旧点的草地。'},
       {name: 'search_surface_bank', type: 'boolean', required: false, default: false, description: '多处材料搜索失败后，可沿完整可见的水面前往未搜索的干岸。'},
+      {name: 'food_bridge', type: 'boolean', required: false, default: false, description: '自主补粮时只用现有实心方块在已观察的浅水上铺设短干路，不下水。'},
       { name: 'avoid_mining_landings', type: 'array', required: false, default: [], description: '主世界连通换矿区时避开最多 12 个已确认矿道停步脚位及相邻高度；其他高度仍须实走到干燥落点。',
         items: {type: 'object', properties: {x: {type: 'integer'}, y: {type: 'integer'}, z: {type: 'integer'}}, required: ['x', 'y', 'z'], additionalProperties: false} },
       {name: 'prefer_riverbank', type: 'boolean', required: false, default: false, description: '只走连通露天干地，优先到附近静水河岸；没有观察到水边时继续探索干地。'},

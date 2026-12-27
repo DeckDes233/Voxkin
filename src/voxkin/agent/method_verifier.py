@@ -296,6 +296,22 @@ class MethodVerifier:
                 return False, "换矿区仍在已尝试区域"
         except (TypeError, ValueError, KeyError):
             return False, "换矿区坐标无效"
+        if site == S5_FOOD_REARM and condition.get("food_bridge"):
+            bridge = data.get("food_bridge")
+            bridge = bridge if isinstance(bridge, dict) else {}
+            first, last = bridge.get("departure"), bridge.get("bank")
+            blocks = bridge.get("blocks")
+            surface = observation.get("surface_access") or {}
+            if (args.get("food_bridge") is not True or args.get("search_surface_bank") is not False
+                    or data.get("started") is not True or (data.get("admission") or {}).get("started", True) is not True
+                    or observation.get("world_id") != pending.get("baseline_world_id") or not observation.get("world_id")
+                    or surface.get("settled_dry_footing") is not True or observation.get("on_fire") is not False
+                    or type(blocks) is not int or not 1 <= blocks <= 8 or not finite_position(first) or not finite_position(last)
+                    or any(type(p[a]) is not int for p in (first, last) for a in "xyz")
+                    or first["y"] != last["y"] or first["x"] != last["x"] and first["z"] != last["z"]
+                    or math.hypot(first["x"] - last["x"], first["z"] - last["z"]) != blocks + 1
+                    or any(math.floor(actual[a]) != last[a] for a in "xyz")):
+                return False, "缺少同一世界浅水铺路和对岸站稳的证据"
         if site == S5_FOOD_REARM and condition.get("wood_worksite"):
             target = (pending.get("arguments") or {}).get("toward")
             if (not finite_position(target)

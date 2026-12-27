@@ -4957,7 +4957,14 @@ class GoalRuntime:
         if step.tool == "make_shelter" and step.arguments.get("wider_search") is True:
             if (s5_wider_ground_camp(state_before, self.state) != step or late_method_key("S5", step) != method_key):
                 return "retry"
-        if step.verify.get("site") == S5_FOOD_REARM and step.tool == "craft" and step.arguments.get("item") == "wooden_sword":
+        if step.verify.get("food_bridge") is True:
+            scope = (_s4_stable_world_id(state_before), dimension_id(state_before.get("dimension")))
+            if (not scope[0] or scope != plan.planned_scope or not self._state_usable(state_before)[0]
+                    or step.verify.get("site") != S5_FOOD_REARM):
+                return "retry"
+        if (step.verify.get("site") == S5_FOOD_REARM
+                and (step.verify.get("food_bridge") is True
+                     or (step.tool == "craft" and step.arguments.get("item") == "wooden_sword"))):
             # 计划与真正派发之间可能出现敌人、落水或避险接管。
             if (s5_rearm_for_food(state_before, self.state) != step
                     or late_method_key("S5", step, state_before.get("position")) != method_key):
