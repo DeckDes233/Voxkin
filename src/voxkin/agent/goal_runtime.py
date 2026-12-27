@@ -5012,6 +5012,16 @@ class GoalRuntime:
         if step.verify.get("site") in {"s5_camp_drain", "s5_camp_exit"}:
             if self._stage_policy._s5_flooded_camp(state_before, self.state.get("autonomy")) != (step, method_key):
                 return "retry"
+        if (step.verify.get("site") == S5_FOOD_REARM and step.tool == "make_shelter"
+                and step.arguments.get("ground_only") is True and not step.arguments.get("wider_search")):
+            # 恢复计划重写了营地站点，派发前仍按最新观察重算完整方案，不能沿用选址时的安全条件。
+            scope = (_s4_stable_world_id(state_before), dimension_id(state_before.get("dimension")))
+            monitor = self.state.get("autonomy")
+            if (not scope[0] or scope != plan.planned_scope or not monitor
+                    or type(state_before.get("revision")) is not int or state_before["revision"] <= 0
+                    or not self._state_usable(state_before)[0]
+                    or self._stage_policy._s5_food_rearm_before_review(state_before, monitor) != (step, method_key)):
+                return "retry"
         if step.verify.get("site") == "s5_hungry_camp":
             scope = (_s4_stable_world_id(state_before), dimension_id(state_before.get("dimension")))
             if (s5_hungry_ground_camp(state_before, self.state) != step or not scope[0] or scope != plan.planned_scope

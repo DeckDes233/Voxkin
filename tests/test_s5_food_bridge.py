@@ -177,3 +177,55 @@ def test_survey_cannot_consume_old_or_conflicting_evidence(change):
     w, ledger = unstarted_crossing_then_new_hunt()
     change(*ledger["action_history"][-3:])
     assert s5_rearm_for_food(w, ledger) is None
+
+
+def test_after_dry_shore_approach_camp_before_night_only_on_confirmed_observation():
+    from voxkin.agent.late_game_methods import s5_hungry_ground_camp
+
+    w, ledger = unstarted_crossing_then_new_hunt()
+    survey = ledger["action_history"][-3]
+    ledger["action_history"] = [survey]
+    survey["result_data"].update(state_revision=survey["revision"], observation=dict(w,revision=6))
+    survey["result_data"]["relocation"]["bridge_scans"] = [
+        {"settled":True}, {"settled":True, "approach":dict(x=23,y=65,z=11)}, {"settled":True}]
+    w = dict(w,time=9000,session_id="next",revision=3)
+    assert s5_hungry_ground_camp(w,ledger).arguments["ground_only"] is True
+    from types import SimpleNamespace
+    from voxkin.agent.goal_dispatch import ActionPlan
+    from voxkin.agent.goal_runtime import GoalRuntime
+
+    ledger["autonomy"].update(failed_tool=survey["tool"], last_method=survey["method_key"],
+                               failed_action_id=survey["action_id"])
+    policy = StageGoalPolicy(GOALS["S5"],ledger)
+    step,key = policy._s5_food_rearm_before_review(w,ledger["autonomy"])
+    assert step.tool == "make_shelter" and step.verify["site"] == "s5_food_rearm"
+    from voxkin.agent.late_game_methods import choose_s5_action
+    hunt, index = choose_s5_action(w,ledger)
+    assert hunt.tool == "hunt_animal"
+    ample = dict(w,inventory=dict(w["inventory"],oak_planks=30))
+    exhausted = deepcopy(ledger)
+    exhausted["counters"]["method_failures"] = {key: 1}
+    for fresh, history in ((ample,exhausted),(dict(ample,inventory=dict(ample["inventory"],bread=1)),ledger)):
+        proposed,_ = prepare_late_action(hunt,index,fresh,history)
+        assert not proposed or proposed.tool != "make_shelter"
+    location = dict(x=23,y=61,z=11)
+    inside = dict(w,position=dict(x=23.5,y=62,z=11.5),
+                  shelter=dict(inside=True,sealed=True,position=location,size=3))
+    assert prepare_late_action(hunt,index,inside,ledger)[0] is None
+    assert prepare_late_action(hunt,index,inside,dict(ledger,action_history=[]))[0].tool == "leave_shelter"
+    assert prepare_late_action(hunt,index,dict(inside,day=3,time=160),ledger)[0].tool == "leave_shelter"
+    plan = ActionPlan(step,key,None,planned_scope=("world","overworld"))
+    for change in [dict(day=3),dict(health=9),dict(inventory=dict(w["inventory"],bread=1)),
+                   dict(surface_access=dict(w["surface_access"],in_water=True))]:
+        fresh = dict(w,revision=4,**change)
+        runtime = SimpleNamespace(state_provider=lambda:fresh, _stage_policy=policy, _stop_requested=False,
+                                  state=ledger, _strategy_selection=None, _state_usable=lambda obs:(True,None))
+        assert GoalRuntime._admit_step(runtime,plan) == "retry"
+    for change in [dict(time=8999),dict(overworld_mining_hostiles=["spider"]),dict(revision=0),
+                   dict(world_id="other"),dict(day=3),dict(nearby_food_animal=True),
+                   dict(position=dict(x=24,y=65,z=11)),dict(inventory={"bread":1,"dirt":6})]:
+        assert s5_hungry_ground_camp(dict(w,**change),ledger) is None
+    for changes in [dict(terminal_saved=False),dict(receipt_confirmed=False),dict(goal_id="stage:s4"),
+                    dict(result_data=dict(survey["result_data"],state_revision=9)),
+                    dict(result_data=dict(survey["result_data"],started=False)),dict(method_key="other")]:
+        assert s5_hungry_ground_camp(w,dict(ledger,action_history=[dict(survey,**changes)])) is None

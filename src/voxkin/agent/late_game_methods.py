@@ -402,13 +402,71 @@ def s5_wider_ground_camp(state: dict, ledger: dict) -> StepSpec | None:
     return wider if failures.get(key) and not failures.get(late_method_key("S5", wider)) else None
 
 
+def _s5_shore_closing(state: dict, ledger: dict) -> bool:
+    # 找新岸的准入在 9000 刻结束。已到岸且还没有口粮时，提早就地避难，次日再出营。
+    if (ledger.get("stage") != "S5" or not ledger.get("s5_rebuilding_field_gear")
+            or state.get("is_day") is not True or type(state.get("time")) is not int
+            or not 9000 <= state["time"] <= 10000 or type(state.get("day")) is not int
+            or type(state.get("food")) not in (int, float) or not 0 < state["food"] < 10
+            or state.get("nearby_food_animal") is not False
+            or any(inventory_count(state.get("inventory") or {}, item) for item in FOOD_ITEMS)):
+        return False
+    shelter = state.get("shelter") or {}
+    camped = shelter.get("inside") is True and shelter.get("sealed") is True
+    if not _position(state.get("position")) or type(state.get("revision")) is not int or state["revision"] <= 0:
+        return False
+    for row in reversed((ledger.get("action_history") or [])[-4:]):
+        data = row.get("result_data") or {}
+        rule = row.get("expected_condition") or {}
+        observed = _fresh_terminal_observation(row, data) or {}
+        if (not row.get("action_id") or row.get("goal_id") != "stage:s5" or row.get("receipt_confirmed") is not True
+                or row.get("terminal_saved") is not True or not row.get("session_id")
+                or not row.get("baseline_world_id") == observed.get("world_id") == state.get("world_id")
+                or observed.get("day") != state["day"] or not dry_overworld_surface(observed)
+                or type(observed.get("revision")) is not int or type(row.get("revision")) is not int
+                or data.get("state_revision") != row["revision"]
+                or any(data.get(k, row.get(k)) != row.get(k) for k in ("action_id","tool","goal_id","session_id"))
+                or row["session_id"] == state.get("session_id") and observed["revision"] > state["revision"]
+                or not _position(observed.get("position"))):
+            return False
+        if camped:
+            center = shelter.get("position")
+            if (not _position(center) or shelter.get("size") != 3
+                    or any(abs(center[a] - observed["position"][a]) > 5 for a in "xyz")
+                    or any(abs(center[a] - state["position"][a]) > 2 for a in "xyz")):
+                return False
+        elif not _same_hunt_footing(observed["position"], state["position"]):
+            return False
+        if (row.get("tool") == "make_shelter" and row.get("status") == "rejected_before_start"
+                and data.get("started") is False and rule.get("site") == S5_FOOD_REARM
+                and rule.get("type") == "sealed_camp" and rule.get("night_wood_day") == state["day"]
+                and data.get("reason") == "stale_observation" and (data.get("admission") or {}).get("started") is False
+                and (row.get("arguments") or {}).get("ground_only") is True):
+            continue
+        survey = data.get("relocation") or {}
+        scans = survey.get("bridge_scans") or []
+        return (row.get("tool") == "explore_mining_site" and row.get("status") == "blocked"
+                and data.get("started") is True and (data.get("admission") or {}).get("started", True) is True
+                and data.get("reason") == "blocked" and bool(rule.get("origin"))
+                and row.get("method_key") == f"s5:{S5_FOOD_REARM}:bridge:explore_mining_site:{rule['origin']}"
+                and (row.get("arguments") or {}).get("food_bridge") is True and rule.get("site") == S5_FOOD_REARM
+                and rule.get("food_bridge") is True and rule.get("item") == "food"
+                and survey.get("attempted_positions") == [] and data.get("food_bridge") is None
+                and survey.get("destination") is None and isinstance(scans, list) and len(scans) == 3
+                and all(isinstance(scan,dict) and scan.get("settled") is True for scan in scans)
+                and _position(scans[1].get("approach"))
+                and all(math.floor(observed["position"][k]) == scans[1]["approach"][k] for k in "xyz"))
+    return False
+
+
 def s5_hungry_ground_camp(state: dict, ledger: dict) -> StepSpec | None:
     # 没有口粮时仍可在脚下或附近短干路挖避难点，不解锁夜间远行、扩圈或一般施工。
     food, health, feet = state.get("food"), state.get("health"), state.get("position")
     bag, access = state.get("inventory") or {}, state.get("surface_access") or {}
     if (ledger.get("stage") != "S5" or type(food) not in (int, float) or not 0 < food < 12
             or type(health) not in (int, float) or not 14 <= health <= 20
-            or not (state.get("is_day") is False or _hunt_closing(state)) or type(state.get("day")) is not int
+            or not (state.get("is_day") is False or _hunt_closing(state) or _s5_shore_closing(state, ledger))
+            or type(state.get("day")) is not int
             or not state.get("world_id") or not state.get("session_id") or not _position(feet)
             or (state.get("is_day") is False and (state.get("resource_sites") or {}).get("sleep_bed"))
             or state.get("alive") is not True or state.get("ready") is not True or state.get("on_fire") is not False
@@ -808,6 +866,12 @@ def prepare_late_action(step: StepSpec | None, index: int | None, state: dict, l
         shelter = state.get("shelter") or {}
         camped = shelter.get("inside") is True and shelter.get("sealed") is True
         evening = state.get("is_day") is False or _hunt_closing(state)
+        if not evening and _s5_shore_closing(state, ledger):
+            if camped:
+                ledger["late_game_wait_reason"] = "已在岸边封闭掩体，天亮后出营补粮"
+                return None, None
+            if nearby_camp := s5_hungry_ground_camp(state, ledger):
+                return nearby_camp, None
         if camped and not evening and state.get("is_day") is True:
             return StepSpec("天亮后离开庇护所补粮", "leave_shelter", {"range": 3}, {"type": "outside_shelter"},
                             retries=1, timeout_s=90, effect_class="replan"), None
