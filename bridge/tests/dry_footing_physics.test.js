@@ -12,6 +12,7 @@ import { dryMiningFooting, findNetherGroundRoute, followDryGround, followDryGrou
 import {ironApproaches} from '../iron_approach.js';
 import {blockInReach} from '../pathfinder_control.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
+import {observedSupportStep, returnToSupport} from '../skills/movement.js';
 import {skills as survivalSkills} from '../skills/survival.js';
 import { skills as explorationSkills } from '../skills/exploration.js';
 import { skills as combatSkills } from '../skills/combat.js';
@@ -116,6 +117,77 @@ test('地面施工已失败且干地只有一层时，地下备选不能退回�
   assert.equal(digs, 0);
   assert.equal(trips, 0);
   assert.deepEqual(placed, []);
+});
+
+function foodEdgeFixture() {
+  // 618 号回执。脚中心在矮草上方，身体一角由斜后方草方块承重。
+  const fixture = stairWorld(p => {
+    if (p.y <= 71 || (p.x <= 29 && p.z <= 85 && p.y === 72)) return 'grass_block';
+    return p.x === 30 && p.z === 86 && p.y === 72 ? 'short_grass' : 'air';
+  });
+  const {bot} = fixture;
+  bot.entity.position = new Vec3(30.247818, 73, 86.273938);
+  bot.entity.velocity.y = -0.0784;
+  bot.entity.yaw = Math.atan2(0.747818, 0.773938);
+  return fixture;
+}
+
+test('一角仍有干地支撑时走回承重格，未站稳之前不算普通干地', async () => {
+  const {ctx, bot, controls} = foodEdgeFixture();
+  const target = observedSupportStep(bot);
+  assert.equal(dryMiningFooting(bot, bot.entity.position), false);
+  assert.deepEqual(target, {x: 29, y: 73, z: 85});
+  const tick = ctx.sleep;
+  ctx.sleep = async () => { assert.equal(controls.jump, false); await tick(); };
+  assert.equal(await returnToSupport(ctx, target, () => true), true);
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(bot.entity.onGround, true);
+  assert.ok(bot.entity.position.floored().equals(target));
+  assert.ok(dryMiningFooting(bot, bot.entity.position));
+  assert.equal(observedSupportStep(bot), null);
+  assert.ok(Object.values(controls).every(v => !v));
+});
+
+test('踩角时水、断崖、支撑不符、空中和途中打断都拒绝继续走', async () => {
+  for (const change of ['water', 'empty', 'air', 'far', 'cancelled', 'hostile', 'damaged', 'world']) {
+    const {ctx, bot, controls} = foodEdgeFixture();
+    const target = observedSupportStep(bot);
+    const read = bot.blockAt, tick = ctx.sleep;
+    let allowed = true;
+    if (change === 'air') bot.entity.onGround = false;
+    if (change === 'far') target.x--;
+    if (['water', 'empty'].includes(change)) bot.blockAt = p => p.y === 71
+      ? change === 'water' ? {name: 'water', boundingBox: 'empty'} : null : read(p);
+    ctx.sleep = async () => {
+      await tick();
+      if (change === 'cancelled') ctx.interrupted = true;
+      if (change === 'hostile') allowed = false;
+      if (change === 'damaged') bot.health--;
+      if (change === 'world') bot.world = {};
+    };
+    assert.equal(await returnToSupport(ctx, target, () => allowed), false, change);
+    assert.ok(Object.values(controls).every(v => !v));
+  }
+});
+
+test('寻食回步刚开始就起火，血量未下降也先停步，不能攻击', async () => {
+  const {ctx, bot, controls} = foodEdgeFixture();
+  bot.health = 9;
+  bot.food = 16;
+  bot.time = {isDay: true, timeOfDay: 1050};
+  bot.entities = {16: {name: 'cow', isValid: true, position: new Vec3(28.5, 73, 85.5)}};
+  bot.pathfinder = {movements: {}};
+  bot.entity.metadata = [0];
+  ctx.nearbyHostiles = () => [];
+  ctx.INDEPENDENT = true;
+  const tick = ctx.sleep;
+  ctx.sleep = async () => { await tick(); bot.entity.metadata[0] = 1; };
+  ctx.attackEntity = () => assert.fail('起火后不能攻击');
+  const args = {count: 1, nearby_only: true, walk_only: true, min_health: 8, food_support_step: observedSupportStep(bot)};
+  await assert.rejects(combatSkills.hunt_animal.handler(args, ctx), /没有确认安全回到承重干地/);
+  assert.equal(bot.entity.metadata[0], 1);
+  assert.equal(bot.health, 9);
+  assert.ok(Object.values(controls).every(v => !v));
 });
 
 function surfaceDropFixture({end = 23, ordinary = false} = {}) {

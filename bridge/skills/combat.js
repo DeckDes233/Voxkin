@@ -15,6 +15,7 @@ import {
   netherRouteExclusion, reachableDryGround, reachableNetherGround, shelteredNetherEdge, supportedInwardDescent,
   walkDryCell, withDryGroundMovement,
 } from '../dry_footing.js';
+import {returnToSupport} from './movement.js';
 import { surfaceSkyLight } from '../water_escape.js';
 //
 // 约束（见 docs/plans/SKILL_MODULE_CONTRACT.md）：
@@ -1506,7 +1507,7 @@ export function inHuntingReach(bot, target) {
 }
 
 // 追到近战距离；返回 'reached' | 'gone' | 'failed'。
-async function chaseTarget(ctx, target, range, deadline, abandonFailedRoute = false) {
+async function chaseTarget(ctx, target, range, deadline, abandonFailedRoute = false, guard = null) {
   let steps = 0;
   let stalled = 0;
   let lastDistance = Infinity;
@@ -1518,6 +1519,7 @@ async function chaseTarget(ctx, target, range, deadline, abandonFailedRoute = fa
     else stalled = 0;
     if (stalled >= 3) return 'failed';
     lastDistance = distance;
+    guard?.();
     const approached = await ctx.approach(target);
     throwIfInterrupted(ctx, '追赶目标');
     if (approached === false && target.isValid !== false) {
@@ -1775,6 +1777,14 @@ async function huntAnimal(args, ctx) {
   return withDryGroundMovement(ctx.bot, async () => {
     if (!walking) return await huntForMeat(args, ctx, HUNT_SEARCH_MAX_STEPS, 8);
     if (nearbyOnly) {
+      if (args.food_support_step) {
+        const available = () => ctx.bot.health > 8 && !isBurning(ctx) && ctx.bot.time?.isDay === true &&
+          ctx.nearbyHostiles?.(COMBAT_SEARCH_HOSTILE_RADIUS)?.length === 0 && nearbyFoodAnimal(ctx.bot);
+        if (!ctx.INDEPENDENT || !await returnToSupport(ctx, args.food_support_step, available)) {
+          throw new Error('没有确认安全回到承重干地，停止寻食');
+        }
+        assertCombatSearchSafe(ctx, clamp(args.min_health, 2, 20, 8), '回到干地后寻食');
+      }
       const searches = args.short_dry_search === true ? 1 : 0;
       return await huntForMeat({...args, radius: Math.min(Number(args.radius) || 24, 24)}, ctx, searches, 0);
     }
@@ -1837,6 +1847,11 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     };
   }
 
+  const checkReturn = args.food_support_step ? () => {
+    assertCombatSearchSafe(ctx, minHealth, '回到干地后寻食');
+    if (isBurning(ctx) || ctx.bot.entity.isInWater || ctx.bot.entity.isInLava) throw new Error('着火或落水，停止寻食');
+  } : null;
+  checkReturn?.();
   const lateContact = args.nearby_only === true && args.late_food_contact === true && radius <= 8;
   const deadline = Date.now() + (lateContact ? 16000 : HUNT_TIMEOUT_MS);
   const combatRecords = [];
@@ -1929,7 +1944,7 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     const label = mobLabel(ctx, target.name);
     const meat = meatFor(target.name);
 
-    const chased = await chaseTarget(ctx, target, MELEE_RANGE, deadline, true);
+    const chased = await chaseTarget(ctx, target, MELEE_RANGE, deadline, true, checkReturn);
     throwIfInterrupted(ctx, '狩猎动物');
     if (chased === 'gone') continue;
     if (chased === 'failed') {
@@ -1939,6 +1954,7 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
       continue;
     }
 
+    checkReturn?.();
     const attack = await ctx.attackEntity(target, {emergencyHunt: args.nearby_only === true, contactOnly: true});
     rememberCombatRecords(combatRecords, attack?.observed?.combat?.targets ?? []);
     if (attack?.lostContact && !attack.swings) {

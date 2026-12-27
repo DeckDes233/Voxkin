@@ -10,6 +10,7 @@
 import {stopPathfinderAndClearGoal} from '../pathfinder_control.js';
 import {coordinateArrival, navigationDimension, navigationPosition, shortestViewTurn, turnView} from '../navigation_session.js';
 import {inspectNavigationEdge, navigationStandAt} from '../navigation_risk.js';
+import {besideDrop, dryMiningFooting} from '../dry_footing.js';
 
 // ------------------------------------------------------------------ 常量
 
@@ -923,6 +924,55 @@ async function travelSegment(ctx, waypoint, radius, deadline, horizontalOnly) {
     if (ctx.interrupted || error.code === 'STALE_ACTION_OWNER' || error.name === 'AbortError') return {ok: false, kind: 'cancelled'};
     return {ok: false, kind: error.code ?? classifyFailure(ctx, error)};
   }
+}
+
+// 脚中心不在方块上时，只允许沿玩家仍压着的整块支撑走回同一高度。
+function supportedStep(bot, cell) {
+  const body = bot.entity, p = body.position;
+  if (body.onGround !== true || body.isInWater || body.isInLava || Math.abs(p.y - cell.y) > 0.01 ||
+      !['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) ||
+      Math.abs(p.x - cell.x - 0.5) >= 0.79 || Math.abs(p.z - cell.z - 0.5) >= 0.79 ||
+      !dryMiningFooting(bot, cell) || besideDrop(bot, cell)) return false;
+  const support = bot.blockAt(cell.offset(0, -1, 0), false);
+  if (!support?.shapes?.some(shape => shape.length === 6 && shape.every((v, i) => v === (i < 3 ? 0 : 1)))) return false;
+  const current = p.floored();
+  // 重心下方最多一级，拒绝空洞、未加载以及水火。
+  if (!dryMiningFooting(bot, current) && !dryMiningFooting(bot, current.offset(0, -1, 0))) return false;
+  return inspectNavigationEdge(bot, p, cell.offset(0.5, 0, 0.5), {maxDrop: 1}).allowed;
+}
+
+export function observedSupportStep(bot) {
+  const pos = bot?.entity?.position;
+  if (!pos?.floored || !bot.blockAt || !bot.entity.onGround || dryMiningFooting(bot, pos)) return null;
+  const base = pos.floored();
+  for (const dx of [-1, 0, 1]) for (const dz of [-1, 0, 1]) {
+    if (!dx && !dz) continue;
+    const cell = base.offset(dx, 0, dz), aim = cell.offset(0.5, 0, 0.5);
+    if (!supportedStep(bot, cell)) continue;
+    const route = parkourRoute({bot}, Math.atan2(pos.x - aim.x, pos.z - aim.z));
+    if (route && !route.jump && route.landing.floored().equals(cell) && route.landing.distanceTo(aim) <= 0.2) {
+      return {x: cell.x, y: cell.y, z: cell.z};
+    }
+  }
+  return null;
+}
+
+export async function returnToSupport(ctx, expected, available) {
+  const {bot} = ctx, {entity, world, health} = bot;
+  const step = observedSupportStep(bot);
+  if (!step || !['x', 'y', 'z'].every(axis => step[axis] === expected?.[axis])) return false;
+  const pos = entity.position, p = pos.floored();
+  const cell = p.offset(step.x - p.x, step.y - p.y, step.z - p.z);
+  const safe = () => !ctx.interrupted && ctx.sameWorldSession?.() !== false &&
+    ctx.actionToken?.isCurrent?.() !== false && bot.world === world && bot.entity === entity &&
+    bot.health >= health && supportedStep(bot, cell) && available();
+  if (!safe()) return false;
+  const landing = cell.offset(0.5, 0, 0.5);
+  const yaw = Math.atan2(pos.x - landing.x, pos.z - landing.z);
+  const movement = {bot, sleep: ctx.sleep, get interrupted() { return !safe(); }};
+  const route = await performJump(movement, yaw, {landing, jump: false});
+  return Boolean(route && !route.jump && safe() && entity.position.floored().equals(cell) &&
+    dryMiningFooting(bot, entity.position));
 }
 
 function parkourRoute(ctx, yaw) {

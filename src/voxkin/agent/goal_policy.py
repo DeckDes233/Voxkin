@@ -1105,14 +1105,29 @@ class StageGoalPolicy:
 
     def _s5_food_contact_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         # 短程搜索把角色带到新猎场。只接续已命中的那次搜索，不再申请下一轮探路。
+        if self.goal.stage != "S5":
+            return None
+        support = None
+        if not dry_overworld_surface(world):
+            access, position = world.get("surface_access") or {}, world.get("position")
+            support = access.get("food_support_step")
+            if (not isinstance(support, dict) or not finite_position(position)
+                    or set(support) != {"x", "y", "z"} or not all(type(v) is int for v in support.values())
+                    or not all(type(position[a]) in (int, float) for a in "xyz")
+                    or world.get("alive") is not True or world.get("ready") is not True
+                    or str(world.get("dimension")).removeprefix("minecraft:") != "overworld"
+                    or type(access.get("sky_light")) is not int or access["sky_light"] < 12 or access.get("in_water")
+                    or abs(position["y"] - support["y"]) > 0.01
+                    or any(abs(position[a] - support[a] - 0.5) >= 0.79 for a in "xz")
+                    or all(math.floor(position[a]) == support[a] for a in "xz")):
+                return None
         budget = self.state["budget"]
         health, food = world.get("health"), world.get("food")
-        if (self.goal.stage != "S5" or not self.state.get("s5_rebuilding_field_gear")
-                or monitor.get("reason") != "budget_recovery_exhausted"
+        if (not self.state.get("s5_rebuilding_field_gear") or monitor.get("reason") != "budget_recovery_exhausted"
                 or monitor.get("review_reason") != "RETRY_EXHAUSTED" or monitor.get("failed_tool") != "hunt_animal"
                 or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
                 or time.time() >= absolute_deadline(self.state) or self.state.get("pending_action")
-                or not dry_overworld_surface(world) or world.get("is_day") is not True or _hunt_closing(world)
+                or world.get("is_day") is not True or _hunt_closing(world)
                 or type(world.get("time")) not in (float, int) or not math.isfinite(world["time"])
                 or world.get("nearby_food_animal") is not True
                 or type(health) not in (float, int) or not 8 < health <= 10
@@ -1155,6 +1170,8 @@ class StageGoalPolicy:
                         {"count": 1, "radius": 24, "walk_only": True, "nearby_only": True, "min_health": 8},
                         {"type": "inventory_any", "items": sorted(FOOD_ITEMS), "count": 1},
                         retries=1, timeout_s=45, effect_class="replan")
+        if support is not None:
+            step = replace(step, arguments={**step.arguments, "food_support_step": dict(support)})
         return step, f"s5:food_contact:{source}"
 
     def _s5_food_rearm_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:

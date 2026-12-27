@@ -1,5 +1,6 @@
 import { inspectResourceSites } from './resource_sites.js';
 import { observeOverworldMiningExits } from './overworld_mining_exits.js';
+import {observedSupportStep} from './skills/movement.js';
 import { observeStationReposition } from './station_reposition.js';
 import { coveredWorkFooting, stationarySites } from './stationary_station.js';
 import { findObservedBlocks } from './loaded_block_scan.js';
@@ -281,6 +282,10 @@ export function createObservation(bot, options) {
   const health = Number(bot?.health);
   const position = bot?.entity?.position;
   const surfaceAccess = observeSurfaceAccess(bot, makeVec);
+  if (ready && nearbyFoodAnimal && surfaceAccess?.sky_light >= 12 && !surfaceAccess.dry_footing && !surfaceAccess.in_water) {
+    const support = observedSupportStep(bot);
+    if (support) surfaceAccess.food_support_step = support;
+  }
   const miningExits = ready && bot?.entity?.onGround === true &&
     ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension) &&
     surfaceAccess?.covered_footing === true && surfaceAccess.sky_light === 0 &&

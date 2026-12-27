@@ -46,6 +46,19 @@ def test_s5_reconnects_a_single_confirmed_hunt_in_new_ground_after_respawn():
     assert step.arguments == {"count": 1, "radius": 24, "nearby_only": True, "walk_only": True, "min_health": 8}
     assert step.verify["type"] == "inventory_any" and "beef" in step.verify["items"]
     assert ledger == before
+    support = {"x": 29, "y": 73, "z": 85}
+    access = {"sky_light": 15, "food_support_step": support}
+    edge = {**state, "position": {"x": 30.247818, "y": 73, "z": 86.273938}, "surface_access": access}
+    proposal, edge_key = policy._s5_food_contact_before_review(edge, monitor)
+    assert edge_key == key and proposal.arguments["food_support_step"] == support
+    for altered in ({"x": 28}, {"y": 71}, {"x": 30, "z": 86}, {"z": 84}, {"x": True}):
+        changed = {**edge, "surface_access": {**access, "food_support_step": {**support, **altered}}}
+        assert policy._s5_food_contact_before_review(changed, monitor) is None
+    for altered in ({"in_water": True}, {"sky_light": 10}, {"food_support_step": None}):
+        assert policy._s5_food_contact_before_review({**edge, "surface_access": {**access, **altered}}, monitor) is None
+    runtime = SimpleNamespace(_strategy_selection=None, _stop_requested=False, state=ledger, _stage_policy=policy,
+                              state_provider=lambda: {**edge, "surface_access": {"sky_light": 15}})
+    assert GoalRuntime._admit_step(runtime, ActionPlan(proposal, key, None)) == "retry"
     plan = ActionPlan(step, key, None)
     for change in ({"session_id": "old", "revision": 8}, {"session_id": "old", "revision": 9},
                    {"session_id": ""}, {"revision": 1.5}, {"revision": 0}, {"executor": {"safety_handoff_pending": True}},
