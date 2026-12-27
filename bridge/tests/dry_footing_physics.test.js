@@ -189,7 +189,7 @@ test('四格内全是沙，只有自主 S5 才能在核验后扩展到八步干�
   for (const distance of [5, 8, 9]) {
     const {bot, ctx, controls} = stairWorld(p => p.y >= 64 ? 'air' : p.z >= distance ? 'dirt' : 'sand');
     bot.entity.position = new Vec3(0.5, 64, 0.5);
-    bot.inventory.items = () => [{name: 'dirt', count: 1}];
+    bot.inventory.items = () => [{name: 'dirt', count: 4}];
     bot.lookAt = async p => {
       const d = p.minus(bot.entity.position);
       bot.entity.yaw = Math.atan2(-d.x, -d.z);
@@ -252,7 +252,7 @@ test('扩大地下选址时不在空中开挖，转向遇险也不前进', async
   const {bot, ctx} = stairWorld(p => p.y >= 64 ? 'air' : 'dirt');
   bot.entity.position = new Vec3(0.2, 64.35, 0.2);
   bot.entity.onGround = false;
-  bot.inventory.items = () => [{name: 'dirt', count: 1}];
+  bot.inventory.items = () => [{name: 'dirt', count: 4}];
   bot.setControlState = (_, active) => assert.equal(active, false);
   bot.lookAt = async () => { bot.entity.metadata = [1]; };
   Object.assign(ctx, {goalId: 'stage:s5', autonomousGoal: true, sameWorldSession: () => true,

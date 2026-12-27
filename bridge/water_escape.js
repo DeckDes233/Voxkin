@@ -648,3 +648,24 @@ export function surfaceSkyLight(bot, position) {
   }
   return 15;
 }
+
+// 同一具身体、同一格和相同周边才算原地受阻。未恢复呼吸时绝不抑制紧急上浮。
+export function waterEscapeSite(bot) {
+  const actor = bot?.entity;
+  if (!actor?.position || !bot.blockAt) return null;
+  const feet = actor.position.floored();
+  const cells = [];
+  for (const [x,z] of [[0,0],[1,0],[-1,0],[0,1],[0,-1]]) {
+    for (let y=-1; y<=2; y++) {
+      const b = bot.blockAt(feet.offset(x,y,z), false);
+      cells.push(b?.stateId ?? b?.name ?? '?');
+    }
+  }
+  return {actor, key: [bot.game?.dimension, feet.toString(), ...cells].join('|')};
+}
+
+export function sameWaterStall(bot, failed) {
+  if (!failed || !(bot.oxygenLevel >= 19) || bot.entity !== failed.actor) return false;
+  const site = waterEscapeSite(bot);
+  return !!site && site.key === failed.key;
+}

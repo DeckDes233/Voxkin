@@ -3,6 +3,7 @@
 // 本模块只使用 ctx 上的能力，不 import 任何运行时依赖；ctx 里没有的可选能力一律 typeof 判断后再调用。
 
 import { shaftFlowBarrier, shallowSurfaceExit, waterLike } from '../water_escape.js';
+import {clearCampDoor, hasCampReturn, leaveBuriedCamp, repairFloodedCamp, returnableRoof} from '../camp_recovery.js';
 import { stopPathfinderAndClearGoal } from '../pathfinder_control.js';
 import { isDryPlacementTarget } from '../placement.js';
 import {centerOnDryFooting} from '../station_reposition.js';
@@ -848,6 +849,7 @@ function assertShelterSealed(ctx, plan, center) {
 }
 
 function groundShelterPlan(ctx, start) {
+  if (ctx.autonomousGoal && ctx.goalId === 'stage:s5' && !hasCampReturn(ctx.bot, start)) return null;
   const center = { ...start, y: start.y - 4 };
   const plan = shelterPlan(3);
   const solid = (x, y, z) => {
@@ -866,7 +868,9 @@ async function groundShelter(ctx, nearbyOnly = false, wider = false) {
   const {bot} = ctx;
   let start = botPosition(ctx);
   if (!start || typeof ctx.breakBlock !== 'function' || typeof ctx.placeBlock !== 'function') return null;
-  const roof = inventoryItems(ctx).find(item => isShelterBlock(ctx, item.name));
+  const reserveReturn = ctx.autonomousGoal && ctx.goalId === 'stage:s5';
+  const roof = reserveReturn ? returnableRoof(bot) : inventoryItems(ctx).find(item => isShelterBlock(ctx, item.name));
+  if (reserveReturn && !roof) throw new Error('开挖前需备齐可拆顶盖和三块垫脚材料');
   if (!roof) return null;
   const check = () => {
     assertNotInterrupted(ctx, '挖掘就地庇护所');
@@ -936,9 +940,13 @@ async function groundShelter(ctx, nearbyOnly = false, wider = false) {
     return null;
   }
   requireGround();
-  if (wider && !groundShelterPlan(ctx, start)) throw new Error('开挖前庇护所外壳已变化');
+  if (nearbyOnly && !groundShelterPlan(ctx, start)) throw new Error('开挖前庇护所外壳已变化');
+  if (reserveReturn && returnableRoof(bot)?.name !== roof.name) throw new Error('开挖前回升材料发生变化');
   for (const y of levels) {
     check();
+    if (ctx.autonomousGoal && ctx.goalId === 'stage:s5' && !hasCampReturn(ctx.bot, start)) {
+      throw new Error('地下庇护所回程通道已改变');
+    }
     await ctx.breakBlock({ x: start.x, y, z: start.z });
     // 脚刚落入下一格时头部还挡着顶格，必须等真实脚高和落地标记一致。
     const landed = () => bot.entity.onGround === true && Math.abs(bot.entity.position.y - y) < 0.01 &&
@@ -1628,6 +1636,7 @@ export const skills = {
     description:
       '从封闭庇护所里挖出一格宽、两格高的出口：先找一面外侧是空地的墙，挖掉脚下与头顶两格，再走到墙外并确认已经离开。',
     parameters: [
+      {name: 'camp_column', type: 'boolean', required: false, default: false, description: '仅沿已核验的原竖井离开地下庇护所。'},
       {
         name: 'range',
         type: 'number',
@@ -1641,6 +1650,13 @@ export const skills = {
       if (!bot || !bot.entity) throw new Error('bot 还没进入世界，没有办法离开庇护所');
       const base = botPosition(ctx);
       if (!base) throw new Error('读不到 bot 的位置');
+      if (ctx.autonomousGoal && ctx.goalId === 'stage:s5') {
+        const climbed = await leaveBuriedCamp(ctx);
+        if (climbed === true) return {status: 'succeeded', detail: '已沿原竖井回到地表并落稳',
+          data: {events: ['camp_column_landed']}};
+        if (climbed === false || args.camp_column === true) throw new Error('未确认沿原竖井回到干地');
+      } else if (args.camp_column === true) throw new Error('竖井回升仅供自主 S5 地下营地使用');
+      const checkDoor = exit => !ctx.autonomousGoal || ctx.goalId !== 'stage:s5' || clearCampDoor(ctx, exit);
       const maxDistance = clampNumber(args.range, 3, 1, 3);
       const dirs = [
         { x: 1, z: 0 },
@@ -1668,6 +1684,7 @@ export const skills = {
             isOpenSpace(block) || (isSolidBlock(block) && !DANGER_BLOCKS.has(block.name))
           );
           if (!clearable) continue;
+          if (!checkDoor({wallX, wallZ, outsideX, outsideZ})) continue;
           exit = {wallX, wallZ, outsideX, outsideZ};
           break;
         }
@@ -1678,6 +1695,7 @@ export const skills = {
       if (typeof ctx.breakBlock !== 'function') throw new Error('桥接没有提供挖掘接口');
       assertNotInterrupted(ctx, '离开庇护所');
       for (const y of [base.y, base.y + 1]) {
+        if (!checkDoor(exit)) throw new Error('庇护所出口环境变化，停止破墙');
         await ctx.breakBlock({ x: exit.wallX, y, z: exit.wallZ });
         assertNotInterrupted(ctx, '离开庇护所');
         for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -1692,6 +1710,7 @@ export const skills = {
       for (const y of [base.y, base.y + 1]) {
         const block = blockAt(bot, exit.outsideX, y, exit.outsideZ);
         if (isOpenSpace(block)) continue;
+        if (!checkDoor(exit)) throw new Error('庇护所墙外不再是干燥空地');
         await ctx.breakBlock({ x: exit.outsideX, y, z: exit.outsideZ });
         assertNotInterrupted(ctx, '离开庇护所');
         for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -1703,6 +1722,7 @@ export const skills = {
           throw new Error(`清理墙外 (${exit.outsideX}, ${y}, ${exit.outsideZ}) 失败，方块仍然阻挡出口`);
         }
       }
+      if (!checkDoor(exit)) throw new Error('庇护所出口失去安全支撑或净空');
       try {
         // 墙洞与墙外目标只隔一格，容差为一格时寻路会停在墙洞内。
         await ctx.travelTo(exit.outsideX, base.y, exit.outsideZ, 0);
@@ -1808,6 +1828,7 @@ export const skills = {
   swim_out: {
     description: '落水自救：先恢复呼吸，再寻找并确认安全干地。',
     parameters: [
+      {name: 'seal_camp', type: 'boolean', required: false, default: false, description: '确认营地破口可修复时先堵住流入室内的水。'},
       { name: 'block_flow', type: 'boolean', required: false, default: false, description: '已确认矿道进水时，尝试在触及范围内用圆石封住单宽上游。' },
       {
         name: 'shallow_exit',
@@ -1834,6 +1855,14 @@ export const skills = {
     handler: async (args, ctx) => {
       if (typeof ctx.swimToShore !== 'function') throw new Error('水中自救不可用');
       const timeoutMs = clampNumber(args.timeout, 25, 5, 120) * 1000;
+      if (args.seal_camp === true) {
+        if (!ctx.autonomousGoal || ctx.goalId !== 'stage:s5' || args.block_flow || args.shallow_exit) {
+          throw new Error('营地封水仅供自主 S5 的室内脱险使用');
+        }
+        if (!await repairFloodedCamp(ctx)) throw new Error('未确认室内封水、落地和呼吸恢复');
+        return {status: 'succeeded', detail: '已封堵营地进水口并在室内站稳',
+          data: {events: ['camp_drained'], oxygen: ctx.bot.oxygenLevel, dry_ticks: ctx.campDryTicks}};
+      }
       if (args.block_flow === true) {
         const bot = ctx.bot;
         const cells = shaftFlowBarrier(bot);

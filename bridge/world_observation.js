@@ -88,10 +88,18 @@ function observeSurfaceAccess(bot, makeVec) {
     access.in_water = true;
     const roof = shoreHeadroomBlock(bot);
     if (roof) access.bank_ceiling = {x: roof.position.x, y: roof.position.y, z: roof.position.z};
-    access.open_water = [1, 2, 3, 4].some(dy => {
-      const cell = bot.blockAt(makeVec(x, y + dy, z), false);
-      return cell?.name === 'air' && surfaceSkyLight(bot, makeVec(x, y + dy, z)) >= 14;
-    });
+    // 必须能沿本列浮上去，不能隔着实心屋顶或未加载的格子看见阳光就去游岸。
+    access.open_water = false;
+    for (let dy = 1; dy <= 4; dy++) {
+      const point = makeVec(x, y + dy, z);
+      const cell = bot.blockAt(point, false);
+      if (cell?.boundingBox !== 'empty') break;
+      if (cell.name === 'air' && surfaceSkyLight(bot, point) >= 14) {
+        access.open_water = true;
+        break;
+      }
+      if (!waterLike(cell) && cell.name !== 'air' && cell.name !== 'cave_air') break;
+    }
   }
   if (sky >= 12) {
     if (dryFooting) access.dry_footing = true;

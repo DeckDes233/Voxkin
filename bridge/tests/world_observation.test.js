@@ -442,3 +442,21 @@ test('nearby beds only include current bed blocks inside the known shelter', () 
   assert.deepEqual(createObservation(world.bot, { shelter }).nearby_beds, []);
   assert.deepEqual(createObservation(world.bot, { shelter: null }).nearby_beds, []);
 });
+
+test('水中只承认能直接上浮的亮空气，屋顶、未知格和含水实心方块会截断观察', () => {
+  const {bot} = makeWorld();
+  bot.entity.position = new Vec3(0.5, 60, 0.5);
+  bot.time.isDay = true;
+  const water = {name: 'water', skyLight: 9, boundingBox: 'empty'};
+  let lid = {name: 'oak_log', skyLight: 0, boundingBox: 'block'};
+  bot.blockAt = p => p.y >= 63 ? {name: 'air', skyLight: 15, boundingBox: 'empty'}
+    : p.y === 62 ? lid : p.y >= 60 ? water : {name: 'stone', skyLight: 0, boundingBox: 'block'};
+  const open = () => createObservation(bot, {executor: {}}).surface_access.open_water;
+  assert.equal(open(), false);
+  lid = null;
+  assert.equal(open(), false);
+  lid = {name: 'oak_slab', boundingBox: 'block', getProperties: () => ({waterlogged: true})};
+  assert.equal(open(), false);
+  lid = water;
+  assert.equal(open(), true);
+});

@@ -1,4 +1,5 @@
-import { escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape, requiresDryWorksite, touchesWater, waterRecoveryCanRelease } from './water_escape.js';
+import {bindFloodedCamp, floodedCamp, matchesFloodedCamp, repairFloodedCamp} from './camp_recovery.js';
+import { waterEscapeSite, sameWaterStall, escapeWater, reachShore, waterLike, breathable, avoidWaterScaffolding, allowedDuringWaterEscape, requiresDryWorksite, touchesWater, waterRecoveryCanRelease } from './water_escape.js';
 import { ascendNetherColumn, besideDrop, dryMiningFooting, followDryGround, followDryGroundCells, followNetherPath, leaveMagmaBlock, miningRouteExclusion, netherRouteExclusion, reachableDryGround, reachableNetherGround, returnToNetherWaypoint, withDryGroundMovement } from './dry_footing.js';
 import { IdleWanderHistory } from './idle_wander.js';
 import {returnToObsidianFooting} from './obsidian_return.js';
@@ -305,6 +306,7 @@ let armorTimer = null;
 let sessionId = randomUUID();
 let stateRevision = 0;
 let rememberedShelter = null;
+let floodBinding = null;
 const reflexSentAt = new Map();
 const directPiglinHits = new WeakMap();
 
@@ -393,7 +395,9 @@ function connectCore() {
       survivalRunning = message.running === true;
       if (survivalRunning && wanderActionId) executor.cancel(wanderActionId, '自主目标继续执行，结束闲逛', 'preempted');
     } else if (message.type === 'state_request') {
-      rememberRequestedShelter(message.shelter);
+      if (rememberRequestedShelter(message.shelter)) {
+        floodBinding = INDEPENDENT ? bindFloodedCamp(bot, message, sessionId, config.worldId) : null;
+      }
       sendState();
     } else if (message.type === 'lifecycle_ack') {
       acknowledgeLifecycleEvent(message);
@@ -413,6 +417,7 @@ function connectCore() {
     actionBlockStatus = 'disconnected';
     executor.block('disconnected', 'Core connection lost');
     survivalRunning = false;
+    floodBinding = null;
     stopResidentMovement();
     socket = null;
     clearTimeout(reconnectTimer);
@@ -3001,6 +3006,7 @@ async function escapeEnvironment() {
 
 let waterEscapeBusy = false;
 let waterEscapeRequired = false;
+let stalledWaterSite = null;
 async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12, connected = false) {
   if (waterEscapeBusy) return false;
   waterEscapeBusy = true;
@@ -3024,9 +3030,10 @@ async function swimToShore(reason, token = null, timeoutMs = 25000, radius = 12,
       }
     };
     const landed = await reachShore(bot, { token, timeoutMs: remaining, radius, connected, placeLanding, dryBreathingConfirmed });
-    if (landed && waterRecoveryCanRelease(bot, dryBreathingConfirmed)) waterEscapeRequired = false;
-    log(landed ? '水中自救已靠岸' : '已恢复呼吸但未找到安全岸边');
-    return landed;
+    const safe = landed && !token?.cancelled && waterRecoveryCanRelease(bot, dryBreathingConfirmed);
+    if (safe) waterEscapeRequired = false;
+    log(safe ? '水中自救已靠岸' : '尚未确认干燥落脚与呼吸恢复');
+    return safe;
   } finally {
     waterEscapeBusy = false;
   }
@@ -3036,10 +3043,13 @@ function waterTick() {
   if (!bot || !bot.entity) return;
   reflexScheduler.sampleWaterEscape();
   if (!touchesWater(bot)) {
+    stalledWaterSite = null;
     if (waterEscapeRequired && waterRecoveryCanRelease(bot)) waterEscapeRequired = false;
     return;
   }
   const oxygen = bot.oxygenLevel;
+  if (stalledWaterSite && sameWaterStall(bot, stalledWaterSite)) return;
+  stalledWaterSite = null;
   const stationWork = requiresDryWorksite(executor.active?.tool);
   if (waterEscapeRequired || stationWork || (Number.isFinite(oxygen) && oxygen <= 8)) {
     waterEscapeRequired = true;
@@ -3413,7 +3423,18 @@ async function runLocalSafety(event, data, token) {
     }
   }
   if (event === 'low_oxygen') {
+    const before = waterEscapeSite(bot);
+    const ctx = buildSkillContext(null, token);
+    // 新会话可能还在水锁内。只允许同世界、同一营地的已核验 S5 锚点用于封水。
+    const camp = INDEPENDENT && terrainReady && (survivalRunning || matchesFloodedCamp(floodBinding, ctx)) && floodedCamp(ctx);
+    if (camp && await repairFloodedCamp(ctx) && !token.cancelled && waterRecoveryCanRelease(bot, ctx.campDryTicks >= 100)) {
+      waterEscapeRequired = false;
+      stalledWaterSite = null;
+      floodBinding = null;
+      return {status: 'succeeded', detail: '室内破口已封，呼吸与干燥落脚已核验', data: {reason:'camp_drained'}};
+    }
     if (await swimToShore(`本地避险 oxygen=${data.oxygen}`, token, 30000)) return;
+    if (!token.cancelled && camp && sameWaterStall(bot, before)) stalledWaterSite = before;
     throw new Error('水中自救超时，未确认抵达安全岸边');
   }
   if (await leaveMagmaBlock(bot, token, sleep)) return;
