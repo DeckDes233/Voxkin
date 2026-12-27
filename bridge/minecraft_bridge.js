@@ -44,7 +44,7 @@ import { createRetreatFailures, createRetreatTrail, isRetreatPathFailure, retrea
 import { createWorkstationService } from './workstations.js';
 import { pickCraftingRecipe } from './recipe_selection.js';
 import { approachEntity } from './entity_approach.js';
-import { BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
+import { VoxkinMovements, BlockReachGoal, FollowMotion, blockInReach, stopPathfinderAndClearGoal, pathfinderGoalPosition, travelCompletionGoals, gotoWithTimeout, gotoUntilInventoryGain, waitForInventoryGain } from './pathfinder_control.js';
 import { BLOCK_NAMES } from './skills/labels.js';
 import { isDryPlacementTarget, placeAgainstSupport, playerOverlapsBlock } from './placement.js';
 import { inspectPositionTerrain } from './world_readiness.js';
@@ -75,7 +75,7 @@ import {
   worldHealthSnapshot,
 } from './action_lifecycle.js';
 
-const { pathfinder, Movements, goals } = pathfinderPkg;
+const { pathfinder, goals } = pathfinderPkg;
 
 // 技能模块注册表：bridge/skills/ 下每个模块导出的 skills 会合并到这里。
 const checkModules = process.argv.slice(2).includes('--check-modules');
@@ -782,6 +782,8 @@ async function runAction(message, token) {
   }
   const args = message.arguments || {};
   if (message.tool === 'goto' && args.nether_safe === true && args.nether_retreat === true) token.retreatStartHealth = bot.health;
+  token.s5DryHunt = INDEPENDENT && message.origin === 'goal' && message.goal_id === 'stage:s5'
+    && message.tool === 'hunt_animal';
   token.seekingEmergencyFood = (message.tool === 'hunt_animal' && args.nearby_only === true) ||
     (INDEPENDENT && message.tool === 'strip_mine' && args.emergency_food_ascent === true &&
       args.clear_by_hand === true && Number.isInteger(args.rise) && args.rise >= 1 && args.rise <= 3) ||
@@ -4176,7 +4178,9 @@ function createBot() {
     log('已进入世界');
     botReady = true;
     terrainReady = false;
-    const movements = new Movements(bot);
+    const movements = new VoxkinMovements(bot, () => executor.active?.token?.s5DryHunt === true
+      && !executor.active.token.cancelled
+      && !executor.safetyActive && ['overworld', 'minecraft:overworld'].includes(bot.game?.dimension));
     const originalStop = bot.pathfinder.stop.bind(bot.pathfinder);
     bot.pathfinder.stop = (...args) => {
       if (currentTool) {

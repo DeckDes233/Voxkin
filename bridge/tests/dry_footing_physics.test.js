@@ -10,7 +10,9 @@ import { Vec3 } from 'vec3';
 import WorldSync from 'prismarine-world/src/worldsync.js';
 import { dryMiningFooting, findNetherGroundRoute, followDryGround, followDryGroundCells, followNetherPath, reachableDryGround, returnToNetherWaypoint, supportedInwardDescent, walkDryCell } from '../dry_footing.js';
 import {ironApproaches} from '../iron_approach.js';
-import {blockInReach} from '../pathfinder_control.js';
+import {blockInReach, VoxkinMovements} from '../pathfinder_control.js';
+import {diagonalBodyCollision, inspectNavigationEdge} from '../navigation_risk.js';
+import Move from 'mineflayer-pathfinder/lib/move.js';
 import { leaveCoveredMiningSite, skills } from '../skills/gather.js';
 import {observedSupportStep, returnToSupport} from '../skills/movement.js';
 import {skills as survivalSkills} from '../skills/survival.js';
@@ -43,6 +45,70 @@ function stairWorld(blockAt) {
   const ctx = {bot, sleep: async () => physics.simulatePlayer(new physicsModule.PlayerState(bot, controls), world).apply(bot)};
   return {ctx, bot, controls};
 }
+
+test('寻找食物时 A* 提前排除身体会擦到高草方块的对角线，并保留正交出口', () => {
+  let corner = true;
+  const {bot} = stairWorld(p => {
+    const y = p.x === -10 && p.z === 103 && corner ? 75 : p.x === -10 && p.z === 104 ? 74 :
+      p.x === -9 && p.z === 104 ? 72 : 73;
+    return p.y <= y ? 'grass_block' : 'air';
+  });
+  bot.registry = minecraftData('1.21.1');
+  bot.entity.position = new Vec3(-8.49023, 74, 103.51479);
+  const start = new Move(-9, 74, 103, 0, 0);
+  const diagonal = p => p.x === -10 && p.y === 75 && p.z === 104;
+  const south = p => p.x === -9 && p.y === 73 && p.z === 104;
+  bot.game.minY = -64;
+  let hunting = false;
+  const moves = new VoxkinMovements(bot, () => hunting);
+  Object.assign(moves, {canDig: false, maxDropDown: 1, infiniteLiquidDropdownDistance: false, allowParkour: false, allow1by1towers: false, scafoldingBlocks: []});
+  const neighbors = () => moves.getNeighbors(start);
+  assert.ok(neighbors().some(diagonal));
+  assert.ok(!neighbors().some(south));
+  assert.equal(inspectNavigationEdge(bot, bot.entity.position, new Vec3(-9.5, 75, 104.5),
+    {policy:'combat', jump:true}).reason, 'body_collision');
+  hunting = true;
+  assert.ok(!neighbors().some(diagonal));
+  assert.ok(neighbors().some(south));
+  corner = false;
+  assert.ok(neighbors().some(diagonal));
+  corner = true;
+  hunting = false;
+  assert.ok(neighbors().some(diagonal));
+});
+
+test('觅食下降一格要求完整干地、净空和已知支撑', () => {
+  for (const obstacle of ['water', 'lava', 'stone', 'air', 'oak_slab', 'unknown', null]) {
+    const {bot} = stairWorld(p => {
+      if (p.z === 0) return p.y <= 73 ? 'stone' : 'air';
+      if (p.y === 74 && obstacle === 'stone') return 'stone';
+      if (p.y === 73 && ['water', 'lava'].includes(obstacle)) return obstacle;
+      if (p.y === 72 && ['air', 'oak_slab'].includes(obstacle)) return obstacle;
+      return p.y <= 72 ? 'stone' : 'air';
+    });
+    const at = bot.blockAt;
+    if (obstacle === 'unknown') bot.blockAt = p => p.y === 72 && p.z === 1 ? null : at(p);
+    bot.registry = minecraftData('1.21.1');
+    bot.game.minY = -64;
+    bot.entity.position = new Vec3(0.5, 74, 0.5);
+    const moves = new VoxkinMovements(bot, () => true);
+    Object.assign(moves, {canDig: false, maxDropDown: 1, infiniteLiquidDropdownDistance: false});
+    const results = [];
+    moves.getMoveDropDown(new Move(0, 74, 0, 0, 0), {x: 0, z: 1}, results);
+    assert.equal(results.length, obstacle ? 0 : 1, String(obstacle));
+  }
+});
+
+test('半砖上方有两格净空时保留可走的斜边', () => {
+  const {bot} = stairWorld(p => p.y === 64 || (p.x === 1 && p.z === 0 && p.y === 66) ? 'oak_slab' : 'air');
+  const at = bot.blockAt;
+  bot.blockAt = p => {
+    const b = at(p);
+    if (b.name === 'oak_slab') b.shapes = b.position.y === 64 ? [[0, 0, 0, 1, 0.5, 1]] : [[0, 0.5, 0, 1, 1, 1]];
+    return b;
+  };
+  assert.equal(diagonalBodyCollision(bot, new Move(0, 65, 0, 0, 0), new Move(1, 65, 1, 0, 0)), false);
+});
 
 function campCornerScene(change) {
   const blocks = new Map();

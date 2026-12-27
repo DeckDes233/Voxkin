@@ -1,7 +1,44 @@
 import goals from 'mineflayer-pathfinder/lib/goals.js';
 import Move from 'mineflayer-pathfinder/lib/move.js';
+import Movements from 'mineflayer-pathfinder/lib/movements.js';
 import {assignNavigationIntent, coordinateArrival, managedNavigationBot, runNavigationGoal} from './navigation_session.js';
-import {navigationStandAt} from './navigation_risk.js';
+import {diagonalBodyCollision, inspectNavigationEdge, navigationHazard, navigationStandAt} from './navigation_risk.js';
+
+export class VoxkinMovements extends Movements {
+  constructor(bot, hunting) {
+    super(bot);
+    this.hunting = hunting;
+  }
+
+  getLandingBlock(node, dir) {
+    if (this.canDig || this.maxDropDown !== 1 || Math.abs(dir.x) + Math.abs(dir.z) !== 1 || !this.hunting()) {
+      return super.getLandingBlock(node, dir);
+    }
+    // 当前 pathfinder 用脚位减支撑方块 Y 判断落差。脚下降一格时，支撑方块正好在下两格。
+    const base = this.getBlock(node, dir.x, -2, dir.z);
+    if (!base.physical || base.liquid || base.height !== node.y - 1 || navigationHazard(base) ||
+        !base.shapes?.some(([x, , z, xx, yy, zz]) => x === 0 && z === 0 && xx === 1 && yy === 1 && zz === 1)) return null;
+    const landing = this.getBlock(node, dir.x, -1, dir.z);
+    if (!landing.safe || landing.liquid || navigationHazard(landing)) return null;
+    const from = node.offset(0.5, 0, 0.5);
+    const to = from.offset(dir.x, -1, dir.z);
+    return inspectNavigationEdge(this.bot, from, to, {policy: 'combat', maxDrop: 1, checkThreats: false}).allowed
+      ? landing : null;
+  }
+
+  getMoveDiagonal(node, dir, neighbors) {
+    const before = neighbors.length;
+    super.getMoveDiagonal(node, dir, neighbors);
+    if (neighbors.length === before || this.canDig || !this.hunting()) return;
+    // 原库允许斜线两侧只通一侧。身体会经过两侧共用的角，先让 A* 绕开它。
+    for (let i = neighbors.length - 1; i >= before; i--) {
+      const next = neighbors[i];
+      if (!next.toPlace.length && !next.toBreak.length && diagonalBodyCollision(this.bot, node, next)) {
+        neighbors.splice(i, 1);
+      }
+    }
+  }
+}
 
 const SURVIVAL_BLOCK_REACH = 4.5;
 

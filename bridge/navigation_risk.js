@@ -113,6 +113,15 @@ function exposure(bot, from, to, policy) {
   return {cost};
 }
 
+export function diagonalBodyCollision(bot, from, to) {
+  // Move 只有整数格，半砖上的脚可能低半格。先查两端支撑面，无法确定时交给执行前的完整扫掠。
+  const footY = p => supportHeights(bot, p.offset(0.5, 0, 0.5), p.y - 0.99, p.y)[0];
+  const start = footY(from), end = footY(to);
+  if (start == null || end == null) return false;
+  const center = from.offset((to.x - from.x + 1) / 2, Math.max(start, end) - from.y, (to.z - from.z + 1) / 2);
+  return clearance(bot, center, 'combat').reason === 'body_collision';
+}
+
 export function inspectNavigationEdge(bot, from, to, {policy = 'cruise', jump = false, maxDrop = 2,
   airborne = false, checkThreats = true} = {}) {
   const end = clearance(bot, to, policy);
