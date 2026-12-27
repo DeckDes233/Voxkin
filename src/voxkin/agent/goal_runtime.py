@@ -4922,6 +4922,10 @@ class GoalRuntime:
                     "method_key": method_key, "tool": step.tool, "reason": stale,
                 })
             return "retry"
+        if method_key.startswith("s5:food_contact:"):
+            monitor = self.state.get("autonomy")
+            if not monitor or self._stage_policy._s5_food_contact_before_review(state_before, monitor) != (step, method_key):
+                return "retry"
         if plan.continuation:
             monitor = self.state.get("autonomy")
             if not monitor or self._s4_interrupted_relocation_before_review(state_before, monitor) != (step, method_key):

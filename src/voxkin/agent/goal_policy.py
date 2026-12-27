@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 
 from voxkin.agent.goal_methods import (
+    FOOD_ITEMS,
     S4_DIAMOND_TARGET,
     S2_SHELTER_BLOCKS,
     S3_MINING_PICKAXES,
@@ -1102,6 +1103,60 @@ class StageGoalPolicy:
         step = s5_carried_kelp_meal(world, self.state)
         return (step, late_method_key("S5", step)) if step else None
 
+    def _s5_food_contact_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
+        # 短程搜索把角色带到新猎场。只接续已命中的那次搜索，不再申请下一轮探路。
+        budget = self.state["budget"]
+        health, food = world.get("health"), world.get("food")
+        if (self.goal.stage != "S5" or not self.state.get("s5_rebuilding_field_gear")
+                or monitor.get("reason") != "budget_recovery_exhausted"
+                or monitor.get("review_reason") != "RETRY_EXHAUSTED" or monitor.get("failed_tool") != "hunt_animal"
+                or max(self.state["counters"]["actions"], monitor["dispatches"]) >= budget["hard_actions"]
+                or time.time() >= absolute_deadline(self.state) or self.state.get("pending_action")
+                or not dry_overworld_surface(world) or world.get("is_day") is not True or _hunt_closing(world)
+                or type(world.get("time")) not in (float, int) or not math.isfinite(world["time"])
+                or world.get("nearby_food_animal") is not True
+                or type(health) not in (float, int) or not 8 < health <= 10
+                or type(food) not in (float, int) or not 12 <= food < 18 or world.get("inventory") != {}
+                or world.get("on_fire") is not False or _danger_now(world) or not isinstance(world.get("executor"), dict)
+                or (world.get("executor") or {}).get("active_action_id")
+                or world.get("overworld_search_hostiles") != [] or world.get("overworld_mining_hostiles") != []):
+            return None
+        history = self.state.get("action_history") or []
+        row = history[-1] if history else {}
+        source = row.get("action_id")
+        args = row.get("arguments") or {}
+        data = row.get("result_data") or {}
+        seen = _fresh_terminal_observation(row, data) or {}
+        origin, end, feet = row.get("baseline_position"), seen.get("position"), world.get("position")
+        effects = data.get("effects") or {}
+        targets = ((data.get("observed") or {}).get("combat") or {}).get("targets") or []
+        if (not source or source != monitor.get("failed_action_id") or row.get("goal_id") != self.goal.goal_id
+                or row.get("tool") != "hunt_animal" or row.get("status") != "partial"
+                or row.get("receipt_confirmed") is not True or data.get("started") is not True
+                or args.get("short_dry_search") is not True or args.get("nearby_only") is not True
+                or args.get("walk_only") is not True or args.get("count") != 1
+                or not isinstance(world.get("session_id"), str) or not world["session_id"].strip()
+                or type(world.get("revision")) is not int or world["revision"] <= 0
+                or type(seen.get("revision")) is not int or seen["revision"] <= 0
+                or (seen.get("session_id") == world["session_id"] and world["revision"] <= seen["revision"])
+                or not world.get("world_id") or seen.get("world_id") != world["world_id"]
+                or row.get("baseline_world_id") != world["world_id"] or seen.get("alive") is not True
+                or dimension_id(seen.get("dimension")) != dimension_id(world.get("dimension"))
+                or seen.get("day") != world.get("day") or world.get("day") is None
+                or seen.get("nearby_food_animal") is not True or seen.get("inventory") != {}
+                or effects.get("target_deaths") != [] or effects.get("inventory_gained") != {}
+                or not any(isinstance(t, dict) and type(t.get("damage_attributed")) is int
+                           and t["damage_attributed"] > 0 and not t.get("death_evidence") for t in targets)
+                or not all(finite_position(p) for p in (origin, end, feet))
+                or math.dist([float(origin[a]) for a in "xz"], [float(end[a]) for a in "xz"]) < 4
+                or math.dist([float(end[a]) for a in "xyz"], [float(feet[a]) for a in "xyz"]) > 2):
+            return None
+        step = StepSpec("新猎场仍有猎物，只步行补一份口粮", "hunt_animal",
+                        {"count": 1, "radius": 24, "walk_only": True, "nearby_only": True, "min_health": 8},
+                        {"type": "inventory_any", "items": sorted(FOOD_ITEMS), "count": 1},
+                        retries=1, timeout_s=45, effect_class="replan")
+        return step, f"s5:food_contact:{source}"
+
     def _s5_food_rearm_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:
         budget = self.state["budget"]
         if (self.goal.stage != "S5" or monitor.get("reason") != "budget_recovery_exhausted"
@@ -1479,6 +1534,7 @@ class StageGoalPolicy:
             self._s5_surface_retreat_before_review,
             self._s5_emergency_food_exit_before_review,
             self._carried_kelp_before_review,
+            self._s5_food_contact_before_review,
             self._s5_food_rearm_before_review,
             self._s5_wood_ledge_before_review,
             self._s5_wood_new_ground_before_review,

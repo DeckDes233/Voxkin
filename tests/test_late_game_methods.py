@@ -14,6 +14,66 @@ from voxkin.agent.runner import StepSpec, Verifier
 from voxkin.agent.tasks import TaskStore
 
 
+def test_s5_reconnects_a_single_confirmed_hunt_in_new_ground_after_respawn():
+    from types import SimpleNamespace
+
+    from voxkin.agent.goal_dispatch import ActionPlan
+    from voxkin.agent.goal_policy import StageGoalPolicy
+    from voxkin.agent.goal_runtime import GoalRuntime
+
+    state = world()
+    state.update(world_id="world", time=447, day=6, on_fire=False, health=9, food=16, inventory={},
+                 position={"x": 30, "y": 73, "z": 86}, overworld_mining_hostiles=[], overworld_search_hostiles=[],
+                 nearby_food_animal=True, surface_access={"sky_light": 15, "dry_footing": True})
+    seen = {**state, "session_id": "old", "revision": 9}
+    row = {"goal_id": "stage:s5", "session_id": "old", "revision": 6, "action_id": "search",
+           "tool": "hunt_animal", "status": "partial", "receipt_confirmed": True, "baseline_world_id": "world",
+           "baseline_position": {"x": 2, "y": 76, "z": 86},
+           "arguments": {"count": 1, "short_dry_search": True, "nearby_only": True, "walk_only": True},
+           "result_data": {"started": True, "observation": seen,
+                           "effects": {"target_deaths": [], "inventory_gained": {}},
+                           "observed": {"combat": {"targets": [{"name": "cow", "damage_attributed": 1}]}}}}
+    monitor = {"reason": "budget_recovery_exhausted", "review_reason": "RETRY_EXHAUSTED",
+               "failed_tool": "hunt_animal", "failed_action_id": "search", "dispatches": 39,
+               "hard_deadline_at": time.time() + 1200}
+    ledger = {"stage": "S5", "goal_id": "stage:s5", "action_history": [row], "s5_rebuilding_field_gear": True,
+              "counters": {"actions": 23}, "budget": {"hard_actions": 384, "hard_elapsed_s": 21600},
+              "autonomy": monitor}
+    before = deepcopy(ledger)
+    policy = StageGoalPolicy(GOALS["S5"], ledger)
+    step, key = policy.next_repair(state, monitor, None)
+    assert key == "s5:food_contact:search" and step.tool == "hunt_animal"
+    assert step.arguments == {"count": 1, "radius": 24, "nearby_only": True, "walk_only": True, "min_health": 8}
+    assert step.verify["type"] == "inventory_any" and "beef" in step.verify["items"]
+    assert ledger == before
+    plan = ActionPlan(step, key, None)
+    for change in ({"session_id": "old", "revision": 8}, {"session_id": "old", "revision": 9},
+                   {"session_id": ""}, {"revision": 1.5}, {"revision": 0}, {"executor": {"safety_handoff_pending": True}},
+                   {"nearby_food_animal": False}, {"world_id": "other"}, {"day": 7},
+                   {"position": {"x": 23, "y": 73, "z": 86}}, {"health": 8}, {"food": 18}, {"inventory": {"beef": 1}},
+                   {"overworld_search_hostiles": [{"name": "creeper"}]}, {"time": 11500}, {"on_fire": True},
+                   {"executor": {"safety_active": True}}, {"executor": {"active_action_id": "work"}},
+                   {"surface_access": {"sky_light": 15}}, {"is_day": False}):
+        fresh = {**state, "revision": 119, **change}
+        assert policy._s5_food_contact_before_review(fresh, monitor) is None, change
+        runtime = SimpleNamespace(_strategy_selection=None, _stop_requested=False, state=ledger, _stage_policy=policy,
+                                  state_provider=lambda: fresh)
+        assert GoalRuntime._admit_step(runtime, plan) == "retry"
+        assert ledger == before
+    for change in ({"action_id": "other"}, {"receipt_confirmed": False}, {"status": "failed"},
+                   {"revision": 9}, {"session_id": "mismatch"}, {"baseline_position": state["position"]},
+                   {"arguments": step.arguments}, {"result_data": {**row["result_data"], "observed": {}}}):
+        ledger["action_history"] = [{**row, **change}]
+        assert policy._s5_food_contact_before_review(state, monitor) is None, change
+    ledger["action_history"] = [row, {"action_id": "follow", "tool": step.tool, "arguments": step.arguments}]
+    assert policy._s5_food_contact_before_review(state, monitor) is None
+    ledger["action_history"] = [row]
+    monitor["dispatches"] = 384
+    assert policy._s5_food_contact_before_review(state, monitor) is None
+    monitor.update(dispatches=39, hard_deadline_at=time.time() - 1)
+    assert policy._s5_food_contact_before_review(state, monitor) is None
+
+
 def test_s5_failed_surface_camp_uses_a_distinct_dry_shelter_before_night():
     state = world(cobblestone=211)
     state.update(day=5, time=10196, position={"x": 53.48, "y": 65, "z": 139.48},
