@@ -52,7 +52,11 @@ def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpe
                        for key, floor in (("health", 16), ("food", 14)))):
         return None
 
+    # 准入拒绝没有走过这条路线，不能扣掉岸边搜索或台阶尝试。
     history = [row for row in (ledger.get("action_history") or []) if row.get("receipt_confirmed") is True
+               and row.get("status") != "rejected_before_start"
+               and (row.get("result_data") or {}).get("started") is not False
+               and ((row.get("result_data") or {}).get("admission") or {}).get("started") is not False
                and (row.get("expected_condition") or {}).get("site") == _S5_FLINT_SURFACE]
     route = {"site": _S5_FLINT_SURFACE}
     y = math.floor(feet["y"])
@@ -147,18 +151,23 @@ def _s5_flint_surface_step(step: StepSpec, state: dict, ledger: dict) -> StepSpe
     return None
 
 
-def _s5_flint_bank_recovery(state: dict, ledger: dict) -> StepSpec | None:
-    feet = state.get("position")
+def _s5_flint_travel_safe(state: dict) -> bool:
     access = state.get("surface_access") or {}
     executor = state.get("executor") or {}
-    if (not _position(feet) or not state.get("session_id") or state.get("ready") is not True
-            or state.get("alive") is not True or state.get("is_day") is not True or state.get("on_fire")
-            or not access.get("dry_footing") or access.get("connected_land") or access.get("in_water")
-            or state.get("overworld_mining_hostiles") != [] or _danger_now(state)
-            or executor.get("active_action_id") or executor.get("safety_active")
-            or executor.get("safety_handoff_pending")
-            or not all(type(state.get(key)) in (int, float) and math.isfinite(state[key]) and state[key] >= floor
-                       for key, floor in (("health", 16), ("food", 10)))):
+    return bool(_position(state.get("position")) and state.get("session_id") and state.get("ready") is True
+                and str(state.get("dimension")).removeprefix("minecraft:") == "overworld"
+                and state.get("alive") is True and state.get("is_day") is True and not state.get("on_fire")
+                and access.get("dry_footing") is True and not access.get("in_water")
+                and state.get("overworld_mining_hostiles") == [] and not _danger_now(state)
+                and not executor.get("active_action_id") and not executor.get("safety_active")
+                and not executor.get("safety_handoff_pending")
+                and all(type(state.get(key)) in (int, float) and math.isfinite(state[key]) and state[key] >= floor
+                        for key, floor in (("health", 16), ("food", 10))))
+
+
+def _s5_flint_bank_recovery(state: dict, ledger: dict) -> StepSpec | None:
+    feet = state.get("position")
+    if not _s5_flint_travel_safe(state) or (state.get("surface_access") or {}).get("connected_land"):
         return None
     if inventory_count(state.get("inventory") or {}, "gravel") and _observed_gravel_worksite(state):
         return None
@@ -178,7 +187,9 @@ def _s5_flint_bank_recovery(state: dict, ledger: dict) -> StepSpec | None:
         route = data.get("relocation") or {}
         end = _fresh_terminal_observation(row, data) or {}
         origin, terminal = row.get("baseline_position") if ascent else route.get("origin"), end.get("position")
-        if (not (_position(origin) and _position(terminal)) or end.get("session_id") != state["session_id"]
+        if (data.get("started") is False or (data.get("admission") or {}).get("started") is False
+                or end.get("world_id") != state.get("world_id")
+                or not (_position(origin) and _position(terminal)) or end.get("session_id") != state["session_id"]
                 or str(end.get("dimension") or "").removeprefix("minecraft:") != "overworld"
                 or type(state.get("revision")) is not int or type(end.get("revision")) is not int
                 or state["revision"] < end["revision"]
@@ -188,12 +199,16 @@ def _s5_flint_bank_recovery(state: dict, ledger: dict) -> StepSpec | None:
         if ascent:
             if data.get("reason") not in {"nearby_hostiles", "low_health"}:
                 ledger["late_game_wait_reason"] = "当前凹口没有确认的对岸或上行路，等待新地形或落脚后再找砂砾"
-                return None
-            continue
-        if data.get("reason") or row.get("status") != "blocked":
-            # 敌情、缺血等独立问题不能用来判定原来的地形已走不通。
-            continue
-        if args.get("search_surface_bank") is True:
+            return None
+        # Bridge 在没有专门原因时会把状态填入 reason。此时仍须确认已开工。
+        reason = data.get("reason")
+        crossing = args.get("search_surface_bank") is True
+        if (reason not in (None, "", "blocked", "failed", "partial")
+                or (reason and data.get("started") is not True)
+                or (not crossing and (row.get("status") != "blocked" or reason not in (None, "", "blocked")))):
+            # 当前位置最近一次受敌情、缺血等影响，不能退回更早的记录重派原路。
+            return None
+        if crossing:
             inventory = state.get("inventory") or {}
             rise = min(1, 319 - y)
             if rise < 1 or not any(inventory_count(inventory, pick) for pick in S3_MINING_PICKAXES):
@@ -213,7 +228,7 @@ def _s5_flint_bank_recovery(state: dict, ledger: dict) -> StepSpec | None:
         # 实际连通干地不足四格，先核查明水和可站立的对岸，仍以真正落脚验收。
         return StepSpec("当前干地不连通，确认安全对岸后继续找砂砾", "explore_mining_site",
                         {"min_distance": 8, "connected_route": True, "surface_route": True,
-                         "search_surface_bank": True, "avoid_positions": [dict(feet)]},
+                         "allow_supported_drop": True, "search_surface_bank": True, "avoid_positions": [dict(feet)]},
                         {"site": _S5_FLINT_SURFACE, "leg": "crossing", "cell": cell,
                          "type": "late_material_relocation", "item": "flint", "min_distance": 8},
                         retries=1, timeout_s=120, effect_class="replan")
@@ -1069,6 +1084,9 @@ def _material_search_relocation(step: StepSpec, state: dict, ledger: dict, *, mi
             "avoid_positions": list(searched.values())[:12]}
     if new_ground:
         args["search_surface_bank"] = True
+    if item == "flint" and ledger.get("stage") == "S5" and _s5_flint_travel_safe(state):
+        # 普通干路优先。下两格前由 Bridge 验证落点及足够长的后续路线。
+        args["allow_supported_drop"] = True
     return StepSpec("附近缺少食物，沿连通地面换一片区域" if item == "food" else "附近反复找不到弓箭材料，沿连通地面换一片区域", "explore_mining_site",
                     args, {"type": "late_material_relocation", "min_distance": minimum, "item": item},
                     retries=1, timeout_s=120, effect_class="replan")
