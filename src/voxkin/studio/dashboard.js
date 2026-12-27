@@ -570,6 +570,7 @@ export function createDashboard() {
     navMark = null;
     lastNavAt = 0;
     actionProgress = null;
+    lastBridgeReceipt = null;
     scheduleWorld();
   }
 
@@ -587,18 +588,17 @@ export function createDashboard() {
     if (!sameWorld) {
       clearWorld();
       lastWorldEventAt = 0;
-      lastBridgeReceipt = null;
     }
     frameSerial++;
     lastFrameAt = receivedAt;
-    const counts = next.inventory || {};
+    const counts = next.inventory;
     const previous = world?.inventory;
     const changes = new Map();
-    if (previous) for (const key of new Set([...Object.keys(previous), ...Object.keys(counts)])) {
+    if (previous && counts) for (const key of new Set([...Object.keys(previous), ...Object.keys(counts)])) {
       const difference = (counts[key] ?? 0) - (previous[key] ?? 0);
       if (difference) changes.set(key, difference);
     }
-    if (changes.size) inventoryDeltas = changes;
+    if (!counts || changes.size) inventoryDeltas = changes;
     const point = next.position;
     const sample = sampledTrack.at(-1);
     if (!sample || Math.hypot(point.x - sample.x, point.y - sample.y, point.z - sample.z) >= 0.12) {

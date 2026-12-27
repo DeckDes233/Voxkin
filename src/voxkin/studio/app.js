@@ -299,39 +299,65 @@ function handleEvent(payload) {
 }
 
 async function say() {
-  const text = $("sayText").value.trim();
-  if (!text) return;
-  $("sayText").value = "";
-  await fetch("/api/say", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
-  });
+  const input = $("sayText");
+  const button = $("sayBtn");
+  const draft = input.value;
+  const text = draft.trim();
+  if (!text || button.disabled) return;
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/say", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "HTTP " + response.status);
+    if (input.value === draft) input.value = "";
+  } catch (error) {
+    pushEvent("发送未获确认", error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function interrupt() {
   await fetch("/api/interrupt", { method: "POST" });
 }
 
+let previewRequest = null;
+let previewUrl = null;
+
 async function synth() {
   const text = $("ttsText").value.trim();
   if (!text) return;
-  $("ttsTiming").textContent = "合成中…";
-  const response = await fetch("/api/tts", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
-  });
-  if (!response.ok) {
-    $("ttsTiming").textContent = `合成失败：${response.status}`;
-    return;
+  previewRequest?.abort();
+  const request = new AbortController();
+  previewRequest = request;
+  const timing = $("ttsTiming");
+  timing.textContent = "合成中…";
+  try {
+    const response = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+      signal: request.signal,
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const blob = await response.blob();
+    if (request.signal.aborted) return;
+    const previous = previewUrl;
+    previewUrl = URL.createObjectURL(blob);
+    const player = $("player");
+    player.src = previewUrl;
+    if (previous) URL.revokeObjectURL(previous);
+    const firstAudio = response.headers.get("X-First-Audio-Ms");
+    const total = response.headers.get("X-Total-Ms");
+    timing.textContent = `首段音频 ${firstAudio}ms · 合成总耗时 ${total}ms`;
+    await player.play();
+  } catch (error) {
+    if (!request.signal.aborted) timing.textContent = "试听失败：" + error.message;
   }
-  const firstAudio = response.headers.get("X-First-Audio-Ms");
-  const total = response.headers.get("X-Total-Ms");
-  $("ttsTiming").textContent = `首段音频 ${firstAudio}ms · 合成总耗时 ${total}ms`;
-  const blob = await response.blob();
-  $("player").src = URL.createObjectURL(blob);
-  $("player").play();
 }
 
 async function saveConfig() {
@@ -708,7 +734,7 @@ async function loadLogs() {
 
 $("sayBtn").addEventListener("click", say);
 $("sayText").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") say();
+  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) say();
 });
 $("interruptBtn").addEventListener("click", interrupt);
 $("ttsBtn").addEventListener("click", synth);

@@ -349,9 +349,9 @@ class BridgeEndpoint:
                     if incoming_session and incoming_session in retired_sessions:
                         continue
                     previous_session = str(self.runtime.dispatcher.latest_state.get("session_id") or "")
-                    if previous_session and incoming_session and previous_session != incoming_session:
-                        retired_sessions.add(previous_session)
                     accepted = self.runtime.dispatcher.update_state(incoming_state)
+                    if accepted and previous_session and incoming_session and previous_session != incoming_session:
+                        retired_sessions.add(previous_session)
                     state = self.runtime.dispatcher.state_snapshot()
                     on_state_update = getattr(manager, "on_state_update", None)
                     allow_resume = True
@@ -487,12 +487,14 @@ class BridgeEndpoint:
             arbiter = getattr(self.runtime, "arbiter", None)
             manager = getattr(self.runtime, "run_manager", None)
             on_unavailable = getattr(manager, "on_bridge_unavailable", None)
-            if callable(on_unavailable):
-                on_unavailable("Minecraft bridge websocket closed")
             self.runtime.dispatcher.invalidate_state({"ready": False})
-            if arbiter is not None:
-                await arbiter.cancel_all("Minecraft bridge disconnected")
-            self.runtime.dispatcher.detach(send)
-            self._navigation = None
-            await self.runtime.hub.publish({"type": "bridge_disconnected"})
+            try:
+                if callable(on_unavailable):
+                    on_unavailable("Minecraft bridge websocket closed")
+                if arbiter is not None:
+                    await arbiter.cancel_all("Minecraft bridge disconnected")
+            finally:
+                self.runtime.dispatcher.detach(send)
+                self._navigation = None
+                await self.runtime.hub.publish({"type": "bridge_disconnected"})
         return ws

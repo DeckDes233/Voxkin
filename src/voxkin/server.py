@@ -8,14 +8,12 @@ import math
 import time
 import uuid
 from pathlib import Path
-from typing import Any
 
 from aiohttp import WSMsgType, web
 
 from voxkin.audio.capture import Microphone
 from voxkin.audio.wav import arrays_to_wav_bytes
 from voxkin.audio.websocket import WebSocketAudioSink
-from voxkin.agent.actions import ActionError
 from voxkin.behavior import registry_snapshot
 from voxkin.bridge.socket import BridgeEndpoint
 from voxkin.config import update_config_file
@@ -121,7 +119,12 @@ class StudioServer:
         return web.json_response(
             {
                 "connected": dispatcher.connected,
-                "ready": bool(state.get("position")),
+                "ready": (
+                    dispatcher.connected
+                    and state.get("ready") is True
+                    and state.get("alive") is not False
+                    and bool(state.get("position"))
+                ),
                 "age_s": age if math.isfinite(age) else None,
                 "state": self.bridge.studio_world(state),
             },
@@ -175,7 +178,12 @@ class StudioServer:
         import soundfile as sf
 
         data = await field.read()
-        audio, rate = sf.read(io.BytesIO(data), dtype="float32")
+        try:
+            audio, rate = sf.read(io.BytesIO(data), dtype="float32")
+        except (sf.SoundFileError, ValueError) as error:
+            raise web.HTTPBadRequest(text="无法读取录音文件，请上传有效的音频") from error
+        if not audio.size:
+            raise web.HTTPBadRequest(text="录音文件不含音频样本")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         if rate != 16000:
@@ -288,14 +296,15 @@ class StudioServer:
         ):
             raise web.HTTPConflict(text="Minecraft 桥接未就绪或状态帧已过期，暂时不能恢复任务")
         try:
-            body = await request.json()
-        except Exception:
-            body = {}
+            body = await request.json() if request.can_read_body else {}
+        except ValueError as error:
+            raise web.HTTPBadRequest(text="续跑参数必须是有效的 JSON") from error
         if not isinstance(body, dict):
-            body = {}
-        raw_task_id = body.get("task_id")
+            raise web.HTTPBadRequest(text="续跑参数必须是 JSON 对象")
+        task_id = body.get("task_id")
+        if task_id is not None and (type(task_id) is not int or not 0 < task_id <= 2**63 - 1):
+            raise web.HTTPBadRequest(text="任务 ID 必须是有效的正整数")
         try:
-            task_id = int(raw_task_id) if raw_task_id is not None else None
             status = await manager.resume(task_id)
         except (KeyError, ValueError) as error:
             raise web.HTTPBadRequest(text=str(error)) from error
@@ -499,12 +508,16 @@ class StudioServer:
                     continue
                 if not isinstance(command, dict):
                     continue
-                if command.get("type") == "say":
-                    self._start_turn(command["text"])
-                elif command.get("type") == "interrupt":
+                kind = command.get("type")
+                if not isinstance(kind, str):
+                    continue
+                if kind == "say":
+                    text = command.get("text")
+                    if isinstance(text, str) and (text := text.strip()):
+                        self._start_turn(text)
+                elif kind == "interrupt":
                     await self.runtime.pipeline.interrupt("ws_command")
-                elif command.get("type") in {"persona_rendered", "persona_local_ack_rendered"}:
-                    kind = command["type"]
+                elif kind in {"persona_rendered", "persona_local_ack_rendered"}:
                     key = render_key(command)
                     render_ms = command.get("render_ms")
                     if (key is None or command.get("visibility") != "visible" or type(render_ms) not in (float, int)

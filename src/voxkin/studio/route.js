@@ -83,6 +83,7 @@ export function createRouteView({canvas, empty, probe, showTrack, showPlan}) {
   let frame = null;
   let fallbackTrack = [];
   let samples = [];
+  let pointer = null;
   let raf = 0;
 
   function draw() {
@@ -102,7 +103,10 @@ export function createRouteView({canvas, empty, probe, showTrack, showPlan}) {
     const nav = frame?.navigation;
     const current = isPoint(nav?.position) ? nav.position : frame?.position;
     empty.hidden = Boolean(isPoint(current));
-    if (!isPoint(current)) return;
+    if (!isPoint(current)) {
+      updateProbe();
+      return;
+    }
 
     const track = showTrack.checked ? visiblePoints(nav?.recent_positions ?? fallbackTrack) : [];
     const plan = showPlan.checked ? visiblePoints(nav?.path) : [];
@@ -136,20 +140,25 @@ export function createRouteView({canvas, empty, probe, showTrack, showPlan}) {
       ...visit.map((point) => [point, '重访采样']), ...plan.map((point) => [point, '路径节点']),
       ...track.map((point) => [point, '实走采样']),
     ].map(([point, label]) => ({point, at: project(point), label}));
+    updateProbe();
   }
 
   function schedule() {
     if (!raf) raf = requestAnimationFrame(draw);
   }
 
-  new ResizeObserver(schedule).observe(canvas);
-  showTrack.addEventListener('change', schedule);
-  showPlan.addEventListener('change', schedule);
-  canvas.addEventListener('pointermove', (event) => {
+  function updateProbe() {
+    if (!pointer || !samples.length) {
+      probe.hidden = true;
+      return;
+    }
+    const bounds = canvas.getBoundingClientRect();
+    const x = pointer.x - bounds.left;
+    const y = pointer.y - bounds.top;
     let nearest;
     let distance = 14;
     for (const sample of samples) {
-      const fromPointer = Math.hypot(sample.at[0] - event.offsetX, sample.at[1] - event.offsetY);
+      const fromPointer = Math.hypot(sample.at[0] - x, sample.at[1] - y);
       if (fromPointer < distance) {
         nearest = sample;
         distance = fromPointer;
@@ -157,8 +166,19 @@ export function createRouteView({canvas, empty, probe, showTrack, showPlan}) {
     }
     probe.hidden = !nearest;
     if (nearest) probe.textContent = nearest.label + ' · ' + coordinates(nearest.point);
+  }
+
+  new ResizeObserver(schedule).observe(canvas);
+  showTrack.addEventListener('change', schedule);
+  showPlan.addEventListener('change', schedule);
+  canvas.addEventListener('pointermove', (event) => {
+    pointer = {x: event.clientX, y: event.clientY};
+    updateProbe();
   });
-  canvas.addEventListener('pointerleave', () => { probe.hidden = true; });
+  canvas.addEventListener('pointerleave', () => {
+    pointer = null;
+    updateProbe();
+  });
 
   return {
     update(next, track) {
