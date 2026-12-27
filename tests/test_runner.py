@@ -261,7 +261,8 @@ def test_runner_retries_then_succeeds(tmp_path: Path) -> None:
             raise RuntimeError("网络抖动")
         return "ok"
 
-    steps = [StepSpec("走一步", "goto", {"x": 1, "y": 2, "z": 3}, {"type": "always"}, retries=1)]
+    steps = [StepSpec("走一步", "goto", {"x": 1, "y": 2, "z": 3}, {"type": "always"},
+                      retries=1, effect_class="idempotent")]
     runner = TaskRunner(executor, lambda: {}, store)
     result = asyncio.run(runner.run("M0", steps))
     assert result.ok

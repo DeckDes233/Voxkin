@@ -146,6 +146,8 @@ class ActionArbiter:
             return
         if not self.dispatcher.connected:
             raise ActionError("Minecraft bridge is disconnected", status="disconnected")
+        if ticket.tool in STOP_SKILLS:
+            return
         state = self.dispatcher.state_snapshot()
         if not state:
             raise ActionError("Minecraft world state is unavailable or stale", status="blocked")

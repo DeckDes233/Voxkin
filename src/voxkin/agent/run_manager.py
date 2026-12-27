@@ -17,6 +17,7 @@ from voxkin.agent.exploration_intent import (
     EXPLORE_TITLE,
     ExploreConflict,
     ExploreIntent,
+    ExploreTurnExpired,
     explore_goal,
     explore_view,
     normalize_direction,
@@ -39,7 +40,7 @@ from voxkin.agent.progress_monitor import absolute_deadline
 from voxkin.agent.recovery_evidence import confirmed_blaze_safety_preemption, confirmed_dragon_combat_window
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.runner import StepSpec, TaskRunner, Verifier
-from voxkin.agent.tasks import TaskStore
+from voxkin.agent.tasks import Task, TaskStore
 from voxkin.bridge.protocol import ActionResult, safety_holds_executor
 from voxkin.studio_dashboard import task_dashboard
 
@@ -141,9 +142,16 @@ class RunManager:
                 and latest.status in {"active", "disconnected", "dead", "unknown", "preempted", "waiting"}):
             raise ExploreConflict("另一个 Minecraft 目标正在等待恢复")
 
-    async def create_explore(self, payload: dict[str, Any], *, takeover: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _require_explore_turn(is_live: Callable[[], bool] | None) -> None:
+        if is_live is not None and not is_live():
+            raise ExploreTurnExpired()
+
+    async def create_explore(self, payload: dict[str, Any], *, takeover: bool = False,
+                             is_live: Callable[[], bool] | None = None) -> dict[str, Any]:
         intent = ExploreIntent.from_request(payload)
         async with self._explore_control:
+            self._require_explore_turn(is_live)
             prior = self._store.find_requested_task(intent.request_id, scope=EXPLORE_STAGE)
             if prior is not None:
                 checkpoint = self._explore_checkpoint(prior.id)
@@ -155,6 +163,7 @@ class RunManager:
                 raise ExploreConflict("已有可恢复的探索目标")
             if takeover:
                 await self._handoff_survival_to_explore()
+            self._require_explore_turn(is_live)
             self._require_explore_owner()
             world = self._state_provider() or {}
             checkpoint = intent.initial_checkpoint(world)
@@ -239,8 +248,9 @@ class RunManager:
             current.cancel()
             await asyncio.gather(current, return_exceptions=True)
 
-    async def pause_explore(self, goal_id: int) -> dict[str, Any]:
+    async def pause_explore(self, goal_id: int, *, is_live: Callable[[], bool] | None = None) -> dict[str, Any]:
         async with self._explore_control:
+            self._require_explore_turn(is_live)
             checkpoint = self._explore_checkpoint(goal_id)
             status = checkpoint["status"]
             if status == "paused_by_user" and checkpoint.get("block_reason") != "direction_change":
@@ -268,8 +278,9 @@ class RunManager:
         self._store.save_goal_state(goal_id, checkpoint, task_status="active")
         await self._launch_explore(goal_id, checkpoint)
 
-    async def resume_explore(self, goal_id: int) -> dict[str, Any]:
+    async def resume_explore(self, goal_id: int, *, is_live: Callable[[], bool] | None = None) -> dict[str, Any]:
         async with self._explore_control:
+            self._require_explore_turn(is_live)
             checkpoint = self._explore_checkpoint(goal_id)
             if checkpoint["status"] in EXPLORE_FINAL:
                 raise ExploreConflict("已结束的探索目标无法恢复")
@@ -279,8 +290,9 @@ class RunManager:
                 await self._resume_explore_checkpoint(goal_id, checkpoint)
             return self.get_explore(goal_id)
 
-    async def cancel_explore(self, goal_id: int) -> dict[str, Any]:
+    async def cancel_explore(self, goal_id: int, *, is_live: Callable[[], bool] | None = None) -> dict[str, Any]:
         async with self._explore_control:
+            self._require_explore_turn(is_live)
             status = self._explore_checkpoint(goal_id)["status"]
             if status == "cancelled":
                 return self.get_explore(goal_id)
@@ -290,24 +302,27 @@ class RunManager:
             await self._drain_owned_run(goal_id, action_id, "user_cancel")
             return self.get_explore(goal_id)
 
-    async def change_explore_direction(self, goal_id: int, direction: dict[str, Any]) -> dict[str, Any]:
+    async def change_explore_direction(self, goal_id: int, direction: dict[str, Any], *,
+                                       is_live: Callable[[], bool] | None = None) -> dict[str, Any]:
         direction = normalize_direction(direction)
         async with self._explore_control:
+            self._require_explore_turn(is_live)
             checkpoint = self._explore_checkpoint(goal_id)
             if checkpoint["status"] in EXPLORE_FINAL:
                 raise ExploreConflict("已结束的探索目标无法改向")
             if checkpoint["explore"]["direction"] == direction:
                 return self.get_explore(goal_id)
-            route = redirect_explore(checkpoint["explore"], direction)
             if self._task_id == goal_id and self.running and checkpoint["status"] != "paused_by_user":
-                action_id = self._suspend_explore(goal_id, reason="direction_change", changes={"explore": route})
+                action_id = self._suspend_explore(goal_id, reason="direction_change")
                 await self._drain_owned_run(goal_id, action_id, "direction_change")
+                self._require_explore_turn(is_live)
                 checkpoint = self._explore_checkpoint(goal_id)
                 # WebSocket 显式停止能在取消回执到达前同步终止此目标。
                 if checkpoint["status"] == "paused_by_user" and checkpoint["block_reason"] == "direction_change":
+                    checkpoint["explore"] = redirect_explore(checkpoint["explore"], direction)
                     await self._resume_explore_checkpoint(goal_id, checkpoint)
             else:
-                checkpoint["explore"] = route
+                checkpoint["explore"] = redirect_explore(checkpoint["explore"], direction)
                 self._store.save_goal_state(goal_id, checkpoint)
             return self.get_explore(goal_id)
 
@@ -556,21 +571,28 @@ class RunManager:
         age = self._state_age_provider() if self._state_age_provider else 0
         return type(age) in (int, float) and 0 <= age <= 15
 
+    def _released_queue_predecessor(self, task: Task | None) -> bool:
+        if task is None:
+            return True
+        if task.status not in {"done", "blocked", "failed", "cancelled"}:
+            return False
+        checkpoint = self._store.load_goal_state(task.id) or {}
+        if task.stage == EXPLORE_STAGE and checkpoint.get("block_reason") == "direction_change":
+            return False
+        step_checkpoint = self._store.load_checkpoint(task.id)
+        if step_checkpoint and step_checkpoint["payload"].get("pending_action"):
+            return False
+        pending = checkpoint.get("pending_action")
+        return not pending or (pending.get("receipt_confirmed") is True
+                               and pending.get("status") in {"succeeded", "partial", "failed", "blocked", "cancelled", "preempted"})
+
     def _schedule_queued(self, world: dict) -> bool:
         if (self._closed or self.running or self._explore_control.locked()
                 or not self._queue_waiting or not self._queue_world_ready(world)):
             return False
         previous = self._store.get_task(self._task_id) if self._task_id is not None else self._store.latest_task(dispatched_only=True)
-        if previous is not None:
-            if previous.status not in {"done", "blocked", "failed", "cancelled"}:
-                return False
-            checkpoint = self._store.load_goal_state(previous.id) or {}
-            if previous.stage == EXPLORE_STAGE and checkpoint.get("block_reason") == "direction_change":
-                return False
-            pending = checkpoint.get("pending_action")
-            if pending and (pending.get("receipt_confirmed") is not True
-                            or pending.get("status") not in {"succeeded", "partial", "failed", "blocked", "cancelled", "preempted"}):
-                return False
+        if not self._released_queue_predecessor(previous):
+            return False
         task = self._store.claim_queued_run()
         self._queue_waiting = self._store.has_queued_runs()
         if task is None:
@@ -876,13 +898,14 @@ class RunManager:
     ) -> dict[str, Any]:
         self._goal_supervisor = None
         self._runs_dir.mkdir(parents=True, exist_ok=True)
-        logger = RunLogger(self._runs_dir / f"{self._stage}-{int(time.time())}.jsonl")
+        logger = RunLogger(self._runs_dir / f"{self._stage}-{int(time.time())}-{task_id}.jsonl")
         self._runner = TaskRunner(
             executor=self._dispatch,
             state_provider=self._state_provider,
             store=self._store,
             logger=logger,
             announce=self._announce,
+            action_status=self._action_status,
         )
         self._started_at = time.time()
         self._result = None
@@ -1027,9 +1050,13 @@ class RunManager:
             return False
         if self._schedule_queued(state):
             return True
-        if self._explore_control.locked():
+        if self._closed or self._explore_control.locked():
             return False
         task = self._store.get_task(self._task_id) if self._task_id is not None else self._store.latest_task(dispatched_only=True)
+        if (owner_id := self._store.running_queue_owner()) is not None and self._released_queue_predecessor(task):
+            owner = self._store.get_task(owner_id)
+            if owner.status in {"active", "disconnected", "dead", "unknown", "preempted"}:
+                task = owner
         if task is None:
             return False
         if task.stage == EXPLORE_STAGE:
@@ -1133,8 +1160,10 @@ class RunManager:
             )
         except asyncio.CancelledError:
             cursor = self._runner.cursor
+            checkpoint = self._store.load_checkpoint(task_id)
+            payload = checkpoint["payload"] if checkpoint else {}
             self._store.save_checkpoint(
-                task_id, cursor, {"reason": "run_manager_cancelled"}
+                task_id, cursor, {**payload, "reason": "run_manager_cancelled"}
             )
             self._store.set_status(task_id, "cancelled")
             self._store.log_event(

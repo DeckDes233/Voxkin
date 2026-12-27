@@ -6,6 +6,8 @@ from collections import OrderedDict
 from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
+from aiohttp.helpers import ceil_timeout
+
 from voxkin.agent.skills import find_skill, parameter_bounds
 from voxkin.agent.tools import BRIDGE_ONLY_SKILLS
 from voxkin.bridge.protocol import (
@@ -195,10 +197,7 @@ class ActionDispatcher:
 
     @staticmethod
     def _revision(value: Any) -> int | None:
-        try:
-            return int(value) if value is not None else None
-        except (TypeError, ValueError):
-            return None
+        return value if type(value) is int and value >= 0 else None
 
     def state_snapshot(self, max_age_s: float = 30.0) -> dict[str, Any]:
         if not self.latest_state or not self._state_valid or self._readiness_hold:
@@ -327,6 +326,12 @@ class ActionDispatcher:
             and progress.state_revision < expected_revision
         ):
             return False
+        previous = self._progress.get(progress.action_id, {})
+        for key in ("executor_epoch", "state_revision"):
+            old_value = previous.get(key)
+            new_value = getattr(progress, key)
+            if old_value is not None and new_value is not None and new_value < old_value:
+                return False
         self._progress[progress.action_id] = {
             "phase": progress.phase,
             "detail": progress.detail,
@@ -463,7 +468,7 @@ class ActionDispatcher:
                 data={"admission": {"started": False, "retryable": True, "reason": "safety_active", "source": "core"},
                       "observation": snapshot},
             )
-        if self.require_protocol and (
+        if self.require_protocol and tool != "stop" and (
             snapshot.get("ready") is not True
             or not str(snapshot.get("session_id") or "")
             or self._revision(snapshot.get("revision")) is None
@@ -555,24 +560,30 @@ class ActionDispatcher:
         sender = self._sender
         if sender is None or not action_id:
             return ActionStatusResult(action_id=action_id, status="unknown", detail="桥接不可用")
+        unconfirmed = ActionStatusResult(action_id=action_id, status="unknown", detail="对账无回执")
         existing = self._pending_status.get(action_id)
         if existing is not None:
             try:
                 return await asyncio.wait_for(asyncio.shield(existing), timeout=max(0.05, timeout_s))
             except asyncio.TimeoutError:
-                return ActionStatusResult(action_id=action_id, status="unknown", detail="对账无回执")
+                return unconfirmed
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ActionStatusResult] = loop.create_future()
         self._pending_status[action_id] = future
         self._status_sessions[action_id] = str(self.state_snapshot().get("session_id") or "")
+
         try:
-            await sender({"type": "action_status", "action_id": action_id})
-            return await asyncio.wait_for(future, timeout=max(0.05, timeout_s))
-        except (asyncio.TimeoutError, Exception):
-            return ActionStatusResult(action_id=action_id, status="unknown", detail="对账无回执")
+            async with ceil_timeout(max(0.05, timeout_s), ceil_threshold=float("inf")):
+                await sender({"type": "action_status", "action_id": action_id})
+                return await asyncio.shield(future)
+        except Exception:
+            return unconfirmed
         finally:
-            self._pending_status.pop(action_id, None)
-            self._status_sessions.pop(action_id, None)
+            if self._pending_status.get(action_id) is future:
+                self._pending_status.pop(action_id)
+                self._status_sessions.pop(action_id, None)
+            if not future.done():
+                future.set_result(unconfirmed)
 
     async def _await_result(
         self,

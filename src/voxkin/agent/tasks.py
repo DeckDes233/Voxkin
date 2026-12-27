@@ -204,10 +204,16 @@ class TaskStore:
             )
 
     def cognitive_usage(self, task_id: int) -> dict:
-        return dict(self._connection.execute(
-            "select count(*) calls, coalesce(sum(tokens),0) reported_tokens, count(*)-count(tokens) unknown_tokens,"
-            "coalesce(sum(cost_usd),0) reported_cost_usd,count(*)-count(cost_usd) unknown_cost "
-            "from cognitive_calls where task_id=?", (task_id,)).fetchone())
+        usage = {"calls": 0, "reported_tokens": 0, "unknown_tokens": 0, "reported_cost_usd": 0.0, "unknown_cost": 0}
+        rows = self._connection.execute("select tokens,cost_usd from cognitive_calls where task_id=?", (task_id,))
+        # 模型汇报的累计 token 可能超过 SQLite 的 64 位整数上限。
+        for tokens, cost in rows:
+            usage["calls"] += 1
+            usage["reported_tokens"] += tokens or 0
+            usage["unknown_tokens"] += tokens is None
+            usage["reported_cost_usd"] += cost or 0
+            usage["unknown_cost"] += cost is None
+        return usage
 
     def record_experience(self, task_id: int, action_id: str, outcome: str, version: int,
                           context: str, candidate: str, evidence: dict, ttl_s: float, *, terminal: bool = False) -> None:

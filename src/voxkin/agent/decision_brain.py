@@ -180,6 +180,7 @@ class DecisionBrain:
         return choice
 
     def _finished(self, task: asyncio.Task[str | None]) -> None:
+        now = asyncio.get_running_loop().time()
         finished = self._running
         self._task = None
         self._running = None
@@ -195,6 +196,8 @@ class DecisionBrain:
         current = self._decision
         if finished:
             outcome = finished.outcome or outcome
+            if not finished.outcome and now >= finished.deadline:
+                choice, outcome = None, "timed_out"
             started = finished.request_began
             first = finished.first_text_at
             if finished.admitted and self._finish:
@@ -213,7 +216,7 @@ class DecisionBrain:
             finished.outcome = outcome
         if current is None or current.ready.is_set():
             return
-        if asyncio.get_running_loop().time() >= current.deadline:
+        if now >= current.deadline:
             self._timeout(current)
         elif current is not finished:
             # 旧流已经退出并关闭 HTTP 响应，此时才能请求最新的候选。

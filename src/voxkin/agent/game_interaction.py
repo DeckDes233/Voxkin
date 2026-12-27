@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 from voxkin.agent.actions import ActionError, has_fresh_admission_state
 from voxkin.agent.arbiter import ActionController, ActionTicket
-from voxkin.agent.exploration_intent import EXPLORE_FINAL, ExploreConflict
+from voxkin.agent.exploration_intent import EXPLORE_FINAL, ExploreConflict, ExploreTurnExpired
 from voxkin.agent.run_manager import RunManager
 from voxkin.agent.skills import find_skill
 from voxkin.events import TurnTimeline
@@ -106,10 +106,14 @@ class GameInteraction:
         goal_id = self.runs.current_explore_id()
         return command if goal_id is not None and self.runs.get_explore(goal_id)["status"] not in EXPLORE_FINAL else None
 
-    async def control_exploration(self, arguments: dict, turn: TurnTimeline) -> tuple[str, str]:
+    async def control_exploration(self, arguments: dict, turn: TurnTimeline, *,
+                                  is_live: Callable[[], bool] | None = None) -> tuple[str, str]:
         manager = self.runs
         if manager is None:
             return "blocked", "探索服务暂时不可用。"
+        def live_turn() -> bool:
+            return is_live is None or (is_live() and turn.meta.get("game_stop_epoch") == self.stop_epoch)
+
         operation = arguments.get("operation")
         allowed = {
             "start": {"direction", "target_distance_blocks", "allow_detours", "return_anchor",
@@ -118,13 +122,17 @@ class GameInteraction:
             "resume": {"goal_id"}, "direction": {"goal_id", "direction"}, "cancel": {"goal_id"},
         }
         try:
+            if not live_turn():
+                raise ExploreTurnExpired()
             if (not isinstance(operation, str) or operation not in allowed
                     or arguments.keys() - (allowed[operation] | {"operation"})):
                 raise ValueError("探索操作或参数无效")
             if operation == "start":
                 identity = hashlib.sha256(turn.request_id.encode("utf-8")).hexdigest()
                 payload = {name: value for name, value in arguments.items() if name != "operation"}
-                result = await manager.create_explore({**payload, "request_id": f"player:{identity}"}, takeover=True)
+                result = await manager.create_explore(
+                    {**payload, "request_id": f"player:{identity}"}, takeover=True, is_live=live_turn,
+                )
                 if self.on_explore_started is not None and result["status"] not in EXPLORE_FINAL:
                     await self.on_explore_started()
             else:
@@ -136,11 +144,13 @@ class GameInteraction:
                 if operation == "status":
                     result = manager.get_explore(goal_id)
                 elif operation == "direction":
-                    result = await manager.change_explore_direction(goal_id, arguments.get("direction"))
+                    result = await manager.change_explore_direction(goal_id, arguments.get("direction"), is_live=live_turn)
                 else:
                     change = {"pause": manager.pause_explore, "resume": manager.resume_explore,
                               "cancel": manager.cancel_explore}[operation]
-                    result = await change(goal_id)
+                    result = await change(goal_id, is_live=live_turn)
+        except ExploreTurnExpired:
+            return "cancelled", "这条探索指令所属的玩家回合已结束。"
         except KeyError:
             return "blocked", "找不到这个探索目标。"
         except (ExploreConflict, ValueError) as error:
@@ -210,6 +220,9 @@ class GameInteraction:
             if call.get("name") in {EXPLORE_TOOL, "stop"}:
                 yield LLMDelta(kind="text", text=detail)
                 return
+            if status == "unknown":
+                yield LLMDelta(kind="text", text=f"上一步结果还没确认，我先暂停后续操作。{detail}")
+                return
             if status in {"cancelled", "dead", "disconnected"}:
                 yield LLMDelta(kind="text", text=f"这一步停下了。{detail}")
                 return
@@ -251,8 +264,10 @@ class GameInteraction:
         tool = str(call.get("name") or "")
         if turn.meta.get("game_stop_epoch") != self.stop_epoch:
             return "cancelled", "该动作已被停止指令取消。"
+        if not is_live():
+            return "cancelled", "该动作所属的玩家回合已结束。"
         if tool == EXPLORE_TOOL:
-            return await self.control_exploration(call.get("arguments") or {}, turn)
+            return await self.control_exploration(call.get("arguments") or {}, turn, is_live=is_live)
         if self.controller is not None:
             ticket = ActionTicket(tool=tool, arguments=dict(call.get("arguments") or {}),
                                   turn_id=turn.request_id, origin=origin)
@@ -260,8 +275,8 @@ class GameInteraction:
                 self.stop()
                 epoch = self.stop_epoch
                 await self.cancel_actions("玩家要求停止")
-                if epoch != self.stop_epoch:
-                    return "cancelled", "已有更新的停止指令。"
+                if epoch != self.stop_epoch or not is_live():
+                    return "cancelled", "该停止指令已被更新的玩家回合取代。"
             original = self.state_provider() if origin == "player" and tool == "come_to_player" and self.state_provider else None
             try:
                 result = await self.controller.submit(ticket)

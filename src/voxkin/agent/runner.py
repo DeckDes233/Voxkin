@@ -3,14 +3,17 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
+import uuid
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from voxkin.agent.runlog import RunLogger
 from voxkin.agent.action_effects import action_effect_class
+from voxkin.agent.actions import ActionError
+from voxkin.agent.outcome_reconciler import OutcomeReconciler, TERMINAL_RECEIPTS
 from voxkin.agent.step_spec import StepSpec as StepSpec
 from voxkin.agent.tasks import TaskStore
-from voxkin.bridge.protocol import ActionResult
+from voxkin.bridge.protocol import ActionResult, ActionStatusResult, safety_holds_executor
 
 Executor = Callable[..., Awaitable[Any]]
 StateProvider = Callable[[], dict[str, Any]]
@@ -168,9 +171,12 @@ class TaskRunner:
         logger: RunLogger | None = None,
         verifier: Verifier | None = None,
         announce: Announce | None = None,
+        action_status: Callable[[str], Awaitable[ActionStatusResult]] | None = None,
     ) -> None:
         self._executor = executor
-        self._executor_takes_timeout = self._accepts_timeout(executor)
+        self._executor_takes_timeout = self._accepts_dispatch_argument(executor, 0.0)
+        self._executor_takes_action_id = self._accepts_dispatch_argument(executor, action_id="")
+        self._action_status = action_status
         self._state_provider = state_provider
         self._store = store
         self._logger = logger
@@ -197,18 +203,46 @@ class TaskRunner:
         self._interrupt_detail = detail
 
     @staticmethod
-    def _accepts_timeout(executor: Executor) -> bool:
-        """执行器可以多接一个 timeout_s 参数，用来把步骤预算传动作层。"""
+    def _accepts_dispatch_argument(executor: Executor, *args: Any, **kwargs: Any) -> bool:
         try:
-            parameters = inspect.signature(executor).parameters
+            inspect.signature(executor).bind_partial("", {}, *args, **kwargs)
         except (TypeError, ValueError):
             return False
-        return len(parameters) >= 3
+        return True
 
-    async def _execute(self, step: StepSpec) -> Any:
-        if self._executor_takes_timeout:
-            return await self._executor(step.tool, step.arguments, step.timeout_s)
-        return await self._executor(step.tool, step.arguments)
+    async def _execute(self, step: StepSpec, action_id: str) -> Any:
+        args = (step.timeout_s,) if self._executor_takes_timeout else ()
+        kwargs = {"action_id": action_id} if action_id else {}
+        return await self._executor(step.tool, step.arguments, *args, **kwargs)
+
+    async def _saved_receipt(self, step: StepSpec, pending: dict[str, Any] | None) -> ActionStatusResult | None:
+        if (not pending or not pending.get("action_id") or self._action_status is None
+                or pending.get("tool") != step.tool or pending.get("arguments") != step.arguments):
+            return None
+        try:
+            receipt = await asyncio.wait_for(self._action_status(pending["action_id"]), timeout=2)
+        except Exception:
+            return None
+        if (isinstance(receipt, ActionStatusResult) and receipt.status in TERMINAL_RECEIPTS
+                and OutcomeReconciler.receipt_matches(pending, receipt.action_id, receipt.data)):
+            return receipt
+        return None
+
+    @staticmethod
+    def _confirmed_unstarted(pending: dict[str, Any], outcome: object) -> bool:
+        if not isinstance(outcome, (ActionResult, ActionError)):
+            return False
+        confirmed = isinstance(outcome, ActionResult) or outcome.receipt_confirmed
+        return (confirmed and bool(outcome.action_id) and outcome.status in TERMINAL_RECEIPTS
+                and OutcomeReconciler.receipt_matches(pending, outcome.action_id, outcome.data)
+                and outcome.data.get("started") is False)
+
+    def _record_result_event(self, task_id: int, index: int, step: StepSpec, skill_id: str,
+                             action_id: str, result_data: dict[str, Any]) -> None:
+        self._store.log_event(task_id, "goal_event", {
+            "event": step.verify.get("event"), "evidence": result_data.get("evidence"),
+            "step_index": index, "skill_id": skill_id, "action_id": action_id,
+        })
 
     async def _say(self, text: str) -> None:
         if self._announce is not None:
@@ -243,17 +277,21 @@ class TaskRunner:
         checkpoint = self._store.load_checkpoint(task.id) if from_checkpoint else None
         start = int(checkpoint["cursor"]) if checkpoint is not None else 0
         recovering = checkpoint is not None
+        recovery_payload = checkpoint["payload"] if checkpoint else {}
         self.cursor = start
         self._store.set_status(task.id, "active")
         total = len(steps)
         done = min(start, total)
         for index in range(start, total):
+            step_checkpoint = recovery_payload if recovering and index == start else {}
+            while self._paused and not self._cancelled and not self._interrupt_status:
+                await asyncio.sleep(0.2)
             if self._interrupt_status:
                 status = self._interrupt_status
                 detail = self._interrupt_detail
                 self.cursor = index
                 self._store.save_checkpoint(
-                    task.id, index, {"reason": detail, "status": status}
+                    task.id, index, {"status": status, **step_checkpoint, "reason": detail}
                 )
                 self._store.set_status(task.id, status)
                 self._store.log_event(
@@ -263,17 +301,40 @@ class TaskRunner:
                     False, task.id, index, detail, done, total, status=status
                 )
             if self._cancelled:
-                self._store.save_checkpoint(task.id, index, {"reason": "cancelled"})
+                self._store.save_checkpoint(task.id, index, {**step_checkpoint, "reason": "cancelled"})
                 self._store.set_status(task.id, "cancelled")
                 return RunResult(
                     False, task.id, index, "任务已取消", done, total, status="cancelled"
                 )
-            while self._paused and not self._cancelled:
-                await asyncio.sleep(0.2)
             step = steps[index]
+            effect = action_effect_class(step.tool, step.effect_class)
             if recovering:
                 already_done = False
-                if step.verify.get("type") != "always":
+                pending = step_checkpoint.get("pending_action")
+                checkpoint_status = step_checkpoint.get("status")
+                legacy_unknown = (index == start and effect == "non_replayable"
+                                  and step_checkpoint.get("confirmed_unstarted") is not True
+                                  and (task.status == "unknown" or checkpoint_status in {
+                                      "unknown", "dead", "disconnected", "failed", "partial", "blocked", "cancelled",
+                                  }))
+                if pending or legacy_unknown:
+                    receipt = await self._saved_receipt(step, pending)
+                    if self._cancelled or self._interrupt_status:
+                        status = self._interrupt_status or "cancelled"
+                        self._store.set_status(task.id, status)
+                        return RunResult(False, task.id, index, self._interrupt_detail or "任务已取消", done, total, status)
+                    if receipt:
+                        kind = step.verify.get("type")
+                        already_done, verify_reason = self._verifier.check(step.verify, self._state_provider(), receipt.data)
+                        if kind in {"always", "result_event"}:
+                            already_done = already_done and receipt.status == "succeeded"
+                        if already_done and kind == "result_event":
+                            self._record_result_event(task.id, index, step, step.tool, receipt.action_id, receipt.data)
+                    if not already_done and (receipt is None or receipt.data.get("started") is not False):
+                        self._store.set_status(task.id, "unknown")
+                        detail = "上一步的结果仍待核对，已暂停恢复。"
+                        return RunResult(False, task.id, index, detail, done, total, "unknown")
+                elif step.verify.get("type") != "always":
                     result_data: dict[str, Any] = {}
                     if step.verify.get("type") == "result_event":
                         expected_event = str(step.verify.get("event") or "")
@@ -321,23 +382,41 @@ class TaskRunner:
             result_data: dict[str, Any] = {}
             preemptions = 0
             attempt = 0
+            pending = None
+            can_repeat = True
             while attempt <= step.retries:
                 result_data = {}
+                action_id = ""
+                if effect == "non_replayable":
+                    state = self._state_provider()
+                    action_id = uuid.uuid4().hex if self._executor_takes_action_id else ""
+                    pending = {
+                        "action_id": action_id, "tool": step.tool, "arguments": step.arguments,
+                        "session_id": state.get("session_id"), "revision": state.get("revision"),
+                    }
+                    self._store.save_checkpoint(task.id, index, {"step": step.description, "pending_action": pending})
                 try:
                     outcome = await asyncio.wait_for(
-                        self._execute(step), timeout=step.timeout_s
+                        self._execute(step, action_id), timeout=step.timeout_s
                     )
                 except Exception as error:  # noqa: BLE001 - 执行器失败要转成步骤失败
+                    can_repeat = pending is None or self._confirmed_unstarted(pending, error)
                     if self._interrupt_status:
                         detail = self._interrupt_detail
                         reason = self._interrupt_detail
                         status = self._interrupt_status
                     else:
-                        detail = f"执行失败: {error}"
-                        reason = "exception"
-                        status = getattr(error, "status", "failed")
+                        if isinstance(error, asyncio.TimeoutError):
+                            detail = "执行器超时，动作结果未知"
+                            reason = "executor_timeout"
+                            status = "unknown"
+                        else:
+                            detail = f"执行失败: {error}"
+                            reason = "exception"
+                            status = getattr(error, "status", "failed")
                     ok = False
                 else:
+                    can_repeat = pending is None or self._confirmed_unstarted(pending, outcome)
                     if self._interrupt_status:
                         detail = self._interrupt_detail
                         reason = self._interrupt_detail
@@ -348,7 +427,10 @@ class TaskRunner:
                         skill_id = outcome.skill_id or step.tool
                         action_id = outcome.action_id
                         result_data = outcome.data
-                        if step.verify.get("type") == "always":
+                        if status in {"unknown", "dead", "disconnected", "cancelled", "preempted"}:
+                            ok = False
+                            reason = detail or status
+                        elif step.verify.get("type") == "always":
                             ok = outcome.ok and status == "succeeded"
                             reason = (
                                 "动作报告成功"
@@ -412,7 +494,7 @@ class TaskRunner:
                     elif (
                         safe
                         and step.verify.get("type") != "always"
-                        and action_effect_class(step.tool, step.effect_class) == "replan"
+                        and effect == "replan"
                         and preemptions <= 3
                     ):
                         self._store.log_event(
@@ -427,21 +509,20 @@ class TaskRunner:
                 if ok:
                     status = "succeeded"
                     break
-                if status in ("cancelled", "disconnected", "dead", "preempted", "unknown"):
+                # 失败或部分完成也可能已经改变世界，只有同一动作未开工的回执才能放行重试。
+                if not can_repeat or status in ("cancelled", "disconnected", "dead", "preempted", "unknown"):
                     break
                 attempt += 1
                 await asyncio.sleep(0.2)
             if not ok:
                 self.cursor = index
-                self._store.save_checkpoint(
-                    task.id,
-                    index,
-                    {
-                        "step": step.description,
-                        "reason": reason,
-                        "status": status,
-                    },
-                )
+                checkpoint_payload = {"step": step.description, "reason": reason, "status": status}
+                if pending is not None:
+                    if can_repeat:
+                        checkpoint_payload["confirmed_unstarted"] = True
+                    else:
+                        checkpoint_payload["pending_action"] = pending
+                self._store.save_checkpoint(task.id, index, checkpoint_payload)
                 if status == "cancelled":
                     self._store.set_status(task.id, "cancelled")
                     self._store.log_event(
@@ -479,17 +560,7 @@ class TaskRunner:
                     False, task.id, index, detail or reason, done, total, status=status
                 )
             if step.verify.get("type") == "result_event":
-                self._store.log_event(
-                    task.id,
-                    "goal_event",
-                    {
-                        "event": step.verify.get("event"),
-                        "evidence": result_data.get("evidence"),
-                        "step_index": index,
-                        "skill_id": skill_id,
-                        "action_id": action_id,
-                    },
-                )
+                self._record_result_event(task.id, index, step, skill_id, action_id, result_data)
             done += 1
             self.cursor = index + 1
             self._store.save_checkpoint(
@@ -514,7 +585,6 @@ class TaskRunner:
                 return self._state_provider(), False
             await asyncio.sleep(0.1)
             state = self._state_provider()
-            executor = state.get("executor") or {}
             try:
                 revision = int(state.get("revision"))
             except (TypeError, ValueError):
@@ -527,7 +597,7 @@ class TaskRunner:
             )
             safe = (
                 state.get("ready", True) is True
-                and not bool(executor.get("safety_active"))
+                and not safety_holds_executor(state)
                 and state.get("alive", True) is True
                 and advanced
             )

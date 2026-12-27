@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -167,7 +168,9 @@ class ActionProgress:
             raise ValueError("action_progress 缺少 action_id")
         try:
             progress = float(message.get("progress") or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            progress = 0.0
+        if not math.isfinite(progress):
             progress = 0.0
         raw_revision = message.get("state_revision", message.get("revision"))
         raw_epoch = message.get("executor_epoch")

@@ -17,6 +17,10 @@ class ExploreConflict(RuntimeError):
     pass
 
 
+class ExploreTurnExpired(ExploreConflict):
+    pass
+
+
 def finite_number(value: Any) -> bool:
     if type(value) not in (int, float):
         return False
