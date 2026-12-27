@@ -1409,6 +1409,7 @@ def choose_s3_resource_action(state: dict[str, Any], goal_state: dict[str, Any])
     return None
 
 
+S4_ORE_APPROACH = "s4_ore_approach"
 S4_DIAMOND_TARGET = 3
 S4_FOOD_RESERVE = 2
 S4_MIN_HEALTH = 10
@@ -1425,9 +1426,20 @@ S4_HUNT_MEAT_ITEMS = ("beef", "porkchop", "chicken", "rabbit")
 
 
 def _fresh_terminal_state(pending: dict[str, Any], status: str, state: dict[str, Any]) -> bool:
-    if status not in {"succeeded", "blocked", "failed"} or pending.get("receipt_confirmed") is not True:
+    if pending.get("receipt_confirmed") is not True:
         return False
     result_data = pending.get("result_data") or {}
+    if status == "partial":
+        # 部分采钻只能按这次回执自己的库存记账，不能用重连后捡到的物品补签。
+        args = pending.get("arguments") or {}
+        if (pending.get("tool") != "mine_collect" or args.get("block") != "diamond_ore"
+                or args.get("dry_ore_approach") is not True or result_data.get("started") is not True
+                or not isinstance(state.get("inventory"), dict) or state != result_data.get("observation")
+                or not _s4_stable_world_id(state) or state["world_id"] != pending.get("baseline_world_id")
+                or type(pending.get("baseline_diamond_count")) is not int):
+            return False
+    elif status not in {"succeeded", "blocked", "failed"}:
+        return False
     admission = pending.get("admission")
     if not isinstance(admission, dict) and isinstance(result_data, dict):
         admission = result_data.get("admission")
@@ -1921,6 +1933,40 @@ def verify_s4_depth_reached(condition: dict[str, Any], state: dict[str, Any]) ->
     return False, f"深层路线没有观察到目标深度（当前 Y={y:g}，目标 Y={target:g}）"
 
 
+def verified_ore_stairs(pending: dict, status: str, data: dict, current: dict) -> bool:
+    rule = pending.get("expected_condition") or {}
+    args = pending.get("arguments") or {}
+    route = data.get("stair_route")
+    end = _fresh_terminal_observation(pending, data)
+    depth = args.get("shaft")
+    if (status != "succeeded" or data.get("started") is not True or not end
+            or pending.get("tool") != "strip_mine" or args.get("length") != 0
+            or type(depth) is not int or not 1 <= depth <= 4 or not isinstance(route, list)
+            or len(route) != depth + 1 or not rule.get("world_id")
+            or pending.get("baseline_world_id") != rule["world_id"]
+            or pending.get("session_id") != rule.get("session_id")):
+        return False
+    # 只验收实走的连续台阶。桥接可在首选方向遇险时改向，坠落或到达更低的 Y 均不能补签。
+    cells = [_s4_stop_cell(point) for point in route]
+    if (None in cells or cells[0] != _s4_stop_cell(pending.get("baseline_position"))
+            or cells[0] != _s4_stop_cell(rule.get("origin")) or cells[-1][1] != rule.get("target_y")
+            or args.get("y") != rule.get("target_y")):
+        return False
+    for start, stop in zip(cells, cells[1:]):
+        if start[1] - stop[1] != 1 or abs(start[0] - stop[0]) + abs(start[2] - stop[2]) != 1:
+            return False
+    for observation in (end, current):
+        access = observation.get("surface_access") or {}
+        if (not _fresh_terminal_state(pending, status, observation)
+                or _s4_stable_world_id(observation) != rule["world_id"]
+                or dimension_id(observation.get("dimension")) != "minecraft:overworld"
+                or observation.get("alive") is not True or observation.get("ready") is not True
+                or access.get("settled_dry_footing") is not True or access.get("in_water") is True
+                or _s4_stop_cell(observation.get("position")) != cells[-1]):
+            return False
+    return type(current.get("revision")) is int and type(end.get("revision")) is int and current["revision"] >= end["revision"]
+
+
 def record_s4_descent_success(
     goal_state: dict[str, Any], pending: dict[str, Any], state: dict[str, Any], status: str
 ) -> bool:
@@ -1930,6 +1976,9 @@ def record_s4_descent_success(
         or (pending.get("expected_condition") or {}).get("type") != "s4_depth_reached"
         or not _fresh_terminal_state(pending, status, state)
     ):
+        return False
+    if ((pending.get("expected_condition") or {}).get("site") == S4_ORE_APPROACH
+            and not verified_ore_stairs(pending, status, pending.get("result_data") or {}, state)):
         return False
     verified, _ = verify_s4_depth_reached(pending.get("expected_condition") or {}, state)
     if not verified:

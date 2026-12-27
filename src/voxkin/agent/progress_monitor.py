@@ -13,6 +13,7 @@ from voxkin.agent.recovery_evidence import _fresh_terminal_observation
 from voxkin.agent.resource_policy import choose_supply_opportunity
 from voxkin.agent.runner import StepSpec
 from voxkin.agent.s4_horizontal_recovery import S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT
+from voxkin.agent.s4_ore_recovery import ore_routes
 from voxkin.agent.strategy_choices import safe_to_deliberate
 from voxkin.bridge.protocol import safety_holds_executor
 
@@ -530,6 +531,20 @@ def review(state: dict, world: dict, now: float, *,
     eligible = ((due and not monitor["incident_open"] and monitor["local_recoveries"] < budget["max_local_recoveries"])
                 or (not due and monitor["phase"] == "RECOVERING"))
     recovery_tool = monitor["failed_tool"] or monitor.get("last_search_tool")
+    if (local is None and state.get("stage") == "S4" and recovery_tool == "mine_collect"
+            and state.get("cognitive_signal") in {None, "STAGNATION"}):
+        incident = monitor.get("failed_action_id")
+        paid = incident and monitor.get("ore_recovery_incident") == incident
+        # 即使上次认知升级没给出路线，也可用一次剩余局部额度。等待观察不重复开窗口。
+        if ((due == "STAGNATION" and not paid and monitor["local_recoveries"] < budget["max_local_recoveries"])
+                or (not due and paid and monitor["phase"] == "RECOVERING")):
+            route = ore_routes(world, state).get("continue_task")
+            if route:
+                local = route
+                local_method = f"s4:descend:{state.get('s4_descent_segments', 0)}:ore:{incident}"
+                monitor["ore_recovery_incident"] = incident
+                state.pop("cognitive_signal", None)
+                eligible = True
     if local is None and eligible and terrain_detour and recovery_tool in {"raid_fortress", "strip_mine"}:
         # 路面已走尽时，原阶段可能已经算出一条有终点的开巷或撤离方法。
         alternative = terrain_detour()

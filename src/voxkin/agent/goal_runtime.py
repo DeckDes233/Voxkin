@@ -150,6 +150,7 @@ from voxkin.agent.s4_surface_renewal import (
     S4_RENEWAL_STEPS,
     record_s4_surface_renewal,
 )
+from voxkin.agent.s4_ore_recovery import S4_ORE_APPROACH, ore_dispatch_eligible
 from voxkin.agent.s4_water_layer_recovery import (
     S4_WATER_LAYER,
     S4_WATER_LAYER_DESCENT,
@@ -250,6 +251,7 @@ class GoalRuntime:
         self._deciding = False
         self._fortress_decision = False
         self._diagnosing_recovery = False
+        self._ore_decision: tuple[StepSpec, ...] = ()
         self._wood_prefetch: WoodPrefetch | None = None
         self._strategy_selection: StrategySelection | None = None
         self._strategy_admission_retry: StrategySelection | None = None
@@ -326,6 +328,7 @@ class GoalRuntime:
     _can_climb_for_supply = staticmethod(StageGoalPolicy._can_climb_for_supply)
 
     def invalidate_decision(self) -> None:
+        self._ore_decision = ()
         self._fortress_decision = False
         self._diagnosing_recovery = False
         self._wood_prefetch = None
@@ -599,6 +602,8 @@ class GoalRuntime:
             safe = diagnosis_ready(world, self.state)
         elif self._fortress_decision:
             safe = safe_at_fortress(world)
+        elif self._ore_decision:
+            safe = all(ore_dispatch_eligible(option.verify, world) for option in self._ore_decision)
         else:
             safe = safe_to_deliberate(world, active_search=prefetch.action_id if prefetch else None)
         if (not safe
@@ -670,6 +675,8 @@ class GoalRuntime:
         if prefetch and not reusable:
             self.invalidate_decision()
         brain = self.decision_brain
+        ore = step.verify.get("site") == S4_ORE_APPROACH
+        self._ore_decision = tuple(fork.options.values()) if ore else ()
         self._deciding = True
         try:
             selected = None
@@ -716,6 +723,17 @@ class GoalRuntime:
                 "event_key": fork.key, "request_id": request_id,
                 "session_id": fresh.get("session_id"), "revision": fresh.get("revision"),
             })
+            if ore and request_id:
+                # 两个方向都要能从模型请求追溯到实际派发，含默认候选。
+                selected_step = fork.options[chosen]
+                context = self._strategy_admission_context(fresh, selected_step)
+                if context is None:
+                    return None
+                self._strategy_selection = StrategySelection(
+                    fork.key, request_id, chosen, method_key, selected_step, context, fresh["revision"],
+                    time.time() + min(brain.config.result_ttl_s, MAX_READY_WAIT_S),
+                )
+                return selected_step, f"{method_key}:{chosen}", None
             if request_id and chosen != "continue_task" and failed_action_id and any(
                 row.get("action_id") == failed_action_id and row.get("receipt_confirmed") is True
                 for row in self.state.get("action_history", [])
@@ -733,11 +751,15 @@ class GoalRuntime:
             self.invalidate_decision()
 
     @staticmethod
-    def _strategy_admission_context(world: dict) -> dict | None:
+    def _strategy_admission_context(world: dict, step: StepSpec | None = None) -> dict | None:
         executor = world.get("executor") or {}
         surface = world.get("surface_access") or {}
-        if (not safe_to_deliberate(world) or safety_holds_executor(world) or world.get("on_fire") is not False
-                or surface.get("dry_footing") is not True or type(executor.get("epoch")) is not int
+        if step is not None and step.verify.get("site") == S4_ORE_APPROACH:
+            safe = ore_dispatch_eligible(step.verify, world)
+        else:
+            safe = safe_to_deliberate(world) and surface.get("dry_footing") is True
+        if (not safe or safety_holds_executor(world) or world.get("on_fire") is not False
+                or type(executor.get("epoch")) is not int
                 or not isinstance(world.get("inventory"), dict) or not world.get("session_id")):
             return None
         return {"session_id": world["session_id"], "dimension": world["dimension"],
@@ -749,7 +771,7 @@ class GoalRuntime:
         return (not self._stop_requested
                 and time.time() < min(selection.expires_at, self.state["deadline_at"], absolute_deadline(self.state))
                 and type(revision) is int and revision >= selection.revision and self._state_usable(world)[0]
-                and self._strategy_admission_context(world) == selection.context)
+                and self._strategy_admission_context(world, selection.step) == selection.context)
 
     def _prefetch_stalled_wood(self, pending: dict, world: dict, progress: dict) -> None:
         args = pending.get("arguments") or {}
@@ -1479,6 +1501,13 @@ class GoalRuntime:
         limit = self._progress.action_limit(self.state)
         recovery_step = None
         monitor = self.state.get("autonomy")
+        # 旧检查点漏记过部分采钻。只对账最近一条原回执，沿用动作 ID 去重。
+        if monitor and self.goal.stage == "S4" and self.state.get("action_history"):
+            last = self.state["action_history"][-1]
+            if (last.get("status") == "partial" and last.get("tool") == "mine_collect"
+                    and (last.get("arguments") or {}).get("block") == "diamond_ore"
+                    and not self._s4_action_event_seen(last, "diamond_search")):
+                self._record_s4_action_outcomes(last, "partial", state, last.get("result_data") or {})
         shelter_before_review = (self.goal.stage == "S2" and state.get("is_day") is False
                                  and bool(self.state.get("s2_wool_threat_hold")))
         stage_policy = self._stage_policy
@@ -4922,7 +4951,7 @@ class GoalRuntime:
             return "blocked"
         if strategy and (method_key != f"{strategy.original_method}:{strategy.candidate}" or step != strategy.step
                          or not self._strategy_admission_matches(strategy, state_before)):
-            if strategy.retry_of_action_id:
+            if strategy.retry_of_action_id or strategy.step.verify.get("site") == S4_ORE_APPROACH:
                 return "retry"
             strategy = None
         dragon_window = self.state.get("s6_dragon_window") or {}

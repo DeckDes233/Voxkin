@@ -1811,7 +1811,7 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       await recoverMiningDrops(ctx, state, clearedOres, lowHealth);
       await gatherNearbyOres(ctx, state, lowHealth);
       checkReturnStair();
-      if (targetY !== null && landed.y === targetY) return;
+      if (targetY !== null && landed.y === targetY) return returnFootings;
       descended = true;
       break;
     }
@@ -1857,6 +1857,7 @@ async function digShaftDown(ctx, depth, state, lowHealth = LOW_HEALTH, targetY =
       throw error;
     }
   }
+  return returnFootings;
 }
 
 // 挖一条支巷，然后原路走回主巷。
@@ -3269,11 +3270,16 @@ async function stripMine(args, ctx) {
   }
   if (shaft > 0 && args.length === 0) {
     const preferred = directionFromName(args.direction);
-    await withDryMiningMovement(ctx, () => digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY, true, preferred,
+    const route = await withDryMiningMovement(ctx, () => digShaftDown(ctx, shaft, state, LOW_HEALTH, targetY, true, preferred,
       knownUnsupportedLandings), {surfaceOnly: true});
     const end = floorPos(bot.entity.position, bot);
     if (targetY !== null && end.y !== targetY) throw new Error(`下探停在 Y=${end.y}，目标 Y=${targetY}`);
-    return {status: 'succeeded', detail: `已下行 ${start.y - end.y} 层并留出返程净空，落点 ${formatPosition(end)}`, ...orePickupReceipt(state)};
+    // 只回报实走且已核验返程净空的台阶，供 Core 区分主动下探和意外坠落。
+    const data = orePickupReceipt(state).data ?? {};
+    if (route?.length === start.y - end.y + 1) {
+      data.stair_route = route.map(({x, y, z}) => ({x, y, z}));
+    }
+    return {status: 'succeeded', detail: `已下行 ${start.y - end.y} 层并留出返程净空，落点 ${formatPosition(end)}`, data};
   }
 
   // 火把：先用 ctx 的合成能力补货，没有就记下来继续挖。

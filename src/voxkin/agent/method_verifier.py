@@ -15,6 +15,8 @@ from voxkin.agent.goal_methods import (
     _fresh_terminal_state,
     _shelter_bounds,
     _shelter_structurally_ready,
+    S4_ORE_APPROACH,
+    verified_ore_stairs,
     verify_s4_depth_reached,
 )
 from voxkin.agent.goal_observation import GoalObservation, s4_fresh_terminal_observation
@@ -156,6 +158,9 @@ class MethodVerifier:
         }:
             return self._verify_relocation(condition, state, pending, status, data)
         if self.method_stage == "S4" and kind == "s4_depth_reached":
+            if condition.get("site") == S4_ORE_APPROACH:
+                verified = verified_ore_stairs(pending, status, data, state)
+                return verified, "已实走返程台阶并站稳" if verified else "未确认完整矿道及干燥落点"
             if status not in {"succeeded", "blocked", "failed"}:
                 return False, f"S4 下探只接受 confirmed terminal receipt，当前状态={status}"
             observation = s4_fresh_terminal_observation(pending, status, state, data)
@@ -296,6 +301,8 @@ class MethodVerifier:
                 ok = shelter.get("inside") is False
             return ok, "角色已离开庇护所" if ok else "尚未确认角色已离开庇护所"
         if self.method_stage == "S4" and kind == "s4_depth_reached":
+            if condition.get("site") == S4_ORE_APPROACH:
+                return False, "采钻换路必须核验实际阶梯回执"
             return verify_s4_depth_reached(condition, state)
         if self.goal_stage == "S2":
             if kind == "shelter":

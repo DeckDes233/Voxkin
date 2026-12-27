@@ -16,6 +16,7 @@ from voxkin.agent.s4_horizontal_recovery import (
     S4_HORIZONTAL_FALLBACK, S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RELOCATION, S4_HORIZONTAL_RETREAT,
     s4_hazard_step_matches_footing,
 )
+from voxkin.agent.s4_ore_recovery import S4_ORE_APPROACH, ore_dispatch_eligible
 from voxkin.agent.s4_surface_renewal import S4_RENEWAL_ASCENT, S4_RENEWAL_EXIT, S4_RENEWAL_STEPS, s4_renewal_dispatch_eligible
 from voxkin.agent.s4_water_layer_recovery import (
     S4_WATER_LAYER_PROBE, S4_WATER_LAYER_STEPS, s4_water_layer_dispatch_eligible,
@@ -50,7 +51,7 @@ class ActionPlan:
     @property
     def needs_fresh_footing(self) -> bool:
         site = self.step.verify.get("site")
-        return bool(self.station_craft or site in S4_WATER_LAYER_STEPS or site in S4_RENEWAL_STEPS)
+        return bool(self.station_craft or site in S4_WATER_LAYER_STEPS or site in S4_RENEWAL_STEPS or site == S4_ORE_APPROACH)
 
     def stale_reason(self, checkpoint: dict, world: dict) -> str | None:
         step, method_key = self.step, self.method_key
@@ -67,6 +68,8 @@ class ActionPlan:
         if (site in {S4_HORIZONTAL_HAZARD, S4_HORIZONTAL_RETREAT, S4_HORIZONTAL_RELOCATION}
                 and not s4_hazard_step_matches_footing(step.verify, world)):
             return "horizontal_footing_changed"
+        if site == S4_ORE_APPROACH and not ore_dispatch_eligible(step.verify, world):
+            return "ore_approach_changed"
         if site in S4_WATER_LAYER_STEPS and not s4_water_layer_dispatch_eligible(step.verify, world):
             return "water_layer_changed"
         if site in S4_RENEWAL_STEPS and not s4_renewal_dispatch_eligible(step.verify, world):

@@ -8,6 +8,7 @@ from voxkin.agent.goal_methods import FOOD_ITEMS, _danger_now, _hunt_closing, _i
 from voxkin.agent.goals import inventory_count
 from voxkin.agent.recovery_evidence import _fresh_terminal_observation, _position, _same_ground, failure_reason
 from voxkin.agent.runner import StepSpec
+from voxkin.agent.s4_ore_recovery import S4_ORE_APPROACH, ore_routes
 
 
 OPTIONAL_STRATEGIES = {"relocate_wood", "eat_before_travel", "forage_before_travel"}
@@ -182,6 +183,19 @@ def safe_to_deliberate(world: dict, *, active_search: str | None = None) -> bool
 
 def major_fork(stage: str, step: StepSpec, method_key: str, world: dict, ledger: dict, *,
                pending_wood: dict | None = None, include_resolved: bool = False) -> StrategyFork | None:
+    if stage == "S4" and step.verify.get("site") == S4_ORE_APPROACH:
+        rule = step.verify
+        options = ore_routes(world, ledger, planned_revision=rule["revision"])
+        if len(options) < 2 or options.get("continue_task") != step:
+            return None
+        key = f"S4:ore:{rule['world_id']}:{rule['incident']}"
+        if not include_resolved and key in ledger.get("resolved_strategy_forks", []):
+            return None
+        facts = {"layer": "L3", "stage": stage, "goal": ledger.get("title", stage), "reason": "ore_no_gain",
+                 "health": world["health"], "food": world["food"], "diamonds": rule["diamonds"],
+                 "last_diamond_gain": 0, "position": rule["origin"], "settled_dry_footing": True,
+                 "hostiles": 0, "known_route": "只确认首阶支撑，后续需逐格检查。旧掉落物是否仍在未知。"}
+        return StrategyFork(key, facts, options)
     if stage not in {"S2", "S3", "S4", "S5", "S6"} or step.tool not in {"mine_collect", "explore_mining_site"}:
         return None
     wood = step.tool == "mine_collect" and step.arguments.get("surface_wood") is True

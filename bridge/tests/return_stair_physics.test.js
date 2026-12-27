@@ -51,12 +51,19 @@ test('Java 1.21.1 平地开挖三层后可沿实走阶梯原路返回', async ()
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(bot.entity.position.floored(), new Vec3(3, 76, 0));
   assert.ok(dug.length > 3);
+  assert.deepEqual(result.data.stair_route, [0, 1, 2, 3].map(x => ({x, y: 79 - x, z: 0})));
   for (const tread of [new Vec3(2, 77, 0), new Vec3(1, 78, 0), new Vec3(0, 79, 0)]) {
     assert.ok(dryMiningFooting(bot, tread));
     assert.equal(await walkDryCell(ctx, tread, 'overworld'), 'reached');
     assert.deepEqual(bot.entity.position.floored(), tread);
   }
   assert.equal(controls.forward || controls.jump, false);
+});
+
+test('到指定深度提前结束时仍回报实际返程台阶', async () => {
+  const {ctx} = levelGround();
+  const result = await skills.strip_mine.handler({...descend, y: 78}, ctx);
+  assert.deepEqual(result.data.stair_route, [{x: 0, y: 79, z: 0}, {x: 1, y: 78, z: 0}]);
 });
 
 test('既有坑内唯一可见上行支撑未经核对时保留原样', async () => {
