@@ -1145,10 +1145,20 @@ class StageGoalPolicy:
         origin, end, feet = row.get("baseline_position"), seen.get("position"), world.get("position")
         effects = data.get("effects") or {}
         targets = ((data.get("observed") or {}).get("combat") or {}).get("targets") or []
+        # 已交手的目标暂时离开干地时，只在后续新观察再次发现猎物后给一次近程接触机会。
+        prior = history[-2] if len(history) >= 2 else {}
+        restart = (seen.get("nearby_food_animal") is False and dry_overworld_surface(seen)
+                   and seen.get("is_day") is True and prior.get("action_id")
+                   and prior.get("receipt_confirmed") is True and prior.get("status") == "partial"
+                   and prior.get("tool") == "hunt_animal" and prior.get("goal_id") == self.goal.goal_id
+                   and (prior.get("arguments") or {}).get("short_dry_search") is True
+                   and row.get("method_key") == f"s5:food_contact:{prior['action_id']}"
+                   and args.get("short_dry_search") is not True and support is None)
+        survey = args.get("short_dry_search") is True and seen.get("nearby_food_animal") is True
         if (not source or source != monitor.get("failed_action_id") or row.get("goal_id") != self.goal.goal_id
                 or row.get("tool") != "hunt_animal" or row.get("status") != "partial"
                 or row.get("receipt_confirmed") is not True or data.get("started") is not True
-                or args.get("short_dry_search") is not True or args.get("nearby_only") is not True
+                or not (survey or restart) or args.get("nearby_only") is not True
                 or args.get("walk_only") is not True or args.get("count") != 1
                 or not isinstance(world.get("session_id"), str) or not world["session_id"].strip()
                 or type(world.get("revision")) is not int or world["revision"] <= 0
@@ -1158,7 +1168,7 @@ class StageGoalPolicy:
                 or row.get("baseline_world_id") != world["world_id"] or seen.get("alive") is not True
                 or dimension_id(seen.get("dimension")) != dimension_id(world.get("dimension"))
                 or seen.get("day") != world.get("day") or world.get("day") is None
-                or seen.get("nearby_food_animal") is not True or seen.get("inventory") != {}
+                or seen.get("inventory") != {}
                 or effects.get("target_deaths") != [] or effects.get("inventory_gained") != {}
                 or not any(isinstance(t, dict) and type(t.get("damage_attributed")) is int
                            and t["damage_attributed"] > 0 and not t.get("death_evidence") for t in targets)
@@ -1172,6 +1182,10 @@ class StageGoalPolicy:
                         retries=1, timeout_s=45, effect_class="replan")
         if support is not None:
             step = replace(step, arguments={**step.arguments, "food_support_step": dict(support)})
+        if restart:
+            step = replace(step, description="猎物重新出现，只在原猎场步行接触一次",
+                           arguments={**step.arguments, "radius": 16})
+            return step, f"s5:food_contact:reacquire:{source}"
         return step, f"s5:food_contact:{source}"
 
     def _s5_food_rearm_before_review(self, world: dict, monitor: dict) -> tuple[StepSpec, str] | None:

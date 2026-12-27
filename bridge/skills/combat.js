@@ -1847,9 +1847,14 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     };
   }
 
-  const checkReturn = args.food_support_step ? () => {
+  let waitedForLanding = false;
+  const recoveryHunt = ctx.INDEPENDENT && args.nearby_only === true && args.walk_only === true;
+  const checkReturn = recoveryHunt ? () => {
     assertCombatSearchSafe(ctx, minHealth, '回到干地后寻食');
     if (isBurning(ctx) || ctx.bot.entity.isInWater || ctx.bot.entity.isInLava) throw new Error('着火或落水，停止寻食');
+    if (waitedForLanding && (ctx.bot.entity.onGround !== true || !dryMiningFooting(ctx.bot, ctx.bot.entity.position))) {
+      throw new Error('复查猎物时自己未站稳，停止寻食');
+    }
   } : null;
   checkReturn?.();
   const lateContact = args.nearby_only === true && args.late_food_contact === true && radius <= 8;
@@ -1867,6 +1872,7 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
   const routeHeading = randomValue() * Math.PI * 2;
   const safetyRecovery = { attempts: 0 };
   let searchSteps = 0;
+  let recentHit = null, remainingChecks = 20;
 
   while (Date.now() < deadline) {
     throwIfInterrupted(ctx, '狩猎动物');
@@ -1879,6 +1885,18 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
     const target = findHuntable(ctx, speciesList, radius, args.nearby_only === true, unreachable, args.walk_only ? 5 : Infinity);
     if (args.nearby_only === true) {
       assertCombatSearchSafe(ctx, minHealth, '就近寻食');
+      // 受击的猎物短时腾空，干地筛选可能一帧失去目标。只原地复查，不追入危险脚位。
+      if (!target && recentHit && recentHit.isValid !== false && recentHit.position &&
+          ctx.bot.entities?.[recentHit.id] === recentHit && !unreachable.has(recentHit) &&
+          ctx.bot.entity.position.distanceTo(recentHit.position) <= radius && remainingChecks > 0 &&
+          ctx.bot.entity.onGround && dryMiningFooting(ctx.bot, ctx.bot.entity.position)) {
+        checkReturn();
+        remainingChecks--;
+        waitedForLanding = true;
+        await ctx.sleep(150);
+        checkReturn();
+        continue;
+      }
       if (!target && args.short_dry_search === true && searchSteps < maxSearchSteps) {
         searchSteps += 1;
         if (await lookFromNearbyDryGround(ctx, minHealth)) continue;
@@ -1956,6 +1974,9 @@ async function huntForMeat(args, ctx, maxSearchSteps, minFood) {
 
     checkReturn?.();
     const attack = await ctx.attackEntity(target, {emergencyHunt: args.nearby_only === true, contactOnly: true});
+    recentHit = recoveryHunt && !attack?.killed && attack?.observed?.combat?.targets?.some(
+      record => record.entity_id === target.id && record.damage_attributed > 0 && !record.death_evidence
+    ) ? target : null;
     rememberCombatRecords(combatRecords, attack?.observed?.combat?.targets ?? []);
     if (attack?.lostContact && !attack.swings) {
       unreachable.add(target);

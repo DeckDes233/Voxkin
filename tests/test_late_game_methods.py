@@ -80,6 +80,19 @@ def test_s5_reconnects_a_single_confirmed_hunt_in_new_ground_after_respawn():
         assert policy._s5_food_contact_before_review(state, monitor) is None, change
     ledger["action_history"] = [row, {"action_id": "follow", "tool": step.tool, "arguments": step.arguments}]
     assert policy._s5_food_contact_before_review(state, monitor) is None
+    seen_again = {**seen, "nearby_food_animal": False}
+    follow = {**row, "action_id": "follow", "method_key": key, "arguments": step.arguments,
+              "result_data": {**row["result_data"], "observation": seen_again}}
+    ledger["action_history"] = [row, follow]
+    more = {**monitor, "failed_action_id": "follow"}
+    retry, retry_key = policy._s5_food_contact_before_review(state, more)
+    assert retry_key == "s5:food_contact:reacquire:follow" and retry.arguments["radius"] == 16
+    assert "short_dry_search" not in retry.arguments
+    assert policy._s5_food_contact_before_review({**state, "nearby_food_animal": False}, more) is None
+    ledger["action_history"] = [row, {**follow, "method_key": "s5:food_contact:mismatch"}]
+    assert policy._s5_food_contact_before_review(state, more) is None
+    ledger["action_history"] = [row, follow, {**follow, "method_key": retry_key, "action_id": "last"}]
+    assert policy._s5_food_contact_before_review(state, {**monitor, "failed_action_id": "last"}) is None
     ledger["action_history"] = [row]
     monitor["dispatches"] = 384
     assert policy._s5_food_contact_before_review(state, monitor) is None

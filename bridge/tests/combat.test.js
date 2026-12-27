@@ -870,6 +870,56 @@ test('最近的猎物连续无法接近时，改追同一片区域的其他猎�
   assert.ok(inventory.porkchop && near.isValid && !far.isValid);
 });
 
+test('干地就近寻食命中后短时失去猎物，原地等落稳，仍需真实拾取', async () => {
+  for (const outcome of ['back', 'gone', 'not-grounded', 'burn', 'danger', 'cancel', 'no-hit', 'airborne']) {
+    const {ctx, bot, walked, inventory} = makeAnimalSearchContext();
+    let strikes = 0, checks = 0;
+    ctx.INDEPENDENT = true;
+    bot.health = 9;
+    bot.food = 16;
+    bot.entity.onGround = true;
+    bot.time.isDay = true;
+    const pig = {id: 16, name: 'pig', isValid: true, position: makePosition(2, 1, 0)};
+    bot.entities = {16: pig};
+    ctx.attackEntity = async () => {
+      strikes++;
+      if (strikes === 1) {
+        pig.position.y = 2;
+        if (outcome === 'gone') pig.isValid = false;
+        return {observed: {combat: {targets: [{entity_id: 16, damage_attributed: outcome === 'no-hit' ? 0 : 1}]}}};
+      }
+      assert.equal(pig.position.y, 1);
+      pig.isValid = false;
+      return {killed: true};
+    };
+    ctx.sleep = async ms => {
+      if (ms !== 150) return;
+      checks++;
+      if (outcome === 'back' && checks === 3) pig.position.y = 1;
+      if (outcome === 'airborne') {
+        pig.position.y = 1;
+        bot.entity.onGround = false;
+        bot.entity.position.y = 1.25;
+      }
+      if (outcome === 'burn') bot.entity.metadata = [1];
+      if (outcome === 'cancel') ctx.interrupted = true;
+      if (outcome === 'danger') ctx.nearbyHostiles = () => [{name: 'skeleton'}];
+    };
+    ctx.collectDrops = async () => { inventory.porkchop++; return {picked: {porkchop: 1}}; };
+    const run = skills.hunt_animal.handler({count: 1, walk_only: true, nearby_only: true, min_health: 8}, ctx);
+    if (['cancel', 'danger', 'burn', 'airborne'].includes(outcome)) {
+      await assert.rejects(run, /打断|威胁|敌|着火|未站稳/);
+    } else {
+      if (outcome === 'back') assert.equal((await run).status, 'succeeded');
+      else await assert.rejects(run, /还差 1 块生肉/);
+      assert.equal(checks, outcome === 'not-grounded' ? 20 : outcome === 'back' ? 3 : 0);
+    }
+    assert.equal(strikes, outcome === 'back' ? 2 : 1);
+    assert.equal(inventory.porkchop, outcome === 'back' ? 1 : 0);
+    assert.equal(walked.length, 0);
+  }
+});
+
 test('nearby-only recovery stops without wandering and restores movement restrictions', async () => {
   const {ctx, walked} = makeAnimalSearchContext({targetAtStep: 1});
   ctx.bot.health = 3;
