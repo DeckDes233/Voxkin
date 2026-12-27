@@ -48,12 +48,19 @@ class ActionError(RuntimeError):
         action_id: str = "",
         data: dict[str, Any] | None = None,
         receipt_confirmed: bool = False,
+        *,
+        receipt_skill_id: str = "",
+        receipt_identity_conflict: bool = False,
+        receipt_status: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.action_id = action_id
         self.data = dict(data or {})
         self.receipt_confirmed = receipt_confirmed
+        self.receipt_skill_id = receipt_skill_id
+        self.receipt_identity_conflict = receipt_identity_conflict
+        self.receipt_status = receipt_status
 
 
 def has_fresh_admission_state(error: ActionError, original: dict, latest: dict) -> bool:
@@ -541,6 +548,9 @@ class ActionDispatcher:
                 status="unknown",
                 action_id=result.action_id,
                 data=result.data,
+                receipt_skill_id=result.receipt_skill_id or result.skill_id,
+                receipt_identity_conflict=result.receipt_identity_conflict,
+                receipt_status=result.receipt_status,
             )
         if not result.ok and result.status != "partial":
             raise ActionError(
@@ -548,6 +558,9 @@ class ActionDispatcher:
                 status=result.status,
                 action_id=result.action_id,
                 data=result.data,
+                receipt_skill_id=result.receipt_skill_id or result.skill_id,
+                receipt_identity_conflict=result.receipt_identity_conflict,
+                receipt_status=result.receipt_status,
                 receipt_confirmed=result.status in {
                     "succeeded", "partial", "failed", "blocked", "cancelled",
                     "preempted", "dead", "disconnected",

@@ -10,7 +10,7 @@ from dataclasses import asdict, replace
 from typing import Any, Awaitable, Callable
 
 from voxkin.agent.action_effects import REPLAN_EFFECT_TOOLS, action_effect_class
-from voxkin.agent.actions import MIN_TIMEOUT_S
+from voxkin.agent.actions import ActionError, MIN_TIMEOUT_S
 from voxkin.agent.blaze_progress import restore_combat_method_retries
 from voxkin.agent.cognitive_recovery import (
     COGNITIVE_OBSERVATION,
@@ -116,6 +116,7 @@ from voxkin.agent.outcome_reconciler import (
     ActionDelivery,
     OutcomeReconciler,
 )
+from voxkin.agent.receipt_evidence import receipt_evidence, saved_receipt_evidence
 from voxkin.agent.progress_budget import (
     SURVIVAL_SHELTER_READY,
     _extend,
@@ -968,9 +969,17 @@ class GoalRuntime:
         status = result.status or ("succeeded" if result.ok else "failed")
         if not self._stop_requested and self.state.get("status") not in {"paused_by_user", "cancelled"}:
             return False
-        return self._settle_stopped_receipt(result.action_id, status, result.data, result.detail)
+        return self._settle_stopped_receipt(
+            result.action_id, status, result.data, result.detail,
+            receipt_skill_id=result.receipt_skill_id or result.skill_id,
+            receipt_identity_conflict=result.receipt_identity_conflict,
+            receipt_status=result.receipt_status,
+        )
 
-    def _settle_stopped_receipt(self, action_id: str, status: str, data: dict, detail: str) -> bool:
+    def _settle_stopped_receipt(
+        self, action_id: str, status: str, data: dict, detail: str, *, receipt_v1: dict | None = None,
+        receipt_skill_id: str = "", receipt_identity_conflict: bool = False, receipt_status: str | None = None,
+    ) -> bool:
         pending = self.state.get("pending_action")
         if (not isinstance(pending, dict) or status not in TERMINAL_RECEIPTS
                 or not self._outcomes.receipt_matches(pending, action_id, data, check_observation=True)
@@ -996,6 +1005,10 @@ class GoalRuntime:
         self._save(action_outcome=("goal_action_recovered", {
             "action_id": action_id, "tool": pending["tool"], "status": status,
             "recovery_reason": "receipt_after_stop", "verified": False,
+            "receipt_v1": receipt_v1 if receipt_v1 is not None else receipt_evidence(
+                pending, status if receipt_status is None else receipt_status, data,
+                confirmed=True, action_id=action_id, skill_id=receipt_skill_id, identity_conflict=receipt_identity_conflict,
+            ),
         }))
         return True
 
@@ -1036,6 +1049,7 @@ class GoalRuntime:
         self._save(action_outcome=("goal_action_recovered", {
             "action_id": pending["action_id"], "tool": pending["tool"], "status": "partial",
             "recovery_reason": "partial_daylight_observed", "verified": False,
+            "receipt_v1": saved_receipt_evidence(pending, "partial", data),
         }))
         return True
 
@@ -1050,7 +1064,9 @@ class GoalRuntime:
         if self.policy is not None:
             self.policy.observe_action(self.state, pending, data, current, verified=verified)
 
-    def _settle_policy_action(self, pending: dict, status: str, data: dict, detail: str) -> str:
+    def _settle_policy_action(
+        self, pending: dict, status: str, data: dict, detail: str, *, receipt_v1: dict | None = None,
+    ) -> str:
         current = dict(self.state_provider() or {})
         verified = status == "succeeded" and self.verifier.check(pending["expected_condition"], current, data)[0]
         self._consume_policy_receipt(pending, data, current, verified=verified)
@@ -1059,6 +1075,7 @@ class GoalRuntime:
         self.state.setdefault("recovery", {}).update(needs_reconcile=False, reason="policy_action_observed")
         self._save(action_outcome=("goal_action_finished" if verified else "goal_action_recovered", {
             "action_id": pending["action_id"], "tool": pending["tool"], "status": status, "verified": verified,
+            "receipt_v1": receipt_v1 if receipt_v1 is not None else saved_receipt_evidence(pending, status, data),
         }))
         return "done"
 
@@ -1812,6 +1829,7 @@ class GoalRuntime:
         *,
         s6_admission_baseline: tuple[dict[str, Any], int] | None = None,
         strategy_selection: StrategySelection | None = None,
+        receipt_v1: dict | None = None,
     ) -> str | None:
         admission = data.get("admission")
         if not isinstance(admission, dict) or not (
@@ -1889,6 +1907,7 @@ class GoalRuntime:
                 "reason": deferral if safety else "stale_observation",
                 "session_id": baseline_session,
                 "revision": baseline_revision,
+                "receipt_v1": receipt_v1 if receipt_v1 is not None else saved_receipt_evidence(pending, "blocked", data),
                 **({"survey_retry_available": True} if pending.get("survey_reservation_released") else {}),
                 **({"s4_relocation_reservation_released": True} if s4_reservation_released else {}),
                 **(pending.get("strategy_selection") or {}),
@@ -3024,7 +3043,8 @@ class GoalRuntime:
             self.store.log_event(
                 self.task_id,
                 "goal_action_terminal_failure_replanned",
-                {"action_id": pending.get("action_id"), "tool": pending.get("tool"), "status": status, "detail": detail[:240]},
+                {"action_id": pending.get("action_id"), "tool": pending.get("tool"), "status": status, "detail": detail[:240],
+                 "receipt_v1": saved_receipt_evidence(pending, status, data)},
             )
         return True
 
@@ -3247,12 +3267,23 @@ class GoalRuntime:
                            and not local_data.get("session_id") and not isinstance(local_data.get("observation"), dict),
         )
         if self._stop_requested:
-            self._settle_stopped_receipt(result.action_id, result.status, result.data, result.detail)
+            self._settle_stopped_receipt(
+                result.action_id, result.status, result.data, result.detail,
+                receipt_skill_id=getattr(result, "receipt_skill_id", ""),
+                receipt_identity_conflict=getattr(result, "receipt_identity_conflict", False),
+            )
             return False
         if result.status in ACTIVE_RECEIPTS:
             self._defer_active_receipt(pending, result.status)
             return False
         if result.status in TERMINAL_RECEIPTS:
+            receipt_v1 = receipt_evidence(
+                pending, result.status, result.data, confirmed=True, action_id=result.action_id,
+                skill_id=getattr(result, "receipt_skill_id", ""),
+                identity_conflict=getattr(result, "receipt_identity_conflict", False),
+            )
+            if receipt_v1["unavailable_reason"] == "receipt_identity_mismatch":
+                pending["receipt_identity_conflict"] = True
             if self._outcomes.receipt_matches(pending, result.action_id, result.data, check_observation=True):
                 pending["terminal_status_snapshot"] = True
                 self._store_terminal_receipt(pending, result.status, result.data, result.detail, confirmed=True)
@@ -3301,6 +3332,7 @@ class GoalRuntime:
                     pending,
                     result.data,
                     str(pending.get("method_key") or "unknown"),
+                    receipt_v1=receipt_v1,
                 )
                 if admission_outcome is not None:
                     return admission_outcome == "retry"
@@ -3316,12 +3348,12 @@ class GoalRuntime:
                     return False
                 return self._resolve_interrupted_action(pending, result.status, current, result.data)
             if self.policy is not None and result.status not in {"dead", "disconnected"}:
-                self._settle_policy_action(pending, result.status, result.data, result.detail)
+                self._settle_policy_action(pending, result.status, result.data, result.detail, receipt_v1=receipt_v1)
                 return True
             if self._record_partial_night_observation(pending, result.data, current):
                 return True
             if result.status in {"partial", "preempted"}:
-                consumed = self._consume_s6_stronghold_partial(pending, result.status, result.data, result.detail)
+                consumed = self._consume_s6_stronghold_partial(pending, result.status, result.data, result.detail, receipt_v1)
                 if consumed is not None:
                     return consumed == "continue"
             expected = pending.get("expected_condition") or {"type": "always"}
@@ -3402,6 +3434,7 @@ class GoalRuntime:
                 self._save(action_outcome=("goal_action_finished", {
                     "action_id": action_id, "tool": pending.get("tool"), "status": result.status,
                     "condition": reason, "verified": True, "reconciled": True,
+                    "receipt_v1": receipt_v1,
                 }))
                 return True
             if expected.get("site") in S4_WATER_LAYER_STEPS:
@@ -3419,6 +3452,7 @@ class GoalRuntime:
                 recovery.update({"needs_reconcile": False, "reason": "known_action_replanned_from_observation"})
                 self._save(action_outcome=("goal_action_recovered", {
                     "action_id": action_id, "tool": tool, "status": result.status, "verified": False,
+                    "receipt_v1": receipt_v1,
                 }))
                 return not self._hold_exhausted_station_craft(str(pending.get("method_key") or tool))
             self.state["status"] = "blocked"
@@ -4060,6 +4094,7 @@ class GoalRuntime:
         evidence = {
             "action_id": action_id, "tool": "strip_mine", "status": pending["status"], "verified": False,
             "recovery_reason": "known_terminal_s4_safe_stop_replanned",
+            "receipt_v1": saved_receipt_evidence(pending, pending["status"], pending.get("result_data")),
         }
         if landed:
             evidence["settled_footing"] = dict(footing)
@@ -4474,6 +4509,7 @@ class GoalRuntime:
         status: str,
         data: dict[str, Any],
         detail: str,
+        receipt_v1: dict[str, Any] | None = None,
     ) -> str | None:
         if self.goal.stage != "S6" or str(pending.get("tool") or "") != "throw_eye" or status not in {"partial", "preempted"}:
             return None
@@ -4642,6 +4678,7 @@ class GoalRuntime:
                 "s6_stronghold_partial_consumed",
                 {
                     "action_id": pending.get("action_id"),
+                    "receipt_v1": receipt_v1 if receipt_v1 is not None else saved_receipt_evidence(pending, status, data),
                     "search_id": context.get("search_id"),
                     "phase": context.get("phase"),
                     "throws_completed": (context.get("eye_accounting") or {}).get("throws_completed"),
@@ -4661,6 +4698,8 @@ class GoalRuntime:
         status: str,
         state: dict[str, Any],
         data: dict[str, Any],
+        *,
+        receipt_v1: dict | None = None,
     ) -> bool:
         """以当前观察核对终态中断；无证据的不可重放动作转为持久 blocked。"""
         action_id = str(pending.get("action_id") or "")
@@ -4753,12 +4792,15 @@ class GoalRuntime:
         waiting_for_cover = self._hold_blaze_preemption(history_item, current)
         resolved_status = "waiting" if waiting_for_cover else "active"
         resolved_reason = FORTRESS_SAFETY_WAIT_REASON if waiting_for_cover else ""
+        if receipt_v1 is None:
+            receipt_v1 = saved_receipt_evidence(pending, status, data)
         if verified or observed_recovery:
             evidence = {"action_id": action_id, "tool": tool, "status": status, "condition": reason,
                         "expected_condition": expected, "reconciled": True, "verified": verified,
                         "receipt_confirmed": pending.get("receipt_confirmed") is True,
                         "observation_session_id": current.get("session_id"), "observation_revision": current.get("revision"),
-                        "terminal_revision": terminal_observation.get("revision") if isinstance(data.get("observation"), dict) else None}
+                        "terminal_revision": terminal_observation.get("revision") if isinstance(data.get("observation"), dict) else None,
+                        "receipt_v1": receipt_v1}
             if expected.get("type") == "inventory" and isinstance(current.get("inventory"), dict):
                 evidence["observed_items"] = {item: inventory_count(current["inventory"], item) for item in expected.get("items", {})}
             if verified:
@@ -4799,7 +4841,7 @@ class GoalRuntime:
                 self.store.log_event(
                     self.task_id,
                     "goal_action_terminal_s4_safe_stop_replanned",
-                    {"action_id": action_id, "tool": tool, "status": status},
+                    {"action_id": action_id, "tool": tool, "status": status, "receipt_v1": receipt_v1},
                 )
             return True
 
@@ -4812,7 +4854,8 @@ class GoalRuntime:
                 self.store.log_event(
                     self.task_id,
                     "interrupted_action_replanned",
-                    {"action_id": action_id, "tool": tool, "status": status, "condition": reason},
+                    {"action_id": action_id, "tool": tool, "status": status, "condition": reason,
+                     "receipt_v1": receipt_v1},
                 )
             return True
 
@@ -4843,7 +4886,8 @@ class GoalRuntime:
                 self.store.log_event(
                     self.task_id,
                     "goal_action_terminal_failure_replanned",
-                    {"action_id": action_id, "tool": tool, "status": status, "detail": detail[:240], "reason": data.get("reason", "")},
+                    {"action_id": action_id, "tool": tool, "status": status, "detail": detail[:240],
+                     "reason": data.get("reason", ""), "receipt_v1": receipt_v1},
                 )
             return True
 
@@ -4868,7 +4912,8 @@ class GoalRuntime:
             self.store.log_event(
                 self.task_id,
                 "interrupted_action_blocked",
-                {"action_id": action_id, "tool": tool, "status": status, "condition": reason},
+                {"action_id": action_id, "tool": tool, "status": status, "condition": reason,
+                 "receipt_v1": receipt_v1},
             )
         return False
 
@@ -4909,9 +4954,28 @@ class GoalRuntime:
         except Exception as error:
             outcome = error
         delivery = self._outcomes.classify_delivery(pending, outcome)
+        wire_receipt = isinstance(outcome, (ActionResult, ActionError))
+        if isinstance(outcome, ActionResult):
+            receipt_skill_id = outcome.receipt_skill_id or outcome.skill_id
+        elif isinstance(outcome, ActionError):
+            receipt_skill_id = outcome.receipt_skill_id
+        else:
+            receipt_skill_id = ""
+        receipt_status = outcome.receipt_status if wire_receipt else ""
+        if wire_receipt and receipt_status == "":
+            pending["receipt_status_missing"] = True
+        receipt_v1 = receipt_evidence(
+            pending, outcome.status if receipt_status is None else receipt_status, outcome.data if wire_receipt else None,
+            confirmed=wire_receipt and delivery.confirmed, action_id=outcome.action_id if wire_receipt else None,
+            skill_id=receipt_skill_id, identity_conflict=wire_receipt and outcome.receipt_identity_conflict,
+        )
+        if receipt_v1["unavailable_reason"] == "receipt_identity_mismatch":
+            pending["receipt_identity_conflict"] = True
         if self._stop_requested:
             if delivery.confirmed:
-                self._settle_stopped_receipt(action_id, delivery.status, delivery.data, delivery.detail)
+                self._settle_stopped_receipt(
+                    action_id, delivery.status, delivery.data, delivery.detail, receipt_v1=receipt_v1,
+                )
             return "cancelled"
         if (delivery.status == "unknown" and isinstance(outcome, ActionResult) and outcome.status == "succeeded"
                 and step.tool == "nether_travel" and step.verify.get("type") == "dimension"
@@ -4926,7 +4990,7 @@ class GoalRuntime:
                 }
                 recovery = self.state.setdefault("recovery", {})
                 return "done" if self._reconcile_unknown_pending(pending, latest, recovery) else "blocked"
-        return await self._settle_delivery(action, delivery, strategy, dragon_baseline)
+        return await self._settle_delivery(action, delivery, strategy, dragon_baseline, receipt_v1)
 
     def _admit_step(
         self, plan: ActionPlan,
@@ -5031,6 +5095,7 @@ class GoalRuntime:
     async def _settle_delivery(
         self, action: PreparedAction, delivery: ActionDelivery,
         strategy: StrategySelection | None, s6_admission_baseline: tuple[dict, int] | None,
+        receipt_v1: dict,
     ) -> str:
         step, pending = action.step, action.pending
         status, data, detail = delivery.status, delivery.data, delivery.detail
@@ -5047,10 +5112,11 @@ class GoalRuntime:
             current = await self._await_landing(pending, dict(self.state_provider() or {}))
             if self._stop_requested:
                 return "cancelled"
-            return "done" if self._resolve_interrupted_action(pending, status, current, data) else "blocked"
+            return "done" if self._resolve_interrupted_action(pending, status, current, data, receipt_v1=receipt_v1) else "blocked"
         if status == "blocked":
             admission_outcome = await self._handle_admission_rejection(
                 pending, data, method_key, s6_admission_baseline=s6_admission_baseline, strategy_selection=strategy,
+                receipt_v1=receipt_v1,
             )
             if admission_outcome is not None:
                 return admission_outcome
@@ -5058,11 +5124,11 @@ class GoalRuntime:
             self._reset_admission_retry_streak(method_key)
         if (self.policy is not None and status in TERMINAL_RECEIPTS - {"dead", "disconnected"}
                 and (delivery.confirmed or not delivery.exception)):
-            return self._settle_policy_action(pending, status, data, detail)
+            return self._settle_policy_action(pending, status, data, detail, receipt_v1=receipt_v1)
         if status == "partial" and self._record_partial_night_observation(pending, data, dict(self.state_provider() or {})):
             return "done"
         if status in {"preempted", "partial"} and delivery.confirmed:
-            consumed = self._consume_s6_stronghold_partial(pending, status, data, detail)
+            consumed = self._consume_s6_stronghold_partial(pending, status, data, detail, receipt_v1)
             if consumed is not None:
                 return "done" if consumed == "continue" else "blocked"
         if status == "preempted":
@@ -5099,17 +5165,17 @@ class GoalRuntime:
             return "preempted"
         if (status in {"failed", "blocked"} or not delivery.ok
                 or (status == "partial" and step.verify.get("site") == S4_HORIZONTAL_RETREAT)):
-            return self._settle_failed_step(action, delivery)
-        return await self._verify_dispatched_step(action, delivery)
+            return self._settle_failed_step(action, delivery, receipt_v1)
+        return await self._verify_dispatched_step(action, delivery, receipt_v1)
 
-    def _settle_failed_step(self, action: PreparedAction, delivery: ActionDelivery) -> str:
+    def _settle_failed_step(self, action: PreparedAction, delivery: ActionDelivery, receipt_v1: dict) -> str:
         pending, step = action.pending, action.step
         method_key = pending["method_key"]
         status, data, detail = delivery.status, delivery.data, delivery.detail
         self.state["pending_action"] = None
         current = dict(self.state_provider() or {})
         if pending["effect_class"] != "replan":
-            return "done" if self._resolve_interrupted_action(pending, status, current, data) else "blocked"
+            return "done" if self._resolve_interrupted_action(pending, status, current, data, receipt_v1=receipt_v1) else "blocked"
         if delivery.confirmed or not delivery.exception:
             self._record_known_terminal_failure(pending, status, current, data, detail)
         else:
@@ -5120,10 +5186,11 @@ class GoalRuntime:
         self._save()
         self.store.log_event(self.task_id, "goal_action_failed", {
             "action_id": pending["action_id"], "tool": step.tool, "status": status, "detail": detail[:240],
+            "receipt_v1": receipt_v1,
         })
         return self._retry_or_block_method(method_key, reason, step)
 
-    async def _verify_dispatched_step(self, action: PreparedAction, delivery: ActionDelivery) -> str:
+    async def _verify_dispatched_step(self, action: PreparedAction, delivery: ActionDelivery, receipt_v1: dict) -> str:
         step, pending = action.step, action.pending
         action_id, method_key = pending["action_id"], pending["method_key"]
         step_index = pending["step_index"]
@@ -5141,7 +5208,7 @@ class GoalRuntime:
                 pending, status, latest_state, data
             )
             if self._stop_requested:
-                self._settle_stopped_receipt(action_id, status, data, detail)
+                self._settle_stopped_receipt(action_id, status, data, detail, receipt_v1=receipt_v1)
                 return "cancelled"
             if fresh is None:
                 self._defer_s4_depth_action(pending)
@@ -5164,7 +5231,7 @@ class GoalRuntime:
             )
         if not verified or status != "succeeded":
             if verification_site in S4_WATER_LAYER_STEPS:
-                return "done" if self._resolve_interrupted_action(pending, status, latest, data) else "blocked"
+                return "done" if self._resolve_interrupted_action(pending, status, latest, data, receipt_v1=receipt_v1) else "blocked"
             self.state["pending_action"] = None
             if status == "succeeded":
                 pending["verification_error"] = reason
@@ -5182,13 +5249,15 @@ class GoalRuntime:
                 and step.tool == "throw_eye"
                 and self._effect_class(step.tool, step.effect_class) != "replan"
             ) or (status == "partial" and self._effect_class(step.tool, step.effect_class) != "replan"):
-                return "done" if self._resolve_interrupted_action(pending, status, latest, data) else "blocked"
+                return "done" if self._resolve_interrupted_action(pending, status, latest, data, receipt_v1=receipt_v1) else "blocked"
             self._record_s3_ore_outcome(pending, status, latest, reason)
             self._record_s4_action_outcomes(pending, status, latest, data)
             self._mark_attempt(method_key, pending=pending)
             self.state["block_reason"] = f"动作完成但观察条件未满足：{reason}"
             self._save()
-            self.store.log_event(self.task_id, "goal_method_condition_missing", {"action_id": action_id, "tool": step.tool, "reason": reason})
+            self.store.log_event(self.task_id, "goal_method_condition_missing", {
+                "action_id": action_id, "tool": step.tool, "reason": reason, "receipt_v1": receipt_v1,
+            })
             return self._retry_or_block_method(method_key, self.state["block_reason"], step)
 
         self._record_s4_action_outcomes(pending, status, latest, data)
@@ -5211,7 +5280,8 @@ class GoalRuntime:
             if _is_day(now) is True and now.get("alive") is True and math.isfinite(health) and health > 0:
                 self.state["guarded_night_confirmed"] = True
         self.state["block_reason"] = ""
-        finished = {"action_id": action_id, "tool": step.tool, "status": status, "condition": reason}
+        finished = {"action_id": action_id, "tool": step.tool, "status": status, "condition": reason,
+                    "receipt_v1": receipt_v1}
         if cognitive:
             finished.update(event_key=cognitive.get("event_key"), request_id=cognitive.get("request_id"),
                             diagnosis_request_id=cognitive.get("diagnosis_request_id"))

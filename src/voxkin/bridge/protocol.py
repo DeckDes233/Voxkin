@@ -37,6 +37,29 @@ def _receipt_data(message: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _receipt_identity_conflict(message: dict[str, Any]) -> bool:
+    # 只供审计保留外内层声明不一致的事实，继续沿用旧的解码字段与优先级。
+    labels = [message[key] for key in ("skill_id", "tool") if message.get(key) not in (None, "")]
+    if len(labels) == 2 and (type(labels[0]) is not type(labels[1]) or labels[0] != labels[1]):
+        return True
+    body = message.get("data")
+    if not isinstance(body, dict):
+        return False
+    frame = body.get("observation")
+    if isinstance(frame, dict):
+        for source, name in ((message, "observation"), (message, "terminal_observation"), (body, "terminal_observation")):
+            if source.get(name) is not None and source[name] != frame:
+                return True
+        for name in ("world_id", "session_id", "action_id", "goal_id", "intent_id", "tool", "skill_id"):
+            if name in message and name in frame and (type(message[name]) is not type(frame[name])
+                                                       or message[name] != frame[name]):
+                return True
+    return any(
+        key in message and key in body and (type(message[key]) is not type(body[key]) or message[key] != body[key])
+        for key in ("action_id", "goal_id", "tool", "skill_id", "session_id", "intent_id", "world_id", "state_revision", "started")
+    )
+
+
 def safety_holds_executor(observation: dict[str, Any]) -> bool:
     executor = observation.get("executor")
     return isinstance(executor, dict) and (executor.get("safety_active") is True or executor.get("safety_handoff_pending") is True)
@@ -85,6 +108,8 @@ class ActionStatusResult:
     status: str = "unknown"
     detail: str = ""
     data: dict[str, Any] = field(default_factory=dict)
+    receipt_skill_id: str = field(default="", repr=False, compare=False)
+    receipt_identity_conflict: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def from_message(cls, message: dict[str, Any]) -> "ActionStatusResult":
@@ -102,6 +127,8 @@ class ActionStatusResult:
             status=status,
             detail=str(message.get("detail") or ""),
             data=_receipt_data(message),
+            receipt_skill_id=str(message.get("skill_id") or message.get("tool") or ""),
+            receipt_identity_conflict=_receipt_identity_conflict(message),
         )
 
 
@@ -204,6 +231,9 @@ class ActionResult:
     status: str = ""
     skill_id: str = ""
     data: dict[str, Any] = field(default_factory=dict)
+    receipt_identity_conflict: bool = field(default=False, repr=False, compare=False)
+    receipt_status: str | None = field(default=None, repr=False, compare=False)
+    receipt_skill_id: str = field(default="", repr=False, compare=False)
 
     @classmethod
     def from_message(cls, message: dict[str, Any]) -> "ActionResult":
@@ -232,6 +262,9 @@ class ActionResult:
             status=status,
             skill_id=str(message.get("skill_id", "")),
             data=_receipt_data(message),
+            receipt_identity_conflict=_receipt_identity_conflict(message),
+            receipt_status=raw_status if raw_status in ACTION_STATUSES else "",
+            receipt_skill_id=str(message.get("skill_id") or message.get("tool") or ""),
         )
 
 
