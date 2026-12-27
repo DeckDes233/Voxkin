@@ -61,14 +61,18 @@ def test_camp_restores_one_window_from_completion_not_restart(camp):
 
 
 @pytest.mark.parametrize("cause", [
-    "unrelated_night", "expired", "not_started", "foreign", "no_shelter", "departed", "changed_camp", "missing", "conflict",
+    "daytime_dispatch", "unrelated_night", "expired", "not_started", "foreign", "no_shelter", "departed", "changed_camp", "missing", "conflict",
     "wrong_id", "wrong_session", "stale", "prior_day_only", "hard_actions", "hard_time", "unverified",
     "preempted", "resource", "pending", "safety", "interrupted", "unrelated",
 ])
 def test_no_spurious_credit(camp, cause):
     state, current, rows, now = camp
     m = state["autonomy"]
-    if cause == "unrelated_night":
+    if cause == "daytime_dispatch":
+        state["night_required"] = False
+        state["last_observation"]["is_day"] = False
+        state["action_history"][0]["result_data"]["observation"]["is_day"] = True
+    elif cause == "unrelated_night":
         state["action_history"][0]["result_data"]["observation"]["revision"] = 19
     elif cause == "expired":
         now = rows[-1]["created_at"] + state["budget"]["max_elapsed_s"]

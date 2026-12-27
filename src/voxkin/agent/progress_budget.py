@@ -337,7 +337,7 @@ def restore_s5_night_camp(state: dict, world: dict, events: list[dict], now: flo
             or end.get("session_id", prior["session_id"]) != prior["session_id"]
             or end.get("goal_id", state.get("goal_id")) != state.get("goal_id")):
         return False
-    if prior.get("is_day") is not False:
+    if prior.get("is_day") is not False or world.get("is_day") is not False:
         # 若最后一帧已是白天，用派发同一帧的真实夜间观察印证，不能只凭昨晚的标志。
         if state.get("night_required") is not True or not any(
             row.get("receipt_confirmed") is True and row.get("method_key") == start["method_key"]
