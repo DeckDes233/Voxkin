@@ -2,6 +2,9 @@
 
 [返回文档导航](../README.md)
 
+- [Decisions API 是否适合当前候选选择](DECISIONS_API_20261227.md)
+- [跨局经验学习与新种子评测](EPISODE_LEARNING_20261227.md)
+
 研究结论用于方案选择，不代表正式适配器已接入或实机验收通过。当前实现见 [架构](../ARCHITECTURE.md)和 [STATUS](../STATUS.md)。
 
 - [自主行为与反射设计（Voxkin）](AUTONOMY_MODES.md)

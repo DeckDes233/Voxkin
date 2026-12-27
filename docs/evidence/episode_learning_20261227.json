@@ -1,0 +1,142 @@
+{
+  "samples": {
+    "20261022": {
+      "worlds": 2,
+      "starts": 762,
+      "unique": 202,
+      "retained": 144,
+      "positive": 114,
+      "labels": {
+        "no_terminal": 37,
+        "succeeded": 114,
+        "blocked": 20,
+        "failed": 10,
+        "partial_or_other": 21
+      }
+    },
+    "20261023": {
+      "worlds": 1,
+      "starts": 48,
+      "unique": 48,
+      "retained": 38,
+      "positive": 29,
+      "labels": {
+        "succeeded": 29,
+        "partial_or_other": 10,
+        "blocked": 9
+      }
+    },
+    "20261024": {
+      "worlds": 1,
+      "starts": 10,
+      "unique": 10,
+      "retained": 9,
+      "positive": 9,
+      "labels": {
+        "succeeded": 9,
+        "no_terminal": 1
+      }
+    },
+    "20261204": {
+      "worlds": 3,
+      "starts": 112,
+      "unique": 112,
+      "retained": 56,
+      "positive": 50,
+      "labels": {
+        "succeeded": 50,
+        "no_terminal": 14,
+        "partial_or_other": 42,
+        "failed": 6
+      }
+    }
+  },
+  "held_out_seed_brier": {
+    "20261022": {
+      "train": 103,
+      "test": 144,
+      "single_class": false,
+      "unseen_stage_tool": 52,
+      "constant": 0.16886212963835737,
+      "table": 0.24580321475151656,
+      "online": {
+        "mean": 0.19008871693597218,
+        "minimum": 0.17289608444846602,
+        "maximum": 0.2049122925195203
+      },
+      "replay": {
+        "mean": 0.1778612393018183,
+        "minimum": 0.17295986930388085,
+        "maximum": 0.18507937341634684
+      }
+    },
+    "20261023": {
+      "train": 209,
+      "test": 38,
+      "single_class": false,
+      "unseen_stage_tool": 1,
+      "constant": 0.18492021702799846,
+      "table": 0.2733609271440905,
+      "online": {
+        "mean": 0.20449825820307893,
+        "minimum": 0.18393545668818403,
+        "maximum": 0.21991116158729118
+      },
+      "replay": {
+        "mean": 0.2055785416591483,
+        "minimum": 0.19052751253044767,
+        "maximum": 0.22205112046191092
+      }
+    },
+    "20261024": {
+      "train": 238,
+      "test": 9,
+      "single_class": true,
+      "unseen_stage_tool": 0,
+      "constant": 0.03574959395522915,
+      "table": 0.0006544902464815193,
+      "online": {
+        "mean": 0.019047330549838433,
+        "minimum": 0.009125147497247608,
+        "maximum": 0.030497361577096736
+      },
+      "replay": {
+        "mean": 0.006902484232834537,
+        "minimum": 0.0023171051386561402,
+        "maximum": 0.011884683256789461
+      }
+    },
+    "20261204": {
+      "train": 191,
+      "test": 56,
+      "single_class": false,
+      "unseen_stage_tool": 0,
+      "constant": 0.10508111854703232,
+      "table": 0.1432017027969388,
+      "online": {
+        "mean": 0.10031783189641004,
+        "minimum": 0.08480290231562368,
+        "maximum": 0.11856888003770362
+      },
+      "replay": {
+        "mean": 0.09397171105046981,
+        "minimum": 0.07911448898844786,
+        "maximum": 0.11305070308041809
+      }
+    }
+  },
+  "macro_brier": {
+    "constant": 0.12365326479215433,
+    "table": 0.16575508373475684,
+    "online": 0.1284880343963249,
+    "replay": 0.12107849406106773
+  },
+  "per_action_brier": {
+    "constant": 0.15202187813448695,
+    "table": 0.21784843694146047,
+    "online": 0.16572037899451214,
+    "replay": 0.1568766850989121
+  },
+  "outcome": "terminal_event_only",
+  "promotion": "offline_only"
+}
