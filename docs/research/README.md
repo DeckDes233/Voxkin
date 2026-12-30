@@ -2,6 +2,8 @@
 
 [返回文档导航](../README.md)
 
+- [三张新地图的神经网络评测与失败分析](THREE_SEED_RECEIPTS_20261230.md)
+- [S5 离营复盘与样本去重](S5_RUN18_LESSONS.md)
 - [Decisions API 是否适合当前候选选择](DECISIONS_API_20261227.md)
 - [跨局经验学习与新种子评测](EPISODE_LEARNING_20261227.md)
 
